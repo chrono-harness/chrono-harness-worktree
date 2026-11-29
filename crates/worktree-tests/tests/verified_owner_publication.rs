@@ -565,7 +565,7 @@ fn migration_retains_the_original_records_when_resumed_after_archiving() {
         if i >= 4 {
             artifact.release("reader", "result received").unwrap();
         }
-        let file = format!("{:x}.json", Sha256::digest(object.as_bytes()));
+        let file = format!("{}.json", hex::encode(Sha256::digest(object.as_bytes())));
         let record: Value =
             serde_json::from_slice(&fs::read(records.join(&file)).unwrap()).unwrap();
         originals.push((file, record));
@@ -574,7 +574,7 @@ fn migration_retains_the_original_records_when_resumed_after_archiving() {
     paged_owner["record_layout"] = json!("sha256-nibble/v1");
     let owner_bytes = serde_json::to_vec(&paged_owner).unwrap();
     fs::write(&owner, &owner_bytes).unwrap();
-    let owner_sha = format!("{:x}", Sha256::digest(&owner_bytes));
+    let owner_sha = hex::encode(Sha256::digest(&owner_bytes));
     for (file, record) in &mut originals {
         record["owner_sha256"] = json!(owner_sha);
         record["object"]["disposable_directory"] = json!(true);
