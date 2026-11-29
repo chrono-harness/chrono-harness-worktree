@@ -231,7 +231,7 @@ pub use automatic_verification::retirement::{
 };
 #[cfg(verus_keep_ghost)]
 #[path = "rebind.rs"]
-mod rebind;
+pub(crate) mod rebind;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::rebind::{
     RebindIdentity, check_rebind_identity, rebind_inventory_conflict,
@@ -244,14 +244,14 @@ pub use rebind::{
 };
 #[cfg(verus_keep_ghost)]
 #[path = "rebind_inputs.rs"]
-mod rebind_inputs;
+pub(crate) mod rebind_inputs;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
 #[cfg(verus_keep_ghost)]
 pub use rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
 #[cfg(verus_keep_ghost)]
 #[path = "rebind_steps.rs"]
-mod rebind_steps;
+pub(crate) mod rebind_steps;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::rebind_steps::{
     BackupPointer, RebindLockCheck, rebind_attachment_matches, rebind_backup_pointer,
@@ -266,7 +266,7 @@ pub use rebind_steps::{
 };
 #[cfg(verus_keep_ghost)]
 #[path = "rebind_resume.rs"]
-mod rebind_resume;
+pub(crate) mod rebind_resume;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::rebind_resume::{
     first_rebind_mismatch, rebind_intent_header, rebind_intent_paths, rebind_intent_source,

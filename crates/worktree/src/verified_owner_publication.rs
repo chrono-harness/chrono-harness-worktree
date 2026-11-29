@@ -29,6 +29,12 @@ pub use layout_migration::{
     same_page_member, source_inventory_matches, unique_page_attachment,
 };
 
+#[path = "byte_prefix.rs"]
+mod byte_prefix;
+pub use byte_prefix::has_prefix;
+#[cfg(verus_keep_ghost)]
+pub use byte_prefix::prefix;
+
 verus! {
 
 /// 共享物理状态只绑定所有权协议和地址，不绑定每个工作树的清理选择。
@@ -290,29 +296,6 @@ pub fn stage_equal(a: &Stage, b: &Stage) -> (equal: bool)
         && <&str>::exec_eq(a.staged.sha256.as_str(), b.staged.sha256.as_str())
         && a.staged.size == b.staged.size
         && binding_equal(&a.previous, &b.previous)
-}
-
-pub open spec fn prefix(actual: Seq<u8>, expected: Seq<u8>) -> bool {
-    expected.len() <= actual.len()
-        && forall|i: int| 0 <= i < expected.len() ==> actual[i] == expected[i]
-}
-
-pub fn has_prefix(actual: &[u8], expected: &[u8]) -> (matches: bool)
-    ensures matches <==> prefix(actual@, expected@),
-{
-    if actual.len() < expected.len() { return false; }
-    let mut i = 0;
-    while i < expected.len()
-        invariant
-            expected.len() <= actual.len(),
-            0 <= i <= expected.len(),
-            forall|j: int| 0 <= j < i ==> actual[j] == expected[j],
-        decreases expected.len() - i,
-    {
-        if actual[i] != expected[i] { return false; }
-        i += 1;
-    }
-    true
 }
 
 // ASCII bytes for `.chrono-harness/bin/owner-stages/` and `.chrono-harness/bin/`.

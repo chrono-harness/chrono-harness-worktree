@@ -1,4 +1,9 @@
 //! Observed filesystem identities for an explicitly selected recovery scope.
+#[cfg(verus_keep_ghost)]
+use super::maintenance_verification::unchanged_report;
+#[cfg(not(verus_keep_ghost))]
+use crate::maintenance::unchanged_report;
+use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -6,7 +11,98 @@ use vstd::prelude::*;
 
 verus! {
 
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub(crate) struct FileIdentity {
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) mode: u32,
+}
+pub(crate) open spec fn file_input_spec(a: &Option<FileIdentity>, b: &Option<FileIdentity>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.sha256@ == y.sha256@ && x.size == y.size && x.mode == y.mode,
+        (None, None) => true, _ => false,
+    }
+}
+pub(crate) fn same_file_input(a: &Option<FileIdentity>, b: &Option<FileIdentity>) -> (same: bool)
+    ensures same == match (a, b) {
+        (Some(x), Some(y)) => x.sha256@ == y.sha256@ && x.size == y.size && x.mode == y.mode,
+        (None, None) => true,
+        _ => false,
+    },
+{
+    match (a, b) {
+        (Some(x), Some(y)) => <&str>::exec_eq(x.sha256.as_str(), y.sha256.as_str()) && x.size == y.size && x.mode == y.mode,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub(crate) struct Expected {
+    pub(crate) gitfile: Option<FileIdentity>,
+    pub(crate) metadata: Option<String>,
+    pub(crate) visible: String,
+}
+
+pub(crate) fn same_digest(a: &Option<String>, b: &Option<String>) -> (same: bool)
+    ensures same == match (a, b) {
+        (Some(x), Some(y)) => x@ == y@, (None, None) => true, _ => false,
+    },
+{
+    match (a,b) { (Some(x),Some(y)) => <&str>::exec_eq(x.as_str(),y.as_str()), (None,None) => true, _ => false }
+}
+
+pub(crate) fn same_expected(a: &Expected, b: &Expected) -> (same: bool)
+    ensures same == (file_input_spec(&a.gitfile,&b.gitfile) && (match (&a.metadata,&b.metadata) {
+        (Some(x),Some(y)) => x@ == y@, (None,None) => true, _ => false
+    }) && a.visible@ == b.visible@),
+{
+    rebind_observation_matches(same_file_input(&a.gitfile,&b.gitfile), same_digest(&a.metadata,&b.metadata),
+        <&str>::exec_eq(a.visible.as_str(),b.visible.as_str()))
+}
+
+pub fn physical_observation<T, E>(observation: Result<T,E>, missing: bool) -> (out: Result<Option<T>,E>)
+    ensures match observation {
+        Ok(value) => out == Ok::<Option<T>,E>(Some(value)),
+        Err(e) => if missing { out == Ok::<Option<T>,E>(None) } else { out == Err::<Option<T>,E>(e) },
+    },
+{
+    match observation { Ok(value) => Ok(Some(value)), Err(e) => if missing { Ok(None) } else { Err(e) } }
+}
+
+pub fn exclude_git_entry(exclude: bool, relative: &[u8]) -> (skip: bool)
+    ensures skip == (exclude && relative@ == seq![46u8,103u8,105u8,116u8]),
+{
+    let literal = [46u8,103u8,105u8,116u8];
+    proof { assert(literal@ =~= seq![46u8,103u8,105u8,116u8]); }
+    exclude && unchanged_report(relative, literal.as_slice())
+}
+
 pub enum RebindEntry { Symlink, File, Directory, Unsupported }
+
+pub enum PhysicalRole { Target, Metadata, Gitfile }
+pub enum PhysicalInput { Missing, Use, Reject }
+/// The target must already exist. Only the declared metadata and pointer may be absent.
+pub fn admit_physical(role: PhysicalRole, observed: Option<RebindEntry>) -> (input: PhysicalInput)
+    ensures (input is Missing) == (observed.is_none() && !(role is Target)),
+        (input is Use) == match observed {
+            Some(RebindEntry::File) => role is Gitfile,
+            Some(RebindEntry::Directory) => !(role is Gitfile), _ => false,
+        },
+        (input is Reject) == (observed.is_none() && role is Target ||
+            match observed { Some(RebindEntry::File) => !(role is Gitfile),
+                Some(RebindEntry::Directory) => role is Gitfile,
+                Some(_) => true, None => false }),
+{
+    match observed {
+        None => if matches!(role,PhysicalRole::Target) { PhysicalInput::Reject } else { PhysicalInput::Missing },
+        Some(RebindEntry::File) if matches!(role,PhysicalRole::Gitfile) => PhysicalInput::Use,
+        Some(RebindEntry::Directory) if !matches!(role,PhysicalRole::Gitfile) => PhysicalInput::Use,
+        _ => PhysicalInput::Reject,
+    }
+}
 
 pub fn rebind_entry(is_symlink: bool, is_file: bool, is_dir: bool) -> (kind: RebindEntry)
     ensures
@@ -47,38 +143,27 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FileIdentity {
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
-    pub(crate) mode: u32,
-}
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Expected {
-    pub(crate) gitfile: Option<FileIdentity>,
-    pub(crate) metadata: Option<String>,
-    pub(crate) visible: String,
-}
-#[cfg(not(verus_keep_ghost))]
-impl PartialEq for Expected {
-    fn eq(&self, other: &Self) -> bool {
-        rebind_observation_matches(
-            self.gitfile == other.gitfile,
-            self.metadata == other.metadata,
-            self.visible == other.visible,
-        )
-    }
-}
-#[cfg(not(verus_keep_ghost))]
 pub(crate) struct Observation {
     pub(crate) expected: Expected,
     pub(crate) gitfile_bytes: Option<Vec<u8>>,
     pub(crate) visible: Value,
     pub(crate) metadata: Option<Value>,
 }
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn physical_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    let observed = fs::symlink_metadata(path);
+    let missing = matches!(&observed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    physical_observation(observed, missing).map_err(|e| e.to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) -> PhysicalInput {
+    admit_physical(
+        role,
+        meta.map(|m| rebind_entry(m.is_symlink(), m.is_file(), m.is_dir())),
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
@@ -99,7 +184,7 @@ pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
 pub(crate) fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, String> {
     fn visit(root: &Path, path: &Path, exclude: bool, rows: &mut Vec<Value>) -> Result<(), String> {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-        if exclude && relative == Path::new(".git") {
+        if exclude_git_entry(exclude, relative.as_os_str().as_bytes()) {
             return Ok(());
         }
         let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -148,10 +233,11 @@ pub(crate) fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, Stri
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, String> {
     let gitfile = target.join(".git");
-    let (identity, bytes) = match fs::symlink_metadata(&gitfile) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
-        Err(e) => return Err(e.to_string()),
-        Ok(m) if m.is_file() => {
+    let observed = physical_metadata(&gitfile)?;
+    let (identity, bytes) = match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
+        PhysicalInput::Missing => (None, None),
+        PhysicalInput::Use => {
+            let m = observed.unwrap();
             let bytes = fs::read(&gitfile).map_err(|e| e.to_string())?;
             let mode = m.permissions().mode() & 0o7777;
             (
@@ -163,18 +249,22 @@ pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, Str
                 Some(bytes),
             )
         }
-        Ok(_) => {
+        PhysicalInput::Reject => {
             return Err(
                 "rebind requires an absent or regular .git file, never a directory or symlink"
                     .into(),
             );
         }
     };
-    let metadata = match fs::symlink_metadata(metadata) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-        Ok(m) if m.is_dir() => Some(snapshot(metadata, false)?),
-        Ok(_) => return Err("selected worktree metadata is not a real directory".into()),
+    let metadata = match physical_input(
+        PhysicalRole::Metadata,
+        physical_metadata(metadata)?.as_ref(),
+    ) {
+        PhysicalInput::Missing => None,
+        PhysicalInput::Use => Some(snapshot(metadata, false)?),
+        PhysicalInput::Reject => {
+            return Err("selected worktree metadata is not a real directory".into());
+        }
     };
     let visible = snapshot(target, true)?;
     Ok(Observation {
@@ -194,10 +284,11 @@ pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, Str
 /// Literal optional regular-file identity; absence never includes a dangling link.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, String> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-        Ok(m) if m.is_file() => {
+    let observed = physical_metadata(path)?;
+    match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
+        PhysicalInput::Missing => Ok(None),
+        PhysicalInput::Use => {
+            let m = observed.unwrap();
             let (sha256, size) = file_identity(path)?;
             Ok(Some(FileIdentity {
                 sha256,
@@ -205,7 +296,7 @@ pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, String> {
                 mode: m.permissions().mode() & 0o7777,
             }))
         }
-        Ok(_) => Err(format!(
+        PhysicalInput::Reject => Err(format!(
             "expected an absent or regular file: {}",
             path.display()
         )),
