@@ -26,6 +26,16 @@ pub(crate) fn protects_selection(authority: bool, plan: bool, report: bool, surv
     authority || plan || report || survivor
 }
 
+/// A spelling confirmed by the directory wins. An inode alone names a directory
+/// entry only when that directory has exactly one observed name for the inode.
+pub(crate) fn stored_spelling<T>(confirmed: Option<T>, first: Option<T>, multiple: bool) -> (name: Option<T>)
+    ensures name == match confirmed {
+        Some(n) => Some(n), None => if multiple { None } else { first },
+    },
+{
+    match confirmed { Some(n) => Some(n), None => if multiple { None } else { first } }
+}
+
 pub(crate) fn content_identity(actual: &str, bytes: u64, expected: &str, length: u64) -> (same: bool)
     ensures same == (actual@ == expected@ && bytes == length),
 {
@@ -256,8 +266,7 @@ impl SelectedEntries {
                 return Ok(false);
             }
             let suffix = path.strip_prefix(parent).map_err(|e| e.to_string())?;
-            let mut name = suffix.to_owned();
-            if suffix.components().count() == 1 {
+            let name = if suffix.components().count() == 1 {
                 let names = match self.directory_names.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -271,28 +280,10 @@ impl SelectedEntries {
                         entry.insert(members)
                     }
                 };
-                if !names.contains_key(suffix.as_os_str()) && present(path)? {
-                    let inode = fs::symlink_metadata(path).map_err(|e| e.to_string())?.ino();
-                    // Some filesystems return their stored spelling through realpath. Verify
-                    // it against this directory; other filesystems may echo the input spelling.
-                    let actual = fs::canonicalize(path).map_err(|e| e.to_string())?;
-                    let stored = actual.file_name().filter(|n| names.get(*n) == Some(&inode));
-                    name = if let Some(stored) = stored {
-                        stored.into()
-                    } else {
-                        let mut matches = names.iter().filter(|(_, i)| **i == inode);
-                        match (matches.next(), matches.next()) {
-                            (Some((stored, _)), None) => stored.into(),
-                            _ => {
-                                return Err(format!(
-                                    "cannot identify directory entry: {}",
-                                    path.display()
-                                ));
-                            }
-                        }
-                    };
-                }
-            }
+                directory_spelling(path, suffix, names)?
+            } else {
+                suffix.to_owned()
+            };
             let selected = self.selected.entry(id).or_default();
             return Ok(if insert {
                 selected.insert(name)
@@ -324,6 +315,29 @@ impl SelectedEntries {
         Ok(false)
     }
 }
+#[cfg(not(verus_keep_ghost))]
+fn directory_spelling(
+    path: &Path,
+    name: &Path,
+    names: &BTreeMap<OsString, u64>,
+) -> Result<PathBuf, String> {
+    if names.contains_key(name.as_os_str()) || !present(path)? {
+        return Ok(name.to_owned());
+    }
+    // realpath may return the stored spelling or simply echo the requested one.
+    // Accept it only if this directory lists that spelling for the observed inode.
+    let inode = fs::symlink_metadata(path).map_err(|e| e.to_string())?.ino();
+    let actual = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let confirmed = actual.file_name().filter(|n| names.get(*n) == Some(&inode));
+    let mut matches = names
+        .iter()
+        .filter(|(_, i)| **i == inode)
+        .map(|(n, _)| n.as_os_str());
+    stored_spelling(confirmed, matches.next(), matches.next().is_some())
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("cannot identify directory entry: {}", path.display()))
+}
+
 // Keep path identity, content identity and read stability separate from release authority.
 #[cfg(not(verus_keep_ghost))]
 #[derive(PartialEq, Eq)]

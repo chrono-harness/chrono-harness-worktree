@@ -216,6 +216,17 @@ fn custody_and_shared_survivors(release: bool, owner: &str, branch: &str, reason
 }
 
 #[cfg(verus_keep_ghost)]
+fn hard_link_spelling_needs_one_directory_entry(first: u64, other: u64) {
+    use policy::evidence_retirement::stored_spelling;
+    let exact = stored_spelling(Some(other), Some(first), true);
+    let single = stored_spelling(None, Some(first), false);
+    let ambiguous = stored_spelling(None, Some(first), true);
+    let absent = stored_spelling::<u64>(None, None, false);
+    assert(exact == Some(other) && single == Some(first));
+    assert(ambiguous.is_none() && absent.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
 fn owner_lease_admission_and_lock_boundaries(full_ref: String, linked_ref: String, stat_error: u8) {
     use policy::evidence_retirement::*;
     let schema = "chrono-worktree-automatic-cleanup/v2";
