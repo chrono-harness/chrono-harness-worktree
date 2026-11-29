@@ -62,6 +62,14 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 启用此配置后，缺少范围的命令保守地占用当前工作树、其 Git 元数据和公共引用。具体命令只在与当前消费者的读写范围冲突时被拒绝，最后一个仍持有能力的子孙进程结束后可以重新进入。临时声明位于协调者的 operation-scopes 业务目录。正常返回、后续操作和事件触发的维护都可回收到期声明。机器或服务中断期间没有墙钟清理上界。
 
+## 恢复中断的维护操作
+
+维护命令结束后，先读退出码和本次输出给出的原报告路径。退出失败时，按报告中的逐项效果继续处理。
+
+- Git 工作树的元数据受损时，用 `inspect-rebind` 观察工作目录、分支、HEAD 和索引，再用返回的计划执行 `rebind`。发生中断时保留原 intent、失败结果及其摘要和备份。沿同一事务的 `resume-rebind` 计划继续，核对暂存与未暂存内容、文件模式和符号链接。[重绑验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/127) · [计划与保全约定](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/SPEC.md#L930)
+- `migrate --partition-producer` 准备当前登记时遇到内容冲突，先保留冲突文件、原 owner 和已经写好的登记。确认冲突输入的归属并移开自己保管的冲突文件后，用相同输入重入。核对被复用的登记、回执指向的原记录与尚未释放的引用。已完成的同一迁移返回 `already-current`。[旧分页验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/128) · [迁移回执约定](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/docs/worktree.md#L1081)
+- `retire-evidence` 按保管计划逐件处置证据别名。将报告中的 `removed`、`observed_absent`、`failed` 与效果记录、权威原件和幸存副本逐项核对。即使操作最终失败，先前的删除也可能已经生效。[别名退役验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/129) · [保管计划格式](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/docs/worktree.md#L1025)
+
 ## 本仓本地检查的清理
 
 开发者运行 `mise exec -- ./check.sh` 时，工作树租约覆盖整个检查。准备输入和原报告写入 `.chrono-harness/state/preparation/`，单元结果在 `.chrono-harness/state/worktree/`，汇总在 `.chrono-harness/state/collection/`。各次执行的证明编译库和依赖清单随操作报告管理，原生构建使用专属的 `native-check/` 临时目录。需要保留的结果应在当日清理前复制到持久存储。

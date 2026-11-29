@@ -23,6 +23,111 @@ pub fn accepts_page_record(bucket_matches: bool, name_matches: bool, rolling: bo
     bucket_matches && name_matches && !rolling && (has_references || has_lease)
 }
 
+/// An entry has one legitimate role at the source or archive location.
+pub enum PageEntry { Bucket, Prepared, ArchiveBinding, Reject }
+
+pub fn page_entry(bucket: bool, source: bool, digest_file: bool, name: &str) -> (role: PageEntry)
+    ensures
+        (role is Bucket) == bucket,
+        (role is Prepared) == (!bucket && source && digest_file),
+        (role is ArchiveBinding) == (!bucket && !source
+            && (name@ == "binding.json"@ || name@ == "owner.json"@)),
+        (role is Reject) == (!bucket && !(source && digest_file)
+            && (source || (name@ != "binding.json"@ && name@ != "owner.json"@))),
+{
+    if bucket { PageEntry::Bucket }
+    else if source && digest_file { PageEntry::Prepared }
+    else if !source && (<&str>::exec_eq(name, "binding.json") || <&str>::exec_eq(name, "owner.json")) {
+        PageEntry::ArchiveBinding
+    } else { PageEntry::Reject }
+}
+
+pub fn page_record_bound(schema: &str, owner: &str, expected: &str) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-retained-producer-object/v1"@ && owner@ == expected@),
+{
+    <&str>::exec_eq(schema, "chrono-retained-producer-object/v1") && <&str>::exec_eq(owner, expected)
+}
+
+pub fn page_owner_bound(schema: &str, producer: &str, wanted: &str, layout: &str) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-retained-producer/v2"@ && producer@ == wanted@
+        && layout@ == "sha256-nibble/v1"@),
+{
+    <&str>::exec_eq(schema, "chrono-retained-producer/v2") && <&str>::exec_eq(producer, wanted)
+        && <&str>::exec_eq(layout, "sha256-nibble/v1")
+}
+
+/// Read the next fallible observation only after the preceding identity matched.
+pub fn continue_binding<F: FnOnce() -> Result<bool, String>>(matches: bool, next: F)
+    -> (result: Result<bool, String>)
+    requires matches ==> next.requires(()),
+    ensures if matches { next.ensures((), result) } else { result == Ok::<bool,String>(false) },
+{
+    if matches { next() } else { Ok(false) }
+}
+
+pub fn page_metadata<'a>(path: Option<&'a str>, identity: Option<&'a str>)
+    -> (pair: Result<Option<(&'a str, &'a str)>, &'static str>)
+    ensures match (path, identity) {
+        (Some(p), Some(id)) => pair == Ok::<Option<(&str,&str)>,&str>(Some((p,id))),
+        (None, None) => pair == Ok::<Option<(&str,&str)>,&str>(None),
+        _ => pair matches Err(e) && e@ == "producer partition original metadata binding is partial"@,
+    },
+{
+    match (path, identity) {
+        (Some(p), Some(id)) => Ok(Some((p,id))),
+        (None, None) => Ok(None),
+        _ => Err("producer partition original metadata binding is partial"),
+    }
+}
+
+/// Every declared original must retain its sorted name, physical identity and bytes.
+pub fn same_page_member(name: &str, original_name: &str, identity: &str, original_identity: &str,
+    bytes: &[u8], original: &[u8]) -> (same: bool)
+    ensures same == (name@ == original_name@ && identity@ == original_identity@ && bytes@ == original@),
+{
+    <&str>::exec_eq(name, original_name) && <&str>::exec_eq(identity, original_identity)
+        && prepared_registration_matches(bytes, original)
+}
+
+pub fn source_inventory_matches<F: Fn(usize) -> bool>(same_buckets: bool, observed: usize,
+    expected: usize, member: F) -> (ok: bool)
+    requires forall|i: usize| i < observed ==> member.requires((i,)),
+    ensures
+        ok ==> same_buckets && observed == expected
+            && forall|i: usize| i < observed ==> member.ensures((i,), true),
+        !ok && same_buckets && observed == expected ==> exists|i: usize| i < observed && member.ensures((i,), false),
+{
+    if !same_buckets || observed != expected { return false; }
+    let mut i = 0;
+    while i < observed
+        invariant i <= observed, forall|j: usize| j < i ==> member.ensures((j,), true),
+        decreases observed - i,
+    {
+        let matched = member(i);
+        if !matched { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Only an observed name in the prepared declaration can be read and compared.
+pub fn prepared_member<'a>(expected: Option<&'a Vec<u8>>) -> (found: Result<&'a Vec<u8>, &'static str>)
+    ensures match expected {
+        Some(bytes) => found == Ok::<&Vec<u8>,&str>(bytes),
+        None => found matches Err(e) && e@ == "producer partition has unknown prepared registrations"@,
+    },
+{
+    match expected { Some(bytes) => Ok(bytes), None => Err("producer partition has unknown prepared registrations") }
+}
+
+/// Observed names have already been checked for membership, and counted once each.
+pub fn complete_prepared(observed: usize, declared: usize) -> (result: Result<(), &'static str>)
+    ensures result.is_ok() == (observed == declared),
+        observed != declared ==> (result matches Err(e) && e@ == "producer partition prepared registration disappeared"@),
+{
+    if observed == declared { Ok(()) } else { Err("producer partition prepared registration disappeared") }
+}
+
 /// A retry may reuse only the exact registration already prepared for this activation.
 pub fn prepared_registration_matches(actual: &[u8], expected: &[u8]) -> (matches: bool)
     ensures matches == (actual@ == expected@),
@@ -111,18 +216,21 @@ fn snapshot(
                 .file_name()
                 .into_string()
                 .map_err(|_| "producer partition name is not UTF8")?;
-            if !page_bucket(name.as_bytes()) {
-                if parent == records
-                    && name.strip_suffix(".json").is_some_and(|name| {
-                        crate::verified_owner_publication::valid_stage_digest(name.as_bytes())
-                    })
-                {
-                    continue; // Exact prepared current registrations are checked before activation.
+            match page_entry(
+                page_bucket(name.as_bytes()),
+                parent == records,
+                name.strip_suffix(".json").is_some_and(|digest| {
+                    crate::verified_owner_publication::valid_stage_digest(digest.as_bytes())
+                }),
+                &name,
+            ) {
+                PageEntry::Bucket => (),
+                PageEntry::Prepared | PageEntry::ArchiveBinding => continue,
+                PageEntry::Reject => {
+                    return Err(
+                        "producer partition has unknown metadata; preserve originals".into(),
+                    );
                 }
-                if parent == archive && matches!(name.as_str(), "binding.json" | "owner.json") {
-                    continue;
-                }
-                return Err("producer partition has unknown metadata; preserve originals".into());
             }
             let path = no_symlink_parents(parent, &name)?;
             if buckets.insert(name.clone(), directory_id(&path)?).is_some() {
@@ -139,9 +247,7 @@ fn snapshot(
                 )?;
                 let bytes = regular(&physical)?;
                 let mut record: ObjectRecord<Value> = decode(&bytes)?;
-                if record.schema != "chrono-retained-producer-object/v1"
-                    || record.owner_sha256 != owner_sha
-                {
+                if !page_record_bound(&record.schema, &record.owner_sha256, owner_sha) {
                     return Err("producer partition original owner binding differs".into());
                 }
                 let object = record
@@ -208,12 +314,19 @@ pub(super) fn partition(
 ) -> Result<Value, String> {
     let previous: PreviousOwner = decode(bytes)?;
     let records = no_symlink_parents(directory, "producer-records")?;
-    if previous.schema != "chrono-retained-producer/v2"
-        || previous.producer != producer
-        || previous.record_layout != "sha256-nibble/v1"
-        || previous.directory_id != directory_id(directory)?
-        || previous.records_id != directory_id(&records)?
-    {
+    if !continue_binding(
+        page_owner_bound(
+            &previous.schema,
+            &previous.producer,
+            producer,
+            &previous.record_layout,
+        ),
+        || {
+            continue_binding(previous.directory_id == directory_id(directory)?, || {
+                Ok(previous.records_id == directory_id(&records)?)
+            })
+        },
+    )? {
         return Err("producer partition input identity differs; preserve originals".into());
     }
     let gate = DirectoryGate::available(directory)?
@@ -235,9 +348,18 @@ pub(super) fn partition(
     }
     let binding = value!({"schema":"chrono-producer-layout-source/v1","owner_sha256":sha256(bytes),
         "records_id":previous.records_id,"directory_id":directory_id(&archive)?});
-    if json(&regular(&archive.join("binding.json"))?)? != binding
-        || regular(&archive.join("owner.json"))? != bytes
-    {
+    let archive_matches = || -> Result<bool, String> {
+        continue_binding(
+            json(&regular(&archive.join("binding.json"))?)? == binding,
+            || {
+                Ok(prepared_registration_matches(
+                    &regular(&archive.join("owner.json"))?,
+                    bytes,
+                ))
+            },
+        )
+    };
+    if !archive_matches()? {
         return Err("producer partition original archive changed".into());
     }
     let archive_id = directory_id(&archive)?;
@@ -246,25 +368,21 @@ pub(super) fn partition(
     let mut leases = Vec::new();
     for original in &originals {
         let object = &original.object;
-        match (
-            &original.custody.metadata_directory,
-            &original.custody.metadata_identity,
-        ) {
-            (Some(path), Some(identity)) => {
-                if path != &format!("producer-metadata/{}", sha256(object.path.as_bytes())) {
-                    return Err("producer partition original metadata address differs".into());
-                }
-                let path = no_symlink_parents(directory, path)?;
-                if directory_id(&path)? != *identity {
-                    return Err("producer partition original metadata identity differs".into());
-                }
-                directories.push(
-                    DirectoryGate::available(&path)?
-                        .ok_or("producer partition has live object metadata writers")?,
-                );
+        if let Some((path, identity)) = page_metadata(
+            original.custody.metadata_directory.as_deref(),
+            original.custody.metadata_identity.as_deref(),
+        )? {
+            if path != format!("producer-metadata/{}", sha256(object.path.as_bytes())) {
+                return Err("producer partition original metadata address differs".into());
             }
-            (None, None) => (),
-            _ => return Err("producer partition original metadata binding is partial".into()),
+            let path = no_symlink_parents(directory, path)?;
+            if directory_id(&path)? != identity {
+                return Err("producer partition original metadata identity differs".into());
+            }
+            directories.push(
+                DirectoryGate::available(&path)?
+                    .ok_or("producer partition has live object metadata writers")?,
+            );
         }
         let allocation = no_symlink_parents(directory, &object.path)?;
         match fs::symlink_metadata(&allocation) {
@@ -295,14 +413,17 @@ pub(super) fn partition(
     }
     let stable = || -> Result<(), String> {
         gate.stable()?;
-        if fingerprint(&owner_path)? != owner_id
-            || regular(&owner_path)? != bytes
-            || directory_id(directory)? != previous.directory_id
-            || directory_id(&records)? != previous.records_id
-            || directory_id(&archive)? != archive_id
-            || json(&regular(&archive.join("binding.json"))?)? != binding
-            || regular(&archive.join("owner.json"))? != bytes
-        {
+        let owner_matches = continue_binding(fingerprint(&owner_path)? == owner_id, || {
+            Ok(prepared_registration_matches(&regular(&owner_path)?, bytes))
+        })?;
+        let source_matches = continue_binding(owner_matches, || {
+            continue_binding(directory_id(directory)? == previous.directory_id, || {
+                Ok(directory_id(&records)? == previous.records_id)
+            })
+        })?;
+        if !continue_binding(source_matches, || {
+            continue_binding(directory_id(&archive)? == archive_id, archive_matches)
+        })? {
             return Err("producer partition original owner changed".into());
         }
         for d in &directories {
@@ -320,13 +441,23 @@ pub(super) fn partition(
             )?;
         }
         let (current_buckets, current) = snapshot(&records, &archive, &sha256(bytes))?;
-        if current_buckets != buckets
-            || current.len() != originals.len()
-            || current
-                .iter()
-                .zip(&originals)
-                .any(|(a, b)| a.name != b.name || a.identity != b.identity || a.bytes != b.bytes)
-        {
+        if !source_inventory_matches(
+            current_buckets == buckets,
+            current.len(),
+            originals.len(),
+            |i| {
+                let a = &current[i];
+                let b = &originals[i];
+                same_page_member(
+                    &a.name,
+                    &b.name,
+                    &a.identity,
+                    &b.identity,
+                    &a.bytes,
+                    &b.bytes,
+                )
+            },
+        ) {
             return Err("producer partition source changed during exclusion".into());
         }
         Ok(())
@@ -341,11 +472,9 @@ pub(super) fn partition(
     let mut owner_bytes = serde_json::to_vec_pretty(&owner).map_err(|e| e.to_string())?;
     owner_bytes.push(b'\n');
     let mut declarations = Vec::new();
-    let mut names = BTreeSet::new();
     let mut prepared = BTreeMap::new();
     for original in &originals {
         let name = Store::record_name(&original.object.path)?;
-        names.insert(Path::new(&name).file_name().unwrap().to_owned());
         let next = ObjectRecord {
             schema: "chrono-retained-producer-object/v1".into(),
             owner_sha256: sha256(&owner_bytes),
@@ -369,9 +498,7 @@ pub(super) fn partition(
                 continue;
             }
             let file = entry.file_name();
-            let expected = prepared
-                .get(&file)
-                .ok_or("producer partition has unknown prepared registrations")?;
+            let expected = prepared_member(prepared.get(&file))?;
             let actual = regular(&no_symlink_parents(
                 &records,
                 file.to_str().ok_or("producer partition name is not UTF8")?,
@@ -381,9 +508,7 @@ pub(super) fn partition(
             }
             seen.insert(file);
         }
-        if seen != names {
-            return Err("producer partition prepared registration disappeared".into());
-        }
+        complete_prepared(seen.len(), prepared.len())?;
         Ok(())
     };
     prepared_stable()?;

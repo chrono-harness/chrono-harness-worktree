@@ -22,7 +22,11 @@ pub use artifact_disposal::{contains_source, disposal_directory, inventory_conta
 mod layout_migration;
 #[cfg(not(verus_keep_ghost))]
 use crate::automatic::producer::layout_migration;
-pub use layout_migration::{accepts_page_record, page_bucket, prepared_registration_matches};
+pub use layout_migration::{
+    PageEntry, accepts_page_record, complete_prepared, continue_binding, page_bucket, page_entry,
+    page_metadata, page_owner_bound, page_record_bound, prepared_member,
+    prepared_registration_matches, same_page_member, source_inventory_matches,
+};
 
 verus! {
 

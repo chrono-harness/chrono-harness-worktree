@@ -63,6 +63,60 @@ fn paged_registration_preserves_references_and_resumes_exact_writes() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn page_members_and_owner_are_bound_to_their_store() {
+    use policy::PageEntry;
+    expect_protected(matches!(policy::page_entry(true, false, false, "0"), PageEntry::Bucket));
+    expect_protected(matches!(policy::page_entry(false, true, true, "file"), PageEntry::Prepared));
+    expect_protected(matches!(policy::page_entry(false, false, true, "file"), PageEntry::Reject));
+    expect_protected(matches!(policy::page_entry(false, false, false, "binding.json"), PageEntry::ArchiveBinding));
+    expect_protected(matches!(policy::page_entry(false, false, false, "owner.json"), PageEntry::ArchiveBinding));
+    expect_protected(matches!(policy::page_entry(false, true, false, "binding.json"), PageEntry::Reject));
+    expect_protected(matches!(policy::page_entry(false, false, false, "other"), PageEntry::Reject));
+    expect_protected(policy::page_owner_bound("chrono-retained-producer/v2", "p", "p", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("old", "p", "p", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("chrono-retained-producer/v2", "p", "q", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("chrono-retained-producer/v2", "p", "p", "flat"));
+    expect_protected(policy::page_record_bound("chrono-retained-producer-object/v1", "a", "a"));
+    expect_protected(!policy::page_record_bound("wrong", "a", "a"));
+    expect_protected(!policy::page_record_bound("chrono-retained-producer-object/v1", "a", "b"));
+    expect_protected(policy::page_metadata(None, Some("id")).is_err());
+    expect_protected(policy::page_metadata(Some("path"), None).is_err());
+    let none = policy::page_metadata(None, None);
+    expect_protected(matches!(none, Ok(None)));
+    let pair = policy::page_metadata(Some("path"), Some("id")).unwrap().unwrap();
+    expect_protected(<&str>::exec_eq(pair.0, "path") && <&str>::exec_eq(pair.1, "id"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn source_identity_and_prepared_inventory_precede_activation() {
+    broadcast use vstd::array::group_array_axioms;
+    let bytes = [1u8, 2];
+    expect_protected(policy::same_page_member("0/x","0/x","inode","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("1/x","0/x","inode","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("0/x","0/x","new","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("0/x","0/x","inode","inode",&[2u8,1],&bytes));
+    let skip = || -> (r: Result<bool, String>)
+        requires false, { panic!(); };
+    let early = policy::continue_binding(false, skip);
+    expect_protected(matches!(early, Ok(false)));
+    let failing = || -> (r: Result<bool, String>)
+        ensures r matches Err(s) && s@ == "lost"@, { Err("lost".to_string()) };
+    let failed = policy::continue_binding(true, failing);
+    expect_protected(<&str>::exec_eq(failed.unwrap_err().as_str(), "lost"));
+    let same = |_i: usize| -> (r: bool) ensures r, { true };
+    let changed = |i: usize| -> (r: bool) ensures r == (i != 2), { i != 2 };
+    expect_protected(policy::source_inventory_matches(true, 7, 7, same));
+    expect_protected(!policy::source_inventory_matches(false, 7, 7, same));
+    expect_protected(!policy::source_inventory_matches(true, 7, 6, same));
+    expect_protected(!policy::source_inventory_matches(true, 7, 7, changed));
+    expect_protected(policy::prepared_member(None).is_err());
+    let empty = Vec::<u8>::new();
+    expect_protected(policy::prepared_member(Some(&empty)).is_ok());
+    expect_protected(policy::complete_prepared(7, 7).is_ok());
+    expect_protected(policy::complete_prepared(6, 7).is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn registered_directory_matches_whole_git_components() {
     broadcast use vstd::array::group_array_axioms;
     // "a//" names the same physical directory as "a/".
