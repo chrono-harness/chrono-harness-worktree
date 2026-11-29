@@ -5,7 +5,7 @@ use super::facts;
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*, string::StringExecFns};
 
 verus! {
 /// Old paged stores use a single lowercase SHA-256 digit per bucket.
@@ -87,8 +87,7 @@ pub fn page_metadata_address(path: &str, object_digest: &str) -> (result: Result
     ensures result.is_ok() == (path@ == "producer-metadata/"@ + object_digest@),
         result matches Err(error) ==> error@ == "producer partition original metadata address differs"@,
 {
-    let mut expected = "producer-metadata/".to_string();
-    expected.push_str(object_digest);
+    let expected = "producer-metadata/".to_string().concat(object_digest);
     if <&str>::exec_eq(path, expected.as_str()) { Ok(()) }
     else { Err("producer partition original metadata address differs") }
 }
