@@ -58,6 +58,32 @@ pub fn page_owner_bound(schema: &str, producer: &str, wanted: &str, layout: &str
         && <&str>::exec_eq(layout, "sha256-nibble/v1")
 }
 
+/// A missing or non-string JSON field has no string observation.
+pub struct PageArchive<'a> {
+    pub members: Option<usize>,
+    pub schema: Option<&'a str>,
+    pub owner_sha256: Option<&'a str>,
+    pub records_id: Option<&'a str>,
+    pub directory_id: Option<&'a str>,
+}
+
+pub fn page_archive_matches(observed: &PageArchive, owner: &str, records: &str, directory: &str)
+    -> (valid: bool)
+    ensures valid == (observed.members == Some(4usize)
+        && observed.schema == Some("chrono-producer-layout-source/v1")
+        && observed.owner_sha256 == Some(owner) && observed.records_id == Some(records)
+        && observed.directory_id == Some(directory)),
+{
+    match (observed.members, observed.schema, observed.owner_sha256,
+        observed.records_id, observed.directory_id) {
+        (Some(4), Some(schema), Some(digest), Some(record_id), Some(directory_id)) =>
+            <&str>::exec_eq(schema, "chrono-producer-layout-source/v1")
+                && same_page_identity(digest, owner) && same_page_identity(record_id, records)
+                && same_page_identity(directory_id, directory),
+        _ => false,
+    }
+}
+
 /// Read the next fallible observation only after the preceding identity matched.
 pub fn continue_binding<F: FnOnce() -> Result<bool, String>>(matches: bool, next: F)
     -> (result: Result<bool, String>)
@@ -385,24 +411,39 @@ pub(super) fn partition(
         .ok_or("producer partition has live namespace writers")?;
     let owner_path = no_symlink_parents(directory, "objects.json")?;
     let owner_id = fingerprint(&owner_path)?;
-    let archive_name = format!("producer-partition-source-{}", sha256(bytes));
+    let owner_sha = sha256(bytes);
+    let archive_name = format!("producer-partition-source-{owner_sha}");
     let archive = no_symlink_parents(directory, &archive_name)?;
     if !archive.exists() {
         let prepared = tempfile::Builder::new()
             .prefix("producer-partition-prepare-")
             .tempdir_in(directory)
             .map_err(|e| e.to_string())?;
-        let binding = value!({"schema":"chrono-producer-layout-source/v1","owner_sha256":sha256(bytes),
+        let binding = value!({"schema":"chrono-producer-layout-source/v1","owner_sha256":owner_sha,
             "records_id":previous.records_id,"directory_id":directory_id(prepared.path())?});
         write_json(&prepared.path().join("binding.json"), &binding, true)?;
         write_bytes(&prepared.path().join("owner.json"), bytes, true)?;
         fs::rename(prepared.path(), &archive).map_err(|e| e.to_string())?;
     }
-    let binding = value!({"schema":"chrono-producer-layout-source/v1","owner_sha256":sha256(bytes),
-        "records_id":previous.records_id,"directory_id":directory_id(&archive)?});
+    let bound_directory = directory_id(&archive)?;
+    let binding = value!({"schema":"chrono-producer-layout-source/v1","owner_sha256":owner_sha,
+        "records_id":previous.records_id,"directory_id":bound_directory});
     let archive_matches = || -> Result<bool, String> {
+        let value = json(&regular(&archive.join("binding.json"))?)?;
+        let observed = PageArchive {
+            members: value.as_object().map(|object| object.len()),
+            schema: value["schema"].as_str(),
+            owner_sha256: value["owner_sha256"].as_str(),
+            records_id: value["records_id"].as_str(),
+            directory_id: value["directory_id"].as_str(),
+        };
         continue_binding(
-            json(&regular(&archive.join("binding.json"))?)? == binding,
+            page_archive_matches(
+                &observed,
+                &owner_sha,
+                &previous.records_id,
+                &bound_directory,
+            ),
             || {
                 Ok(prepared_registration_matches(
                     &regular(&archive.join("owner.json"))?,
@@ -415,7 +456,7 @@ pub(super) fn partition(
         return Err("producer partition original archive changed".into());
     }
     let archive_id = directory_id(&archive)?;
-    let (buckets, originals) = snapshot(&records, &archive, &sha256(bytes))?;
+    let (buckets, originals) = snapshot(&records, &archive, &owner_sha)?;
     let mut directories = Vec::new();
     let mut leases = Vec::new();
     for original in &originals {
@@ -500,7 +541,7 @@ pub(super) fn partition(
                 &original.object,
             )?;
         }
-        let (current_buckets, current) = snapshot(&records, &archive, &sha256(bytes))?;
+        let (current_buckets, current) = snapshot(&records, &archive, &owner_sha)?;
         if !source_inventory_matches(
             current_buckets == buckets,
             current.len(),
@@ -585,7 +626,7 @@ pub(super) fn partition(
     stable()?;
     prepared_stable()?;
     let record = value!({"schema":"chrono-producer-layout-partition/v1","producer":producer,"candidate":candidate,
-        "source":{"path":format!("{archive_name}/owner.json"),"sha256":sha256(bytes),"length":bytes.len(),
+        "source":{"path":format!("{archive_name}/owner.json"),"sha256":owner_sha,"length":bytes.len(),
             "identity":fingerprint(&archive.join("owner.json"))?,"original_identity":owner_id},
         "archive":binding,"registrations":declarations,"owner_sha256":sha256(&owner_bytes),
         "historical_custody":"retained-in-originals; no additional deletion eligibility",
