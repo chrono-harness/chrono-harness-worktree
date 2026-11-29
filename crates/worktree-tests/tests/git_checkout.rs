@@ -579,7 +579,9 @@ fn physical_rebind_observations(digest: String, other: String, mode: u32, size: 
 {
     use policy::rebind_inputs::*;
     expect(exclude_git_entry(true,&[46u8,103u8,105u8,116u8]));
-    expect(!exclude_git_entry(false,&[46u8,103u8,105u8,116u8])); expect(!exclude_git_entry(true,&[46u8,103u8,105u8,116u8,47u8]));
+    let nested = [46u8,103u8,105u8,116u8,47u8];
+    proof { assert(nested@.len() == 5 && seq![46u8,103u8,105u8,116u8].len() == 4); }
+    expect(!exclude_git_entry(false,&[46u8,103u8,105u8,116u8])); expect(!exclude_git_entry(true,&nested));
     let missing = physical_observation::<u8,u8>(Err(io_error),true); let failed = physical_observation::<u8,u8>(Err(io_error),false);
     let present = physical_observation::<u8,u8>(Ok(io_error),false);
     assert(missing == Ok::<Option<u8>,u8>(None) && failed == Err::<Option<u8>,u8>(io_error) && present == Ok::<Option<u8>,u8>(Some(io_error)));
