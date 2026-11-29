@@ -81,6 +81,9 @@ pub use check_inputs::observation_age::check as check_observation_age;
 mod document;
 #[cfg(not(verus_keep_ghost))]
 mod evidence_retirement;
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+#[doc(hidden)]
+pub use evidence_retirement::SelectedEntries;
 #[cfg(not(verus_keep_ghost))]
 pub mod facts;
 #[cfg(not(verus_keep_ghost))]
