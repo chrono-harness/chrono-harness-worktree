@@ -19,11 +19,11 @@ pub use crate::check_inputs::observation_age::{ObservationAgeReply, observation_
 #[cfg(verus_keep_ghost)]
 pub use observation_age::{ObservationAgeReply, observation_age_reply};
 #[cfg(verus_keep_ghost)]
-#[path = "facts.rs"]
-pub(crate) mod facts;
-#[cfg(verus_keep_ghost)]
 #[path = "evidence_retirement.rs"]
 pub(crate) mod evidence_retirement;
+#[cfg(verus_keep_ghost)]
+#[path = "facts.rs"]
+pub(crate) mod facts;
 #[cfg(verus_keep_ghost)]
 #[path = "fetch_recovery.rs"]
 pub(crate) mod fetch_recovery;
