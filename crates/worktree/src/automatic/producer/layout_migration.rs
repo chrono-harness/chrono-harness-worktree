@@ -26,6 +26,7 @@ pub fn accepts_page_record(bucket_matches: bool, name_matches: bool, rolling: bo
 /// A retry may reuse only the exact registration already prepared for this activation.
 pub fn prepared_registration_matches(actual: &[u8], expected: &[u8]) -> (matches: bool)
     ensures matches == (actual@ == expected@),
+        matches ==> actual.len() == expected.len(),
 {
     proof {
         assert(actual.deep_view() =~= actual@);
