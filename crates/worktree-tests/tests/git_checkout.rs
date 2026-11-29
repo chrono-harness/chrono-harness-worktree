@@ -574,6 +574,25 @@ fn rebind_usable_checkout_and_available_links(err: String) {
     expect(!original_metadata_owned(true,false)); expect(original_metadata_owned(true,true)); expect(original_metadata_owned(false,false));
 }
 #[cfg(verus_keep_ghost)]
+fn retained_directories_and_physical_inputs() {
+    use policy::rebind_inputs::*;
+    use policy::rebind_steps::{retained_name,RetainedDirectory};
+    let backup = RetainedDirectory::Backup; let donor = RetainedDirectory::Donor;
+    proof { reveal_strlit(".git"); reveal_strlit("gitfile"); reveal_strlit("metadata"); }
+    expect(retained_name(&backup,Some("gitfile"))); expect(retained_name(&backup,Some("metadata")));
+    expect(!retained_name(&backup,None)); expect(!retained_name(&backup,Some(".git")));
+    expect(retained_name(&donor,Some(".git"))); expect(!retained_name(&donor,Some("metadata")));
+    expect(matches!(admit_physical(PhysicalRole::Target,None),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Metadata,None),PhysicalInput::Missing));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,None),PhysicalInput::Missing));
+    expect(matches!(admit_physical(PhysicalRole::Target,Some(RebindEntry::Directory)),PhysicalInput::Use));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,Some(RebindEntry::File)),PhysicalInput::Use));
+    expect(matches!(admit_physical(PhysicalRole::Metadata,Some(RebindEntry::Symlink)),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,Some(RebindEntry::Directory)),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Target,Some(RebindEntry::Unsupported)),PhysicalInput::Reject));
+}
+
+#[cfg(verus_keep_ghost)]
 fn physical_rebind_observations(digest: String, other: String, mode: u32, size: u64, io_error: u8)
     requires digest@ != other@, mode != 0, size != 0,
 {

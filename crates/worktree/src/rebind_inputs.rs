@@ -82,6 +82,28 @@ pub fn exclude_git_entry(exclude: bool, relative: &[u8]) -> (skip: bool)
 
 pub enum RebindEntry { Symlink, File, Directory, Unsupported }
 
+pub enum PhysicalRole { Target, Metadata, Gitfile }
+pub enum PhysicalInput { Missing, Use, Reject }
+/// The target must already exist. Only the declared metadata and pointer may be absent.
+pub fn admit_physical(role: PhysicalRole, observed: Option<RebindEntry>) -> (input: PhysicalInput)
+    ensures (input is Missing) == (observed.is_none() && !(role is Target)),
+        (input is Use) == match observed {
+            Some(RebindEntry::File) => role is Gitfile,
+            Some(RebindEntry::Directory) => !(role is Gitfile), _ => false,
+        },
+        (input is Reject) == (observed.is_none() && role is Target ||
+            match observed { Some(RebindEntry::File) => !(role is Gitfile),
+                Some(RebindEntry::Directory) => role is Gitfile,
+                Some(_) => true, None => false }),
+{
+    match observed {
+        None => if matches!(role,PhysicalRole::Target) { PhysicalInput::Reject } else { PhysicalInput::Missing },
+        Some(RebindEntry::File) if matches!(role,PhysicalRole::Gitfile) => PhysicalInput::Use,
+        Some(RebindEntry::Directory) if !matches!(role,PhysicalRole::Gitfile) => PhysicalInput::Use,
+        _ => PhysicalInput::Reject,
+    }
+}
+
 pub fn rebind_entry(is_symlink: bool, is_file: bool, is_dir: bool) -> (kind: RebindEntry)
     ensures
         (kind is Symlink) == is_symlink,
@@ -132,6 +154,14 @@ pub(crate) fn physical_metadata(path: &Path) -> Result<Option<fs::Metadata>, Str
     let observed = fs::symlink_metadata(path);
     let missing = matches!(&observed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     physical_observation(observed, missing).map_err(|e| e.to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) -> PhysicalInput {
+    admit_physical(
+        role,
+        meta.map(|m| rebind_entry(m.is_symlink(), m.is_file(), m.is_dir())),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -203,9 +233,11 @@ pub(crate) fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, Stri
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, String> {
     let gitfile = target.join(".git");
-    let (identity, bytes) = match physical_metadata(&gitfile)? {
-        None => (None, None),
-        Some(m) if m.is_file() => {
+    let observed = physical_metadata(&gitfile)?;
+    let (identity, bytes) = match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
+        PhysicalInput::Missing => (None, None),
+        PhysicalInput::Use => {
+            let m = observed.unwrap();
             let bytes = fs::read(&gitfile).map_err(|e| e.to_string())?;
             let mode = m.permissions().mode() & 0o7777;
             (
@@ -217,17 +249,22 @@ pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, Str
                 Some(bytes),
             )
         }
-        Some(_) => {
+        PhysicalInput::Reject => {
             return Err(
                 "rebind requires an absent or regular .git file, never a directory or symlink"
                     .into(),
             );
         }
     };
-    let metadata = match physical_metadata(metadata)? {
-        None => None,
-        Some(m) if m.is_dir() => Some(snapshot(metadata, false)?),
-        Some(_) => return Err("selected worktree metadata is not a real directory".into()),
+    let metadata = match physical_input(
+        PhysicalRole::Metadata,
+        physical_metadata(metadata)?.as_ref(),
+    ) {
+        PhysicalInput::Missing => None,
+        PhysicalInput::Use => Some(snapshot(metadata, false)?),
+        PhysicalInput::Reject => {
+            return Err("selected worktree metadata is not a real directory".into());
+        }
     };
     let visible = snapshot(target, true)?;
     Ok(Observation {
@@ -247,9 +284,11 @@ pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, Str
 /// Literal optional regular-file identity; absence never includes a dangling link.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, String> {
-    match physical_metadata(path)? {
-        None => Ok(None),
-        Some(m) if m.is_file() => {
+    let observed = physical_metadata(path)?;
+    match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
+        PhysicalInput::Missing => Ok(None),
+        PhysicalInput::Use => {
+            let m = observed.unwrap();
             let (sha256, size) = file_identity(path)?;
             Ok(Some(FileIdentity {
                 sha256,
@@ -257,7 +296,7 @@ pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, String> {
                 mode: m.permissions().mode() & 0o7777,
             }))
         }
-        Some(_) => Err(format!(
+        PhysicalInput::Reject => Err(format!(
             "expected an absent or regular file: {}",
             path.display()
         )),

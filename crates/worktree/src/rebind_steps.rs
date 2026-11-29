@@ -11,7 +11,7 @@ pub enum PointerState { Original, Attached, Missing, Disagreement }
 pub fn allocation_pointers(old: bool, donor: bool, target: bool, agree: bool) -> (state: PointerState)
     ensures (state is Missing) == (!old && !target),
         (state is Disagreement) == (!old && target && donor && !agree),
-        (state is Original) == (old || (!target && old)),
+        (state is Original) == old,
         (state is Attached) == (!old && target && (!donor || agree)),
 {
     if old { PointerState::Original }
@@ -48,6 +48,19 @@ pub fn pointer_publication(original: bool, attached: bool) -> (next: Update)
     ensures (next is Write) == original, (next is Keep) == (!original && attached),
         (next is Reject) == (!original && !attached),
 { if original { Update::Write } else if attached { Update::Keep } else { Update::Reject } }
+
+pub enum RetainedDirectory { Backup, Donor }
+pub fn retained_name(directory: &RetainedDirectory, name: Option<&str>) -> (allowed: bool)
+    ensures allowed == match name {
+        Some(s) => match directory { RetainedDirectory::Backup => s@ == "gitfile"@ || s@ == "metadata"@,
+            RetainedDirectory::Donor => s@ == ".git"@ }, None => false,
+    },
+{
+    match name { Some(s) => match directory {
+        RetainedDirectory::Backup => <&str>::exec_eq(s,"gitfile") || <&str>::exec_eq(s,"metadata"),
+        RetainedDirectory::Donor => <&str>::exec_eq(s,".git"),
+    }, None => false }
+}
 
 pub enum BackupPointer { Preserved, CheckOriginal, Reject }
 
@@ -151,21 +164,24 @@ fn text(path: &Path) -> Result<&str, String> {
 }
 #[cfg(not(verus_keep_ghost))]
 fn directory(path: &Path) -> Result<bool, String> {
-    match inputs::physical_metadata(path)? {
-        None => Ok(false),
-        Some(m) if m.is_dir() => Ok(true),
-        Some(_) => Err(format!(
+    match inputs::physical_input(
+        inputs::PhysicalRole::Metadata,
+        inputs::physical_metadata(path)?.as_ref(),
+    ) {
+        inputs::PhysicalInput::Missing => Ok(false),
+        inputs::PhysicalInput::Use => Ok(true),
+        inputs::PhysicalInput::Reject => Err(format!(
             "rebind directory is not physical: {}",
             path.display()
         )),
     }
 }
 #[cfg(not(verus_keep_ghost))]
-fn entries(path: &Path, allowed: &[&str]) -> Result<(), String> {
+fn entries(path: &Path, scope: &RetainedDirectory) -> Result<(), String> {
     if directory(path)? {
         for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !allowed.iter().any(|s| entry.file_name() == *s) {
+            if !retained_name(scope, entry.file_name().to_str()) {
                 return Err(format!(
                     "preserve unexpected recovery entry: {}",
                     entry.path().display()
@@ -211,7 +227,7 @@ fn digest(path: &Path) -> Result<Option<String>, String> {
 #[cfg(not(verus_keep_ghost))]
 impl Scope<'_> {
     fn preserved(&self, complete: bool) -> Result<(), String> {
-        entries(self.backup, &["gitfile", "metadata"])?;
+        entries(self.backup, &RetainedDirectory::Backup)?;
         let saved_pointer = inputs::identity(&self.backup.join("gitfile"))?;
         match rebind_backup_pointer(
             inputs::same_file_input(&saved_pointer, &self.expected.gitfile),
@@ -254,7 +270,7 @@ impl Scope<'_> {
         Ok(())
     }
     fn allocation(&self) -> Result<Option<(PathBuf, bool)>, String> {
-        entries(self.donor, &[".git"])?;
+        entries(self.donor, &RetainedDirectory::Donor)?;
         let old_pointer = inputs::same_file_input(
             &inputs::identity(&self.target.join(".git"))?,
             &self.expected.gitfile,

@@ -130,7 +130,7 @@ use crate::registration::Registrations;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     maintenance,
-    rebind_inputs::{self, Expected},
+    rebind_inputs::{self, Expected, PhysicalInput, PhysicalRole},
     recovery,
     start::Runner,
 };
@@ -159,10 +159,9 @@ pub(crate) struct Binding {
 }
 #[cfg(not(verus_keep_ghost))]
 fn absent(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
-        Ok(_) => Err(format!("rebind output already exists: {}", path.display())),
+    match rebind_inputs::physical_metadata(path)? {
+        None => Ok(()),
+        Some(_) => Err(format!("rebind output already exists: {}", path.display())),
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -261,10 +260,11 @@ impl Binding {
             )?;
         }
         let requested = root.join(&self.path);
-        if !fs::symlink_metadata(&requested)
-            .map_err(|e| e.to_string())?
-            .is_dir()
-        {
+        let target_kind = fs::symlink_metadata(&requested).map_err(|e| e.to_string())?;
+        if !matches!(
+            rebind_inputs::physical_input(PhysicalRole::Target, Some(&target_kind)),
+            PhysicalInput::Use
+        ) {
             return Err("rebind target must be a real directory".into());
         }
         let target = fs::canonicalize(&requested).map_err(|e| e.to_string())?;
@@ -272,12 +272,14 @@ impl Binding {
             fs::canonicalize(root.join(r.text(root, &["rev-parse", "--git-common-dir"])?.trim()))
                 .map_err(|e| e.to_string())?;
         let parent = common.join("worktrees");
-        if let Some(metadata) = rebind_inputs::physical_metadata(&parent)? {
-            if !metadata.is_dir() {
-                return Err(
-                    "worktree metadata parent must be absent or a physical directory".into(),
-                );
-            }
+        if matches!(
+            rebind_inputs::physical_input(
+                PhysicalRole::Metadata,
+                rebind_inputs::physical_metadata(&parent)?.as_ref()
+            ),
+            PhysicalInput::Reject
+        ) {
+            return Err("worktree metadata parent must be absent or a physical directory".into());
         }
         let metadata = parent.join(&self.metadata_id);
         let donor = new_path(root, &self.donor, continuation.is_some())?;
