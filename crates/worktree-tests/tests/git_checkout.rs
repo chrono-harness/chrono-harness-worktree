@@ -574,6 +574,25 @@ fn rebind_usable_checkout_and_available_links(err: String) {
     expect(!original_metadata_owned(true,false)); expect(original_metadata_owned(true,true)); expect(original_metadata_owned(false,false));
 }
 #[cfg(verus_keep_ghost)]
+fn allocation_checkout_and_pointer_root(donor: u64, target: u64, a: u8, b: u8)
+    requires donor != target, a != b,
+{
+    use policy::rebind_inputs::pop_pointer_parent;
+    use policy::rebind_steps::allocated_checkout;
+    let member = [a,b]; let foreign = [b,a];
+    let actual = allocated_checkout(Some(&member), &member, donor, target);
+    let missing = allocated_checkout(None, &member, donor, target);
+    let other = allocated_checkout(Some(&foreign), &member, donor, target);
+    assert(actual == donor && missing == target && other == target);
+    let mut parts = Vec::<u8>::new();
+    parts.push(a); parts.push(b);
+    let first = pop_pointer_parent(&mut parts); assert(first.is_ok() && parts@ =~= seq![a]);
+    let to_root = pop_pointer_parent(&mut parts); assert(to_root.is_ok() && parts@.len() == 0);
+    let over_root = pop_pointer_parent(&mut parts);
+    assert(over_root == Err::<(), &str>("Git pointer escapes filesystem root") && parts@.len() == 0);
+}
+
+#[cfg(verus_keep_ghost)]
 fn retained_directories_and_physical_inputs() {
     use policy::rebind_inputs::*;
     use policy::rebind_steps::{retained_name,RetainedDirectory};
