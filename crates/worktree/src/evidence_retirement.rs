@@ -1,14 +1,181 @@
 //! Finite current custody of released file aliases; original outcomes remain data.
+#![allow(unexpected_cfgs)]
+use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+
+verus! {
+pub(crate) fn current_custody(schema: &str, root_matches: bool, released: bool,
+    reason: &str, members: usize, branch: &str) -> (valid: bool)
+    ensures valid == (schema@ == "chrono-evidence-custody/v1"@ && root_matches && released
+        && reason@.len() != 0 && members != 0 && branch@.len() != 0),
+{
+    <&str>::exec_eq(schema, "chrono-evidence-custody/v1") && root_matches && released
+        && !reason.is_empty() && members != 0 && !branch.is_empty()
+}
+
+pub(crate) fn declared_member(unique: bool, owner: &str, reason: &str, digest_valid: bool)
+    -> (valid: bool)
+    ensures valid == (unique && owner@.len() != 0 && reason@.len() != 0 && digest_valid),
+{
+    unique && !owner.is_empty() && !reason.is_empty() && digest_valid
+}
+
+pub(crate) fn protects_selection(authority: bool, plan: bool, report: bool, survivor: bool)
+    -> (protected: bool)
+    ensures protected == (authority || plan || report || survivor),
+{
+    authority || plan || report || survivor
+}
+
+pub(crate) fn content_identity(actual: &str, bytes: u64, expected: &str, length: u64) -> (same: bool)
+    ensures same == (actual@ == expected@ && bytes == length),
+{
+    <&str>::exec_eq(actual, expected) && bytes == length
+}
+
+pub(crate) fn policy_owner(committed: bool, schema: &str, directory: bool, physical: bool, git_main: bool)
+    -> (bound: bool)
+    ensures bound == (committed && schema@ == "chrono-worktree-automatic-cleanup/v2"@
+        && directory && (physical || git_main)),
+{
+    committed && <&str>::exec_eq(schema, "chrono-worktree-automatic-cleanup/v2")
+        && directory && (physical || git_main)
+}
+
+pub(crate) fn enrollment_binding(schema_matches: bool, coordinator: bool, common: bool, member: bool)
+    -> (bound: bool)
+    ensures bound == (schema_matches && coordinator && common && member),
+{
+    schema_matches && coordinator && common && member
+}
+
+pub(crate) fn owner_directory(state_member: bool, trailing_slash: bool) -> (valid: bool)
+    ensures valid == (state_member && trailing_slash),
+{
+    state_member && trailing_slash
+}
+
+pub(crate) fn current_entry(target: bool, status: &str) -> (current: bool)
+    ensures current == (target && status@ != "disposed"@),
+{
+    target && !<&str>::exec_eq(status, "disposed")
+}
+
+pub(crate) fn git_ownership(rows: usize, locked: bool, prunable: bool) -> (owned: bool)
+    ensures owned == (rows == 1 && !locked && !prunable),
+{
+    rows == 1 && !locked && !prunable
+}
+
+pub(crate) fn available_enrollment(status: &str, terminal: bool, uses: usize) -> (available: bool)
+    ensures available == (status@ == "active"@ && !terminal && uses == 0),
+{
+    <&str>::exec_eq(status, "active") && !terminal && uses == 0
+}
+
+/// Main checkout observations are full references. Linked entries record short names or HEAD.
+pub(crate) fn lock_reference<F: FnOnce() -> String>(main: bool, observed: String, linked: F)
+    -> (reference: String)
+    requires !main ==> linked.requires(()),
+    ensures main ==> reference == observed, !main ==> linked.ensures((), reference),
+{
+    if main { observed } else { linked() }
+}
+
+/// Preserve the OS error exactly. Only a confirmed missing lock/alias is absent.
+pub(crate) fn observed_presence<E>(observation: Result<(), E>, not_found: bool) -> (present: Result<bool, E>)
+    ensures match observation {
+        Ok(()) => present == Ok::<bool, E>(true),
+        Err(e) => if not_found { present == Ok::<bool, E>(false) } else { present == Err::<bool, E>(e) },
+    },
+{
+    match observation {
+        Ok(()) => Ok(true), Err(e) => if not_found { Ok(false) } else { Err(e) },
+    }
+}
+
+pub(crate) fn protected_source(committed: bool, indexed: bool) -> (keep: bool)
+    ensures keep == (committed || indexed),
+{
+    committed || indexed
+}
+
+pub(crate) fn attempt_complete(failed: u64) -> (complete: bool)
+    ensures complete == (failed == 0),
+{
+    failed == 0
+}
+
+/// The second stat is only needed when the alias still has its observed identity.
+pub(crate) fn check_before_unlink<F: FnOnce() -> Result<bool, String>>(
+    alias_stable: bool, survivor_stable: F,
+) -> (result: Result<(), String>)
+    requires alias_stable ==> survivor_stable.requires(()),
+    ensures
+        !alias_stable ==> (result matches Err(e) && e@ == "alias or survivor changed immediately before removal"@),
+        alias_stable ==> (result.is_ok() && survivor_stable.ensures((), Ok::<bool, String>(true))
+            || (result matches Err(e) && survivor_stable.ensures((), Err::<bool, String>(e)))
+            || (result matches Err(e) && e@ == "alias or survivor changed immediately before removal"@
+                && survivor_stable.ensures((), Ok::<bool, String>(false)))),
+{
+    if alias_stable && survivor_stable()? {
+        Ok(())
+    } else {
+        Err("alias or survivor changed immediately before removal".to_string())
+    }
+}
+
+pub(crate) fn same_survivor(before_dev: u64, before_ino: u64, after_dev: u64, after_ino: u64)
+    -> (same: bool)
+    ensures same == (before_dev == after_dev && before_ino == after_ino),
+{
+    before_dev == after_dev && before_ino == after_ino
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "kebab-case"))]
+pub(crate) enum AliasOutcome {
+    RemovedVerifiedAbsent,
+    ObservedAbsent,
+}
+
+pub(crate) struct Effects {
+    pub(crate) removed: u64,
+    pub(crate) absent: u64,
+    pub(crate) failed: u64,
+    pub(crate) logical_bytes: u64,
+}
+
+pub(crate) fn object_effects(outcome: Option<&AliasOutcome>, length: u64) -> (e: Effects)
+    ensures match outcome {
+        Some(AliasOutcome::RemovedVerifiedAbsent) => e.removed == 1 && e.absent == 0 && e.failed == 0 && e.logical_bytes == length,
+        Some(AliasOutcome::ObservedAbsent) => e.removed == 0 && e.absent == 1 && e.failed == 0 && e.logical_bytes == 0,
+        None => e.removed == 0 && e.absent == 0 && e.failed == 1 && e.logical_bytes == 0,
+    },
+{
+    match outcome {
+        Some(AliasOutcome::RemovedVerifiedAbsent) => Effects { removed: 1, absent: 0, failed: 0, logical_bytes: length },
+        Some(AliasOutcome::ObservedAbsent) => Effects { removed: 0, absent: 1, failed: 0, logical_bytes: 0 },
+        None => Effects { removed: 0, absent: 0, failed: 1, logical_bytes: 0 },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::document::{file_identity, no_symlink_parents, relative_path};
+#[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     automatic::EvidenceExclusion,
     maintenance,
     recovery::state_bytes,
     start::{self, Runner},
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     collections::BTreeSet,
     fs,
@@ -16,6 +183,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Original {
@@ -23,6 +191,7 @@ pub(crate) struct Original {
     sha256: String,
     length: u64,
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Alias {
@@ -31,6 +200,7 @@ struct Alias {
     owner: String,
     reason: String,
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Custody {
@@ -44,6 +214,14 @@ pub(crate) struct Custody {
     objects: Vec<Alias>,
 }
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn present(path: &Path) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path);
+    let missing = matches!(&metadata, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    observed_presence(metadata.map(|_| ()), missing).map_err(|e| e.to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn state_member(root: &Path, path: &str) -> Result<PathBuf, String> {
     relative_path(path)?;
     if !path.starts_with(".chrono-harness/state/") {
@@ -52,39 +230,57 @@ fn state_member(root: &Path, path: &str) -> Result<PathBuf, String> {
     no_symlink_parents(root, path)
 }
 // Keep path identity, content identity and read stability separate from release authority.
-fn signature(meta: &fs::Metadata) -> Result<String, String> {
+#[cfg(not(verus_keep_ghost))]
+#[derive(PartialEq, Eq)]
+struct FileSignature {
+    device: u64,
+    inode: u64,
+    journal_identity: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err("evidence member must be a physical regular file".into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-            meta.mode()
-        ))
+        Ok(FileSignature {
+            device: meta.dev(),
+            inode: meta.ino(),
+            journal_identity: format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.mode()
+            ),
+        })
     }
     #[cfg(not(unix))]
     {
         Err("file custody identity unsupported on this platform".into())
     }
 }
-fn verified(root: &Path, path: &str, expected: &Original) -> Result<(PathBuf, String), String> {
+#[cfg(not(verus_keep_ghost))]
+fn verified(
+    root: &Path,
+    path: &str,
+    expected: &Original,
+) -> Result<(PathBuf, FileSignature), String> {
     let physical = state_member(root, path)?;
     let before = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
     let file = fs::File::open(&physical).map_err(|e| e.to_string())?;
     if signature(&file.metadata().map_err(|e| e.to_string())?)? != before {
         return Err(format!("evidence file changed before read: {path}"));
     }
-    if crate::document::copy_hashed(&file, std::io::sink())?
-        != (expected.sha256.clone(), expected.length)
+    let (digest, length) = crate::document::copy_hashed(&file, std::io::sink())?;
+    if !content_identity(&digest, length, &expected.sha256, expected.length)
         || signature(&file.metadata().map_err(|e| e.to_string())?)? != before
         || signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)? != before
     {
@@ -94,11 +290,13 @@ fn verified(root: &Path, path: &str, expected: &Original) -> Result<(PathBuf, St
     }
     Ok((physical, before))
 }
+#[cfg(not(verus_keep_ghost))]
 fn journal(file: &mut fs::File, record: &Value) -> Result<(), String> {
     serde_json::to_writer(&mut *file, record).map_err(|e| e.to_string())?;
     file.write_all(b"\n").map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())
 }
+#[cfg(not(verus_keep_ghost))]
 impl Custody {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
@@ -113,22 +311,24 @@ impl Custody {
         config_path: &str,
         config_bytes: &[u8],
     ) -> Result<(), String> {
-        if self.schema != "chrono-evidence-custody/v1"
-            || self.root != root
-            || !self.current_consumers_released
-            || self.reason.trim().is_empty()
-            || self.objects.is_empty()
-            || self.branch.is_empty()
-        {
+        if !current_custody(
+            &self.schema,
+            self.root == root,
+            self.current_consumers_released,
+            self.reason.trim(),
+            self.objects.len(),
+            &self.branch,
+        ) {
             return Err("current evidence custody requires exact root, finite objects and explicit consumer release".into());
         }
         let mut selected = BTreeSet::new();
         for object in &self.objects {
-            if !selected.insert(object.original.path.as_str())
-                || object.owner.trim().is_empty()
-                || object.reason.trim().is_empty()
-                || !crate::document::valid_digest(&object.original.sha256)
-            {
+            if !declared_member(
+                selected.insert(object.original.path.as_str()),
+                object.owner.trim(),
+                object.reason.trim(),
+                crate::document::valid_digest(&object.original.sha256),
+            ) {
                 return Err("repeated or incomplete evidence custody member".into());
             }
             state_member(root, &object.original.path)?;
@@ -139,14 +339,14 @@ impl Custody {
             .as_str()
             .ok_or("missing attempt path")?
             .to_owned();
-        if selected.contains(self.authority.path.as_str())
-            || selected.contains(plan_path)
-            || selected.contains(report_path.as_str())
-            || self
-                .objects
+        if protects_selection(
+            selected.contains(self.authority.path.as_str()),
+            selected.contains(plan_path),
+            selected.contains(report_path.as_str()),
+            self.objects
                 .iter()
-                .any(|o| selected.contains(o.survivor.as_str()))
-        {
+                .any(|o| selected.contains(o.survivor.as_str())),
+        ) {
             return Err("custody would retire a survivor or its own authority/input/output".into());
         }
         maintenance::artifacts(registrations, &[&self.authority.path])?;
@@ -168,10 +368,12 @@ impl Custody {
         check(r)?;
         let tree = r.tree(root, head)?;
         let index = start::paths(r.git(root, &["ls-files", "-z"])?)?;
-        if selected
-            .iter()
-            .any(|p| tree.contains_key(*p) || index.iter().any(|i| i.as_str() == *p))
-        {
+        if selected.iter().any(|p| {
+            protected_source(
+                tree.contains_key(*p),
+                index.iter().any(|i| i.as_str() == *p),
+            )
+        }) {
             return Err("file custody cannot retire committed or staged source".into());
         }
         let effects_path = format!("{report_path}.effects.jsonl");
@@ -197,58 +399,55 @@ impl Custody {
         let mut logical = 0u64;
         for object in self.objects {
             guard.capabilities_stable()?;
-            let result = (|| -> Result<&str, String> {
+            let result = (|| -> Result<AliasOutcome, String> {
                 let (survivor, survivor_id) = verified(root, &object.survivor, &object.original)?;
                 let path = state_member(root, &object.original.path)?;
-                match fs::symlink_metadata(&path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok("observed-absent");
-                    }
-                    Err(e) => return Err(e.to_string()),
-                    Ok(_) => (),
+                if !present(&path)? {
+                    return Ok(AliasOutcome::ObservedAbsent);
                 }
                 let (path, alias_id) = verified(root, &object.original.path, &object.original)?;
                 journal(
                     &mut effects,
                     &json!({"event":"removal-intent","original":object.original,
-                    "survivor":object.survivor,"alias_identity":alias_id,"survivor_identity":survivor_id}),
+                    "survivor":object.survivor,"alias_identity":alias_id.journal_identity,"survivor_identity":survivor_id.journal_identity}),
                 )?;
                 guard.capabilities_stable()?;
-                if signature(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)? != alias_id
-                    || signature(&fs::symlink_metadata(&survivor).map_err(|e| e.to_string())?)?
-                        != survivor_id
-                {
-                    return Err("alias or survivor changed immediately before removal".into());
-                }
+                check_before_unlink(
+                    signature(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)?
+                        == alias_id,
+                    || {
+                        Ok(
+                            signature(
+                                &fs::symlink_metadata(&survivor).map_err(|e| e.to_string())?,
+                            )? == survivor_id,
+                        )
+                    },
+                )?;
                 fs::remove_file(&path).map_err(|e| e.to_string())?;
-                match fs::symlink_metadata(&path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e.to_string()),
-                    Ok(_) => return Err("retired alias remains present".into()),
+                if present(&path)? {
+                    return Err("retired alias remains present".into());
                 }
                 // Unlinking an already shared alias changes the survivor's
                 // ctime/link count. Verify preserved content and inode instead
                 // of mistaking that expected effect for a lost original.
                 let (_, after_id) = verified(root, &object.survivor, &object.original)?;
-                if after_id
-                    .split(':')
-                    .take(2)
-                    .ne(survivor_id.split(':').take(2))
-                {
+                if !same_survivor(
+                    survivor_id.device,
+                    survivor_id.inode,
+                    after_id.device,
+                    after_id.inode,
+                ) {
                     return Err(
                         "survivor changed after alias removal; inspect partial effects".into(),
                     );
                 }
-                Ok("removed-verified-absent")
+                Ok(AliasOutcome::RemovedVerifiedAbsent)
             })();
-            match &result {
-                Ok("removed-verified-absent") => {
-                    removed += 1;
-                    logical += object.original.length;
-                }
-                Ok(_) => absent += 1,
-                Err(_) => failed += 1,
-            }
+            let change = object_effects(result.as_ref().ok(), object.original.length);
+            removed += change.removed;
+            absent += change.absent;
+            failed += change.failed;
+            logical += change.logical_bytes;
             journal(
                 &mut effects,
                 &json!({"event":"object-result","path":object.original.path,
@@ -260,9 +459,13 @@ impl Custody {
             report["evidence_retirement"]["removed_logical_bytes"] = json!(logical);
         }
         check(r)?;
-        if file_identity(&state_member(root, &self.authority.path)?)?
-            != (self.authority.sha256, self.authority.length)
-        {
+        let (digest, length) = file_identity(&state_member(root, &self.authority.path)?)?;
+        if !content_identity(
+            &digest,
+            length,
+            &self.authority.sha256,
+            self.authority.length,
+        ) {
             return Err("custody authority changed during disposal".into());
         }
         journal(
@@ -270,7 +473,7 @@ impl Custody {
             &json!({"event":"attempt-complete","removed":removed,
             "observed_absent":absent,"failed":failed,"removed_logical_bytes":logical}),
         )?;
-        if failed > 0 {
+        if !attempt_complete(failed) {
             return Err(format!(
                 "{failed} evidence objects unresolved; independent effects retained in {effects_path}"
             ));

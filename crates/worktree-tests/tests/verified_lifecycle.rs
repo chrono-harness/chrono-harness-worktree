@@ -187,6 +187,133 @@ fn recovery_and_maintenance_boundaries()
 }
 
 #[cfg(verus_keep_ghost)]
+fn custody_and_shared_survivors(release: bool, owner: &str, branch: &str, reason: &str, members: usize)
+    requires owner@.len() > 0, branch@.len() > 0, reason@.len() > 0, members > 0,
+{
+    use policy::evidence_retirement::{current_custody, declared_member, protects_selection};
+    let schema = "chrono-evidence-custody/v1";
+    proof {
+        reveal_strlit("");
+        reveal_strlit("chrono-evidence-custody/v1");
+        assert(""@.len() != "chrono-evidence-custody/v1"@.len());
+    }
+    expect(current_custody(schema, true, release, reason, members, branch) == release);
+    expect(!current_custody("", true, true, reason, members, branch));
+    expect(!current_custody(schema, false, true, reason, members, branch));
+    expect(!current_custody(schema, true, true, "", members, branch));
+    expect(!current_custody(schema, true, true, reason, 0, branch));
+    expect(!current_custody(schema, true, true, reason, members, ""));
+    expect(declared_member(true, owner, reason, true));
+    expect(!declared_member(false, owner, reason, true));
+    expect(!declared_member(true, "", reason, true));
+    expect(!declared_member(true, owner, "", true));
+    expect(!declared_member(true, owner, reason, false));
+    expect(!protects_selection(false, false, false, false));
+    expect(protects_selection(true, false, false, false));
+    expect(protects_selection(false, true, false, false));
+    expect(protects_selection(false, false, true, false));
+    expect(protects_selection(false, false, false, true));
+}
+
+#[cfg(verus_keep_ghost)]
+fn owner_lease_admission_and_lock_boundaries(full_ref: String, linked_ref: String, stat_error: u8) {
+    use policy::evidence_retirement::*;
+    let schema = "chrono-worktree-automatic-cleanup/v2";
+    let active = "active";
+    let disposed = "disposed";
+    proof {
+        reveal_strlit("active"); reveal_strlit("disposed"); reveal_strlit("");
+        reveal_strlit("chrono-worktree-automatic-cleanup/v2");
+        assert(active@.len() != disposed@.len());
+        assert(schema@.len() != ""@.len());
+    }
+    expect(policy_owner(true, schema, true, true, false));
+    expect(policy_owner(true, schema, true, false, true));
+    expect(!policy_owner(false, schema, true, true, true));
+    expect(!policy_owner(true, "", true, true, true));
+    expect(!policy_owner(true, schema, false, true, true));
+    expect(!policy_owner(true, schema, true, false, false));
+    expect(owner_directory(true, true));
+    expect(!owner_directory(true, false)); expect(!owner_directory(false, true));
+    expect(enrollment_binding(true, true, true, true));
+    expect(!enrollment_binding(false, true, true, true));
+    expect(!enrollment_binding(true, false, true, true));
+    expect(!enrollment_binding(true, true, false, true));
+    expect(!enrollment_binding(true, true, true, false));
+    expect(current_entry(true, active)); expect(!current_entry(false, active));
+    expect(!current_entry(true, disposed));
+    expect(git_ownership(1, false, false)); expect(!git_ownership(2, false, false));
+    expect(!git_ownership(0, false, false)); expect(!git_ownership(1, true, false));
+    expect(!git_ownership(1, false, true));
+    expect(available_enrollment(active, false, 0));
+    expect(!available_enrollment(disposed, false, 0));
+    expect(!available_enrollment(active, true, 0));
+    expect(!available_enrollment(active, false, 1));
+    let main = lock_reference(true, full_ref, || -> String requires false { String::new() });
+    assert(main == full_ref);
+    let linked = lock_reference(false, main, || -> (r: String) ensures r == linked_ref { linked_ref });
+    assert(linked == linked_ref);
+    let found = observed_presence(Ok::<(), u8>(()), false);
+    let missing = observed_presence(Err::<(), u8>(stat_error), true);
+    let unknown = observed_presence(Err::<(), u8>(stat_error), false);
+    assert(found == Ok::<bool, u8>(true) && missing == Ok::<bool, u8>(false));
+    assert(unknown == Err::<bool, u8>(stat_error));
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_contents_and_source_selection(digest: &str, other: &str, n: u64, m: u64)
+    requires digest@ != other@, n != m,
+{
+    use policy::evidence_retirement::{content_identity, protected_source, attempt_complete};
+    expect(content_identity(digest, n, digest, n));
+    expect(!content_identity(digest, n, other, n));
+    expect(!content_identity(digest, n, digest, m));
+    expect(protected_source(true, false)); expect(protected_source(false, true));
+    expect(!protected_source(false, false));
+    expect(!attempt_complete(1)); expect(attempt_complete(0));
+}
+
+#[cfg(verus_keep_ghost)]
+fn alias_and_survivor_rechecks(dev: u64, ino: u64, new_dev: u64, new_ino: u64, stat_error: String)
+    requires dev != new_dev, ino != new_ino,
+{
+    use policy::evidence_retirement::{check_before_unlink, same_survivor};
+    let changed = "alias or survivor changed immediately before removal";
+    let alias_changed = check_before_unlink(false, || -> Result<bool, String> requires false { Ok(true) });
+    assert(alias_changed matches Err(e) && e@ == changed@);
+    let survivor_changed = check_before_unlink(true, || -> (r: Result<bool, String>)
+        ensures r == Ok::<bool, String>(false) { Ok(false) });
+    assert(survivor_changed matches Err(e) && e@ == changed@);
+    let original_error = check_before_unlink(true, || -> (r: Result<bool, String>)
+        ensures r == Err::<bool, String>(stat_error) { Err(stat_error) });
+    assert(original_error matches Err(e) && e == stat_error);
+    let kept = check_before_unlink(true, || -> (r: Result<bool, String>)
+        ensures r == Ok::<bool, String>(true) { Ok(true) });
+    expect(kept.is_ok());
+    expect(same_survivor(dev, ino, dev, ino));
+    expect(!same_survivor(dev, ino, new_dev, ino));
+    expect(!same_survivor(dev, ino, dev, new_ino));
+}
+
+#[cfg(verus_keep_ghost)]
+fn independent_partial_effects_and_retry(n: u64, m: u64) {
+    use policy::evidence_retirement::{object_effects, AliasOutcome};
+    let removed = object_effects(Some(&AliasOutcome::RemovedVerifiedAbsent), n);
+    let failed = object_effects(None, m);
+    expect(removed.removed + failed.removed == 1 && removed.failed + failed.failed == 1);
+    expect(removed.absent + failed.absent == 0 && removed.logical_bytes + failed.logical_bytes == n);
+
+    let first_absent = object_effects(Some(&AliasOutcome::ObservedAbsent), n);
+    let recovered = object_effects(Some(&AliasOutcome::RemovedVerifiedAbsent), m);
+    expect(first_absent.removed + recovered.removed == 1 && first_absent.absent + recovered.absent == 1);
+    expect(first_absent.failed + recovered.failed == 0 && first_absent.logical_bytes + recovered.logical_bytes == m);
+
+    let second_absent = object_effects(Some(&AliasOutcome::ObservedAbsent), m);
+    expect(first_absent.removed + second_absent.removed == 0 && first_absent.absent + second_absent.absent == 2);
+    expect(first_absent.failed + second_absent.failed == 0 && first_absent.logical_bytes + second_absent.logical_bytes == 0);
+}
+
+#[cfg(verus_keep_ghost)]
 fn fetched_commit_and_deletion_result(base: &str, other: &str, original: String)
     requires base@ != other@,
 {

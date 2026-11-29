@@ -366,6 +366,7 @@ impl EvidenceGuard {
 #[cfg(not(verus_keep_ghost))]
 impl EvidenceExclusion {
     pub(crate) fn acquire(&self, r: &mut Runner, target: &Path) -> Result<EvidenceGuard, String> {
+        use crate::evidence_retirement as custody;
         let coordinator = absolute(&self.coordinator_root, false)?;
         let inventory = r.inventory(target)?;
         if inventory
@@ -388,18 +389,20 @@ impl EvidenceExclusion {
         let policy_bytes =
             fs::read(no_symlink_parents(&coordinator, &policy_path)?).map_err(|e| e.to_string())?;
         let policy: Policy = decode(&policy_bytes)?;
-        if r.blob(&coordinator, &head, &policy_path)? != policy_bytes
-            || policy.schema != "chrono-worktree-automatic-cleanup/v2"
-            || policy.state_directory != self.state_directory
-            || !(policy.coordinator_root == coordinator
-                || policy.coordinator_root == Path::new("git-main-worktree"))
-        {
+        if !custody::policy_owner(
+            r.blob(&coordinator, &head, &policy_path)? == policy_bytes,
+            &policy.schema,
+            policy.state_directory == self.state_directory,
+            policy.coordinator_root == coordinator,
+            policy.coordinator_root == Path::new("git-main-worktree"),
+        ) {
             return Err("evidence exclusion must bind the current committed kernel owner".into());
         }
         relative_path(self.state_directory.trim_end_matches('/'))?;
-        if !self.state_directory.starts_with(".chrono-harness/state/")
-            || !self.state_directory.ends_with('/')
-        {
+        if !custody::owner_directory(
+            self.state_directory.starts_with(".chrono-harness/state/"),
+            self.state_directory.ends_with('/'),
+        ) {
             return Err("invalid evidence owner state directory".into());
         }
         let namespace =
@@ -421,11 +424,12 @@ impl EvidenceExclusion {
         let directory = record_directory(&namespace, target)?;
         let owner = json(&fs::read(directory.join("owner.json")).map_err(|e| e.to_string())?)?;
         let common = absolute(&r.checkout_identity(&coordinator)?.common, false)?;
-        if owner["schema"] != "chrono-worktree-enrollment-owner/v2"
-            || owner["coordinator_root"] != value!(coordinator)
-            || owner["common"] != value!(common)
-            || owner["path"] != value!(target)
-        {
+        if !custody::enrollment_binding(
+            owner["schema"] == "chrono-worktree-enrollment-owner/v2",
+            owner["coordinator_root"] == value!(coordinator),
+            owner["common"] == value!(common),
+            owner["path"] == value!(target),
+        ) {
             return Err("evidence coordinator ownership mismatch".into());
         }
         let admission = Lease::acquire(
@@ -443,17 +447,18 @@ impl EvidenceExclusion {
         let ledger_path = directory.join("ledger.json");
         let ledger_bytes = fs::read(&ledger_path).map_err(|e| e.to_string())?;
         let ledger: Ledger = decode(&ledger_bytes)?;
-        if ledger.schema != "chrono-worktree-enrollment-state/v2"
-            || ledger.coordinator_root != coordinator
-            || ledger.common != common
-            || ledger.admission_id.as_deref() != Some(admission.id())
-        {
+        if !custody::enrollment_binding(
+            ledger.schema == "chrono-worktree-enrollment-state/v2",
+            ledger.coordinator_root == coordinator,
+            ledger.common == common,
+            ledger.admission_id.as_deref() == Some(admission.id()),
+        ) {
             return Err("evidence ledger ownership mismatch".into());
         }
         let entries: Vec<_> = ledger
             .entries
             .iter()
-            .filter(|e| e.path == target && e.status != "disposed")
+            .filter(|e| custody::current_entry(e.path == target, &e.status))
             .collect();
         if entries.len() != 1 {
             return Err("evidence custody requires one current enrollment".into());
@@ -463,20 +468,23 @@ impl EvidenceExclusion {
             .iter()
             .filter(|row| row.get("worktree").is_some_and(|p| Path::new(p) == target))
             .collect();
-        if rows.len() != 1 || rows[0].contains_key("locked") || rows[0].contains_key("prunable") {
+        let first = rows.first();
+        if !custody::git_ownership(
+            rows.len(),
+            first.is_some_and(|row| row.contains_key("locked")),
+            first.is_some_and(|row| row.contains_key("prunable")),
+        ) {
             return Err("evidence checkout has foreign or unknown Git ownership".into());
         }
-        if e.status != "active" || e.terminal.is_some() || !e.uses.is_empty() {
+        if !custody::available_enrollment(&e.status, e.terminal.is_some(), e.uses.len()) {
             return Err(
                 "evidence custody requires active enrollment without outstanding use tokens".into(),
             );
         }
         let observed = r.checkout_identity(target)?;
-        let branch = if e.cache_only {
-            observed.branch.clone()
-        } else {
+        let branch = custody::lock_reference(e.cache_only, observed.branch.clone(), || {
             maintenance::checkout_reference(e.current_branch())
-        };
+        });
         for lock in [
             observed.metadata.join("index.lock"),
             observed.metadata.join("HEAD.lock"),
@@ -484,10 +492,8 @@ impl EvidenceExclusion {
             common.join("config.lock"),
             common.join(format!("{branch}.lock")),
         ] {
-            match fs::symlink_metadata(lock) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.to_string()),
-                Ok(_) => return Err("evidence checkout has an active or unknown Git lock".into()),
+            if custody::present(&lock)? {
+                return Err("evidence checkout has an active or unknown Git lock".into());
             }
         }
         let actual = if e.cache_only {
