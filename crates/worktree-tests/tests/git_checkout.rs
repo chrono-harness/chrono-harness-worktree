@@ -3,6 +3,7 @@
 use super::policy;
 #[cfg(not(verus_keep_ghost))]
 use chrono_worktree::verified_lifecycle as policy;
+use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
@@ -156,6 +157,53 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn custody_protects_actual_entries_and_keeps_distinct_hard_link_names() {
+    use chrono_worktree::SelectedEntries;
+    let root = tempfile::tempdir().unwrap();
+    let evidence = root.path().join("Evidence");
+    let other = root.path().join("Other");
+    fs::create_dir(&evidence).unwrap();
+    fs::create_dir(&other).unwrap();
+    let alias = evidence.join("Café");
+    let survivor = evidence.join("Survivor");
+    let elsewhere = other.join("Café");
+    fs::write(&alias, b"original").unwrap();
+    fs::hard_link(&alias, &survivor).unwrap();
+    fs::hard_link(&alias, &elsewhere).unwrap();
+
+    // Each protected role uses the same actual-directory-entry lookup.
+    let mut selected = SelectedEntries::default();
+    assert!(selected.insert(&alias).unwrap());
+    assert!(!selected.insert(&evidence.join("./Café")).unwrap());
+    for name in [
+        "Evidence//Café",
+        "Evidence/./Café",
+        "evidence/Café",
+        "Evidence/Cafe\u{301}",
+        "Evidence/CAFÉ",
+    ] {
+        let spelling = root.path().join(name);
+        assert_eq!(selected.contains(&spelling).unwrap(), spelling.exists());
+    }
+    assert!(!selected.contains(&survivor).unwrap());
+    assert!(!selected.contains(&elsewhere).unwrap());
+    assert!(!selected.contains(&evidence.join("SURVIVOR")).unwrap());
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(fs::read(&survivor).unwrap(), b"original");
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"original");
+
+    // A fresh attempt can identify an already-absent name with a missing parent.
+    let mut replay = SelectedEntries::default();
+    assert!(replay.insert(&alias).unwrap());
+    assert!(replay.contains(&evidence.join("./Café")).unwrap());
+    let missing = evidence.join("missing/alias");
+    assert!(replay.insert(&missing).unwrap());
+    assert!(replay.contains(&evidence.join("missing/./alias")).unwrap());
+    assert!(!replay.contains(&survivor).unwrap());
 }
 
 #[test]
@@ -340,6 +388,273 @@ fn observed_git_replies_control_dispatch_and_the_final_absence_receipt() {
 
 verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_rejects_changed_source_and_preserves_each_original_error() {
+    use policy::{RebindIdentity, check_rebind_identity};
+    expect(check_rebind_identity(RebindIdentity::Plan, true).is_ok());
+    let err = check_rebind_identity(RebindIdentity::Plan, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind plan changed"));
+    let err = check_rebind_identity(RebindIdentity::Source, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind source or branch changed"));
+    let err = check_rebind_identity(RebindIdentity::Config, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind configuration changed"));
+    let err = check_rebind_identity(RebindIdentity::BranchIndex, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind branch HEAD or explicit index tree mismatch"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_selects_backup_lock_and_index_by_their_actual_state() {
+    use policy::{BackupPointer, RebindLockCheck, rebind_backup_pointer, rebind_lock_check,
+        rebind_index, rebind_unlocked_attachment, rebind_can_verify_index};
+    expect(matches!(rebind_backup_pointer(true, true, true), BackupPointer::Preserved));
+    expect(matches!(rebind_backup_pointer(false, false, false), BackupPointer::CheckOriginal));
+    expect(matches!(rebind_backup_pointer(false, true, false), BackupPointer::Reject));
+    expect(matches!(rebind_backup_pointer(false, false, true), BackupPointer::Reject));
+    expect(matches!(rebind_lock_check(true, false), RebindLockCheck::VerifyOwner));
+    expect(matches!(rebind_lock_check(false, true), RebindLockCheck::VerifyCompleted));
+    expect(matches!(rebind_lock_check(false, false), RebindLockCheck::Reject));
+    expect(rebind_unlocked_attachment(false, true));
+    expect(!rebind_unlocked_attachment(true, true));
+    expect(!rebind_unlocked_attachment(false, false));
+    expect(rebind_can_verify_index(true, false));
+    expect(!rebind_can_verify_index(true, true));
+    expect(!rebind_can_verify_index(false, false));
+    broadcast use vstd::string::group_string_axioms;
+    proof { reveal_strlit("index"); reveal_strlit("bad"); assert("index"@.len() != "bad"@.len()); }
+    expect(matches!(rebind_index(None, "index"), Ok(false)));
+    expect(matches!(rebind_index(Some("index"), "index"), Ok(true)));
+    expect(rebind_index(Some("bad"), "index").is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_checks_retained_field_priority_and_previous_outcome() {
+    use policy::{first_rebind_mismatch, recovery_result, RecoveryResult, rebind_intent_header,
+        rebind_intent_source, rebind_intent_paths};
+    expect(first_rebind_mismatch(&[]).is_none());
+    expect(first_rebind_mismatch(&[true, true]).is_none());
+    expect(matches!(first_rebind_mismatch(&[false, true, false]), Some(0)));
+    expect(matches!(first_rebind_mismatch(&[true, false, false]), Some(1)));
+    expect(matches!(first_rebind_mismatch(&[true, true, false]), Some(2)));
+    let report = Some("chrono-worktree-report/v1");
+    let failed = Some("failed");
+    let rebind = Some("rebind");
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit("failed"); reveal_strlit("rebound"); reveal_strlit("rebind");
+        reveal_strlit("wrong"); reveal_strlit("chrono-worktree-rebind-intent/v1");
+        assert("failed"@.len() != "rebound"@.len());
+        assert("wrong"@.len() != "rebind"@.len());
+        assert("wrong"@.len() != "chrono-worktree-rebind-intent/v1"@.len());
+    }
+    expect(matches!(recovery_result(report, failed, rebind, true), RecoveryResult::FailedRebind));
+    expect(matches!(recovery_result(report, failed, rebind, false), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(report, failed, Some("wrong"), true), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(report, Some("rebound"), rebind, true), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(None, failed, rebind, true), RecoveryResult::Unknown));
+    expect(matches!(recovery_result(report, None, rebind, true), RecoveryResult::Unknown));
+    expect(rebind_intent_header("chrono-worktree-rebind-intent/v1", "rebind"));
+    expect(!rebind_intent_header("wrong", "rebind"));
+    expect(!rebind_intent_header("chrono-worktree-rebind-intent/v1", "wrong"));
+    expect(rebind_intent_source(true, true, true, true, true, true));
+    expect(!rebind_intent_source(true, false, true, true, true, true));
+    expect(!rebind_intent_source(true, true, true, false, true, true));
+    expect(!rebind_intent_source(true, true, true, true, false, true));
+    expect(rebind_intent_paths(true, true, true, true, true, true, true, true));
+    expect(!rebind_intent_paths(false, true, true, true, true, true, true, true));
+    expect(!rebind_intent_paths(true, false, false, true, true, true, true, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, false, true, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, true, false, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, true, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn explicit_rebind_observation_and_checkout_inventory() {
+    use policy::{rebind_inventory_conflict, rebind_observation_mode_invalid, rebind_observation_matches};
+    expect(!rebind_observation_mode_invalid(true, false));
+    expect(!rebind_observation_mode_invalid(false, true));
+    expect(rebind_observation_mode_invalid(true, true));
+    expect(rebind_observation_mode_invalid(false, false));
+    expect(rebind_observation_matches(true, true, true));
+    expect(!rebind_observation_matches(false, true, true));
+    expect(!rebind_observation_matches(true, false, true));
+    expect(!rebind_observation_matches(true, true, false));
+    // The original checkout can own its own branch. A second checkout cannot.
+    expect(!rebind_inventory_conflict(false, true, false, true, false, true));
+    expect(rebind_inventory_conflict(false, false, false, false, false, true));
+    expect(rebind_inventory_conflict(true, false, false, true, false, false));
+    // Only an explicit continuation admits its own existing donor.
+    expect(!rebind_inventory_conflict(true, false, true, false, true, true));
+    expect(rebind_inventory_conflict(false, false, true, false, true, true));
+    expect(rebind_inventory_conflict(true, false, false, false, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn original_metadata_is_moved_once_and_attachment_is_verified() {
+    use policy::{rebind_attachment_matches, rebind_metadata_preserved};
+    // Already moved, still in place, duplicated, changed or missing.
+    expect(rebind_metadata_preserved(true, true, true, false, false));
+    expect(rebind_metadata_preserved(false, false, false, true, true));
+    expect(!rebind_metadata_preserved(true, false, false, true, true));
+    expect(!rebind_metadata_preserved(false, true, false, false, true));
+    expect(!rebind_metadata_preserved(true, false, true, false, false));
+    expect(!rebind_metadata_preserved(false, false, true, true, false));
+    // An originally absent metadata directory is preserved by continued absence.
+    expect(rebind_metadata_preserved(true, true, true, true, true));
+    expect(rebind_attachment_matches(true, true, true, false, false));
+    expect(!rebind_attachment_matches(false, true, true, false, false));
+    expect(!rebind_attachment_matches(true, false, true, false, false));
+    expect(!rebind_attachment_matches(true, true, false, false, false));
+    expect(!rebind_attachment_matches(true, true, true, true, false));
+    expect(!rebind_attachment_matches(true, true, true, false, true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_observes_links_without_following_and_rejects_special_files() {
+    use policy::{RebindEntry, rebind_entry};
+    expect(matches!(rebind_entry(true, false, false), RebindEntry::Symlink));
+    expect(matches!(rebind_entry(false, true, false), RebindEntry::File));
+    expect(matches!(rebind_entry(false, false, true), RebindEntry::Directory));
+    expect(matches!(rebind_entry(false, false, false), RebindEntry::Unsupported));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn resume_requires_the_bound_original_plan_and_a_separate_invocation() {
+    use policy::{rebind_original_plan_matches, rebind_resume_path_distinct};
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit("chrono-worktree-maintenance/v1"); reveal_strlit("rebind");
+        reveal_strlit("a"); reveal_strlit("bb"); reveal_strlit("ccc"); reveal_strlit("dddd");
+        assert("a"@.len() < "bb"@.len() < "ccc"@.len() < "dddd"@.len());
+        assert("a"@.len() < "rebind"@.len() < "chrono-worktree-maintenance/v1"@.len());
+    }
+    let schema = "chrono-worktree-maintenance/v1";
+    expect(rebind_original_plan_matches(schema, "rebind", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches("a", "rebind", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "a", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "rebind", "bb", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "rebind", "a", "a", "a", "bb"));
+    expect(rebind_resume_path_distinct("a", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("bb", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("ccc", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("dddd", "bb", "ccc", "dddd"));
+}
+
+
+#[cfg(verus_keep_ghost)]
+fn literal_rebind_scope_and_admission() {
+    use policy::rebind::*;
+    let f = [102u8,47u8]; let i = [105u8,47u8]; let branch = [102u8,47u8,97u8];
+    expect(registered_branch(&branch, Some(&f), None));
+    expect(registered_branch(&branch, None, Some(&f)));
+    expect(!registered_branch(&branch, None, None)); expect(!registered_branch(&branch, Some(&i), Some(&i)));
+    let parent = [47u8,97u8]; let child = [47u8,97u8,47u8,98u8]; let sibling = [47u8,97u8,98u8];
+    expect(rebind_overlap(&parent,&child)); expect(rebind_overlap(&child,&parent));
+    expect(rebind_overlap(&parent,&parent)); expect(!rebind_overlap(&parent,&sibling));
+    expect(registered_backup(&[46u8,99u8,104u8,114u8,111u8,110u8,111u8,45u8,104u8,97u8,114u8,110u8,101u8,115u8,115u8,47u8,115u8,116u8,97u8,116u8,101u8,47u8,98u8]));
+    expect(!registered_backup(&parent));
+    expect(!separate_allocation(&branch,&f)); expect(separate_allocation(&branch,&i));
+    expect(one_member(1)); expect(!one_member(0)); expect(!one_member(2));
+    expect(main_target(0,true)); expect(!main_target(1,true)); expect(!main_target(0,false));
+    expect(!protected_areas(false,false,false,false,false));
+    expect(protected_areas(true,false,false,false,false)); expect(protected_areas(false,true,false,false,false));
+    expect(protected_areas(false,false,true,false,false)); expect(protected_areas(false,false,false,true,false)); expect(protected_areas(false,false,false,false,true));
+}
+#[cfg(verus_keep_ghost)]
+fn rebind_usable_checkout_and_available_links(err: String) {
+    use policy::rebind::*;
+    let failed = usable_checkout(2,true,|| -> Result<bool,String> requires false {Ok(true)});
+    let unrelated = usable_checkout(0,false,|| -> Result<bool,String> requires false {Ok(true)});
+    let index = usable_checkout(0,true,|| -> (r: Result<bool,String>) ensures r == Err::<bool,String>(err) {Err(err)});
+    assert(failed == Ok::<bool,String>(false) && unrelated == Ok::<bool,String>(false) && index == Err::<bool,String>(err));
+    let unlinked = original_link(None,false,"mismatch"); let inherited = original_link(None,true,"mismatch");
+    let confirmed = original_link(Some(true),false,"mismatch"); let wrong = original_link(Some(false),true,"mismatch");
+    assert(unlinked == Ok::<bool,&str>(false) && inherited == Ok::<bool,&str>(true) && confirmed == Ok::<bool,&str>(true));
+    assert(wrong == Err::<bool,&str>("mismatch"));
+    expect(!original_metadata_owned(true,false)); expect(original_metadata_owned(true,true)); expect(original_metadata_owned(false,false));
+}
+#[cfg(verus_keep_ghost)]
+fn allocation_checkout_and_pointer_root(donor: u64, target: u64, a: u8, b: u8)
+    requires donor != target, a != b,
+{
+    use policy::rebind_inputs::pop_pointer_parent;
+    use policy::rebind_steps::allocated_checkout;
+    let member = [a,b]; let foreign = [b,a];
+    let actual = allocated_checkout(Some(&member), &member, donor, target);
+    let missing = allocated_checkout(None, &member, donor, target);
+    let other = allocated_checkout(Some(&foreign), &member, donor, target);
+    assert(actual == donor && missing == target && other == target);
+    let mut parts = Vec::<u8>::new();
+    parts.push(a); parts.push(b);
+    let first = pop_pointer_parent(&mut parts); assert(first.is_ok() && parts@ =~= seq![a]);
+    let to_root = pop_pointer_parent(&mut parts); assert(to_root.is_ok() && parts@.len() == 0);
+    let over_root = pop_pointer_parent(&mut parts);
+    assert(over_root == Err::<(), &str>("Git pointer escapes filesystem root") && parts@.len() == 0);
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_directories_and_physical_inputs() {
+    use policy::rebind_inputs::*;
+    use policy::rebind_steps::{retained_name,RetainedDirectory};
+    let backup = RetainedDirectory::Backup; let donor = RetainedDirectory::Donor;
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit(".git"); reveal_strlit("gitfile"); reveal_strlit("metadata");
+        assert(".git"@.len() < "gitfile"@.len() < "metadata"@.len());
+    }
+    expect(retained_name(&backup,Some("gitfile"))); expect(retained_name(&backup,Some("metadata")));
+    expect(!retained_name(&backup,None)); expect(!retained_name(&backup,Some(".git")));
+    expect(retained_name(&donor,Some(".git"))); expect(!retained_name(&donor,Some("metadata")));
+    expect(matches!(admit_physical(PhysicalRole::Target,None),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Metadata,None),PhysicalInput::Missing));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,None),PhysicalInput::Missing));
+    expect(matches!(admit_physical(PhysicalRole::Target,Some(RebindEntry::Directory)),PhysicalInput::Use));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,Some(RebindEntry::File)),PhysicalInput::Use));
+    expect(matches!(admit_physical(PhysicalRole::Metadata,Some(RebindEntry::Symlink)),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Gitfile,Some(RebindEntry::Directory)),PhysicalInput::Reject));
+    expect(matches!(admit_physical(PhysicalRole::Target,Some(RebindEntry::Unsupported)),PhysicalInput::Reject));
+}
+
+#[cfg(verus_keep_ghost)]
+fn physical_rebind_observations(digest: String, other: String, mode: u32, size: u64, io_error: u8)
+    requires digest@ != other@, mode != 0, size != 0,
+{
+    use policy::rebind_inputs::*;
+    expect(exclude_git_entry(true,&[46u8,103u8,105u8,116u8]));
+    let nested = [46u8,103u8,105u8,116u8,47u8];
+    proof { assert(nested@.len() == 5 && seq![46u8,103u8,105u8,116u8].len() == 4); }
+    expect(!exclude_git_entry(false,&[46u8,103u8,105u8,116u8])); expect(!exclude_git_entry(true,&nested));
+    let missing = physical_observation::<u8,u8>(Err(io_error),true); let failed = physical_observation::<u8,u8>(Err(io_error),false);
+    let present = physical_observation::<u8,u8>(Ok(io_error),false);
+    assert(missing == Ok::<Option<u8>,u8>(None) && failed == Err::<Option<u8>,u8>(io_error) && present == Ok::<Option<u8>,u8>(Some(io_error)));
+    let original = Some(FileIdentity {sha256: digest, size, mode});
+    let changed = Some(FileIdentity {sha256: other, size, mode});
+    expect(!same_file_input(&original,&changed)); expect(!same_file_input(&original,&None));
+    expect(same_file_input(&original,&original)); expect(same_file_input(&None,&None));
+}
+#[cfg(verus_keep_ghost)]
+fn rebind_owned_writes_and_preservation(err: String) {
+    use policy::rebind_steps::*;
+    expect(matches!(allocation_pointers(true,true,false,false),PointerState::Original));
+    expect(matches!(allocation_pointers(false,true,false,true),PointerState::Missing));
+    expect(matches!(allocation_pointers(false,true,true,false),PointerState::Disagreement));
+    expect(matches!(allocation_pointers(false,true,true,true),PointerState::Attached));
+    expect(matches!(allocation_pointers(false,false,true,false),PointerState::Attached));
+    let skip = distinct_member(false,false,|| -> Result<bool,String> requires false { Ok(true) });
+    let skip_old = distinct_member(true,true,|| -> Result<bool,String> requires false { Ok(true) });
+    let read = distinct_member(true,false,|| -> (r: Result<bool,String>) ensures r == Err::<bool,String>(err) {Err(err)});
+    assert(skip == Ok::<bool,String>(false) && skip_old == Ok::<bool,String>(false) && read == Err::<bool,String>(err));
+    expect(allowed_backlink(false,true)); expect(allowed_backlink(true,false)); expect(!allowed_backlink(false,false));
+    expect(head_state(false,true)); expect(head_state(true,false)); expect(!head_state(false,false));
+    expect(matches!(metadata_update(false,true),Update::Keep)); expect(matches!(metadata_update(true,false),Update::Write));
+    expect(matches!(metadata_update(false,false),Update::Reject));
+    expect(!save_original(true,true)); expect(!save_original(false,false)); expect(save_original(false,true));
+    let held = incomplete_allocation(true,|| -> Result<bool,String> requires false {Ok(true)});
+    let discovered = incomplete_allocation(false,|| -> (r:Result<bool,String>) ensures r == Ok::<bool,String>(true) {Ok(true)});
+    assert(held == Ok::<bool,String>(false) && discovered == Ok::<bool,String>(true));
+    expect(matches!(pointer_publication(true,false),Update::Write)); expect(matches!(pointer_publication(false,true),Update::Keep));
+    expect(matches!(pointer_publication(false,false),Update::Reject));
+}
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn digest_stream_size_counts_the_last_bytes_without_wrapping() {

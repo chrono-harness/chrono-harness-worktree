@@ -29,18 +29,14 @@ coverage_failure() {
 }
 
 # Read the exact library selected by Cargo in the build of the tested executable.
-metadata=$(jq -ers --arg manifest "$(pwd -P)/$product" '
-  [.[] | select(.reason == "compiler-artifact" and .manifest_path == $manifest
-                 and .target.kind == ["lib"]) | .filenames[] | select(endswith(".rmeta"))]
-  | if length == 1 then .[0] else error("expected the product library") end
-' "$scratch/build.jsonl") || coverage_failure "native library was not identified"
-filename=${metadata##*/}
-stem=${filename#lib}
-stem=${metadata%/*}/${stem%.rmeta}
+stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl") ||
+  coverage_failure "native library was not identified"
 chrono-host-bootstrap check-compiler-sources native "$stem" src/facts.rs src/verified_owner_publication.rs src/verified_lifecycle.rs src/maintenance.rs src/remote.rs \
   src/check_inputs.rs src/check_inputs/observation_age.rs src/start.rs src/automatic.rs \
   src/automatic/owner_deployment.rs src/automatic/age.rs src/automatic/cache_adoption.rs src/automatic/inventory.rs \
   src/automatic/migration.rs src/automatic/service.rs src/automatic/producer.rs \
   src/automatic/producer/rolling.rs src/automatic/retirement.rs src/recovery.rs \
+  src/rebind.rs src/rebind_inputs.rs src/rebind_steps.rs src/rebind_resume.rs \
+  src/automatic/producer/layout_migration.rs src/evidence_retirement.rs \
   src/lib.rs src/log_retention.rs src/verified_attention.rs src/automatic/standalone_expiry.rs ||
   coverage_failure "native library differs from required sources"

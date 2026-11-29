@@ -26,10 +26,176 @@ mod host_adapters;
 
 verus! {
 
+/// The deployed check is an input of this proof and its native consumer.
+pub fn native_check_script() -> &'static str {
+    include_str!("../../../check.sh")
+}
+
 fn expect_protected(value: bool)
     requires value,
 {
     if !value { panic!(); }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn paged_registration_preserves_references_and_resumes_exact_writes() {
+    broadcast use vstd::array::group_array_axioms;
+    expect_protected(policy::page_bucket(&[48u8]));
+    expect_protected(policy::page_bucket(&[57u8]));
+    expect_protected(policy::page_bucket(&[97u8]));
+    expect_protected(policy::page_bucket(&[102u8]));
+    expect_protected(!policy::page_bucket(&[65u8]));
+    expect_protected(!policy::page_bucket(&[103u8]));
+    expect_protected(!policy::page_bucket(&[]));
+    expect_protected(!policy::page_bucket(&[97u8, 97]));
+    expect_protected(policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, true, false));
+    expect_protected(policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, false, true));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, false, false));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], true, true, true));
+    expect_protected(!policy::accepts_page_record(&[98u8], &[97u8, 98], &[97u8, 98], false, true, true));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 99], &[97u8, 98], false, true, true));
+    let original = [49u8, 50];
+    let same = [49u8, 50];
+    let changed = [49u8, 51];
+    expect_protected(policy::prepared_registration_matches(&same, &original));
+    expect_protected(!policy::prepared_registration_matches(&changed, &original));
+    expect_protected(!policy::prepared_registration_matches(&[49u8], &original));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn page_members_and_owner_are_bound_to_their_store() {
+    use policy::PageEntry;
+    proof {
+        reveal_strlit("file"); reveal_strlit("other"); reveal_strlit("binding.json"); reveal_strlit("owner.json");
+        reveal_strlit("old"); reveal_strlit("chrono-retained-producer/v2");
+        reveal_strlit("chrono-retained-producer-object/v1"); reveal_strlit("wrong");
+        reveal_strlit("p"); reveal_strlit("q"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("flat"); reveal_strlit("sha256-nibble/v1");
+        assert("file"@[0] != "binding.json"@[0] && "file"@[0] != "owner.json"@[0]);
+        assert("other"@[0] != "binding.json"@[0] && "other"@[1] != "owner.json"@[1]);
+        assert("old"@[0] != "chrono-retained-producer/v2"@[0]);
+        assert("wrong"@[0] != "chrono-retained-producer-object/v1"@[0]);
+        assert("p"@[0] != "q"@[0] && "a"@[0] != "b"@[0]);
+        assert("flat"@[0] != "sha256-nibble/v1"@[0]);
+    }
+    expect_protected(matches!(policy::page_entry(true, false, false, "0"), PageEntry::Bucket));
+    expect_protected(matches!(policy::page_entry(false, true, true, "file"), PageEntry::Prepared));
+    expect_protected(matches!(policy::page_entry(false, false, true, "file"), PageEntry::Reject));
+    expect_protected(matches!(policy::page_entry(false, false, false, "binding.json"), PageEntry::ArchiveBinding));
+    expect_protected(matches!(policy::page_entry(false, false, false, "owner.json"), PageEntry::ArchiveBinding));
+    expect_protected(matches!(policy::page_entry(false, true, false, "binding.json"), PageEntry::Reject));
+    expect_protected(matches!(policy::page_entry(false, false, false, "other"), PageEntry::Reject));
+    expect_protected(policy::page_owner_bound("chrono-retained-producer/v2", "p", "p", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("old", "p", "p", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("chrono-retained-producer/v2", "p", "q", "sha256-nibble/v1"));
+    expect_protected(!policy::page_owner_bound("chrono-retained-producer/v2", "p", "p", "flat"));
+    expect_protected(policy::page_record_bound("chrono-retained-producer-object/v1", "a", "a"));
+    expect_protected(!policy::page_record_bound("wrong", "a", "a"));
+    expect_protected(!policy::page_record_bound("chrono-retained-producer-object/v1", "a", "b"));
+    expect_protected(policy::page_metadata(None, Some("id")).is_err());
+    expect_protected(policy::page_metadata(Some("path"), None).is_err());
+    let none = policy::page_metadata(None, None);
+    expect_protected(matches!(none, Ok(None)));
+    let pair = policy::page_metadata(Some("path"), Some("id")).unwrap().unwrap();
+    expect_protected(<&str>::exec_eq(pair.0, "path") && <&str>::exec_eq(pair.1, "id"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn page_metadata_uses_the_object_address_and_each_observed_directory() {
+    use policy::PageDirectory::{Allocation, Metadata};
+    proof {
+        reveal_strlit("producer-metadata/"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("producer-metadata/a"); reveal_strlit("other/a");
+        assert("producer-metadata/a"@ =~= "producer-metadata/"@ + "a"@);
+        assert("a"@[0] != "b"@[0]);
+        assert("producer-metadata/a"@[18] != ("producer-metadata/"@ + "b"@)[18]);
+    }
+    expect_protected(policy::page_metadata_address("producer-metadata/a", "a").is_ok());
+    let wrong_digest = policy::page_metadata_address("producer-metadata/a", "b");
+    expect_protected(<&str>::exec_eq(wrong_digest.unwrap_err(),
+        "producer partition original metadata address differs"));
+    expect_protected(policy::page_metadata_address("other/a", "a").is_err());
+    expect_protected(policy::page_directory_binding(Metadata, "a", "a").is_ok());
+    expect_protected(policy::page_directory_binding(Allocation, "a", "a").is_ok());
+    let other_metadata = policy::page_directory_binding(Metadata, "b", "a");
+    expect_protected(<&str>::exec_eq(other_metadata.unwrap_err(),
+        "producer partition original metadata identity differs"));
+    let other_allocation = policy::page_directory_binding(Allocation, "b", "a");
+    expect_protected(<&str>::exec_eq(other_allocation.unwrap_err(),
+        "producer partition original allocation identity differs"));
+    expect_protected(policy::unique_page_attachment(None).is_ok());
+    expect_protected(policy::unique_page_attachment(Some("first".to_string())).is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn archive_binding_has_exactly_four_declared_string_members() {
+    proof {
+        reveal_strlit("chrono-producer-layout-source/v1"); reveal_strlit("other");
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("c");
+        assert("chrono-producer-layout-source/v1"@[0] != "other"@[0]);
+        assert("a"@[0] != "b"@[0] && "b"@[0] != "c"@[0] && "c"@[0] != "a"@[0]);
+    }
+    let mut seen = policy::PageArchive {
+        members: Some(4), schema: Some("chrono-producer-layout-source/v1"),
+        owner_sha256: Some("a"), records_id: Some("b"), directory_id: Some("c"),
+    };
+    expect_protected(policy::page_archive_matches(&seen, "a", "b", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "b", "b", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "a", "c", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "a"));
+    seen.members = Some(5);
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = Some(3);
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = Some(4);
+    seen.schema = Some("other");
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.schema = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.schema = Some("chrono-producer-layout-source/v1");
+    seen.owner_sha256 = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.owner_sha256 = Some("a"); seen.records_id = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.records_id = Some("b"); seen.directory_id = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn source_identity_and_prepared_inventory_precede_activation() {
+    proof {
+        reveal_strlit("0/x"); reveal_strlit("1/x"); reveal_strlit("new"); reveal_strlit("inode");
+        assert("0/x"@[0] != "1/x"@[0] && "new"@[0] != "inode"@[0]);
+    }
+    broadcast use vstd::array::group_array_axioms;
+    let bytes = [1u8, 2];
+    expect_protected(policy::same_page_member("0/x","0/x","inode","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("1/x","0/x","inode","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("0/x","0/x","new","inode",&bytes,&bytes));
+    expect_protected(!policy::same_page_member("0/x","0/x","inode","inode",&[2u8,1],&bytes));
+    let skip = || -> (r: Result<bool, String>)
+        requires false, { panic!(); };
+    let early = policy::continue_binding(false, skip);
+    expect_protected(matches!(early, Ok(false)));
+    let failing = || -> (r: Result<bool, String>)
+        ensures r matches Err(s) && s@ == "lost"@, { Err("lost".to_string()) };
+    let failed = policy::continue_binding(true, failing);
+    expect_protected(<&str>::exec_eq(failed.unwrap_err().as_str(), "lost"));
+    let same = |_i: usize| -> (r: bool) ensures r, { true };
+    let changed = |i: usize| -> (r: bool) ensures r == (i != 2), { i != 2 };
+    expect_protected(policy::source_inventory_matches(true, 7, 7, same));
+    expect_protected(!policy::source_inventory_matches(false, 7, 7, same));
+    expect_protected(!policy::source_inventory_matches(true, 7, 6, same));
+    let matched = policy::source_inventory_matches(true, 7, 7, changed);
+    proof { if matched { assert(changed.ensures((2usize,), true)); } }
+    expect_protected(!matched);
+    expect_protected(policy::prepared_member(None).is_err());
+    let empty = Vec::<u8>::new();
+    expect_protected(policy::prepared_member(Some(&empty)).is_ok());
+    expect_protected(policy::complete_prepared(7, 7).is_ok());
+    expect_protected(policy::complete_prepared(6, 7).is_err());
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -489,4 +655,134 @@ fn deployed_tool_selection_matches_the_host_template() {
         hex::encode(Sha256::digest(selection.as_bytes())),
         "577707757340d6472c8b6be6c61b3af34b7558bc046deb7081285a207a4b03cd"
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_check_matches_the_compiled_host_input() {
+    let deployed = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../check.sh");
+    assert_eq!(
+        std::fs::read(&deployed)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", deployed.display())),
+        native_check_script().as_bytes()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn migration_retains_the_original_records_when_resumed_after_archiving() {
+    use chrono_worktree::RetainedArtifact;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let test = tempfile::tempdir().unwrap();
+    let directory = test.path().canonicalize().unwrap().join("producer");
+    fs::create_dir(&directory).unwrap();
+    let producer = "example-records";
+    let candidate = "b71029b26d9b4cbdec5bd7a0e9bfe047f0ecc95a";
+    let owner = directory.join("objects.json");
+    let records = directory.join("producer-records");
+    let mut originals = Vec::new();
+    for i in 0..7 {
+        let object = format!("output-{i}");
+        let allocation = directory.join(&object);
+        fs::create_dir(&allocation).unwrap();
+        let artifact = RetainedArtifact::begin(
+            &directory,
+            producer,
+            &allocation,
+            &["target/".into()],
+            "reader",
+            "checks the result",
+        )
+        .unwrap();
+        fs::write(allocation.join("stdout.bin"), format!("output {i}")).unwrap();
+        fs::write(allocation.join("stderr.bin"), b"").unwrap();
+        fs::write(
+            allocation.join("binding.json"),
+            serde_json::to_vec(&json!({"output": i})).unwrap(),
+        )
+        .unwrap();
+        artifact.seal().unwrap();
+        if i >= 4 {
+            artifact.release("reader", "result received").unwrap();
+        }
+        let file = format!("{}.json", hex::encode(Sha256::digest(object.as_bytes())));
+        let record: Value =
+            serde_json::from_slice(&fs::read(records.join(&file)).unwrap()).unwrap();
+        originals.push((file, record));
+    }
+    let mut paged_owner: Value = serde_json::from_slice(&fs::read(&owner).unwrap()).unwrap();
+    paged_owner["record_layout"] = json!("sha256-nibble/v1");
+    let owner_bytes = serde_json::to_vec(&paged_owner).unwrap();
+    fs::write(&owner, &owner_bytes).unwrap();
+    let owner_sha = hex::encode(Sha256::digest(&owner_bytes));
+    for (file, record) in &mut originals {
+        record["owner_sha256"] = json!(owner_sha);
+        record["object"]["disposable_directory"] = json!(true);
+        let bucket = records.join(&file[..1]);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join(&*file), serde_json::to_vec(record).unwrap()).unwrap();
+        fs::remove_file(records.join(&*file)).unwrap();
+    }
+
+    let stopped =
+        RetainedArtifact::partition_with_observer(&directory, producer, candidate, |stage| {
+            if stage == "paged-buckets-archived" {
+                return Err("stop after archiving".into());
+            }
+            Ok(())
+        });
+    assert_eq!(stopped.unwrap_err(), "stop after archiving");
+    assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+
+    // An independently changed prepared file must survive the failed resume.
+    let prepared = records.join(&originals[0].0);
+    let expected = fs::read(&prepared).unwrap();
+    fs::write(&prepared, b"foreign write").unwrap();
+    let retry =
+        || RetainedArtifact::partition_with_observer(&directory, producer, candidate, |_| Ok(()));
+    assert_eq!(
+        retry().unwrap_err(),
+        "producer partition cannot replace an unknown registration"
+    );
+    assert_eq!(fs::read(&prepared).unwrap(), b"foreign write");
+    assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+    fs::write(&prepared, expected).unwrap();
+
+    let result = retry().unwrap();
+    assert_eq!(result["status"], "partitioned");
+    assert_eq!(result["objects"], 7);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(directory.join(result["receipt"]["path"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["registrations"].as_array().unwrap().len(), 7);
+    assert_eq!(receipt["disposal"], "not-performed");
+    assert_eq!(
+        fs::read(directory.join(receipt["source"]["path"].as_str().unwrap())).unwrap(),
+        owner_bytes
+    );
+    let mut unreleased = 0;
+    for (file, mut old) in originals {
+        let entry = receipt["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == format!("producer-records/{file}"))
+            .unwrap();
+        let retained =
+            fs::read(directory.join(entry["original"]["path"].as_str().unwrap())).unwrap();
+        assert_eq!(retained, serde_json::to_vec(&old).unwrap());
+        let active: Value = serde_json::from_slice(&fs::read(records.join(file)).unwrap()).unwrap();
+        let old_fields = old["object"].as_object_mut().unwrap();
+        assert_eq!(old_fields.remove("disposable_directory"), Some(json!(true)));
+        assert_eq!(active["object"], old["object"]);
+        if active["object"]["consumers"]["reader"]["released"] == false {
+            unreleased += 1;
+        }
+    }
+    assert_eq!(unreleased, 4);
+    assert_eq!(retry().unwrap()["status"], "already-current");
 }

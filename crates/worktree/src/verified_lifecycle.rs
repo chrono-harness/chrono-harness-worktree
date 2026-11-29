@@ -19,6 +19,9 @@ pub use crate::check_inputs::observation_age::{ObservationAgeReply, observation_
 #[cfg(verus_keep_ghost)]
 pub use observation_age::{ObservationAgeReply, observation_age_reply};
 #[cfg(verus_keep_ghost)]
+#[path = "evidence_retirement.rs"]
+pub(crate) mod evidence_retirement;
+#[cfg(verus_keep_ghost)]
 #[path = "facts.rs"]
 pub(crate) mod facts;
 #[cfg(verus_keep_ghost)]
@@ -99,6 +102,8 @@ pub(crate) mod maintenance_verification;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};
 #[cfg(verus_keep_ghost)]
+pub(crate) use maintenance_verification::recovery_inventory_matches;
+#[cfg(verus_keep_ghost)]
 pub use maintenance_verification::{removed_checkout, retained_reference_ancestor_required};
 
 #[cfg(verus_keep_ghost)]
@@ -134,6 +139,11 @@ pub use crate::automatic::{
     MissingCacheObservation, absence_probe_required, absent_attachment_conflict, admission_handoff,
     known_absent_enrollment, missing_cache_observation, publish_enrollment_record,
     retain_cleanup_attempt, unfinished_cleanup_publication,
+};
+#[cfg(verus_keep_ghost)]
+pub(crate) use automatic_verification::{
+    ManagedUseOutcome, ProcessOutcome, binds_completed_use, finish_error, managed_use_outcome,
+    may_start_managed_use, process_outcome,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::{
@@ -180,6 +190,8 @@ pub use automatic_verification::migration::{
     policy_state_conflict, policy_state_present, store_current_policy,
 };
 #[cfg(verus_keep_ghost)]
+pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
+#[cfg(verus_keep_ghost)]
 pub use automatic_verification::service::{
     maintenance_exclusions, maintenance_has_events, maintenance_retention_phase, next_enrollment,
     validate_activation_sequence,
@@ -210,20 +222,70 @@ pub use automatic_verification::producer::{
 pub use crate::automatic::retirement::{expired_original, retire_cache_history, retire_history};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::recovery::{
-    ImportedPolicyReceipt, imported_policy_receipt_valid, imported_policy_source_commit,
+    ImportedPolicyReceipt, RecoveryResult, imported_policy_receipt_valid,
+    imported_policy_source_commit, recovery_result,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::retirement::{
     expired_original, retire_cache_history, retire_history,
 };
 #[cfg(verus_keep_ghost)]
+#[path = "rebind.rs"]
+pub(crate) mod rebind;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind::{
+    RebindIdentity, check_rebind_identity, rebind_inventory_conflict,
+    rebind_observation_mode_invalid,
+};
+#[cfg(verus_keep_ghost)]
+pub use rebind::{
+    RebindIdentity, check_rebind_identity, rebind_inventory_conflict,
+    rebind_observation_mode_invalid,
+};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_inputs.rs"]
+pub(crate) mod rebind_inputs;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
+#[cfg(verus_keep_ghost)]
+pub use rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_steps.rs"]
+pub(crate) mod rebind_steps;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_steps::{
+    BackupPointer, RebindLockCheck, rebind_attachment_matches, rebind_backup_pointer,
+    rebind_can_verify_index, rebind_index, rebind_lock_check, rebind_metadata_preserved,
+    rebind_unlocked_attachment,
+};
+#[cfg(verus_keep_ghost)]
+pub use rebind_steps::{
+    BackupPointer, RebindLockCheck, rebind_attachment_matches, rebind_backup_pointer,
+    rebind_can_verify_index, rebind_index, rebind_lock_check, rebind_metadata_preserved,
+    rebind_unlocked_attachment,
+};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_resume.rs"]
+pub(crate) mod rebind_resume;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_resume::{
+    first_rebind_mismatch, rebind_intent_header, rebind_intent_paths, rebind_intent_source,
+    rebind_original_plan_matches, rebind_resume_path_distinct,
+};
+#[cfg(verus_keep_ghost)]
+pub use rebind_resume::{
+    first_rebind_mismatch, rebind_intent_header, rebind_intent_paths, rebind_intent_source,
+    rebind_original_plan_matches, rebind_resume_path_distinct,
+};
+
+#[cfg(verus_keep_ghost)]
 #[path = "recovery.rs"]
 #[rustfmt::skip]
 mod recovery_verification;
 #[cfg(verus_keep_ghost)]
 pub use recovery_verification::{
-    ImportedPolicyReceipt, imported_policy_receipt_valid, imported_policy_source_commit,
-    required_text,
+    ImportedPolicyReceipt, RecoveryResult, imported_policy_receipt_valid,
+    imported_policy_source_commit, recovery_result, required_text,
 };
 
 #[cfg(not(verus_keep_ghost))]
