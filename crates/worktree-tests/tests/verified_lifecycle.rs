@@ -1,6 +1,4 @@
 #[cfg(verus_keep_ghost)]
-use vstd::contrib::exec_spec::ExecSpecEq;
-#[cfg(verus_keep_ghost)]
 #[path = "../../worktree/src/verified_lifecycle.rs"]
 mod policy;
 
@@ -488,8 +486,8 @@ fn retained_original_publication(selected: Result<bool, u8>, response: Result<bo
         ensures out == selected, { selected };
     let publish = |_owner: &u8| -> (out: Result<bool, u8>)
         ensures out == response, { response };
-    let absent = publish_accepted(None::<u8>, accepts, publish);
-    let adopted = publish_accepted(Some(7u8), accepts, publish);
+    let absent = publish_accepted(None::<&u8>, accepts, publish);
+    let adopted = publish_accepted(Some(&7u8), accepts, publish);
     assert(absent == Ok::<bool, u8>(false));
     assert(adopted == match selected {
         Ok(false) => Ok::<bool, u8>(false),
@@ -569,7 +567,9 @@ fn ownership_observations(directory: bool, is_file: bool, is_dir: bool, bound: &
 }
 
 #[cfg(verus_keep_ghost)]
-fn inherited_ownership_descriptors(fd: i32, mut seen: std::collections::BTreeSet<i32>) {
+fn inherited_ownership_descriptors(fd: i32, mut seen: std::collections::BTreeSet<i32>)
+    requires vstd::std_specs::btree::btree_set_inv(&seen),
+{
     use policy::process_fds::{insert_descriptor, reserved_copy};
     let ghost before = seen@;
     let first = insert_descriptor(&mut seen, fd);
@@ -802,8 +802,7 @@ fn producer_lookup_preserves_first_match_and_temporary_admission() {
     match policy::find_producer_declaration(&rows, "fixture λ\0\n", true) {
         Err(policy::ProducerLookupError::NotTemporary(index)) => {
             expect(index == 0);
-            expect(<&str>::exec_eq(policy::ProducerLookupError::NotTemporary(index).message(),
-                "temporary producer is not prospectively adopted"));
+            expect(policy::ProducerLookupError::NotTemporary(index).message() == "temporary producer is not prospectively adopted");
         },
         _ => expect(false),
     }
@@ -831,8 +830,7 @@ fn producer_lookup_rejects_absence_and_nearby_full_names() {
     }
     let rows = DeclarationRows { rows: Vec::new() };
     match policy::find_producer_declaration(&rows, "", false) {
-        Err(policy::ProducerLookupError::Missing) => expect(<&str>::exec_eq(
-            policy::ProducerLookupError::Missing.message(), "retained producer store is not declared by its owner")),
+        Err(policy::ProducerLookupError::Missing) => expect(policy::ProducerLookupError::Missing.message() == "retained producer store is not declared by its owner"),
         _ => expect(false),
     }
     let mut entries = Vec::new();
@@ -840,8 +838,7 @@ fn producer_lookup_rejects_absence_and_nearby_full_names() {
     entries.push(("Fixture", true));
     let rows = DeclarationRows { rows: entries };
     match policy::find_producer_declaration(&rows, "fixture", true) {
-        Err(policy::ProducerLookupError::Missing) => expect(<&str>::exec_eq(
-            policy::ProducerLookupError::Missing.message(), "retained producer store is not declared by its owner")),
+        Err(policy::ProducerLookupError::Missing) => expect(policy::ProducerLookupError::Missing.message() == "retained producer store is not declared by its owner"),
         _ => expect(false),
     }
 }
@@ -961,7 +958,7 @@ fn single_store_adapter_preserves_value_and_full_missing_error() {
     }
     let stores: Vec<u8> = Vec::new();
     match policy::take_resolved_store(stores) {
-        Err(error) => expect(<&str>::exec_eq(error, "retained producer store was not resolved")),
+        Err(error) => expect(error == "retained producer store was not resolved"),
         _ => expect(false),
     }
 }
@@ -1259,7 +1256,7 @@ fn index_classification_preserves_staged_work() {
     expect_index_change(policy::index_entry_changed("2", "100644", "blob-one", tree_entry), true);
     expect_index_change(policy::index_entry_changed("3", "100644", "blob-one", tree_entry), true);
     match policy::index_entry_changed("4", "100644", "blob-one", tree_entry) {
-        Err(message) => expect(<&str>::exec_eq(message, "invalid Git index stage")),
+        Err(message) => expect(message == "invalid Git index stage"),
         Ok(_) => expect(false),
     }
 }

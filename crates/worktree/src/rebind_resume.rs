@@ -1,5 +1,4 @@
 //! Resume only the explicit old plan and preserved pre-effect identity.
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -29,7 +28,7 @@ pub fn first_rebind_mismatch(observed: &[bool]) -> (first: Option<usize>)
 pub fn rebind_intent_header(schema: &str, op: &str) -> (ok: bool)
     ensures ok == (schema@ == "chrono-worktree-rebind-intent/v1"@ && op@ == "rebind"@),
 {
-    <&str>::exec_eq(schema, "chrono-worktree-rebind-intent/v1") && <&str>::exec_eq(op, "rebind")
+    schema == "chrono-worktree-rebind-intent/v1" && op == "rebind"
 }
 
 pub fn rebind_intent_source(root: bool, source: bool, config: bool, config_hash: bool,
@@ -48,16 +47,16 @@ pub fn rebind_original_plan_matches(schema: &str, operation: &str, head: &str, w
     ensures matches == (schema@ == "chrono-worktree-maintenance/v1"@ && operation@ == "rebind"@
         && head@ == wanted_head@ && visible@ == retained_visible@),
 {
-    <&str>::exec_eq(schema, "chrono-worktree-maintenance/v1") && <&str>::exec_eq(operation, "rebind")
-        && <&str>::exec_eq(head, wanted_head) && <&str>::exec_eq(visible, retained_visible)
+    schema == "chrono-worktree-maintenance/v1" && operation == "rebind"
+        && head == wanted_head && visible == retained_visible
 }
 
 pub fn rebind_resume_path_distinct(invocation: &str, plan: &str, result: &str, intent: &str)
     -> (distinct: bool)
     ensures distinct == (invocation@ != plan@ && invocation@ != result@ && invocation@ != intent@),
 {
-    !<&str>::exec_eq(invocation, plan) && !<&str>::exec_eq(invocation, result)
-        && !<&str>::exec_eq(invocation, intent)
+    invocation != plan && invocation != result
+        && invocation != intent
 }
 
 }

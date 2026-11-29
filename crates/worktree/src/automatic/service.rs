@@ -1,5 +1,4 @@
 //! One executor per physical coordinator. Events never carry business authority.
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -34,7 +33,7 @@ pub(crate) fn standalone_expiry_ready(schema: Option<&str>, failures: usize, com
         && failures == 0 && complete),
 {
     match schema {
-        Some(schema) => <&str>::exec_eq(schema, "chrono-worktree-config/v3")
+        Some(schema) => schema == "chrono-worktree-config/v3"
             && maintenance_complete(failures) && complete,
         None => false,
     }

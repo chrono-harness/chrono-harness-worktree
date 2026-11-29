@@ -1,6 +1,5 @@
 //! Opt-in lifecycle cleanup with explicit terminal and kernel-quiescent cache phases.
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -247,7 +246,7 @@ pub(crate) fn managed_use_outcome<E>(command_failed: bool, handoff: Option<E>)
 pub(crate) fn may_start_managed_use(status: &str) -> (allowed: bool)
     ensures allowed == (status@ == "active"@),
 {
-    <&str>::exec_eq(status, "active")
+    status == "active"
 }
 
 pub(crate) fn binds_completed_use(attachment: bool, enrollment_receipt: bool, token: bool)
@@ -273,7 +272,7 @@ pub(crate) fn finish_error(cache_only: bool, dispose_evidence: bool, landing_pin
             return Some("main finish only releases caches; evidence/landing disposal is not authorized");
         }
     } else {
-        if !(may_start_managed_use(status) || <&str>::exec_eq(status, "retained")) || uses != 0 {
+        if !(may_start_managed_use(status) || status == "retained") || uses != 0 {
             return Some("worktree is terminal or has active/unknown managed use; preserve it");
         }
         if dispose_evidence && !evidence_allowed {
@@ -1404,14 +1403,14 @@ impl PolicyInputs {
         let anchor = &self.policy.coordinator_root;
         let head = r.oid(anchor, "HEAD")?;
         let (config, bytes) = crate::configuration(anchor, &self.config_path)?;
-        if !<&[u8]>::exec_eq(&r.blob(anchor, &head, &self.config_path)?, &bytes) {
+        if !facts::equal_bytes(&r.blob(anchor, &head, &self.config_path)?, &bytes) {
             return Err("coordinator configuration differs from committed bytes".into());
         }
         let path = config
             .automatic_cleanup
             .ok_or("coordinator cleanup ownership disappeared")?;
         let bytes = fs::read(no_symlink_parents(anchor, &path)?).map_err(|e| e.to_string())?;
-        if !<&[u8]>::exec_eq(&r.blob(anchor, &head, &path)?, &bytes) {
+        if !facts::equal_bytes(&r.blob(anchor, &head, &path)?, &bytes) {
             return Err("coordinator cleanup policy differs from committed bytes".into());
         }
         let mut observed: Policy = decode(&bytes)?;
@@ -2962,10 +2961,10 @@ impl Manager {
             (self.inputs.config_path.clone(), Some(sha256(&config_bytes))),
             (self.inputs.policy_path.clone(), Some(sha256(&policy_bytes))),
         ]);
-        if !<&[u8]>::exec_eq(
+        if !facts::equal_bytes(
             &serde_json::to_vec(&expected).map_err(|e| e.to_string())?,
             &serde_json::to_vec(&binding.inputs).map_err(|e| e.to_string())?,
-        ) || !<&str>::exec_eq(&sha256(&policy_bytes), &binding.policy_sha256)
+        ) || &sha256(&policy_bytes) != &binding.policy_sha256
         {
             return Err("adopted worktree policy does not match its retained inputs".into());
         }
@@ -2976,7 +2975,7 @@ impl Manager {
             automatic_cleanup: Option<String>,
         }
         let config: AdoptedPolicyAddresses = decode(&config_bytes)?;
-        if !<&[u8]>::exec_eq(
+        if !facts::equal_bytes(
             &serde_json::to_vec(&config.automatic_cleanup).map_err(|e| e.to_string())?,
             &serde_json::to_vec(&Some(&self.inputs.policy_path)).map_err(|e| e.to_string())?,
         ) {

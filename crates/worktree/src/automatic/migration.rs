@@ -1,5 +1,4 @@
 //! Explicit policy and checkout adoption preserve original enrollment evidence.
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -13,7 +12,7 @@ pub fn checkout_migration_ready(status: &str, terminal: bool, uses_pending: bool
     ensures ready <==> (status@ == "active"@ && !terminal
         && !uses_pending && !handoff_pending),
 {
-    <&str>::exec_eq(status, "active") && !terminal && !uses_pending && !handoff_pending
+    status == "active" && !terminal && !uses_pending && !handoff_pending
 }
 
 pub fn policy_state_present(current: bool, history: bool) -> (present: bool)
@@ -46,7 +45,7 @@ pub fn policy_migration_decision(current: bool, history: bool,
 /// This is the actual in-memory handoff saved by the enrollment publisher.
 /// It retains one current value and no audit-original chain.
 pub fn store_current_policy<B, R>(current: &mut Option<B>, originals: &mut Vec<R>, next: B)
-    ensures *current == Some(next), originals@.len() == 0,
+    ensures *final(current) == Some(next), final(originals)@.len() == 0,
 {
     *current = Some(next);
     originals.clear();

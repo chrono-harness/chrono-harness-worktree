@@ -1,6 +1,5 @@
 //! Produce real Git worktrees and observations; governance remains with the judges.
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -27,20 +26,20 @@ pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
 {
     match status {
         None => false,
-        Some(text) => <&str>::exec_eq(text, "created")
-            || <&str>::exec_eq(text, "reconstructed")
-            || <&str>::exec_eq(text, "recovered")
-            || <&str>::exec_eq(text, "cleaned")
-            || <&str>::exec_eq(text, "observed")
-            || <&str>::exec_eq(text, "rebound")
-            || <&str>::exec_eq(text, "finished")
-            || <&str>::exec_eq(text, "maintained")
-            || <&str>::exec_eq(text, "maintenance-requested")
-            || <&str>::exec_eq(text, "maintenance-queue-empty")
-            || <&str>::exec_eq(text, "imported")
-            || <&str>::exec_eq(text, "migrated")
-            || <&str>::exec_eq(text, "owner-deployed")
-            || <&str>::exec_eq(text, "used"),
+        Some(text) => text == "created"
+            || text == "reconstructed"
+            || text == "recovered"
+            || text == "cleaned"
+            || text == "observed"
+            || text == "rebound"
+            || text == "finished"
+            || text == "maintained"
+            || text == "maintenance-requested"
+            || text == "maintenance-queue-empty"
+            || text == "imported"
+            || text == "migrated"
+            || text == "owner-deployed"
+            || text == "used",
     }
 }
 }

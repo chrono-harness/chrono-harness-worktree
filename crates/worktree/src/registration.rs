@@ -1,12 +1,11 @@
 //! Worktree passes fixed host data to the installed registration command.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
 pub(crate) fn same_config(selected: &str, reply: &str) -> (same: bool)
     ensures same == (selected@ == reply@),
 {
-    <&str>::exec_eq(selected, reply)
+    selected == reply
 }
 
 /// Match each remaining reply path to its first unused occurrence in the request.
@@ -31,7 +30,7 @@ pub(crate) fn ordered_paths(request: &[String], reply: &[String]) -> (accepted: 
             remaining_paths(request@, reply@, 0, 0) == remaining_paths(request@, reply@, from as int, next as int),
         decreases request.len() - from,
     {
-        if <&str>::exec_eq(request[from].as_str(), reply[next].as_str()) {
+        if request[from].as_str() == reply[next].as_str() {
             next += 1;
         }
         from += 1;

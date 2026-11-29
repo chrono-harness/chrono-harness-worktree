@@ -3,11 +3,19 @@ use std::collections::BTreeSet;
 use vstd::prelude::*;
 
 verus! {
+pub(crate) fn descriptor_set() -> (seen: BTreeSet<i32>)
+    ensures vstd::std_specs::btree::btree_set_inv(&seen), seen@ == Set::<i32>::empty(),
+{ BTreeSet::new() }
+
+
 pub(crate) fn insert_descriptor(seen: &mut BTreeSet<i32>, fd: i32) -> (accepted: bool)
+    requires vstd::std_specs::btree::btree_set_inv(old(seen)),
     ensures
+        vstd::std_specs::btree::btree_set_inv(final(seen)),
         accepted == (fd >= 3 && !old(seen)@.contains(fd)),
-        seen@ == if fd >= 3 { old(seen)@.insert(fd) } else { old(seen)@ },
+        final(seen)@ == if fd >= 3 { old(seen)@.insert(fd) } else { old(seen)@ },
 {
+    broadcast use vstd::std_specs::btree::lemma_btree_set_insert_ensures_if_obeys_cmp_concrete_eq;
     fd >= 3 && seen.insert(fd)
 }
 
@@ -88,7 +96,7 @@ fn inherited() -> Result<Vec<RawFd>, String> {
         return Ok(vec![]);
     };
     let text = value.to_str().ok_or("ownership list is not UTF-8")?;
-    let mut seen = BTreeSet::new();
+    let mut seen = descriptor_set();
     text.split(',')
         .map(|item| {
             let fd: RawFd = item.parse().map_err(|_| "invalid ownership descriptor")?;

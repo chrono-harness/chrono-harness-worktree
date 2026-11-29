@@ -1,5 +1,4 @@
 //! Enrollment locks protect a worktree and its in-flight Git descendants.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
@@ -13,7 +12,7 @@ pub(crate) fn lease_kind(directory: bool, is_file: bool, is_dir: bool) -> (accep
 pub(crate) fn lease_identity(expected: Option<&str>, observed: &str) -> (accepted: bool)
     ensures accepted == match expected { Some(value) => value@ == observed@, None => true },
 {
-    match expected { Some(value) => <&str>::exec_eq(value, observed), None => true }
+    match expected { Some(value) => value == observed, None => true }
 }
 }
 

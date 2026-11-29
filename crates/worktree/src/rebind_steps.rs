@@ -3,7 +3,6 @@
 use super::maintenance_verification::unchanged_report;
 #[cfg(not(verus_keep_ghost))]
 use crate::maintenance::unchanged_report;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -68,8 +67,8 @@ pub fn retained_name(directory: &RetainedDirectory, name: Option<&str>) -> (allo
     },
 {
     match name { Some(s) => match directory {
-        RetainedDirectory::Backup => <&str>::exec_eq(s,"gitfile") || <&str>::exec_eq(s,"metadata"),
-        RetainedDirectory::Donor => <&str>::exec_eq(s,".git"),
+        RetainedDirectory::Backup => s == "gitfile" || s == "metadata",
+        RetainedDirectory::Donor => s == ".git",
     }, None => false }
 }
 
@@ -114,7 +113,7 @@ pub fn rebind_index(observed: Option<&str>, expected: &str) -> (out: Result<bool
 {
     match observed {
         None => Ok(false),
-        Some(tree) if <&str>::exec_eq(tree, expected) => Ok(true),
+        Some(tree) if tree == expected => Ok(true),
         Some(_) => Err("rebound index differs from explicit tree; preserve it"),
     }
 }

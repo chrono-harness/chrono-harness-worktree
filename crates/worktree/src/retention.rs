@@ -3,27 +3,36 @@ use vstd::prelude::*;
 
 verus! {
 /// The caller uses its own writer only when the host returns Ok(false).
-pub(crate) fn publish_accepted<O, E, A, P>(owner: Option<O>, accepts: A, publish: P)
+pub(crate) fn publish_accepted<O, E, A, P>(owner: Option<&O>, accepts: A, publish: P)
     -> (answer: Result<bool, E>)
     where A: FnOnce(&O) -> Result<bool, E>, P: FnOnce(&O) -> Result<bool, E>,
     requires forall|o: &O| accepts.requires((o,)),
         forall|o: &O| publish.requires((o,)),
     ensures match owner {
         None => answer == Ok::<bool, E>(false),
-        Some(o) => exists|selected: Result<bool, E>| accepts.ensures((&o,), selected)
+        Some(o) => exists|selected: Result<bool, E>| #[trigger] accepts.ensures((o,), selected)
             && match selected {
-                Ok(true) => publish.ensures((&o,), answer),
+                Ok(true) => publish.ensures((o,), answer),
                 Ok(false) => answer == Ok::<bool, E>(false),
                 Err(error) => answer == Err::<bool, E>(error),
             },
     },
 {
     let Some(owner) = owner else { return Ok(false); };
-    match accepts(&owner) {
-        Ok(true) => publish(&owner),
+    let selected = accepts(owner);
+    let ghost observed = selected;
+    let answer = match selected {
+        Ok(true) => publish(owner),
         Ok(false) => Ok(false),
         Err(error) => Err(error),
-    }
+    };
+    assert(accepts.ensures((owner,), observed));
+    assert(match observed {
+        Ok(true) => publish.ensures((owner,), answer),
+        Ok(false) => answer == Ok::<bool, E>(false),
+        Err(error) => answer == Err::<bool, E>(error),
+    });
+    answer
 }
 }
 
@@ -427,7 +436,7 @@ pub(crate) fn publish_owned_original(
     outcome: Value,
 ) -> Result<bool, String> {
     publish_accepted(
-        Inventory::adopted(root)?,
+        Inventory::adopted(root)?.as_ref(),
         |owner| owner.accepts(producer, path),
         |owner| {
             owner.session.borrow_mut().publish_bytes(

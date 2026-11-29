@@ -5,7 +5,7 @@ use super::facts;
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*, string::StringExecFns};
+use vstd::{prelude::*, string::StringExecFns};
 
 verus! {
 /// Old paged stores use a single lowercase SHA-256 digit per bucket.
@@ -39,7 +39,7 @@ pub fn page_entry(bucket: bool, source: bool, digest_file: bool, name: &str) -> 
 {
     if bucket { PageEntry::Bucket }
     else if source && digest_file { PageEntry::Prepared }
-    else if !source && (<&str>::exec_eq(name, "binding.json") || <&str>::exec_eq(name, "owner.json")) {
+    else if !source && (name == "binding.json" || name == "owner.json") {
         PageEntry::ArchiveBinding
     } else { PageEntry::Reject }
 }
@@ -47,15 +47,15 @@ pub fn page_entry(bucket: bool, source: bool, digest_file: bool, name: &str) -> 
 pub fn page_record_bound(schema: &str, owner: &str, expected: &str) -> (ok: bool)
     ensures ok == (schema@ == "chrono-retained-producer-object/v1"@ && owner@ == expected@),
 {
-    <&str>::exec_eq(schema, "chrono-retained-producer-object/v1") && <&str>::exec_eq(owner, expected)
+    schema == "chrono-retained-producer-object/v1" && owner == expected
 }
 
 pub fn page_owner_bound(schema: &str, producer: &str, wanted: &str, layout: &str) -> (ok: bool)
     ensures ok == (schema@ == "chrono-retained-producer/v2"@ && producer@ == wanted@
         && layout@ == "sha256-nibble/v1"@),
 {
-    <&str>::exec_eq(schema, "chrono-retained-producer/v2") && <&str>::exec_eq(producer, wanted)
-        && <&str>::exec_eq(layout, "sha256-nibble/v1")
+    schema == "chrono-retained-producer/v2" && producer == wanted
+        && layout == "sha256-nibble/v1"
 }
 
 /// A missing or non-string JSON field has no string observation.
@@ -81,7 +81,7 @@ pub fn page_archive_matches(observed: &PageArchive, owner: &str, records: &str, 
     match (observed.members, observed.schema, observed.owner_sha256,
         observed.records_id, observed.directory_id) {
         (Some(4), Some(schema), Some(digest), Some(record_id), Some(directory_id)) =>
-            <&str>::exec_eq(schema, "chrono-producer-layout-source/v1")
+            schema == "chrono-producer-layout-source/v1"
                 && same_page_identity(digest, owner) && same_page_identity(record_id, records)
                 && same_page_identity(directory_id, directory),
         _ => false,
@@ -118,7 +118,7 @@ pub fn page_metadata_address(path: &str, object_digest: &str) -> (result: Result
         result matches Err(error) ==> error@ == "producer partition original metadata address differs"@,
 {
     let expected = "producer-metadata/".to_string().concat(object_digest);
-    if <&str>::exec_eq(path, expected.as_str()) { Ok(()) }
+    if path == expected.as_str() { Ok(()) }
     else { Err("producer partition original metadata address differs") }
 }
 
@@ -127,7 +127,7 @@ pub enum PageDirectory { Metadata, Allocation }
 pub fn same_page_identity(observed: &str, declared: &str) -> (same: bool)
     ensures same == (observed@ == declared@),
 {
-    <&str>::exec_eq(observed, declared)
+    observed == declared
 }
 
 pub fn page_directory_binding(kind: PageDirectory, observed: &str, declared: &str)
@@ -160,7 +160,7 @@ pub fn same_page_member(name: &str, original_name: &str, identity: &str, origina
     bytes: &[u8], original: &[u8]) -> (same: bool)
     ensures same == (name@ == original_name@ && identity@ == original_identity@ && bytes@ == original@),
 {
-    <&str>::exec_eq(name, original_name) && <&str>::exec_eq(identity, original_identity)
+    name == original_name && identity == original_identity
         && prepared_registration_matches(bytes, original)
 }
 
@@ -210,11 +210,7 @@ pub fn prepared_registration_matches(actual: &[u8], expected: &[u8]) -> (matches
     ensures matches == (actual@ == expected@),
         matches ==> actual.len() == expected.len(),
 {
-    proof {
-        assert(actual.deep_view() =~= actual@);
-        assert(expected.deep_view() =~= expected@);
-    }
-    <&[u8]>::exec_eq(actual, expected)
+    facts::equal_bytes(actual, expected)
 }
 }
 

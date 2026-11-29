@@ -6,7 +6,6 @@ mod policy;
 #[cfg(not(verus_keep_ghost))]
 use chrono_worktree::verified_owner_publication as policy;
 use policy::{Binding, Intent, Stage, Staged};
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -97,7 +96,7 @@ fn page_members_and_owner_are_bound_to_their_store() {
     let none = policy::page_metadata(None, None);
     expect_protected(matches!(none, Ok(None)));
     let pair = policy::page_metadata(Some("path"), Some("id")).unwrap().unwrap();
-    expect_protected(<&str>::exec_eq(pair.0, "path") && <&str>::exec_eq(pair.1, "id"));
+    expect_protected(pair.0 == "path" && pair.1 == "id");
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -112,17 +111,14 @@ fn page_metadata_uses_the_object_address_and_each_observed_directory() {
     }
     expect_protected(policy::page_metadata_address("producer-metadata/a", "a").is_ok());
     let wrong_digest = policy::page_metadata_address("producer-metadata/a", "b");
-    expect_protected(<&str>::exec_eq(wrong_digest.unwrap_err(),
-        "producer partition original metadata address differs"));
+    expect_protected(wrong_digest.unwrap_err() == "producer partition original metadata address differs");
     expect_protected(policy::page_metadata_address("other/a", "a").is_err());
     expect_protected(policy::page_directory_binding(Metadata, "a", "a").is_ok());
     expect_protected(policy::page_directory_binding(Allocation, "a", "a").is_ok());
     let other_metadata = policy::page_directory_binding(Metadata, "b", "a");
-    expect_protected(<&str>::exec_eq(other_metadata.unwrap_err(),
-        "producer partition original metadata identity differs"));
+    expect_protected(other_metadata.unwrap_err() == "producer partition original metadata identity differs");
     let other_allocation = policy::page_directory_binding(Allocation, "b", "a");
-    expect_protected(<&str>::exec_eq(other_allocation.unwrap_err(),
-        "producer partition original allocation identity differs"));
+    expect_protected(other_allocation.unwrap_err() == "producer partition original allocation identity differs");
     expect_protected(policy::unique_page_attachment(None).is_ok());
     expect_protected(policy::unique_page_attachment(Some("first".to_string())).is_err());
 }
@@ -182,7 +178,7 @@ fn source_identity_and_prepared_inventory_precede_activation() {
     let failing = || -> (r: Result<bool, String>)
         ensures r matches Err(s) && s@ == "lost"@, { Err("lost".to_string()) };
     let failed = policy::continue_binding(true, failing);
-    expect_protected(<&str>::exec_eq(failed.unwrap_err().as_str(), "lost"));
+    expect_protected(failed.unwrap_err().as_str() == "lost");
     let same = |_i: usize| -> (r: bool) ensures r, { true };
     let changed = |i: usize| -> (r: bool) ensures r == (i != 2), { i != 2 };
     expect_protected(policy::source_inventory_matches(true, 7, 7, same));

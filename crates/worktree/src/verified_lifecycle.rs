@@ -1,5 +1,4 @@
 //! 生命周期选择直接供清理所有者调用；文件存在性与租约由外部接口提供。
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -321,14 +320,14 @@ pub fn index_entry_changed(stage: &str, mode: &str, oid: &str, expected: Option<
             out.is_err() && out->Err_0@ == "invalid Git index stage"@
         },
 {
-    if <&str>::exec_eq(stage, "0") {
+    if stage == "0" {
         Ok(match expected {
-            Some((tree_mode, tree_oid)) => !<&str>::exec_eq(mode, tree_mode)
-                || !<&str>::exec_eq(oid, tree_oid),
+            Some((tree_mode, tree_oid)) => mode != tree_mode
+                || oid != tree_oid,
             None => true,
         })
-    } else if <&str>::exec_eq(stage, "1") || <&str>::exec_eq(stage, "2")
-        || <&str>::exec_eq(stage, "3") {
+    } else if stage == "1" || stage == "2"
+        || stage == "3" {
         Ok(true)
     } else {
         Err("invalid Git index stage")
@@ -366,8 +365,8 @@ pub fn ordinary_admission(operation: &str) -> (selected: bool)
     ensures selected <==> (operation@ == "use"@ || operation@ == "check"@
         || operation@ == "bootstrap"@),
 {
-    <&str>::exec_eq(operation, "use") || <&str>::exec_eq(operation, "check")
-        || <&str>::exec_eq(operation, "bootstrap")
+    operation == "use" || operation == "check"
+        || operation == "bootstrap"
 }
 
 /// An address left by failed admission has no checkout policy consumer.
@@ -468,7 +467,7 @@ pub fn cache_history_result(binding: &CacheHistoryBinding, status: &str) -> (ver
         && binding.result_intent_matches && binding.intent_checkout_matches
         && binding.intent_attachment_matches && binding.intent_generation_matches && binding.owner_matches),
 {
-    <&str>::exec_eq(status,"cleaned") && binding.receipt_matches && binding.result_checkout_matches
+    status == "cleaned" && binding.receipt_matches && binding.result_checkout_matches
         && binding.result_generation_matches && binding.result_intent_matches
         && binding.intent_checkout_matches && binding.intent_attachment_matches
         && binding.intent_generation_matches && binding.owner_matches
@@ -485,9 +484,9 @@ pub open spec fn cleanup_stage(cache: bool, status: Seq<char>, removal: Seq<char
 pub fn cleanup_result(cache: bool, status: &str, removal: &str) -> (stage: CleanupStage)
     ensures stage == cleanup_stage(cache, status@, removal@),
 {
-    if !<&str>::exec_eq(status, "cleaned") { CleanupStage::Failed }
+    if status != "cleaned" { CleanupStage::Failed }
     else if cache { CleanupStage::CachesReleased }
-    else if <&str>::exec_eq(removal, "verified-absent") || <&str>::exec_eq(removal, "already-absent") {
+    else if removal == "verified-absent" || removal == "already-absent" {
         CleanupStage::Disposed
     } else { CleanupStage::Retained }
 }
@@ -515,13 +514,13 @@ pub fn observed_cleanup_result(cache: bool, enrollment_status: &str,
             cleanup_field(status), cleanup_field(removal)),
 {
     let age = match age_outcome { Some(value) => value, None => "" };
-    let cache_outcome = <&str>::exec_eq(age, "reusable-source-preserved")
-        || <&str>::exec_eq(age, "no-disposable-output-retained-checkout")
-        || (cache && !<&str>::exec_eq(age, "expired-checkout-verified-absent-source-branches-retained"));
+    let cache_outcome = age == "reusable-source-preserved"
+        || age == "no-disposable-output-retained-checkout"
+        || (cache && age != "expired-checkout-verified-absent-source-branches-retained");
     let status = match status { Some(value) => value, None => "" };
     let removal = match removal { Some(value) => value, None => "" };
-    let cleaned = <&str>::exec_eq(status, "cleaned");
-    let stage = cleanup_result(cache_outcome && !<&str>::exec_eq(enrollment_status, "terminal"),
+    let cleaned = status == "cleaned";
+    let stage = cleanup_result(cache_outcome && enrollment_status != "terminal",
         status, removal);
     CleanupOutcome { cache: cache_outcome, cleaned, stage }
 }
@@ -529,7 +528,7 @@ pub fn observed_cleanup_result(cache: bool, enrollment_status: &str,
 pub fn active_cache(status: &str, pending: bool) -> (active: bool)
     ensures active == (status@ == "active"@ && pending),
 {
-    <&str>::exec_eq(status, "active") && pending
+    status == "active" && pending
 }
 
 pub fn select_cleanup(status: &str, cache_pending: bool, maintenance: bool, artifacts_only: bool) -> (selected: bool)
@@ -537,9 +536,9 @@ pub fn select_cleanup(status: &str, cache_pending: bool, maintenance: bool, arti
         || (status@ == "active"@ && cache_pending)
         || (status@ == "retained"@ && maintenance && !artifacts_only)),
 {
-    <&str>::exec_eq(status, "terminal")
+    status == "terminal"
         || active_cache(status, cache_pending)
-        || (<&str>::exec_eq(status, "retained") && maintenance && !artifacts_only)
+        || (status == "retained" && maintenance && !artifacts_only)
 }
 
 /// Age admits a visited enrollment to the existing ownership and custody checks.
@@ -601,13 +600,13 @@ pub fn accepts_enrollment_branch(kind: &str, registered: bool) -> (accepted: boo
     ensures accepted <==> (kind@ == "import"@
         || (kind@ == "birth"@ && registered)),
 {
-    <&str>::exec_eq(kind, "import") || (<&str>::exec_eq(kind, "birth") && registered)
+    kind == "import" || (kind == "birth" && registered)
 }
 
 pub fn accepts_cleanup_branch(kind: &str, registered: bool) -> (accepted: bool)
     ensures accepted <==> (kind@ == "import"@ || registered),
 {
-    <&str>::exec_eq(kind, "import") || registered
+    kind == "import" || registered
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
@@ -643,14 +642,14 @@ pub fn published_cleanup_receipt(r: &AutomaticCleanupReceipt, status: &str,
         && (status@ == "cleaned"@ || status@ == "failed"@)
         && (match inline { Some(equal) => equal, None => original_receipt })),
 {
-    automatic_receipt_matches(r) && (<&str>::exec_eq(status,"cleaned") || <&str>::exec_eq(status,"failed"))
+    automatic_receipt_matches(r) && (status == "cleaned" || status == "failed")
         && (match inline { Some(equal) => equal, None => original_receipt })
 }
 
 pub fn artifacts_only_terminal(status: &str, artifacts_only: bool, disposing_evidence: bool) -> (applies: bool)
     ensures applies == (status@ == "disposed"@ && artifacts_only && !disposing_evidence),
 {
-    <&str>::exec_eq(status,"disposed") && artifacts_only && !disposing_evidence
+    status == "disposed" && artifacts_only && !disposing_evidence
 }
 
 pub fn preserved_cleanup_consumed_terminal(r: &AutomaticCleanupReceipt, released_and_sealed: bool,
@@ -662,7 +661,7 @@ pub fn preserved_cleanup_consumed_terminal(r: &AutomaticCleanupReceipt, released
         && same_receipt && same_input),
 {
     automatic_receipt_matches(r) && released_and_sealed && checkout_matches && head_matches
-        && <&str>::exec_eq(status,"cleaned") && <&str>::exec_eq(removal,"preserved") && same_receipt && same_input
+        && status == "cleaned" && removal == "preserved" && same_receipt && same_input
 }
 
 pub struct CleanupBinding<'a> {
@@ -685,13 +684,13 @@ pub fn binds_interrupted_cleanup(operation: &str, original: &CleanupBinding, exp
         && original.head@ == expected.head@
         && original.registry_digest@ == expected.registry_digest@),
 {
-    <&str>::exec_eq(operation, "cleanup")
-        && <&str>::exec_eq(original.token, expected.token)
-        && <&str>::exec_eq(original.report_path, expected.report_path)
-        && <&str>::exec_eq(original.checkout, expected.checkout)
-        && <&str>::exec_eq(original.branch, expected.branch)
-        && <&str>::exec_eq(original.head, expected.head)
-        && <&str>::exec_eq(original.registry_digest, expected.registry_digest)
+    operation == "cleanup"
+        && original.token == expected.token
+        && original.report_path == expected.report_path
+        && original.checkout == expected.checkout
+        && original.branch == expected.branch
+        && original.head == expected.head
+        && original.registry_digest == expected.registry_digest
 }
 
 pub struct ManagedUseBinding<'a> {
@@ -713,15 +712,15 @@ pub fn binds_use_intent(intent: &ManagedUseBinding, result: &ManagedUseBinding,
         && intent.report_path@ == report_path@ && result.report_path@ == report_path@
         && intent.process_path@ == process_path@ && result.process_path@ == process_path@),
 {
-    <&str>::exec_eq(intent.schema, "chrono-worktree-managed-use-intent/v2")
-        && <&str>::exec_eq(result.schema, "chrono-worktree-managed-use-result/v1")
+    intent.schema == "chrono-worktree-managed-use-intent/v2"
+        && result.schema == "chrono-worktree-managed-use-result/v1"
         && !intent.joined && result.joined
-        && !<&str>::exec_eq(intent.checkout, "") && <&str>::exec_eq(intent.checkout, result.checkout)
-        && !<&str>::exec_eq(intent.operation, "") && <&str>::exec_eq(intent.operation, result.operation)
-        && <&str>::exec_eq(intent.report_path, report_path)
-        && <&str>::exec_eq(result.report_path, report_path)
-        && <&str>::exec_eq(intent.process_path, process_path)
-        && <&str>::exec_eq(result.process_path, process_path)
+        && intent.checkout != "" && intent.checkout == result.checkout
+        && intent.operation != "" && intent.operation == result.operation
+        && intent.report_path == report_path
+        && result.report_path == report_path
+        && intent.process_path == process_path
+        && result.process_path == process_path
 }
 
 pub fn needs_enrollment_report(cache_only: bool, pending_use: bool, pending_handoff: bool) -> (needed: bool)
@@ -733,7 +732,7 @@ pub fn needs_enrollment_report(cache_only: bool, pending_use: bool, pending_hand
 pub fn imported_policy_required(kind: &str, migrated: bool) -> (required: bool)
     ensures required <==> (kind@ == "import"@ && !migrated),
 {
-    <&str>::exec_eq(kind, "import") && !migrated
+    kind == "import" && !migrated
 }
 
 pub fn restore_present_import(imported: bool, maintenance: bool,
@@ -756,7 +755,7 @@ pub fn adopted_policy_source(kind: &str, migrated: bool, head: &str, current_hea
                 && (head@ != current_head@ || digest@ != current_digest@)),
 {
     if imported_policy_required(kind, migrated) { AdoptedPolicySource::ImportedOriginal }
-    else if <&str>::exec_eq(head, current_head) && <&str>::exec_eq(digest, current_digest) {
+    else if head == current_head && digest == current_digest {
         AdoptedPolicySource::Current
     } else { AdoptedPolicySource::RetainedTarget }
 }

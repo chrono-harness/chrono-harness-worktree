@@ -1,6 +1,5 @@
 //! Immutable pre-effect identity; an intent never certifies completion or a stopped process.
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -56,7 +55,7 @@ pub open spec fn required_text(observed: Option<&str>, expected: &str) -> bool {
 fn matches_required(observed: Option<&str>, expected: &str) -> (valid: bool)
     ensures valid == required_text(observed, expected),
 {
-    match observed { Some(text) => <&str>::exec_eq(text, expected), None => false }
+    match observed { Some(text) => text == expected, None => false }
 }
 
 pub fn imported_policy_receipt_valid(receipt: &ImportedPolicyReceipt, published: bool,

@@ -6,7 +6,7 @@ use chrono_worktree::verified_lifecycle as input_policy;
 use vstd::prelude::verus;
 
 #[cfg(verus_keep_ghost)]
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
@@ -48,9 +48,11 @@ fn the_profile_and_birth_must_authorize_full_context() {
     expect(!full_check_birth(Some("created"), true, false, true));
     expect(!full_check_birth(Some("created"), true, true, false));
     let paths = context_originals(Some("context"), None, Some("birth"));
-    expect(matches!(paths[0], Some(path) if <&str>::exec_eq(path, "context")));
+    let context = paths[0];
+    expect(matches!(context, Some(path) if path == "context"));
     expect(paths[1].is_none());
-    expect(matches!(paths[2], Some(path) if <&str>::exec_eq(path, "birth")));
+    let birth = paths[2];
+    expect(matches!(birth, Some(path) if path == "birth"));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

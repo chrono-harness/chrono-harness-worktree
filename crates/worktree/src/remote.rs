@@ -1,5 +1,4 @@
 //! Explicit remote branch disposal with saved-work checks and an exact push lease.
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -13,7 +12,7 @@ pub open spec fn same_text(value: Option<&str>, expected: &str) -> bool {
 pub fn single_endpoint(first: Option<&str>, second: Option<&str>, expected: &str) -> (ok: bool)
     ensures ok == (same_text(first, expected) && second.is_none()),
 {
-    match first { Some(url) => <&str>::exec_eq(url, expected) && second.is_none(), None => false }
+    match first { Some(url) => url == expected && second.is_none(), None => false }
 }
 
 pub struct Advertised<'a> {
@@ -33,9 +32,9 @@ pub fn record_ref<'a>(seen: Advertised<'a>, oid: &'a str, name: &str, branch: &s
              || (name@ == target@ && seen.target.is_some())),
     },
 {
-    if <&str>::exec_eq(name, branch) && seen.branch.is_none() {
+    if name == branch && seen.branch.is_none() {
         Ok(Advertised { branch: Some(oid), target: seen.target })
-    } else if <&str>::exec_eq(name, target) && seen.target.is_none() {
+    } else if name == target && seen.target.is_none() {
         Ok(Advertised { branch: seen.branch, target: Some(oid) })
     } else {
         Err("unexpected or duplicate remote ref observation")
@@ -51,7 +50,7 @@ pub fn retained_branch<'a>(seen: Advertised<'a>, expected: &str)
     },
 {
     match seen.target {
-        Some(oid) if <&str>::exec_eq(oid, expected) => Ok(seen.branch),
+        Some(oid) if oid == expected => Ok(seen.branch),
         _ => Err("remote target does not match retained commit"),
     }
 }
@@ -63,7 +62,7 @@ pub fn already_absent(observed: Option<&str>, head: &str, retry: bool) -> (out: 
 {
     match observed {
         None if retry => Ok(true),
-        Some(oid) if <&str>::exec_eq(oid, head) => Ok(false),
+        Some(oid) if oid == head => Ok(false),
         _ => Err("remote branch changed or absent without an explicit retry plan"),
     }
 }

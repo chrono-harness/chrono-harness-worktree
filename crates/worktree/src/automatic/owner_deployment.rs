@@ -1,6 +1,5 @@
 //! Selected coordinator bytes change only under original affected enrollment EX leases.
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -11,14 +10,14 @@ verus! {
 pub fn known_absent_enrollment(cache_only: bool, kind: &str) -> (known: bool)
     ensures known == (!cache_only && (kind@ == "birth"@ || kind@ == "import"@)),
 {
-    !cache_only && (<&str>::exec_eq(kind, "birth") || <&str>::exec_eq(kind, "import"))
+    !cache_only && (kind == "birth" || kind == "import")
 }
 
 pub fn absent_attachment_conflict(path_matches: bool, branch: &str, branch_matches: bool)
     -> (conflict: bool)
     ensures conflict == (path_matches || (branch@ != "HEAD"@ && branch_matches)),
 {
-    path_matches || (!<&str>::exec_eq(branch, "HEAD") && branch_matches)
+    path_matches || (branch != "HEAD" && branch_matches)
 }
 
 }

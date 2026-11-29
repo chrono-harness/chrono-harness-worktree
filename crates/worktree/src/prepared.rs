@@ -1,6 +1,5 @@
 //! Host-selected local check integration. The runner owns admission of its
 //! versioned request. Worktree owns local Git observations and their originals.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
@@ -11,7 +10,7 @@ pub(crate) fn accepts_local_request(
     ensures accepted == (schema@ == "chrono-check-input-request/v1"@ && source@ == "local"@
         && absolute_root && !has_native_artifacts && !prepared),
 {
-    <&str>::exec_eq(schema, "chrono-check-input-request/v1") && <&str>::exec_eq(source, "local")
+    schema == "chrono-check-input-request/v1" && source == "local"
         && absolute_root && !has_native_artifacts && !prepared
 }
 
