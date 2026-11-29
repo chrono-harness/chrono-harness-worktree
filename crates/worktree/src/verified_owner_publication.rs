@@ -23,9 +23,10 @@ mod layout_migration;
 #[cfg(not(verus_keep_ghost))]
 use crate::automatic::producer::layout_migration;
 pub use layout_migration::{
-    PageEntry, accepts_page_record, complete_prepared, continue_binding, page_bucket, page_entry,
-    page_metadata, page_owner_bound, page_record_bound, prepared_member,
-    prepared_registration_matches, same_page_member, source_inventory_matches,
+    PageDirectory, PageEntry, accepts_page_record, complete_prepared, continue_binding,
+    page_bucket, page_directory_binding, page_entry, page_metadata, page_metadata_address,
+    page_owner_bound, page_record_bound, prepared_member, prepared_registration_matches,
+    same_page_member, source_inventory_matches, unique_page_attachment,
 };
 
 verus! {
