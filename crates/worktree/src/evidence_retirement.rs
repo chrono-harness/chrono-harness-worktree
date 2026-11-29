@@ -3,6 +3,32 @@
 use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
 
 verus! {
+pub(crate) fn checkout_matches(root_matches: bool, observed_head: &str, head: &str,
+    observed_branch: &str, branch: &str) -> (matches: bool)
+    ensures matches == (root_matches && observed_head@ == head@ && observed_branch@ == branch@),
+{
+    root_matches && <&str>::exec_eq(observed_head, head) && <&str>::exec_eq(observed_branch, branch)
+}
+
+/// A missing alias can be replayed. A new entry at a formerly missing path is retained.
+pub(crate) fn observe_alias(present: bool, absent_at_selection: bool) -> (decision: Result<bool, &'static str>)
+    ensures !present ==> decision == Ok::<bool, &str>(false),
+        present && !absent_at_selection ==> decision == Ok::<bool, &str>(true),
+        present && absent_at_selection ==> decision.is_err()
+            && decision->Err_0@ == "evidence alias appeared after custody selection"@,
+{
+    if !present { Ok(false) } else if absent_at_selection {
+        Err("evidence alias appeared after custody selection")
+    } else { Ok(true) }
+}
+
+pub(crate) fn confirm_removal(present: bool) -> (confirmation: Result<(), &'static str>)
+    ensures confirmation.is_ok() == !present,
+        present ==> confirmation->Err_0@ == "retired alias remains present"@,
+{
+    if present { Err("retired alias remains present") } else { Ok(()) }
+}
+
 pub(crate) fn current_custody(schema: &str, root_matches: bool, released: bool,
     reason: &str, members: usize, branch: &str) -> (valid: bool)
     ensures valid == (schema@ == "chrono-evidence-custody/v1"@ && root_matches && released
@@ -175,6 +201,10 @@ use crate::document::{file_identity, no_symlink_parents, relative_path};
 #[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
 #[cfg(not(verus_keep_ghost))]
+use crate::verified_owner_publication::{
+    continue_binding, has_prefix, prepared_registration_matches,
+};
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     automatic::EvidenceExclusion,
     maintenance,
@@ -236,7 +266,7 @@ pub(crate) fn present(path: &Path) -> Result<bool, String> {
 #[cfg(not(verus_keep_ghost))]
 fn state_member(root: &Path, path: &str) -> Result<PathBuf, String> {
     relative_path(path)?;
-    if !path.starts_with(".chrono-harness/state/") {
+    if !has_prefix(path.as_bytes(), b".chrono-harness/state/") {
         return Err("file custody selects only declared evidence state members".into());
     }
     no_symlink_parents(root, path)
@@ -467,12 +497,25 @@ impl Custody {
         verified(root, &self.authority.path, &self.authority)?;
         let check = |r: &mut Runner| -> Result<(), String> {
             let observed = r.checkout_identity(root)?;
-            if observed.top != root
-                || observed.head != head
-                || observed.branch != self.branch
-                || state_bytes(root, plan_path)? != bytes
-                || crate::configuration(root, config_path)?.1 != config_bytes
-            {
+            let checkout = checkout_matches(
+                observed.top == root,
+                &observed.head,
+                head,
+                &observed.branch,
+                &self.branch,
+            );
+            let declaration = continue_binding(checkout, || {
+                Ok(prepared_registration_matches(
+                    &state_bytes(root, plan_path)?,
+                    bytes,
+                ))
+            })?;
+            if !continue_binding(declaration, || {
+                Ok(prepared_registration_matches(
+                    &crate::configuration(root, config_path)?.1,
+                    config_bytes,
+                ))
+            })? {
                 return Err("evidence custody checkout, declaration or policy changed".into());
             }
             start::cleanliness_at(r, root, head, registrations.config())?;
@@ -512,11 +555,8 @@ impl Custody {
             let result = (|| -> Result<AliasOutcome, String> {
                 let (survivor, survivor_id) = verified(root, &object.survivor, &object.original)?;
                 let path = state_member(root, &object.original.path)?;
-                if !present(&path)? {
+                if !observe_alias(present(&path)?, originally_absent.contains(&path))? {
                     return Ok(AliasOutcome::ObservedAbsent);
-                }
-                if originally_absent.contains(&path) {
-                    return Err("evidence alias appeared after custody selection".into());
                 }
                 let (path, alias_id) = verified(root, &object.original.path, &object.original)?;
                 journal(
@@ -537,9 +577,7 @@ impl Custody {
                     },
                 )?;
                 fs::remove_file(&path).map_err(|e| e.to_string())?;
-                if present(&path)? {
-                    return Err("retired alias remains present".into());
-                }
+                confirm_removal(present(&path)?)?;
                 // Unlinking an already shared alias changes the survivor's
                 // ctime/link count. Verify preserved content and inode instead
                 // of mistaking that expected effect for a lost original.
