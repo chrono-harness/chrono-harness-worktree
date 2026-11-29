@@ -394,9 +394,12 @@ fn rebind_observes_links_without_following_and_rejects_special_files() {
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn resume_requires_the_bound_original_plan_and_a_separate_invocation() {
     use policy::{rebind_original_plan_matches, rebind_resume_path_distinct};
+    broadcast use vstd::string::group_string_axioms;
     proof {
         reveal_strlit("chrono-worktree-maintenance/v1"); reveal_strlit("rebind");
         reveal_strlit("a"); reveal_strlit("bb"); reveal_strlit("ccc"); reveal_strlit("dddd");
+        assert("a"@.len() < "bb"@.len() < "ccc"@.len() < "dddd"@.len());
+        assert("a"@.len() < "rebind"@.len() < "chrono-worktree-maintenance/v1"@.len());
     }
     let schema = "chrono-worktree-maintenance/v1";
     expect(rebind_original_plan_matches(schema, "rebind", "a", "a", "bb", "bb"));
