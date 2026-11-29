@@ -22,6 +22,9 @@ pub use observation_age::{ObservationAgeReply, observation_age_reply};
 #[path = "facts.rs"]
 pub(crate) mod facts;
 #[cfg(verus_keep_ghost)]
+#[path = "evidence_retirement.rs"]
+pub(crate) mod evidence_retirement;
+#[cfg(verus_keep_ghost)]
 #[path = "fetch_recovery.rs"]
 pub(crate) mod fetch_recovery;
 #[cfg(verus_keep_ghost)]
