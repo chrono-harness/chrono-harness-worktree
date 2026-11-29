@@ -36,5 +36,7 @@ chrono-host-bootstrap check-compiler-sources native "$stem" src/facts.rs src/ver
   src/automatic/owner_deployment.rs src/automatic/age.rs src/automatic/cache_adoption.rs src/automatic/inventory.rs \
   src/automatic/migration.rs src/automatic/service.rs src/automatic/producer.rs \
   src/automatic/producer/rolling.rs src/automatic/retirement.rs src/recovery.rs \
+  src/rebind.rs src/rebind_inputs.rs src/rebind_steps.rs src/rebind_resume.rs \
+  src/automatic/producer/layout_migration.rs src/evidence_retirement.rs \
   src/lib.rs src/log_retention.rs src/verified_attention.rs src/automatic/standalone_expiry.rs ||
   coverage_failure "native library differs from required sources"

@@ -100,7 +100,9 @@ pub fn source_inventory_matches<F: Fn(usize) -> bool>(same_buckets: bool, observ
     if !same_buckets || observed != expected { return false; }
     let mut i = 0;
     while i < observed
-        invariant i <= observed, forall|j: usize| j < i ==> member.ensures((j,), true),
+        invariant i <= observed,
+            forall|j: usize| j < observed ==> member.requires((j,)),
+            forall|j: usize| j < i ==> member.ensures((j,), true),
         decreases observed - i,
     {
         let matched = member(i);
