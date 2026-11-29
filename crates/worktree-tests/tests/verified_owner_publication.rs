@@ -556,7 +556,7 @@ fn migration_retains_the_original_records_when_resumed_after_archiving() {
             &directory,
             producer,
             &allocation,
-            &["target".into()],
+            &["target/".into()],
             "reader",
             "checks the result",
         )
