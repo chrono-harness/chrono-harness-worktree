@@ -9,14 +9,14 @@ pub(crate) fn current_custody(schema: &str, root_matches: bool, released: bool,
         && reason@.len() != 0 && members != 0 && branch@.len() != 0),
 {
     <&str>::exec_eq(schema, "chrono-evidence-custody/v1") && root_matches && released
-        && reason.len() != 0 && members != 0 && branch.len() != 0
+        && !reason.is_empty() && members != 0 && !branch.is_empty()
 }
 
 pub(crate) fn declared_member(unique: bool, owner: &str, reason: &str, digest_valid: bool)
     -> (valid: bool)
     ensures valid == (unique && owner@.len() != 0 && reason@.len() != 0 && digest_valid),
 {
-    unique && owner.len() != 0 && reason.len() != 0 && digest_valid
+    unique && !owner.is_empty() && !reason.is_empty() && digest_valid
 }
 
 pub(crate) fn protects_selection(authority: bool, plan: bool, report: bool, survivor: bool)
