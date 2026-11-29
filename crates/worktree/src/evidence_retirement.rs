@@ -3,6 +3,32 @@
 use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
 
 verus! {
+pub(crate) struct FileSignature {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) length: u64,
+    pub(crate) mtime: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime: i64,
+    pub(crate) ctime_nsec: i64,
+    pub(crate) mode: u32,
+}
+
+pub(crate) fn same_signature(a: &FileSignature, b: &FileSignature) -> (same: bool)
+    ensures same == (a.device == b.device && a.inode == b.inode && a.length == b.length
+        && a.mtime == b.mtime && a.mtime_nsec == b.mtime_nsec && a.ctime == b.ctime
+        && a.ctime_nsec == b.ctime_nsec && a.mode == b.mode),
+{
+    a.device == b.device && a.inode == b.inode && a.length == b.length
+        && a.mtime == b.mtime && a.mtime_nsec == b.mtime_nsec && a.ctime == b.ctime
+        && a.ctime_nsec == b.ctime_nsec && a.mode == b.mode
+}
+
+pub(crate) fn evidence_file(regular: bool, symlink: bool) -> (allowed: bool)
+    ensures allowed == (regular && !symlink),
+{ regular && !symlink }
+
+
 pub(crate) fn checkout_matches(root_matches: bool, observed_head: &str, head: &str,
     observed_branch: &str, branch: &str) -> (matches: bool)
     ensures matches == (root_matches && observed_head@ == head@ && observed_branch@ == branch@),
@@ -368,18 +394,26 @@ fn directory_spelling(
         .ok_or_else(|| format!("cannot identify directory entry: {}", path.display()))
 }
 
-// Keep path identity, content identity and read stability separate from release authority.
 #[cfg(not(verus_keep_ghost))]
-#[derive(PartialEq, Eq)]
-struct FileSignature {
-    device: u64,
-    inode: u64,
-    journal_identity: String,
+impl FileSignature {
+    fn journal_identity(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}",
+            self.device,
+            self.inode,
+            self.length,
+            self.mtime,
+            self.mtime_nsec,
+            self.ctime,
+            self.ctime_nsec,
+            self.mode
+        )
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !evidence_file(meta.is_file(), meta.file_type().is_symlink()) {
         return Err("evidence member must be a physical regular file".into());
     }
     #[cfg(unix)]
@@ -388,17 +422,12 @@ fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
         Ok(FileSignature {
             device: meta.dev(),
             inode: meta.ino(),
-            journal_identity: format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}",
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec(),
-                meta.mode()
-            ),
+            length: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode(),
         })
     }
     #[cfg(not(unix))]
@@ -415,14 +444,22 @@ fn verified(
     let physical = state_member(root, path)?;
     let before = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
     let file = fs::File::open(&physical).map_err(|e| e.to_string())?;
-    if signature(&file.metadata().map_err(|e| e.to_string())?)? != before {
+    if !same_signature(
+        &signature(&file.metadata().map_err(|e| e.to_string())?)?,
+        &before,
+    ) {
         return Err(format!("evidence file changed before read: {path}"));
     }
     let (digest, length) = crate::document::copy_hashed(&file, std::io::sink())?;
-    if !content_identity(&digest, length, &expected.sha256, expected.length)
-        || signature(&file.metadata().map_err(|e| e.to_string())?)? != before
-        || signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)? != before
-    {
+    let content_matches = content_identity(&digest, length, &expected.sha256, expected.length);
+    let descriptor_stable = continue_binding(content_matches, || {
+        let current = signature(&file.metadata().map_err(|e| e.to_string())?)?;
+        Ok(same_signature(&current, &before))
+    })?;
+    if !continue_binding(descriptor_stable, || {
+        let current = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
+        Ok(same_signature(&current, &before))
+    })? {
         return Err(format!(
             "evidence identity or read stability mismatch: {path}"
         ));
@@ -562,18 +599,19 @@ impl Custody {
                 journal(
                     &mut effects,
                     &json!({"event":"removal-intent","original":object.original,
-                    "survivor":object.survivor,"alias_identity":alias_id.journal_identity,"survivor_identity":survivor_id.journal_identity}),
+                    "survivor":object.survivor,"alias_identity":alias_id.journal_identity(),"survivor_identity":survivor_id.journal_identity()}),
                 )?;
                 guard.capabilities_stable()?;
                 check_before_unlink(
-                    signature(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)?
-                        == alias_id,
+                    same_signature(
+                        &signature(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)?,
+                        &alias_id,
+                    ),
                     || {
-                        Ok(
-                            signature(
-                                &fs::symlink_metadata(&survivor).map_err(|e| e.to_string())?,
-                            )? == survivor_id,
-                        )
+                        let current = signature(
+                            &fs::symlink_metadata(&survivor).map_err(|e| e.to_string())?,
+                        )?;
+                        Ok(same_signature(&current, &survivor_id))
                     },
                 )?;
                 fs::remove_file(&path).map_err(|e| e.to_string())?;
