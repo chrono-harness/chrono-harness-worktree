@@ -6,6 +6,28 @@ use vstd::prelude::*;
 
 verus! {
 
+pub enum RebindIdentity { Plan, Source, Config, BranchIndex }
+
+/// Revalidate each observation before requesting the next Git or filesystem input.
+pub fn check_rebind_identity(kind: RebindIdentity, matches: bool) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == matches,
+        !matches ==> out->Err_0@ == match kind {
+            RebindIdentity::Plan => "rebind plan changed"@,
+            RebindIdentity::Source => "rebind source or branch changed"@,
+            RebindIdentity::Config => "rebind configuration changed"@,
+            RebindIdentity::BranchIndex => "rebind branch HEAD or explicit index tree mismatch"@,
+        },
+{
+    if matches { return Ok(()); }
+    Err(match kind {
+        RebindIdentity::Plan => "rebind plan changed",
+        RebindIdentity::Source => "rebind source or branch changed",
+        RebindIdentity::Config => "rebind configuration changed",
+        RebindIdentity::BranchIndex => "rebind branch HEAD or explicit index tree mismatch",
+    })
+}
+
+
 pub fn rebind_inventory_conflict(
     resuming: bool, target: bool, donor: bool, overlaps_target: bool,
     overlaps_donor: bool, owns_branch: bool,
@@ -98,23 +120,25 @@ fn stable_source(
     branch: &str,
     head: &str,
 ) -> Result<(), String> {
-    if recovery::state_bytes(root, plan_path)? != bytes {
-        return Err("rebind plan changed".into());
-    }
-    if r.oid(root, "HEAD")? != report["source_commit"].as_str().unwrap()
-        || r.oid(root, branch)? != head
-    {
-        return Err("rebind source or branch changed".into());
-    }
-    if fs::read(root.join(report["config_path"].as_str().unwrap())).map_err(|e| e.to_string())?
-        != r.blob(
-            root,
-            report["source_commit"].as_str().unwrap(),
-            report["config_path"].as_str().unwrap(),
-        )?
-    {
-        return Err("rebind configuration changed".into());
-    }
+    check_rebind_identity(
+        RebindIdentity::Plan,
+        maintenance::unchanged_report(&recovery::state_bytes(root, plan_path)?, bytes),
+    )?;
+    check_rebind_identity(
+        RebindIdentity::Source,
+        facts::identity_text(report["source_commit"].as_str(), &r.oid(root, "HEAD")?),
+    )?;
+    check_rebind_identity(
+        RebindIdentity::Source,
+        facts::identity_text(Some(&r.oid(root, branch)?), head),
+    )?;
+    let config_path = report["config_path"].as_str().unwrap();
+    let current = fs::read(root.join(config_path)).map_err(|e| e.to_string())?;
+    let recorded = r.blob(root, report["source_commit"].as_str().unwrap(), config_path)?;
+    check_rebind_identity(
+        RebindIdentity::Config,
+        maintenance::unchanged_report(&current, &recorded),
+    )?;
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
@@ -151,11 +175,19 @@ impl Binding {
         }) {
             return Err("rebind branch lacks a registered work prefix".into());
         }
-        if r.oid(root, &branch)? != head
-            || r.oid(root, &format!("{head}^{{commit}}"))? != head
-            || r.oid(root, &format!("{}^{{tree}}", self.index_tree))? != self.index_tree
-        {
-            return Err("rebind branch HEAD or explicit index tree mismatch".into());
+        for (reference, expected) in [
+            (branch.clone(), head),
+            (format!("{head}^{{commit}}"), head),
+            (
+                format!("{}^{{tree}}", self.index_tree),
+                self.index_tree.as_str(),
+            ),
+        ] {
+            let oid = r.oid(root, &reference)?;
+            check_rebind_identity(
+                RebindIdentity::BranchIndex,
+                facts::identity_text(Some(&oid), expected),
+            )?;
         }
         let requested = root.join(&self.path);
         if !fs::symlink_metadata(&requested)

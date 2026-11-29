@@ -219,7 +219,8 @@ pub use automatic_verification::producer::{
 pub use crate::automatic::retirement::{expired_original, retire_cache_history, retire_history};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::recovery::{
-    ImportedPolicyReceipt, imported_policy_receipt_valid, imported_policy_source_commit,
+    ImportedPolicyReceipt, RecoveryResult, imported_policy_receipt_valid,
+    imported_policy_source_commit, recovery_result,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::retirement::{
@@ -229,9 +230,15 @@ pub use automatic_verification::retirement::{
 #[path = "rebind.rs"]
 mod rebind;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::rebind::{rebind_inventory_conflict, rebind_observation_mode_invalid};
+pub use crate::rebind::{
+    RebindIdentity, check_rebind_identity, rebind_inventory_conflict,
+    rebind_observation_mode_invalid,
+};
 #[cfg(verus_keep_ghost)]
-pub use rebind::{rebind_inventory_conflict, rebind_observation_mode_invalid};
+pub use rebind::{
+    RebindIdentity, check_rebind_identity, rebind_inventory_conflict,
+    rebind_observation_mode_invalid,
+};
 #[cfg(verus_keep_ghost)]
 #[path = "rebind_inputs.rs"]
 mod rebind_inputs;
@@ -243,16 +250,30 @@ pub use rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
 #[path = "rebind_steps.rs"]
 mod rebind_steps;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::rebind_steps::{rebind_attachment_matches, rebind_metadata_preserved};
+pub use crate::rebind_steps::{
+    BackupPointer, RebindLockCheck, rebind_attachment_matches, rebind_backup_pointer,
+    rebind_can_verify_index, rebind_index, rebind_lock_check, rebind_metadata_preserved,
+    rebind_unlocked_attachment,
+};
 #[cfg(verus_keep_ghost)]
-pub use rebind_steps::{rebind_attachment_matches, rebind_metadata_preserved};
+pub use rebind_steps::{
+    BackupPointer, RebindLockCheck, rebind_attachment_matches, rebind_backup_pointer,
+    rebind_can_verify_index, rebind_index, rebind_lock_check, rebind_metadata_preserved,
+    rebind_unlocked_attachment,
+};
 #[cfg(verus_keep_ghost)]
 #[path = "rebind_resume.rs"]
 mod rebind_resume;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::rebind_resume::{rebind_original_plan_matches, rebind_resume_path_distinct};
+pub use crate::rebind_resume::{
+    first_rebind_mismatch, rebind_intent_header, rebind_intent_paths, rebind_intent_source,
+    rebind_original_plan_matches, rebind_resume_path_distinct,
+};
 #[cfg(verus_keep_ghost)]
-pub use rebind_resume::{rebind_original_plan_matches, rebind_resume_path_distinct};
+pub use rebind_resume::{
+    first_rebind_mismatch, rebind_intent_header, rebind_intent_paths, rebind_intent_source,
+    rebind_original_plan_matches, rebind_resume_path_distinct,
+};
 
 #[cfg(verus_keep_ghost)]
 #[path = "recovery.rs"]
@@ -260,8 +281,8 @@ pub use rebind_resume::{rebind_original_plan_matches, rebind_resume_path_distinc
 mod recovery_verification;
 #[cfg(verus_keep_ghost)]
 pub use recovery_verification::{
-    ImportedPolicyReceipt, imported_policy_receipt_valid, imported_policy_source_commit,
-    required_text,
+    ImportedPolicyReceipt, RecoveryResult, imported_policy_receipt_valid,
+    imported_policy_source_commit, recovery_result, required_text,
 };
 
 #[cfg(not(verus_keep_ghost))]

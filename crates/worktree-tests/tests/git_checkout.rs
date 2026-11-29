@@ -3,6 +3,7 @@
 use super::policy;
 #[cfg(not(verus_keep_ghost))]
 use chrono_worktree::verified_lifecycle as policy;
+use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
@@ -340,6 +341,85 @@ fn observed_git_replies_control_dispatch_and_the_final_absence_receipt() {
 
 verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_rejects_changed_source_and_preserves_each_original_error() {
+    use policy::{RebindIdentity, check_rebind_identity};
+    expect(check_rebind_identity(RebindIdentity::Plan, true).is_ok());
+    let err = check_rebind_identity(RebindIdentity::Plan, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind plan changed"));
+    let err = check_rebind_identity(RebindIdentity::Source, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind source or branch changed"));
+    let err = check_rebind_identity(RebindIdentity::Config, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind configuration changed"));
+    let err = check_rebind_identity(RebindIdentity::BranchIndex, false).unwrap_err();
+    expect(<&str>::exec_eq(err, "rebind branch HEAD or explicit index tree mismatch"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_selects_backup_lock_and_index_by_their_actual_state() {
+    use policy::{BackupPointer, RebindLockCheck, rebind_backup_pointer, rebind_lock_check,
+        rebind_index, rebind_unlocked_attachment, rebind_can_verify_index};
+    expect(matches!(rebind_backup_pointer(true, true, true), BackupPointer::Preserved));
+    expect(matches!(rebind_backup_pointer(false, false, false), BackupPointer::CheckOriginal));
+    expect(matches!(rebind_backup_pointer(false, true, false), BackupPointer::Reject));
+    expect(matches!(rebind_backup_pointer(false, false, true), BackupPointer::Reject));
+    expect(matches!(rebind_lock_check(true, false), RebindLockCheck::VerifyOwner));
+    expect(matches!(rebind_lock_check(false, true), RebindLockCheck::VerifyCompleted));
+    expect(matches!(rebind_lock_check(false, false), RebindLockCheck::Reject));
+    expect(rebind_unlocked_attachment(false, true));
+    expect(!rebind_unlocked_attachment(true, true));
+    expect(!rebind_unlocked_attachment(false, false));
+    expect(rebind_can_verify_index(true, false));
+    expect(!rebind_can_verify_index(true, true));
+    expect(!rebind_can_verify_index(false, false));
+    broadcast use vstd::string::group_string_axioms;
+    proof { reveal_strlit("index"); reveal_strlit("bad"); assert("index"@.len() != "bad"@.len()); }
+    expect(matches!(rebind_index(None, "index"), Ok(false)));
+    expect(matches!(rebind_index(Some("index"), "index"), Ok(true)));
+    expect(rebind_index(Some("bad"), "index").is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_checks_retained_field_priority_and_previous_outcome() {
+    use policy::{first_rebind_mismatch, recovery_result, RecoveryResult, rebind_intent_header,
+        rebind_intent_source, rebind_intent_paths};
+    expect(first_rebind_mismatch(&[]).is_none());
+    expect(first_rebind_mismatch(&[true, true]).is_none());
+    expect(matches!(first_rebind_mismatch(&[false, true, false]), Some(0)));
+    expect(matches!(first_rebind_mismatch(&[true, false, false]), Some(1)));
+    expect(matches!(first_rebind_mismatch(&[true, true, false]), Some(2)));
+    let report = Some("chrono-worktree-report/v1");
+    let failed = Some("failed");
+    let rebind = Some("rebind");
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit("failed"); reveal_strlit("rebound"); reveal_strlit("rebind");
+        reveal_strlit("wrong"); reveal_strlit("chrono-worktree-rebind-intent/v1");
+        assert("failed"@.len() != "rebound"@.len());
+        assert("wrong"@.len() != "rebind"@.len());
+        assert("wrong"@.len() != "chrono-worktree-rebind-intent/v1"@.len());
+    }
+    expect(matches!(recovery_result(report, failed, rebind, true), RecoveryResult::FailedRebind));
+    expect(matches!(recovery_result(report, failed, rebind, false), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(report, failed, Some("wrong"), true), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(report, Some("rebound"), rebind, true), RecoveryResult::Terminal));
+    expect(matches!(recovery_result(None, failed, rebind, true), RecoveryResult::Unknown));
+    expect(matches!(recovery_result(report, None, rebind, true), RecoveryResult::Unknown));
+    expect(rebind_intent_header("chrono-worktree-rebind-intent/v1", "rebind"));
+    expect(!rebind_intent_header("wrong", "rebind"));
+    expect(!rebind_intent_header("chrono-worktree-rebind-intent/v1", "wrong"));
+    expect(rebind_intent_source(true, true, true, true, true, true));
+    expect(!rebind_intent_source(true, false, true, true, true, true));
+    expect(!rebind_intent_source(true, true, true, false, true, true));
+    expect(!rebind_intent_source(true, true, true, true, false, true));
+    expect(rebind_intent_paths(true, true, true, true, true, true, true, true));
+    expect(!rebind_intent_paths(false, true, true, true, true, true, true, true));
+    expect(!rebind_intent_paths(true, false, false, true, true, true, true, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, false, true, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, true, false, true));
+    expect(!rebind_intent_paths(true, true, true, true, true, true, true, false));
+}
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn explicit_rebind_observation_and_checkout_inventory() {

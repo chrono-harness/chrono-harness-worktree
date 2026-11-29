@@ -7,6 +7,42 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Report the earliest conflicting retained field, preserving the wire order.
+pub fn first_rebind_mismatch(observed: &[bool]) -> (first: Option<usize>)
+    ensures match first {
+        Some(i) => i < observed.len() && !observed@[i as int]
+            && (forall|j: int| 0 <= j < i ==> observed@[j]),
+        None => forall|j: int| 0 <= j < observed.len() ==> observed@[j],
+    },
+{
+    let mut i = 0usize;
+    while i < observed.len()
+        invariant i <= observed.len(), forall|j: int| 0 <= j < i ==> observed@[j],
+        decreases observed.len() - i,
+    {
+        if !observed[i] { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+pub fn rebind_intent_header(schema: &str, op: &str) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-worktree-rebind-intent/v1"@ && op@ == "rebind"@),
+{
+    <&str>::exec_eq(schema, "chrono-worktree-rebind-intent/v1") && <&str>::exec_eq(op, "rebind")
+}
+
+pub fn rebind_intent_source(root: bool, source: bool, config: bool, config_hash: bool,
+    registry: bool, head: bool) -> (ok: bool)
+    ensures ok == (root && source && config && config_hash && registry && head),
+{ root && source && config && config_hash && registry && head }
+
+pub fn rebind_intent_paths(lock_reason: bool, report: bool, intent: bool,
+    destination: bool, metadata: bool, backup: bool, donor: bool, branch: bool) -> (ok: bool)
+    ensures ok == (lock_reason && report && intent && destination && metadata && backup && donor && branch),
+{ lock_reason && report && intent && destination && metadata && backup && donor && branch }
+
+
 pub fn rebind_original_plan_matches(schema: &str, operation: &str, head: &str, wanted_head: &str,
     visible: &str, retained_visible: &str) -> (matches: bool)
     ensures matches == (schema@ == "chrono-worktree-maintenance/v1"@ && operation@ == "rebind"@
@@ -96,13 +132,16 @@ pub(crate) struct Continuation {
 impl Continuation {
     pub(crate) fn stable(&self) -> Result<(), String> {
         self.evidence.stable()?;
-        if recovery::state_bytes(&self.root, &self.invocation_path)? != self.invocation_bytes {
+        if !maintenance::unchanged_report(
+            &recovery::state_bytes(&self.root, &self.invocation_path)?,
+            &self.invocation_bytes,
+        ) {
             return Err("rebind continuation plan changed".into());
         }
         Ok(())
     }
     pub(crate) fn matches(&self, report: &Value) -> Result<(), String> {
-        for field in [
+        let fields = [
             "source_root",
             "source_commit",
             "config_path",
@@ -115,10 +154,13 @@ impl Continuation {
             "metadata_path",
             "backup_path",
             "donor_path",
-        ] {
-            if report[field] != self.evidence.descriptor[field] {
-                return Err(format!("rebind continuation differs from retained {field}"));
-            }
+        ];
+        let observed = fields.map(|field| report[field] == self.evidence.descriptor[field]);
+        if let Some(i) = first_rebind_mismatch(&observed) {
+            return Err(format!(
+                "rebind continuation differs from retained {}",
+                fields[i]
+            ));
         }
         self.stable()
     }
@@ -139,26 +181,26 @@ pub(crate) fn execute(
     maintenance::artifacts(registrations, &[intent_path])?;
     let (bytes, descriptor) = recovery::read_intent(root, intent_path, intent_digest, report)?;
     let intent: Intent = decode(&bytes)?;
-    if intent.schema != "chrono-worktree-rebind-intent/v1"
-        || intent.operation != "rebind"
-        || intent.source_root != root.to_str().ok_or("source root is not UTF-8")?
-        || intent.source_commit != report["source_commit"]
-        || intent.config_path != report["config_path"]
-        || intent.config_sha256 != report["config_sha256"]
-        || intent.registry_digest != report["registry_digest"]
-        || intent.head != head
-        || !intent.lock_reason.starts_with("rebind-")
-        || intent.report_path != format!("{}{}.json", r.config.report_directory, intent.lock_reason)
-        || intent_path != format!("{}.rebind-intent.json", intent.report_path)
-        || ![
-            &intent.destination,
-            &intent.metadata_path,
-            &intent.backup_path,
-            &intent.donor_path,
-        ]
-        .iter()
-        .all(|s| Path::new(s).is_absolute())
-        || intent.branch_ref.is_empty()
+    if !rebind_intent_header(&intent.schema, &intent.operation)
+        || !rebind_intent_source(
+            intent.source_root == root.to_str().ok_or("source root is not UTF-8")?,
+            intent.source_commit == report["source_commit"],
+            intent.config_path == report["config_path"],
+            intent.config_sha256 == report["config_sha256"],
+            intent.registry_digest == report["registry_digest"],
+            intent.head == head,
+        )
+        || !rebind_intent_paths(
+            intent.lock_reason.starts_with("rebind-"),
+            intent.report_path
+                == format!("{}{}.json", r.config.report_directory, intent.lock_reason),
+            intent_path == format!("{}.rebind-intent.json", intent.report_path),
+            Path::new(&intent.destination).is_absolute(),
+            Path::new(&intent.metadata_path).is_absolute(),
+            Path::new(&intent.backup_path).is_absolute(),
+            Path::new(&intent.donor_path).is_absolute(),
+            !intent.branch_ref.is_empty(),
+        )
     {
         return Err("rebind intent/source/configuration identity mismatch".into());
     }

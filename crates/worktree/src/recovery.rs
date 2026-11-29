@@ -8,6 +8,29 @@ use vstd::prelude::*;
 
 verus! {
 
+pub enum RecoveryResult { Unknown, FailedRebind, Terminal }
+
+pub fn recovery_result(schema: Option<&str>, status: Option<&str>, op: Option<&str>,
+    allow_failed_rebind: bool) -> (decision: RecoveryResult)
+    ensures
+        (decision is FailedRebind) == (required_text(schema, "chrono-worktree-report/v1")
+            && required_text(status, "failed") && required_text(op, "rebind") && allow_failed_rebind),
+        (decision is Unknown) == (!required_text(schema, "chrono-worktree-report/v1")
+            || !(required_text(status, "failed") || required_text(status, "created")
+            || required_text(status, "reconstructed") || required_text(status, "recovered")
+            || required_text(status, "cleaned") || required_text(status, "observed")
+            || required_text(status, "rebound"))),
+{
+    if !matches_required(schema, "chrono-worktree-report/v1") { return RecoveryResult::Unknown; }
+    if matches_required(status, "failed") {
+        if allow_failed_rebind && matches_required(op, "rebind") { RecoveryResult::FailedRebind }
+        else { RecoveryResult::Terminal }
+    } else if matches_required(status, "created") || matches_required(status, "reconstructed")
+        || matches_required(status, "recovered") || matches_required(status, "cleaned")
+        || matches_required(status, "observed") || matches_required(status, "rebound")
+    { RecoveryResult::Terminal } else { RecoveryResult::Unknown }
+}
+
 /// 仅在专用字段缺失时消费原件已固定的调用提交。
 /// 恢复所有者继续核发布、完整 OID 和两份保留输入的摘要。
 pub fn imported_policy_source_commit<'a>(policy_field_present: bool,
@@ -533,26 +556,11 @@ fn observe_result_kind(
     // A retained terminal result is never silently recast as an interrupted attempt.
     if let Some(bytes) = &result {
         if let Ok(original) = json(bytes) {
-            if original["schema"] == "chrono-worktree-report/v1"
-                && matches!(
-                    original["status"].as_str(),
-                    Some(
-                        "failed"
-                            | "created"
-                            | "reconstructed"
-                            | "recovered"
-                            | "cleaned"
-                            | "observed"
-                            | "rebound"
-                    )
-                )
-            {
-                if !allow_failed_rebind
-                    || original["status"] != "failed"
-                    || original["operation"] != "rebind"
-                {
-                    return Err("original result declares a terminal outcome; use its ordinary maintenance contract".into());
-                }
+            match recovery_result(original["schema"].as_str(), original["status"].as_str(),
+                original["operation"].as_str(), allow_failed_rebind) {
+                RecoveryResult::Unknown => (),
+                RecoveryResult::Terminal => return Err("original result declares a terminal outcome; use its ordinary maintenance contract".into()),
+                RecoveryResult::FailedRebind => {
                 for field in [
                     "source_root",
                     "source_commit",
@@ -571,6 +579,7 @@ fn observe_result_kind(
                     }
                 }
                 report["original_outcome"] = value!("failed");
+                }
             }
         }
     }
