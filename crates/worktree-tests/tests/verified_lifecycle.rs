@@ -192,7 +192,11 @@ fn custody_and_shared_survivors(release: bool, owner: &str, branch: &str, reason
 {
     use policy::evidence_retirement::{current_custody, declared_member, protects_selection};
     let schema = "chrono-evidence-custody/v1";
-    proof { reveal_strlit(""); reveal_strlit("chrono-evidence-custody/v1"); }
+    proof {
+        reveal_strlit("");
+        reveal_strlit("chrono-evidence-custody/v1");
+        assert(""@.len() != "chrono-evidence-custody/v1"@.len());
+    }
     expect(current_custody(schema, true, release, reason, members, branch) == release);
     expect(!current_custody("", true, true, reason, members, branch));
     expect(!current_custody(schema, false, true, reason, members, branch));
