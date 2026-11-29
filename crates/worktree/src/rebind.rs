@@ -1,20 +1,54 @@
 //! Recreate metadata from explicit current identities; never infer a lost index.
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub fn rebind_inventory_conflict(
+    resuming: bool, target: bool, donor: bool, overlaps_target: bool,
+    overlaps_donor: bool, owns_branch: bool,
+) -> (conflict: bool)
+    ensures conflict == ((overlaps_donor && !(resuming && donor))
+        || (!target && (overlaps_target || (owns_branch && !(resuming && donor))))),
+{
+    let own_donor = resuming && donor;
+    (overlaps_donor && !own_donor) || (!target && (overlaps_target || (owns_branch && !own_donor)))
+}
+
+pub fn rebind_observation_mode_invalid(inspect: bool, has_expected: bool) -> (wrong_mode: bool)
+    ensures wrong_mode == ((inspect && has_expected) || (!inspect && !has_expected)),
+{
+    inspect == has_expected
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::document::{no_symlink_parents, relative_path};
+#[cfg(not(verus_keep_ghost))]
 use crate::facts;
+#[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     maintenance,
     rebind_inputs::{self, Expected},
     recovery,
     start::Runner,
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
@@ -26,10 +60,12 @@ pub(crate) struct Binding {
     donor: String,
     pub(crate) expected: Option<Expected>,
 }
+#[cfg(not(verus_keep_ghost))]
 fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "rebind path is not UTF-8".into())
 }
+#[cfg(not(verus_keep_ghost))]
 fn absent(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -37,6 +73,7 @@ fn absent(path: &Path) -> Result<(), String> {
         Ok(_) => Err(format!("rebind output already exists: {}", path.display())),
     }
 }
+#[cfg(not(verus_keep_ghost))]
 fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> {
     let path = root.join(path);
     let parent = fs::canonicalize(path.parent().ok_or("rebind output lacks parent")?)
@@ -47,9 +84,11 @@ fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> 
     }
     Ok(result)
 }
+#[cfg(not(verus_keep_ghost))]
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
+#[cfg(not(verus_keep_ghost))]
 fn stable_source(
     r: &mut Runner,
     root: &Path,
@@ -78,6 +117,7 @@ fn stable_source(
     }
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 impl Binding {
     pub(crate) fn execute(
         self,
@@ -97,7 +137,7 @@ impl Binding {
         if Path::new(&self.metadata_id).components().count() != 1 {
             return Err("metadata_id must name one explicit worktrees member".into());
         }
-        if inspect == self.expected.is_some() {
+        if rebind_observation_mode_invalid(inspect, self.expected.is_some()) {
             return Err(
                 "inspection requires expected:null; rebind requires observed identities".into(),
             );
@@ -171,12 +211,14 @@ impl Binding {
             if i == 0 && path == target {
                 return Err("cannot rebind main worktree".into());
             }
-            if (overlap(path, &donor) && !(continuation.is_some() && path == donor))
-                || (path != target
-                    && (overlap(path, &target)
-                        || (row.get("branch") == Some(&branch)
-                            && !(continuation.is_some() && path == donor))))
-            {
+            if rebind_inventory_conflict(
+                continuation.is_some(),
+                path == target,
+                path == donor,
+                overlap(path, &target),
+                overlap(path, &donor),
+                row.get("branch") == Some(&branch),
+            ) {
                 return Err("rebind path or branch belongs to another worktree".into());
             }
         }

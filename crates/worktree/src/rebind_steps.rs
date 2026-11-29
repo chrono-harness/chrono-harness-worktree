@@ -1,9 +1,39 @@
 //! One preservation and attachment path, shared by initial and resumed rebind.
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub fn rebind_metadata_preserved(
+    complete: bool, saved_matches: bool, original_absent: bool,
+    saved_absent: bool, original_matches: bool,
+) -> (admitted: bool)
+    ensures admitted == ((saved_matches && original_absent)
+        || (!complete && saved_absent && original_matches)),
+{
+    (saved_matches && original_absent) || (!complete && saved_absent && original_matches)
+}
+
+pub fn rebind_attachment_matches(
+    target: bool, head: bool, branch: bool, locked: bool, prunable: bool,
+) -> (verified: bool)
+    ensures verified == (target && head && branch && !locked && !prunable),
+{
+    target && head && branch && !locked && !prunable
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     rebind_inputs::{self as inputs, Expected},
     start::{self, Runner},
 };
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
     io::Write,
@@ -11,6 +41,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) struct Scope<'a> {
     pub root: &'a Path,
     pub target: &'a Path,
@@ -23,10 +54,12 @@ pub(crate) struct Scope<'a> {
     pub token: &'a str,
     pub expected: &'a Expected,
 }
+#[cfg(not(verus_keep_ghost))]
 fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "rebind path is not UTF-8".into())
 }
+#[cfg(not(verus_keep_ghost))]
 fn directory(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -38,6 +71,7 @@ fn directory(path: &Path) -> Result<bool, String> {
         )),
     }
 }
+#[cfg(not(verus_keep_ghost))]
 fn entries(path: &Path, allowed: &[&str]) -> Result<(), String> {
     if directory(path)? {
         for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -52,10 +86,12 @@ fn entries(path: &Path, allowed: &[&str]) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     inputs::identity(path)?.ok_or("required rebind file is absent")?;
     fs::read(path).map_err(|e| e.to_string())
 }
+#[cfg(not(verus_keep_ghost))]
 fn pointer(checkout: &Path) -> Result<Option<PathBuf>, String> {
     if inputs::identity(&checkout.join(".git"))?.is_none() {
         return Ok(None);
@@ -70,6 +106,7 @@ fn pointer(checkout: &Path) -> Result<Option<PathBuf>, String> {
         path.trim_end_matches('\n'),
     )?))
 }
+#[cfg(not(verus_keep_ghost))]
 fn digest(path: &Path) -> Result<Option<String>, String> {
     if directory(path)? {
         Ok(Some(
@@ -82,6 +119,7 @@ fn digest(path: &Path) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
+#[cfg(not(verus_keep_ghost))]
 impl Scope<'_> {
     fn preserved(&self, complete: bool) -> Result<(), String> {
         entries(self.backup, &["gitfile", "metadata"])?;
@@ -96,10 +134,13 @@ impl Scope<'_> {
         }
         let saved = digest(&self.backup.join("metadata"))?;
         let original = digest(self.metadata)?;
-        if saved == self.expected.metadata && original.is_none() {
-            return Ok(());
-        }
-        if !complete && saved.is_none() && original == self.expected.metadata {
+        if rebind_metadata_preserved(
+            complete,
+            saved == self.expected.metadata,
+            original.is_none(),
+            saved.is_none(),
+            original == self.expected.metadata,
+        ) {
             return Ok(());
         }
         Err("preserved metadata identity changed, duplicated or is missing".into())
@@ -354,12 +395,14 @@ impl Scope<'_> {
             return Err("attachment changed after unlock".into());
         }
         if !r.inventory(self.root)?.iter().any(|row| {
-            row.get("worktree")
-                .is_some_and(|p| Path::new(p) == self.target)
-                && row.get("HEAD").map(String::as_str) == Some(self.head)
-                && row.get("branch").map(String::as_str) == Some(self.branch)
-                && !row.contains_key("locked")
-                && !row.contains_key("prunable")
+            rebind_attachment_matches(
+                row.get("worktree")
+                    .is_some_and(|p| Path::new(p) == self.target),
+                row.get("HEAD").map(String::as_str) == Some(self.head),
+                row.get("branch").map(String::as_str) == Some(self.branch),
+                row.contains_key("locked"),
+                row.contains_key("prunable"),
+            )
         }) {
             return Err("completed attachment identity changed".into());
         }

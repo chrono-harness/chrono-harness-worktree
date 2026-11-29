@@ -1778,7 +1778,20 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree/src/rebind_inputs.rs",
@@ -1790,7 +1803,20 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree/src/rebind_resume.rs",
@@ -1802,7 +1828,20 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree/src/rebind_steps.rs",
@@ -1814,7 +1853,20 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree/src/reconstruct.rs",

@@ -342,6 +342,76 @@ verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn explicit_rebind_observation_and_checkout_inventory() {
+    use policy::{rebind_inventory_conflict, rebind_observation_mode_invalid, rebind_observation_matches};
+    expect(!rebind_observation_mode_invalid(true, false));
+    expect(!rebind_observation_mode_invalid(false, true));
+    expect(rebind_observation_mode_invalid(true, true));
+    expect(rebind_observation_mode_invalid(false, false));
+    expect(rebind_observation_matches(true, true, true));
+    expect(!rebind_observation_matches(false, true, true));
+    expect(!rebind_observation_matches(true, false, true));
+    expect(!rebind_observation_matches(true, true, false));
+    // The original checkout can own its own branch. A second checkout cannot.
+    expect(!rebind_inventory_conflict(false, true, false, true, false, true));
+    expect(rebind_inventory_conflict(false, false, false, false, false, true));
+    expect(rebind_inventory_conflict(true, false, false, true, false, false));
+    // Only an explicit continuation admits its own existing donor.
+    expect(!rebind_inventory_conflict(true, false, true, false, true, true));
+    expect(rebind_inventory_conflict(false, false, true, false, true, true));
+    expect(rebind_inventory_conflict(true, false, false, false, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn original_metadata_is_moved_once_and_attachment_is_verified() {
+    use policy::{rebind_attachment_matches, rebind_metadata_preserved};
+    // Already moved, still in place, duplicated, changed or missing.
+    expect(rebind_metadata_preserved(true, true, true, false, false));
+    expect(rebind_metadata_preserved(false, false, false, true, true));
+    expect(!rebind_metadata_preserved(true, false, false, true, true));
+    expect(!rebind_metadata_preserved(false, true, false, false, true));
+    expect(!rebind_metadata_preserved(true, false, true, false, false));
+    expect(!rebind_metadata_preserved(false, false, true, true, false));
+    // An originally absent metadata directory is preserved by continued absence.
+    expect(rebind_metadata_preserved(true, true, true, true, true));
+    expect(rebind_attachment_matches(true, true, true, false, false));
+    expect(!rebind_attachment_matches(false, true, true, false, false));
+    expect(!rebind_attachment_matches(true, false, true, false, false));
+    expect(!rebind_attachment_matches(true, true, false, false, false));
+    expect(!rebind_attachment_matches(true, true, true, true, false));
+    expect(!rebind_attachment_matches(true, true, true, false, true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn rebind_observes_links_without_following_and_rejects_special_files() {
+    use policy::{RebindEntry, rebind_entry};
+    expect(matches!(rebind_entry(true, false, false), RebindEntry::Symlink));
+    expect(matches!(rebind_entry(false, true, false), RebindEntry::File));
+    expect(matches!(rebind_entry(false, false, true), RebindEntry::Directory));
+    expect(matches!(rebind_entry(false, false, false), RebindEntry::Unsupported));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn resume_requires_the_bound_original_plan_and_a_separate_invocation() {
+    use policy::{rebind_original_plan_matches, rebind_resume_path_distinct};
+    proof {
+        reveal_strlit("chrono-worktree-maintenance/v1"); reveal_strlit("rebind");
+        reveal_strlit("a"); reveal_strlit("bb"); reveal_strlit("ccc"); reveal_strlit("dddd");
+    }
+    let schema = "chrono-worktree-maintenance/v1";
+    expect(rebind_original_plan_matches(schema, "rebind", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches("a", "rebind", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "a", "a", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "rebind", "bb", "a", "bb", "bb"));
+    expect(!rebind_original_plan_matches(schema, "rebind", "a", "a", "a", "bb"));
+    expect(rebind_resume_path_distinct("a", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("bb", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("ccc", "bb", "ccc", "dddd"));
+    expect(!rebind_resume_path_distinct("dddd", "bb", "ccc", "dddd"));
+}
+
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn digest_stream_size_counts_the_last_bytes_without_wrapping() {
     expect(matches!(policy::add_stream_bytes(7, 8), Some(15)));
     expect(matches!(policy::add_stream_bytes(u64::MAX - 8, 8), Some(n) if n == u64::MAX));

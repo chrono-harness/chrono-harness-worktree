@@ -226,6 +226,35 @@ pub use automatic_verification::retirement::{
     expired_original, retire_cache_history, retire_history,
 };
 #[cfg(verus_keep_ghost)]
+#[path = "rebind.rs"]
+mod rebind;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind::{rebind_inventory_conflict, rebind_observation_mode_invalid};
+#[cfg(verus_keep_ghost)]
+pub use rebind::{rebind_inventory_conflict, rebind_observation_mode_invalid};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_inputs.rs"]
+mod rebind_inputs;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
+#[cfg(verus_keep_ghost)]
+pub use rebind_inputs::{RebindEntry, rebind_entry, rebind_observation_matches};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_steps.rs"]
+mod rebind_steps;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_steps::{rebind_attachment_matches, rebind_metadata_preserved};
+#[cfg(verus_keep_ghost)]
+pub use rebind_steps::{rebind_attachment_matches, rebind_metadata_preserved};
+#[cfg(verus_keep_ghost)]
+#[path = "rebind_resume.rs"]
+mod rebind_resume;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::rebind_resume::{rebind_original_plan_matches, rebind_resume_path_distinct};
+#[cfg(verus_keep_ghost)]
+pub use rebind_resume::{rebind_original_plan_matches, rebind_resume_path_distinct};
+
+#[cfg(verus_keep_ghost)]
 #[path = "recovery.rs"]
 #[rustfmt::skip]
 mod recovery_verification;

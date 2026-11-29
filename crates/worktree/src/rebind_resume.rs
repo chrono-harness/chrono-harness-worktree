@@ -1,19 +1,56 @@
 //! Resume only the explicit old plan and preserved pre-effect identity.
+use vstd::contrib::exec_spec::ExecSpecEq;
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub fn rebind_original_plan_matches(schema: &str, operation: &str, head: &str, wanted_head: &str,
+    visible: &str, retained_visible: &str) -> (matches: bool)
+    ensures matches == (schema@ == "chrono-worktree-maintenance/v1"@ && operation@ == "rebind"@
+        && head@ == wanted_head@ && visible@ == retained_visible@),
+{
+    <&str>::exec_eq(schema, "chrono-worktree-maintenance/v1") && <&str>::exec_eq(operation, "rebind")
+        && <&str>::exec_eq(head, wanted_head) && <&str>::exec_eq(visible, retained_visible)
+}
+
+pub fn rebind_resume_path_distinct(invocation: &str, plan: &str, result: &str, intent: &str)
+    -> (distinct: bool)
+    ensures distinct == (invocation@ != plan@ && invocation@ != result@ && invocation@ != intent@),
+{
+    !<&str>::exec_eq(invocation, plan) && !<&str>::exec_eq(invocation, result)
+        && !<&str>::exec_eq(invocation, intent)
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::document as wire;
+#[cfg(not(verus_keep_ghost))]
 use crate::document::decode;
+#[cfg(not(verus_keep_ghost))]
 use crate::document::sha256;
+#[cfg(not(verus_keep_ghost))]
 use crate::facts;
+#[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     maintenance,
     rebind::Binding,
     recovery::{self, Evidence, ExpectedResult},
     start::Runner,
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
+#[cfg(not(verus_keep_ghost))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
@@ -38,6 +75,7 @@ struct Intent {
     plan_sha256: String,
     expected_inputs_digest: String,
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OriginalPlan {
@@ -47,12 +85,14 @@ struct OriginalPlan {
     binding: Binding,
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) struct Continuation {
     evidence: Evidence,
     root: PathBuf,
     invocation_path: String,
     invocation_bytes: Vec<u8>,
 }
+#[cfg(not(verus_keep_ghost))]
 impl Continuation {
     pub(crate) fn stable(&self) -> Result<(), String> {
         self.evidence.stable()?;
@@ -83,6 +123,7 @@ impl Continuation {
         self.stable()
     }
 }
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn execute(
     r: &mut Runner,
     root: &Path,
@@ -125,10 +166,12 @@ pub(crate) fn execute(
     facts::full_oid(&intent.head)?;
     facts::full_oid(&intent.index_tree)?;
     maintenance::artifacts(registrations, &[&intent.plan_path, &intent.report_path])?;
-    if invocation_path == intent.plan_path
-        || invocation_path == intent.report_path
-        || invocation_path == intent_path
-    {
+    if !rebind_resume_path_distinct(
+        invocation_path,
+        &intent.plan_path,
+        &intent.report_path,
+        intent_path,
+    ) {
         return Err("continuation plan must have its own path".into());
     }
     let original_bytes = recovery::state_bytes(root, &intent.plan_path)?;
@@ -141,11 +184,14 @@ pub(crate) fn execute(
         .expected
         .as_ref()
         .ok_or("original rebind plan has no expected identities")?;
-    if original.schema != "chrono-worktree-maintenance/v1"
-        || original.operation != "rebind"
-        || original.head != head
-        || expected.visible != intent.visible_before
-        || wire::digest(&value!(expected))? != intent.expected_inputs_digest
+    if !rebind_original_plan_matches(
+        &original.schema,
+        &original.operation,
+        &original.head,
+        head,
+        &expected.visible,
+        &intent.visible_before,
+    ) || wire::digest(&value!(expected))? != intent.expected_inputs_digest
     {
         return Err("original rebind plan differs from retained intent".into());
     }
