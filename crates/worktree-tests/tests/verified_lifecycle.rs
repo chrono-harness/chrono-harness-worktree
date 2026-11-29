@@ -307,6 +307,23 @@ fn alias_and_survivor_rechecks(dev: u64, ino: u64, new_dev: u64, new_ino: u64, s
 }
 
 #[cfg(verus_keep_ghost)]
+fn read_stability_requires_every_observation(a: policy::evidence_retirement::FileSignature,
+    b: policy::evidence_retirement::FileSignature) {
+    use policy::evidence_retirement::{evidence_file, same_signature};
+    let result = same_signature(&a, &b);
+    if result {
+        assert(a.device == b.device && a.inode == b.inode);
+        assert(a.length == b.length && a.mode == b.mode);
+        assert(a.mtime == b.mtime && a.mtime_nsec == b.mtime_nsec);
+        assert(a.ctime == b.ctime && a.ctime_nsec == b.ctime_nsec);
+    }
+    expect(same_signature(&a, &a));
+    expect(evidence_file(true, false));
+    expect(!evidence_file(false, false));
+    expect(!evidence_file(true, true));
+}
+
+#[cfg(verus_keep_ghost)]
 fn current_alias_and_checkout(head: &str, branch: &str, other: &str)
     requires head@ != other@, branch@ != other@,
 {
