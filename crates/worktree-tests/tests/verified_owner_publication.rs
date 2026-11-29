@@ -128,6 +128,42 @@ fn page_metadata_uses_the_object_address_and_each_observed_directory() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn archive_binding_has_exactly_four_declared_string_members() {
+    proof {
+        reveal_strlit("chrono-producer-layout-source/v1"); reveal_strlit("other");
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("c");
+        assert("chrono-producer-layout-source/v1"@[0] != "other"@[0]);
+        assert("a"@[0] != "b"@[0] && "b"@[0] != "c"@[0] && "c"@[0] != "a"@[0]);
+    }
+    let mut seen = policy::PageArchive {
+        members: Some(4), schema: Some("chrono-producer-layout-source/v1"),
+        owner_sha256: Some("a"), records_id: Some("b"), directory_id: Some("c"),
+    };
+    expect_protected(policy::page_archive_matches(&seen, "a", "b", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "b", "b", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "a", "c", "c"));
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "a"));
+    seen.members = Some(5);
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = Some(3);
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.members = Some(4);
+    seen.schema = Some("other");
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.schema = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.schema = Some("chrono-producer-layout-source/v1");
+    seen.owner_sha256 = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.owner_sha256 = Some("a"); seen.records_id = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+    seen.records_id = Some("b"); seen.directory_id = None;
+    expect_protected(!policy::page_archive_matches(&seen, "a", "b", "c"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn source_identity_and_prepared_inventory_precede_activation() {
     proof {
         reveal_strlit("0/x"); reveal_strlit("1/x"); reveal_strlit("new"); reveal_strlit("inode");
