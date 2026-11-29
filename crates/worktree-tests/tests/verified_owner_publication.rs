@@ -66,11 +66,11 @@ fn paged_registration_preserves_references_and_resumes_exact_writes() {
 fn page_members_and_owner_are_bound_to_their_store() {
     use policy::PageEntry;
     proof {
-        reveal_strlit!("file"); reveal_strlit!("other"); reveal_strlit!("binding.json"); reveal_strlit!("owner.json");
-        reveal_strlit!("old"); reveal_strlit!("chrono-retained-producer/v2");
-        reveal_strlit!("chrono-retained-producer-object/v1"); reveal_strlit!("wrong");
-        reveal_strlit!("p"); reveal_strlit!("q"); reveal_strlit!("a"); reveal_strlit!("b");
-        reveal_strlit!("flat"); reveal_strlit!("sha256-nibble/v1");
+        reveal_strlit("file"); reveal_strlit("other"); reveal_strlit("binding.json"); reveal_strlit("owner.json");
+        reveal_strlit("old"); reveal_strlit("chrono-retained-producer/v2");
+        reveal_strlit("chrono-retained-producer-object/v1"); reveal_strlit("wrong");
+        reveal_strlit("p"); reveal_strlit("q"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("flat"); reveal_strlit("sha256-nibble/v1");
     }
     expect_protected(matches!(policy::page_entry(true, false, false, "0"), PageEntry::Bucket));
     expect_protected(matches!(policy::page_entry(false, true, true, "file"), PageEntry::Prepared));
@@ -97,7 +97,7 @@ fn page_members_and_owner_are_bound_to_their_store() {
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn source_identity_and_prepared_inventory_precede_activation() {
     proof {
-        reveal_strlit!("0/x"); reveal_strlit!("1/x"); reveal_strlit!("new"); reveal_strlit!("inode");
+        reveal_strlit("0/x"); reveal_strlit("1/x"); reveal_strlit("new"); reveal_strlit("inode");
     }
     broadcast use vstd::array::group_array_axioms;
     let bytes = [1u8, 2];
