@@ -307,6 +307,23 @@ fn alias_and_survivor_rechecks(dev: u64, ino: u64, new_dev: u64, new_ino: u64, s
 }
 
 #[cfg(verus_keep_ghost)]
+fn current_alias_and_checkout(head: &str, branch: &str, other: &str)
+    requires head@ != other@, branch@ != other@,
+{
+    use policy::evidence_retirement::{checkout_matches, confirm_removal, observe_alias};
+    expect(checkout_matches(true, head, head, branch, branch));
+    expect(!checkout_matches(false, head, head, branch, branch));
+    expect(!checkout_matches(true, other, head, branch, branch));
+    expect(!checkout_matches(true, head, head, branch, other));
+    expect(observe_alias(false, false) == Ok::<bool, &str>(false));
+    expect(observe_alias(false, true) == Ok::<bool, &str>(false));
+    expect(observe_alias(true, false) == Ok::<bool, &str>(true));
+    expect(observe_alias(true, true).is_err());
+    expect(confirm_removal(false).is_ok());
+    expect(confirm_removal(true).is_err());
+}
+
+#[cfg(verus_keep_ghost)]
 fn independent_partial_effects_and_retry(n: u64, m: u64) {
     use policy::evidence_retirement::{object_effects, AliasOutcome};
     let removed = object_effects(Some(&AliasOutcome::RemovedVerifiedAbsent), n);
