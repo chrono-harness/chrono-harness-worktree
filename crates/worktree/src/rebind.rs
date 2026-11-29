@@ -1,20 +1,76 @@
 //! Recreate metadata from explicit current identities; never infer a lost index.
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub enum RebindIdentity { Plan, Source, Config, BranchIndex }
+
+/// Revalidate each observation before requesting the next Git or filesystem input.
+pub fn check_rebind_identity(kind: RebindIdentity, matches: bool) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == matches,
+        !matches ==> out->Err_0@ == match kind {
+            RebindIdentity::Plan => "rebind plan changed"@,
+            RebindIdentity::Source => "rebind source or branch changed"@,
+            RebindIdentity::Config => "rebind configuration changed"@,
+            RebindIdentity::BranchIndex => "rebind branch HEAD or explicit index tree mismatch"@,
+        },
+{
+    if matches { return Ok(()); }
+    Err(match kind {
+        RebindIdentity::Plan => "rebind plan changed",
+        RebindIdentity::Source => "rebind source or branch changed",
+        RebindIdentity::Config => "rebind configuration changed",
+        RebindIdentity::BranchIndex => "rebind branch HEAD or explicit index tree mismatch",
+    })
+}
+
+
+pub fn rebind_inventory_conflict(
+    resuming: bool, target: bool, donor: bool, overlaps_target: bool,
+    overlaps_donor: bool, owns_branch: bool,
+) -> (conflict: bool)
+    ensures conflict == ((overlaps_donor && !(resuming && donor))
+        || (!target && (overlaps_target || (owns_branch && !(resuming && donor))))),
+{
+    let own_donor = resuming && donor;
+    (overlaps_donor && !own_donor) || (!target && (overlaps_target || (owns_branch && !own_donor)))
+}
+
+pub fn rebind_observation_mode_invalid(inspect: bool, has_expected: bool) -> (wrong_mode: bool)
+    ensures wrong_mode == ((inspect && has_expected) || (!inspect && !has_expected)),
+{
+    inspect == has_expected
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::document::{no_symlink_parents, relative_path};
+#[cfg(not(verus_keep_ghost))]
 use crate::facts;
+#[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     maintenance,
     rebind_inputs::{self, Expected},
     recovery,
     start::Runner,
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
@@ -26,10 +82,12 @@ pub(crate) struct Binding {
     donor: String,
     pub(crate) expected: Option<Expected>,
 }
+#[cfg(not(verus_keep_ghost))]
 fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "rebind path is not UTF-8".into())
 }
+#[cfg(not(verus_keep_ghost))]
 fn absent(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -37,6 +95,7 @@ fn absent(path: &Path) -> Result<(), String> {
         Ok(_) => Err(format!("rebind output already exists: {}", path.display())),
     }
 }
+#[cfg(not(verus_keep_ghost))]
 fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> {
     let path = root.join(path);
     let parent = fs::canonicalize(path.parent().ok_or("rebind output lacks parent")?)
@@ -47,9 +106,11 @@ fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> 
     }
     Ok(result)
 }
+#[cfg(not(verus_keep_ghost))]
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
+#[cfg(not(verus_keep_ghost))]
 fn stable_source(
     r: &mut Runner,
     root: &Path,
@@ -59,25 +120,28 @@ fn stable_source(
     branch: &str,
     head: &str,
 ) -> Result<(), String> {
-    if recovery::state_bytes(root, plan_path)? != bytes {
-        return Err("rebind plan changed".into());
-    }
-    if r.oid(root, "HEAD")? != report["source_commit"].as_str().unwrap()
-        || r.oid(root, branch)? != head
-    {
-        return Err("rebind source or branch changed".into());
-    }
-    if fs::read(root.join(report["config_path"].as_str().unwrap())).map_err(|e| e.to_string())?
-        != r.blob(
-            root,
-            report["source_commit"].as_str().unwrap(),
-            report["config_path"].as_str().unwrap(),
-        )?
-    {
-        return Err("rebind configuration changed".into());
-    }
+    check_rebind_identity(
+        RebindIdentity::Plan,
+        maintenance::unchanged_report(&recovery::state_bytes(root, plan_path)?, bytes),
+    )?;
+    check_rebind_identity(
+        RebindIdentity::Source,
+        facts::identity_text(report["source_commit"].as_str(), &r.oid(root, "HEAD")?),
+    )?;
+    check_rebind_identity(
+        RebindIdentity::Source,
+        facts::identity_text(Some(&r.oid(root, branch)?), head),
+    )?;
+    let config_path = report["config_path"].as_str().unwrap();
+    let current = fs::read(root.join(config_path)).map_err(|e| e.to_string())?;
+    let recorded = r.blob(root, report["source_commit"].as_str().unwrap(), config_path)?;
+    check_rebind_identity(
+        RebindIdentity::Config,
+        maintenance::unchanged_report(&current, &recorded),
+    )?;
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 impl Binding {
     pub(crate) fn execute(
         self,
@@ -97,7 +161,7 @@ impl Binding {
         if Path::new(&self.metadata_id).components().count() != 1 {
             return Err("metadata_id must name one explicit worktrees member".into());
         }
-        if inspect == self.expected.is_some() {
+        if rebind_observation_mode_invalid(inspect, self.expected.is_some()) {
             return Err(
                 "inspection requires expected:null; rebind requires observed identities".into(),
             );
@@ -111,11 +175,19 @@ impl Binding {
         }) {
             return Err("rebind branch lacks a registered work prefix".into());
         }
-        if r.oid(root, &branch)? != head
-            || r.oid(root, &format!("{head}^{{commit}}"))? != head
-            || r.oid(root, &format!("{}^{{tree}}", self.index_tree))? != self.index_tree
-        {
-            return Err("rebind branch HEAD or explicit index tree mismatch".into());
+        for (reference, expected) in [
+            (branch.clone(), head),
+            (format!("{head}^{{commit}}"), head),
+            (
+                format!("{}^{{tree}}", self.index_tree),
+                self.index_tree.as_str(),
+            ),
+        ] {
+            let oid = r.oid(root, &reference)?;
+            check_rebind_identity(
+                RebindIdentity::BranchIndex,
+                facts::identity_text(Some(&oid), expected),
+            )?;
         }
         let requested = root.join(&self.path);
         if !fs::symlink_metadata(&requested)
@@ -171,12 +243,14 @@ impl Binding {
             if i == 0 && path == target {
                 return Err("cannot rebind main worktree".into());
             }
-            if (overlap(path, &donor) && !(continuation.is_some() && path == donor))
-                || (path != target
-                    && (overlap(path, &target)
-                        || (row.get("branch") == Some(&branch)
-                            && !(continuation.is_some() && path == donor))))
-            {
+            if rebind_inventory_conflict(
+                continuation.is_some(),
+                path == target,
+                path == donor,
+                overlap(path, &target),
+                overlap(path, &donor),
+                row.get("branch") == Some(&branch),
+            ) {
                 return Err("rebind path or branch belongs to another worktree".into());
             }
         }

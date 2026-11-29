@@ -1,9 +1,87 @@
 //! One preservation and attachment path, shared by initial and resumed rebind.
+use vstd::contrib::exec_spec::ExecSpecEq;
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub enum BackupPointer { Preserved, CheckOriginal, Reject }
+
+pub fn rebind_backup_pointer(matches: bool, complete: bool, saved: bool) -> (next: BackupPointer)
+    ensures (next is Preserved) == matches,
+        (next is CheckOriginal) == (!matches && !complete && !saved),
+        (next is Reject) == (!matches && (complete || saved)),
+{
+    if matches { BackupPointer::Preserved } else if complete || saved { BackupPointer::Reject }
+    else { BackupPointer::CheckOriginal }
+}
+
+pub enum RebindLockCheck { VerifyOwner, VerifyCompleted, Reject }
+
+pub fn rebind_lock_check(locked: bool, target_points_to_donor: bool) -> (next: RebindLockCheck)
+    ensures (next is VerifyOwner) == locked,
+        (next is VerifyCompleted) == (!locked && target_points_to_donor),
+        (next is Reject) == (!locked && !target_points_to_donor),
+{
+    if locked { RebindLockCheck::VerifyOwner }
+    else if target_points_to_donor { RebindLockCheck::VerifyCompleted }
+    else { RebindLockCheck::Reject }
+}
+
+pub fn rebind_unlocked_attachment(donor_exists: bool, backlink_matches_target: bool) -> (ok: bool)
+    ensures ok == (!donor_exists && backlink_matches_target),
+{ !donor_exists && backlink_matches_target }
+
+pub fn rebind_can_verify_index(same_metadata: bool, locked: bool) -> (ok: bool)
+    ensures ok == (same_metadata && !locked),
+{ same_metadata && !locked }
+
+pub fn rebind_index(observed: Option<&str>, expected: &str) -> (out: Result<bool, &'static str>)
+    ensures match observed {
+        None => out == Ok::<bool, &str>(false),
+        Some(tree) => if tree@ == expected@ { out == Ok::<bool, &str>(true) } else {
+            out.is_err() && out->Err_0@ == "rebound index differs from explicit tree; preserve it"@
+        }
+    },
+{
+    match observed {
+        None => Ok(false),
+        Some(tree) if <&str>::exec_eq(tree, expected) => Ok(true),
+        Some(_) => Err("rebound index differs from explicit tree; preserve it"),
+    }
+}
+
+
+pub fn rebind_metadata_preserved(
+    complete: bool, saved_matches: bool, original_absent: bool,
+    saved_absent: bool, original_matches: bool,
+) -> (admitted: bool)
+    ensures admitted == ((saved_matches && original_absent)
+        || (!complete && saved_absent && original_matches)),
+{
+    (saved_matches && original_absent) || (!complete && saved_absent && original_matches)
+}
+
+pub fn rebind_attachment_matches(
+    target: bool, head: bool, branch: bool, locked: bool, prunable: bool,
+) -> (verified: bool)
+    ensures verified == (target && head && branch && !locked && !prunable),
+{
+    target && head && branch && !locked && !prunable
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     rebind_inputs::{self as inputs, Expected},
     start::{self, Runner},
 };
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
     io::Write,
@@ -11,6 +89,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) struct Scope<'a> {
     pub root: &'a Path,
     pub target: &'a Path,
@@ -23,10 +102,12 @@ pub(crate) struct Scope<'a> {
     pub token: &'a str,
     pub expected: &'a Expected,
 }
+#[cfg(not(verus_keep_ghost))]
 fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "rebind path is not UTF-8".into())
 }
+#[cfg(not(verus_keep_ghost))]
 fn directory(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -38,6 +119,7 @@ fn directory(path: &Path) -> Result<bool, String> {
         )),
     }
 }
+#[cfg(not(verus_keep_ghost))]
 fn entries(path: &Path, allowed: &[&str]) -> Result<(), String> {
     if directory(path)? {
         for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -52,10 +134,12 @@ fn entries(path: &Path, allowed: &[&str]) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     inputs::identity(path)?.ok_or("required rebind file is absent")?;
     fs::read(path).map_err(|e| e.to_string())
 }
+#[cfg(not(verus_keep_ghost))]
 fn pointer(checkout: &Path) -> Result<Option<PathBuf>, String> {
     if inputs::identity(&checkout.join(".git"))?.is_none() {
         return Ok(None);
@@ -70,6 +154,7 @@ fn pointer(checkout: &Path) -> Result<Option<PathBuf>, String> {
         path.trim_end_matches('\n'),
     )?))
 }
+#[cfg(not(verus_keep_ghost))]
 fn digest(path: &Path) -> Result<Option<String>, String> {
     if directory(path)? {
         Ok(Some(
@@ -82,24 +167,35 @@ fn digest(path: &Path) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
+#[cfg(not(verus_keep_ghost))]
 impl Scope<'_> {
     fn preserved(&self, complete: bool) -> Result<(), String> {
         entries(self.backup, &["gitfile", "metadata"])?;
         let saved_pointer = inputs::identity(&self.backup.join("gitfile"))?;
-        if saved_pointer != self.expected.gitfile {
-            if complete
-                || saved_pointer.is_some()
-                || inputs::identity(&self.target.join(".git"))? != self.expected.gitfile
-            {
+        match rebind_backup_pointer(
+            saved_pointer == self.expected.gitfile,
+            complete,
+            saved_pointer.is_some(),
+        ) {
+            BackupPointer::Preserved => (),
+            BackupPointer::CheckOriginal => {
+                if inputs::identity(&self.target.join(".git"))? != self.expected.gitfile {
+                    return Err("preserved Git pointer identity changed or is missing".into());
+                }
+            }
+            BackupPointer::Reject => {
                 return Err("preserved Git pointer identity changed or is missing".into());
             }
         }
         let saved = digest(&self.backup.join("metadata"))?;
         let original = digest(self.metadata)?;
-        if saved == self.expected.metadata && original.is_none() {
-            return Ok(());
-        }
-        if !complete && saved.is_none() && original == self.expected.metadata {
+        if rebind_metadata_preserved(
+            complete,
+            saved == self.expected.metadata,
+            original.is_none(),
+            saved.is_none(),
+            original == self.expected.metadata,
+        ) {
             return Ok(());
         }
         Err("preserved metadata identity changed, duplicated or is missing".into())
@@ -148,15 +244,27 @@ impl Scope<'_> {
         }
         let lock = inputs::identity(&metadata.join("locked"))?;
         let locked = lock.is_some();
-        if locked {
-            if bytes(&metadata.join("locked"))? != format!("{}\n", self.token).as_bytes() {
-                return Err("rebind ownership lock mismatch".into());
+        match rebind_lock_check(locked, from_target.as_ref() == Some(&metadata)) {
+            RebindLockCheck::VerifyOwner => {
+                let owner = bytes(&metadata.join("locked"))?;
+                if !crate::maintenance::unchanged_report(
+                    &owner,
+                    format!("{}\n", self.token).as_bytes(),
+                ) {
+                    return Err("rebind ownership lock mismatch".into());
+                }
             }
-        } else if from_target.as_ref() != Some(&metadata)
-            || directory(self.donor)?
-            || backlink != self.target.join(".git")
-        {
-            return Err("unlocked rebind is not a completed attachment".into());
+            RebindLockCheck::VerifyCompleted => {
+                if !rebind_unlocked_attachment(
+                    directory(self.donor)?,
+                    backlink == self.target.join(".git"),
+                ) {
+                    return Err("unlocked rebind is not a completed attachment".into());
+                }
+            }
+            RebindLockCheck::Reject => {
+                return Err("unlocked rebind is not a completed attachment".into());
+            }
         }
         let head = bytes(&metadata.join("HEAD"))?;
         if head != format!("{}\n", self.head).as_bytes()
@@ -172,18 +280,17 @@ impl Scope<'_> {
         Ok(Some((metadata, locked)))
     }
     fn index(&self, r: &mut Runner, metadata: &Path) -> Result<bool, String> {
-        if inputs::identity(&metadata.join("index"))?.is_none() {
-            return Ok(false);
-        }
-        let location = if pointer(self.donor)?.as_deref() == Some(metadata) {
-            self.donor
+        let observed = if inputs::identity(&metadata.join("index"))?.is_some() {
+            let location = if pointer(self.donor)?.as_deref() == Some(metadata) {
+                self.donor
+            } else {
+                self.target
+            };
+            Some(r.text(location, &["write-tree"])?)
         } else {
-            self.target
+            None
         };
-        if r.text(location, &["write-tree"])?.trim() != self.tree {
-            return Err("rebound index differs from explicit tree; preserve it".into());
-        }
-        Ok(true)
+        rebind_index(observed.as_deref().map(str::trim), self.tree).map_err(str::to_owned)
     }
     pub(crate) fn finish(
         &self,
@@ -350,16 +457,18 @@ impl Scope<'_> {
         let (after, lock) = self
             .allocation()?
             .ok_or("completed attachment is missing")?;
-        if after != metadata || lock || !self.index(r, &after)? {
+        if !rebind_can_verify_index(after == metadata, lock) || !self.index(r, &after)? {
             return Err("attachment changed after unlock".into());
         }
         if !r.inventory(self.root)?.iter().any(|row| {
-            row.get("worktree")
-                .is_some_and(|p| Path::new(p) == self.target)
-                && row.get("HEAD").map(String::as_str) == Some(self.head)
-                && row.get("branch").map(String::as_str) == Some(self.branch)
-                && !row.contains_key("locked")
-                && !row.contains_key("prunable")
+            rebind_attachment_matches(
+                row.get("worktree")
+                    .is_some_and(|p| Path::new(p) == self.target),
+                row.get("HEAD").map(String::as_str) == Some(self.head),
+                row.get("branch").map(String::as_str) == Some(self.branch),
+                row.contains_key("locked"),
+                row.contains_key("prunable"),
+            )
         }) {
             return Err("completed attachment identity changed".into());
         }
