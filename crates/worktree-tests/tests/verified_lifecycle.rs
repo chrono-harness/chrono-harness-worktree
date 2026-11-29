@@ -216,6 +216,64 @@ fn custody_and_shared_survivors(release: bool, owner: &str, branch: &str, reason
 }
 
 #[cfg(verus_keep_ghost)]
+fn owner_lease_admission_and_lock_boundaries(full_ref: String, linked_ref: String, stat_error: u8) {
+    use policy::evidence_retirement::*;
+    let schema = "chrono-worktree-automatic-cleanup/v2";
+    let active = "active";
+    let disposed = "disposed";
+    proof {
+        reveal_strlit("active"); reveal_strlit("disposed"); reveal_strlit("");
+        reveal_strlit("chrono-worktree-automatic-cleanup/v2");
+        assert(active@.len() != disposed@.len());
+        assert(schema@.len() != ""@.len());
+    }
+    expect(policy_owner(true, schema, true, true, false));
+    expect(policy_owner(true, schema, true, false, true));
+    expect(!policy_owner(false, schema, true, true, true));
+    expect(!policy_owner(true, "", true, true, true));
+    expect(!policy_owner(true, schema, false, true, true));
+    expect(!policy_owner(true, schema, true, false, false));
+    expect(owner_directory(true, true));
+    expect(!owner_directory(true, false)); expect(!owner_directory(false, true));
+    expect(enrollment_binding(true, true, true, true));
+    expect(!enrollment_binding(false, true, true, true));
+    expect(!enrollment_binding(true, false, true, true));
+    expect(!enrollment_binding(true, true, false, true));
+    expect(!enrollment_binding(true, true, true, false));
+    expect(current_entry(true, active)); expect(!current_entry(false, active));
+    expect(!current_entry(true, disposed));
+    expect(git_ownership(1, false, false)); expect(!git_ownership(2, false, false));
+    expect(!git_ownership(0, false, false)); expect(!git_ownership(1, true, false));
+    expect(!git_ownership(1, false, true));
+    expect(available_enrollment(active, false, 0));
+    expect(!available_enrollment(disposed, false, 0));
+    expect(!available_enrollment(active, true, 0));
+    expect(!available_enrollment(active, false, 1));
+    let main = lock_reference(true, full_ref, || -> String requires false { String::new() });
+    assert(main == full_ref);
+    let linked = lock_reference(false, main, || -> (r: String) ensures r == linked_ref { linked_ref });
+    assert(linked == linked_ref);
+    let found = observed_presence(Ok::<(), u8>(()), false);
+    let missing = observed_presence(Err::<(), u8>(stat_error), true);
+    let unknown = observed_presence(Err::<(), u8>(stat_error), false);
+    assert(found == Ok::<bool, u8>(true) && missing == Ok::<bool, u8>(false));
+    assert(unknown == Err::<bool, u8>(stat_error));
+}
+
+#[cfg(verus_keep_ghost)]
+fn retained_contents_and_source_selection(digest: &str, other: &str, n: u64, m: u64)
+    requires digest@ != other@, n != m,
+{
+    use policy::evidence_retirement::{content_identity, protected_source, attempt_complete};
+    expect(content_identity(digest, n, digest, n));
+    expect(!content_identity(digest, n, other, n));
+    expect(!content_identity(digest, n, digest, m));
+    expect(protected_source(true, false)); expect(protected_source(false, true));
+    expect(!protected_source(false, false));
+    expect(!attempt_complete(1)); expect(attempt_complete(0));
+}
+
+#[cfg(verus_keep_ghost)]
 fn alias_and_survivor_rechecks(dev: u64, ino: u64, new_dev: u64, new_ino: u64, stat_error: String)
     requires dev != new_dev, ino != new_ino,
 {
