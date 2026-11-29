@@ -561,6 +561,13 @@ fn migration_retains_the_original_records_when_resumed_after_archiving() {
             "checks the result",
         )
         .unwrap();
+        fs::write(allocation.join("stdout.bin"), format!("output {i}")).unwrap();
+        fs::write(allocation.join("stderr.bin"), b"").unwrap();
+        fs::write(
+            allocation.join("binding.json"),
+            serde_json::to_vec(&json!({"output": i})).unwrap(),
+        )
+        .unwrap();
         artifact.seal().unwrap();
         if i >= 4 {
             artifact.release("reader", "result received").unwrap();
