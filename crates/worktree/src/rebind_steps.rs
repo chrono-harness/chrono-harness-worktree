@@ -1,4 +1,8 @@
 //! One preservation and attachment path, shared by initial and resumed rebind.
+#[cfg(verus_keep_ghost)]
+use super::maintenance_verification::unchanged_report;
+#[cfg(not(verus_keep_ghost))]
+use crate::maintenance::unchanged_report;
 use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -6,6 +10,13 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+/// Only a donor pointing to this exact allocation can supply its Git index.
+pub fn allocated_checkout<T>(pointer: Option<&[u8]>, metadata: &[u8], donor: T, target: T) -> (checkout: T)
+    ensures checkout == if pointer matches Some(path) && path@ == metadata@ { donor } else { target },
+{
+    match pointer { Some(path) if unchanged_report(path,metadata) => donor, _ => target }
+}
 
 pub enum PointerState { Original, Attached, Missing, Disagreement }
 pub fn allocation_pointers(old: bool, donor: bool, target: bool, agree: bool) -> (state: PointerState)
@@ -140,7 +151,7 @@ use serde_json::{Value, json as value};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -359,14 +370,20 @@ impl Scope<'_> {
         }
         Ok(Some((metadata, locked)))
     }
+    fn location(&self, metadata: &Path) -> Result<&Path, String> {
+        let donor_pointer = pointer(self.donor)?;
+        Ok(allocated_checkout(
+            donor_pointer
+                .as_ref()
+                .map(|path| path.as_os_str().as_bytes()),
+            metadata.as_os_str().as_bytes(),
+            self.donor,
+            self.target,
+        ))
+    }
     fn index(&self, r: &mut Runner, metadata: &Path) -> Result<bool, String> {
         let observed = if inputs::identity(&metadata.join("index"))?.is_some() {
-            let location = if pointer(self.donor)?.as_deref() == Some(metadata) {
-                self.donor
-            } else {
-                self.target
-            };
-            Some(r.text(location, &["write-tree"])?)
+            Some(r.text(self.location(metadata)?, &["write-tree"])?)
         } else {
             None
         };
@@ -449,11 +466,7 @@ impl Scope<'_> {
             .allocation()?
             .ok_or("donor pointer missing after creation")?;
         report["new_metadata_path"] = value!(metadata);
-        let location = if pointer(self.donor)?.as_ref() == Some(&metadata) {
-            self.donor
-        } else {
-            self.target
-        };
+        let location = self.location(&metadata)?;
         self.visible()?;
         self.preserved(true)?;
         stable(r, report)?;

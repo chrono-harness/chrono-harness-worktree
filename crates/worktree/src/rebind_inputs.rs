@@ -82,6 +82,20 @@ pub fn exclude_git_entry(exclude: bool, relative: &[u8]) -> (skip: bool)
 
 pub enum RebindEntry { Symlink, File, Directory, Unsupported }
 
+/// The filesystem root is outside this stack. A parent component can consume
+/// exactly one normal component and never consumes the root.
+pub fn pop_pointer_parent<T>(parts: &mut Vec<T>) -> (out: Result<(), &'static str>)
+    ensures if old(parts)@.len() == 0 {
+        out == Err::<(), &str>("Git pointer escapes filesystem root") && parts@ == old(parts)@
+    } else {
+        out == Ok::<(), &str>(()) && parts@ == old(parts)@.drop_last()
+    },
+{
+    match parts.pop() {
+        Some(_) => Ok(()), None => Err("Git pointer escapes filesystem root"),
+    }
+}
+
 pub enum PhysicalRole { Target, Metadata, Gitfile }
 pub enum PhysicalInput { Missing, Use, Reject }
 /// The target must already exist. Only the declared metadata and pointer may be absent.
@@ -166,18 +180,18 @@ pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) ->
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
+    let joined = base.join(value);
     let mut path = PathBuf::new();
-    for part in base.join(value).components() {
+    let mut parts = Vec::new();
+    for part in joined.components() {
         match part {
             Component::CurDir => (),
-            Component::ParentDir => {
-                if !path.pop() {
-                    return Err("Git pointer escapes filesystem root".into());
-                }
-            }
-            _ => path.push(part.as_os_str()),
+            Component::ParentDir => pop_pointer_parent(&mut parts)?,
+            Component::Normal(name) => parts.push(name),
+            Component::Prefix(_) | Component::RootDir => path.push(part.as_os_str()),
         }
     }
+    path.extend(parts);
     Ok(path)
 }
 #[cfg(not(verus_keep_ghost))]
