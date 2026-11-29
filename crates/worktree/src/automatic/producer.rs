@@ -200,7 +200,7 @@ use std::sync::Arc;
 #[cfg(not(verus_keep_ghost))]
 mod body;
 #[cfg(not(verus_keep_ghost))]
-mod layout_migration;
+pub(crate) mod layout_migration;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod rolling;
 #[cfg(not(verus_keep_ghost))]

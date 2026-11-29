@@ -38,6 +38,31 @@ fn expect_protected(value: bool)
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn paged_registration_preserves_references_and_resumes_exact_writes() {
+    broadcast use vstd::array::group_array_axioms;
+    expect_protected(policy::page_bucket(&[48u8]));
+    expect_protected(policy::page_bucket(&[57u8]));
+    expect_protected(policy::page_bucket(&[97u8]));
+    expect_protected(policy::page_bucket(&[102u8]));
+    expect_protected(!policy::page_bucket(&[65u8]));
+    expect_protected(!policy::page_bucket(&[103u8]));
+    expect_protected(!policy::page_bucket(&[]));
+    expect_protected(!policy::page_bucket(&[97u8, 97]));
+    expect_protected(policy::accepts_page_record(true, true, false, true, false));
+    expect_protected(policy::accepts_page_record(true, true, false, false, true));
+    expect_protected(!policy::accepts_page_record(true, true, false, false, false));
+    expect_protected(!policy::accepts_page_record(true, true, true, true, true));
+    expect_protected(!policy::accepts_page_record(false, true, false, true, true));
+    expect_protected(!policy::accepts_page_record(true, false, false, true, true));
+    let original = [49u8, 50];
+    let same = [49u8, 50];
+    let changed = [49u8, 51];
+    expect_protected(policy::prepared_registration_matches(&same, &original));
+    expect_protected(!policy::prepared_registration_matches(&changed, &original));
+    expect_protected(!policy::prepared_registration_matches(&[49u8], &original));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn registered_directory_matches_whole_git_components() {
     broadcast use vstd::array::group_array_axioms;
     // "a//" names the same physical directory as "a/".
@@ -505,4 +530,116 @@ fn native_check_matches_the_compiled_host_input() {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", deployed.display())),
         native_check_script().as_bytes()
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn migration_retains_the_original_records_when_resumed_after_archiving() {
+    use chrono_worktree::RetainedArtifact;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let test = tempfile::tempdir().unwrap();
+    let directory = test.path().canonicalize().unwrap().join("producer");
+    fs::create_dir(&directory).unwrap();
+    let producer = "example-records";
+    let candidate = "b71029b26d9b4cbdec5bd7a0e9bfe047f0ecc95a";
+    let owner = directory.join("objects.json");
+    let records = directory.join("producer-records");
+    let mut originals = Vec::new();
+    for i in 0..7 {
+        let object = format!("output-{i}");
+        let allocation = directory.join(&object);
+        fs::create_dir(&allocation).unwrap();
+        let artifact = RetainedArtifact::begin(
+            &directory,
+            producer,
+            &allocation,
+            &["target".into()],
+            "reader",
+            "checks the result",
+        )
+        .unwrap();
+        artifact.seal().unwrap();
+        if i >= 4 {
+            artifact.release("reader", "result received").unwrap();
+        }
+        let file = format!("{:x}.json", Sha256::digest(object.as_bytes()));
+        let record: Value =
+            serde_json::from_slice(&fs::read(records.join(&file)).unwrap()).unwrap();
+        originals.push((file, record));
+    }
+    let mut paged_owner: Value = serde_json::from_slice(&fs::read(&owner).unwrap()).unwrap();
+    paged_owner["record_layout"] = json!("sha256-nibble/v1");
+    let owner_bytes = serde_json::to_vec(&paged_owner).unwrap();
+    fs::write(&owner, &owner_bytes).unwrap();
+    let owner_sha = format!("{:x}", Sha256::digest(&owner_bytes));
+    for (file, record) in &mut originals {
+        record["owner_sha256"] = json!(owner_sha);
+        record["object"]["disposable_directory"] = json!(true);
+        let bucket = records.join(&file[..1]);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join(&*file), serde_json::to_vec(record).unwrap()).unwrap();
+        fs::remove_file(records.join(&*file)).unwrap();
+    }
+
+    let stopped =
+        RetainedArtifact::partition_with_observer(&directory, producer, candidate, |stage| {
+            if stage == "paged-buckets-archived" {
+                return Err("stop after archiving".into());
+            }
+            Ok(())
+        });
+    assert_eq!(stopped.unwrap_err(), "stop after archiving");
+    assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+
+    // An independently changed prepared file must survive the failed resume.
+    let prepared = records.join(&originals[0].0);
+    let expected = fs::read(&prepared).unwrap();
+    fs::write(&prepared, b"foreign write").unwrap();
+    let retry =
+        || RetainedArtifact::partition_with_observer(&directory, producer, candidate, |_| Ok(()));
+    assert_eq!(
+        retry().unwrap_err(),
+        "producer partition cannot replace an unknown registration"
+    );
+    assert_eq!(fs::read(&prepared).unwrap(), b"foreign write");
+    assert_eq!(fs::read(&owner).unwrap(), owner_bytes);
+    fs::write(&prepared, expected).unwrap();
+
+    let result = retry().unwrap();
+    assert_eq!(result["status"], "partitioned");
+    assert_eq!(result["objects"], 7);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(directory.join(result["receipt"]["path"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["registrations"].as_array().unwrap().len(), 7);
+    assert_eq!(receipt["disposal"], "not-performed");
+    assert_eq!(
+        fs::read(directory.join(receipt["source"]["path"].as_str().unwrap())).unwrap(),
+        owner_bytes
+    );
+    let mut unreleased = 0;
+    for (file, mut old) in originals {
+        let entry = receipt["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == format!("producer-records/{file}"))
+            .unwrap();
+        let retained =
+            fs::read(directory.join(entry["original"]["path"].as_str().unwrap())).unwrap();
+        assert_eq!(retained, serde_json::to_vec(&old).unwrap());
+        let active: Value = serde_json::from_slice(&fs::read(records.join(file)).unwrap()).unwrap();
+        let old_fields = old["object"].as_object_mut().unwrap();
+        assert_eq!(old_fields.remove("disposable_directory"), Some(json!(true)));
+        assert_eq!(active["object"], old["object"]);
+        if active["object"]["consumers"]["reader"]["released"] == false {
+            unreleased += 1;
+        }
+    }
+    assert_eq!(unreleased, 4);
+    assert_eq!(retry().unwrap()["status"], "already-current");
 }

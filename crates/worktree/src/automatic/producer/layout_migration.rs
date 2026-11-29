@@ -1,6 +1,41 @@
 //! 显式转换仍被实际消费者保管的旧分页登记；普通运行不读取旧形状。
+#[cfg(verus_keep_ghost)]
+use super::facts;
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::facts;
+use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
 
+verus! {
+/// Old paged stores use a single lowercase SHA-256 digit per bucket.
+pub fn page_bucket(name: &[u8]) -> (valid: bool)
+    ensures valid == (name.len() == 1 && facts::lowercase_hex(name@[0])),
+{
+    name.len() == 1 && facts::is_lowercase_hex(name[0])
+}
+
+/// Rolling-directory custody cannot be inferred from an old registration.
+pub fn accepts_page_record(bucket_matches: bool, name_matches: bool, rolling: bool,
+    has_references: bool, has_lease: bool) -> (valid: bool)
+    ensures valid == (bucket_matches && name_matches && !rolling && (has_references || has_lease)),
+{
+    bucket_matches && name_matches && !rolling && (has_references || has_lease)
+}
+
+/// A retry may reuse only the exact registration already prepared for this activation.
+pub fn prepared_registration_matches(actual: &[u8], expected: &[u8]) -> (matches: bool)
+    ensures matches == (actual@ == expected@),
+{
+    proof {
+        assert(actual.deep_view() =~= actual@);
+        assert(expected.deep_view() =~= expected@);
+    }
+    <&[u8]>::exec_eq(actual, expected)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreviousOwner {
@@ -13,6 +48,7 @@ struct PreviousOwner {
 
 // These superseded fields remain in each retained original. They do not grant
 // new whole-directory ownership, release references, or become runtime policy.
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[allow(dead_code)] // Decode the retained custody contract; only its exclusion addresses are executed.
@@ -29,6 +65,7 @@ struct PreviousCustody {
     directory_custody: Option<Receipt>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct PreviousRecord {
     name: String,
     bytes: Vec<u8>,
@@ -37,6 +74,7 @@ struct PreviousRecord {
     custody: PreviousCustody,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn regular(path: &Path) -> Result<Vec<u8>, String> {
     if !fs::symlink_metadata(path)
         .map_err(|e| e.to_string())?
@@ -47,22 +85,17 @@ fn regular(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| e.to_string())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn keep(path: &Path, bytes: &[u8]) -> Result<(), String> {
     match fs::symlink_metadata(path) {
-        Ok(_) if regular(path)? == bytes => Ok(()),
+        Ok(_) if prepared_registration_matches(&regular(path)?, bytes) => Ok(()),
         Ok(_) => Err("producer partition cannot replace an unknown registration".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_bytes(path, bytes, true),
         Err(e) => Err(e.to_string()),
     }
 }
 
-fn bucket(name: &str) -> bool {
-    name.len() == 1
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
+#[cfg(not(verus_keep_ghost))]
 fn snapshot(
     records: &Path,
     archive: &Path,
@@ -77,13 +110,10 @@ fn snapshot(
                 .file_name()
                 .into_string()
                 .map_err(|_| "producer partition name is not UTF8")?;
-            if !bucket(&name) {
+            if !page_bucket(name.as_bytes()) {
                 if parent == records
                     && name.strip_suffix(".json").is_some_and(|name| {
-                        name.len() == 64
-                            && name
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        crate::verified_owner_publication::valid_stage_digest(name.as_bytes())
                     })
                 {
                     continue; // Exact prepared current registrations are checked before activation.
@@ -144,11 +174,13 @@ fn snapshot(
                     .unwrap()
                     .to_str()
                     .unwrap();
-                if file.as_bytes()[0] != name.as_bytes()[0]
-                    || entry.file_name() != file
-                    || object.rolling.is_some()
-                    || (object.consumers.is_empty() && object.cache_lease.is_none())
-                {
+                if !accepts_page_record(
+                    file.as_bytes()[0] == name.as_bytes()[0],
+                    entry.file_name() == file,
+                    object.rolling.is_some(),
+                    !object.consumers.is_empty(),
+                    object.cache_lease.is_some(),
+                ) {
                     return Err("producer partition original address differs".into());
                 }
                 result.push(PreviousRecord {
@@ -165,6 +197,7 @@ fn snapshot(
     Ok((buckets, result))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn partition(
     directory: &Path,
     producer: &str,
@@ -331,18 +364,18 @@ pub(super) fn partition(
         let mut seen = BTreeSet::new();
         for entry in fs::read_dir(&records).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if entry.file_name().to_str().is_some_and(bucket) {
+            if page_bucket(entry.file_name().as_encoded_bytes()) {
                 continue;
             }
             let file = entry.file_name();
             let expected = prepared
                 .get(&file)
                 .ok_or("producer partition has unknown prepared registrations")?;
-            if regular(&no_symlink_parents(
+            let actual = regular(&no_symlink_parents(
                 &records,
                 file.to_str().ok_or("producer partition name is not UTF8")?,
-            )?)? != *expected
-            {
+            )?)?;
+            if !prepared_registration_matches(&actual, expected) {
                 return Err("producer partition prepared registration changed".into());
             }
             seen.insert(file);

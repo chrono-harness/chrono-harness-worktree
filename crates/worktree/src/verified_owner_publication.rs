@@ -17,6 +17,13 @@ mod artifact_disposal;
 use crate::artifact_disposal;
 pub use artifact_disposal::{contains_source, disposal_directory, inventory_contains_source};
 
+#[cfg(verus_keep_ghost)]
+#[path = "automatic/producer/layout_migration.rs"]
+mod layout_migration;
+#[cfg(not(verus_keep_ghost))]
+use crate::automatic::producer::layout_migration;
+pub use layout_migration::{accepts_page_record, page_bucket, prepared_registration_matches};
+
 verus! {
 
 /// 共享物理状态只绑定所有权协议和地址，不绑定每个工作树的清理选择。
