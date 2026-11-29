@@ -48,12 +48,12 @@ fn paged_registration_preserves_references_and_resumes_exact_writes() {
     expect_protected(!policy::page_bucket(&[103u8]));
     expect_protected(!policy::page_bucket(&[]));
     expect_protected(!policy::page_bucket(&[97u8, 97]));
-    expect_protected(policy::accepts_page_record(true, true, false, true, false));
-    expect_protected(policy::accepts_page_record(true, true, false, false, true));
-    expect_protected(!policy::accepts_page_record(true, true, false, false, false));
-    expect_protected(!policy::accepts_page_record(true, true, true, true, true));
-    expect_protected(!policy::accepts_page_record(false, true, false, true, true));
-    expect_protected(!policy::accepts_page_record(true, false, false, true, true));
+    expect_protected(policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, true, false));
+    expect_protected(policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, false, true));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], false, false, false));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 98], &[97u8, 98], true, true, true));
+    expect_protected(!policy::accepts_page_record(&[98u8], &[97u8, 98], &[97u8, 98], false, true, true));
+    expect_protected(!policy::accepts_page_record(&[97u8], &[97u8, 99], &[97u8, 98], false, true, true));
     let original = [49u8, 50];
     let same = [49u8, 50];
     let changed = [49u8, 51];
@@ -98,6 +98,33 @@ fn page_members_and_owner_are_bound_to_their_store() {
     expect_protected(matches!(none, Ok(None)));
     let pair = policy::page_metadata(Some("path"), Some("id")).unwrap().unwrap();
     expect_protected(<&str>::exec_eq(pair.0, "path") && <&str>::exec_eq(pair.1, "id"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn page_metadata_uses_the_object_address_and_each_observed_directory() {
+    use policy::PageDirectory::{Allocation, Metadata};
+    proof {
+        reveal_strlit("producer-metadata/"); reveal_strlit("a"); reveal_strlit("b");
+        reveal_strlit("producer-metadata/a"); reveal_strlit("other/a");
+        assert("producer-metadata/a"@ =~= "producer-metadata/"@ + "a"@);
+        assert("a"@[0] != "b"@[0]);
+        assert("producer-metadata/a"@[18] != ("producer-metadata/"@ + "b"@)[18]);
+    }
+    expect_protected(policy::page_metadata_address("producer-metadata/a", "a").is_ok());
+    let wrong_digest = policy::page_metadata_address("producer-metadata/a", "b");
+    expect_protected(<&str>::exec_eq(wrong_digest.unwrap_err(),
+        "producer partition original metadata address differs"));
+    expect_protected(policy::page_metadata_address("other/a", "a").is_err());
+    expect_protected(policy::page_directory_binding(Metadata, "a", "a").is_ok());
+    expect_protected(policy::page_directory_binding(Allocation, "a", "a").is_ok());
+    let other_metadata = policy::page_directory_binding(Metadata, "b", "a");
+    expect_protected(<&str>::exec_eq(other_metadata.unwrap_err(),
+        "producer partition original metadata identity differs"));
+    let other_allocation = policy::page_directory_binding(Allocation, "b", "a");
+    expect_protected(<&str>::exec_eq(other_allocation.unwrap_err(),
+        "producer partition original allocation identity differs"));
+    expect_protected(policy::unique_page_attachment(None).is_ok());
+    expect_protected(policy::unique_page_attachment(Some("first".to_string())).is_err());
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

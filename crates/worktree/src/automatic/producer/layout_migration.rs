@@ -5,7 +5,7 @@ use super::facts;
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*, string::StringExecFns};
 
 verus! {
 /// Old paged stores use a single lowercase SHA-256 digit per bucket.
@@ -16,11 +16,13 @@ pub fn page_bucket(name: &[u8]) -> (valid: bool)
 }
 
 /// Rolling-directory custody cannot be inferred from an old registration.
-pub fn accepts_page_record(bucket_matches: bool, name_matches: bool, rolling: bool,
+pub fn accepts_page_record(bucket: &[u8], observed: &[u8], expected: &[u8], rolling: bool,
     has_references: bool, has_lease: bool) -> (valid: bool)
-    ensures valid == (bucket_matches && name_matches && !rolling && (has_references || has_lease)),
+    ensures valid == (bucket.len() == 1 && expected.len() > 0 && bucket@[0] == expected@[0]
+        && observed@ == expected@ && !rolling && (has_references || has_lease)),
 {
-    bucket_matches && name_matches && !rolling && (has_references || has_lease)
+    bucket.len() == 1 && expected.len() > 0 && bucket[0] == expected[0]
+        && prepared_registration_matches(observed, expected) && !rolling && (has_references || has_lease)
 }
 
 /// An entry has one legitimate role at the source or archive location.
@@ -77,6 +79,49 @@ pub fn page_metadata<'a>(path: Option<&'a str>, identity: Option<&'a str>)
         (Some(p), Some(id)) => Ok(Some((p,id))),
         (None, None) => Ok(None),
         _ => Err("producer partition original metadata binding is partial"),
+    }
+}
+
+/// The adapter hashes the original object path; the stored name must include its full namespace.
+pub fn page_metadata_address(path: &str, object_digest: &str) -> (result: Result<(), &'static str>)
+    ensures result.is_ok() == (path@ == "producer-metadata/"@ + object_digest@),
+        result matches Err(error) ==> error@ == "producer partition original metadata address differs"@,
+{
+    let expected = "producer-metadata/".to_string().concat(object_digest);
+    if <&str>::exec_eq(path, expected.as_str()) { Ok(()) }
+    else { Err("producer partition original metadata address differs") }
+}
+
+pub enum PageDirectory { Metadata, Allocation }
+
+pub fn same_page_identity(observed: &str, declared: &str) -> (same: bool)
+    ensures same == (observed@ == declared@),
+{
+    <&str>::exec_eq(observed, declared)
+}
+
+pub fn page_directory_binding(kind: PageDirectory, observed: &str, declared: &str)
+    -> (result: Result<(), &'static str>)
+    ensures result.is_ok() == (observed@ == declared@),
+        result matches Err(error) ==> error@ == match kind {
+            PageDirectory::Metadata => "producer partition original metadata identity differs"@,
+            PageDirectory::Allocation => "producer partition original allocation identity differs"@,
+        },
+{
+    if same_page_identity(observed, declared) { return Ok(()); }
+    match kind {
+        PageDirectory::Metadata => Err("producer partition original metadata identity differs"),
+        PageDirectory::Allocation => Err("producer partition original allocation identity differs"),
+    }
+}
+
+pub fn unique_page_attachment(previous: Option<String>) -> (result: Result<(), &'static str>)
+    ensures result.is_ok() == (previous is None),
+        result matches Err(error) ==> error@ == "producer partition source bucket has two attachments"@,
+{
+    match previous {
+        None => Ok(()),
+        Some(_) => Err("producer partition source bucket has two attachments"),
     }
 }
 
@@ -235,9 +280,7 @@ fn snapshot(
                 }
             }
             let path = no_symlink_parents(parent, &name)?;
-            if buckets.insert(name.clone(), directory_id(&path)?).is_some() {
-                return Err("producer partition source bucket has two attachments".into());
-            }
+            unique_page_attachment(buckets.insert(name.clone(), directory_id(&path)?))?;
             for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let physical = no_symlink_parents(
@@ -284,8 +327,9 @@ fn snapshot(
                     .to_str()
                     .unwrap();
                 if !accepts_page_record(
-                    file.as_bytes()[0] == name.as_bytes()[0],
-                    entry.file_name() == file,
+                    name.as_bytes(),
+                    entry.file_name().as_encoded_bytes(),
+                    file.as_bytes(),
                     object.rolling.is_some(),
                     !object.consumers.is_empty(),
                     object.cache_lease.is_some(),
@@ -324,9 +368,15 @@ pub(super) fn partition(
             &previous.record_layout,
         ),
         || {
-            continue_binding(previous.directory_id == directory_id(directory)?, || {
-                Ok(previous.records_id == directory_id(&records)?)
-            })
+            continue_binding(
+                same_page_identity(&previous.directory_id, &directory_id(directory)?),
+                || {
+                    Ok(same_page_identity(
+                        &previous.records_id,
+                        &directory_id(&records)?,
+                    ))
+                },
+            )
         },
     )? {
         return Err("producer partition input identity differs; preserve originals".into());
@@ -374,13 +424,9 @@ pub(super) fn partition(
             original.custody.metadata_directory.as_deref(),
             original.custody.metadata_identity.as_deref(),
         )? {
-            if path != format!("producer-metadata/{}", sha256(object.path.as_bytes())) {
-                return Err("producer partition original metadata address differs".into());
-            }
+            page_metadata_address(path, &sha256(object.path.as_bytes()))?;
             let path = no_symlink_parents(directory, path)?;
-            if directory_id(&path)? != identity {
-                return Err("producer partition original metadata identity differs".into());
-            }
+            page_directory_binding(PageDirectory::Metadata, &directory_id(&path)?, identity)?;
             directories.push(
                 DirectoryGate::available(&path)?
                     .ok_or("producer partition has live object metadata writers")?,
@@ -389,9 +435,11 @@ pub(super) fn partition(
         let allocation = no_symlink_parents(directory, &object.path)?;
         match fs::symlink_metadata(&allocation) {
             Ok(_) => {
-                if directory_id(&allocation)? != object.identity {
-                    return Err("producer partition original allocation identity differs".into());
-                }
+                page_directory_binding(
+                    PageDirectory::Allocation,
+                    &directory_id(&allocation)?,
+                    &object.identity,
+                )?;
                 directories.push(
                     DirectoryGate::available(&allocation)?
                         .ok_or("producer partition has live object metadata writers")?,
@@ -415,16 +463,26 @@ pub(super) fn partition(
     }
     let stable = || -> Result<(), String> {
         gate.stable()?;
-        let owner_matches = continue_binding(fingerprint(&owner_path)? == owner_id, || {
-            Ok(prepared_registration_matches(&regular(&owner_path)?, bytes))
-        })?;
+        let owner_matches = continue_binding(
+            same_page_identity(&fingerprint(&owner_path)?, &owner_id),
+            || Ok(prepared_registration_matches(&regular(&owner_path)?, bytes)),
+        )?;
         let source_matches = continue_binding(owner_matches, || {
-            continue_binding(directory_id(directory)? == previous.directory_id, || {
-                Ok(directory_id(&records)? == previous.records_id)
-            })
+            continue_binding(
+                same_page_identity(&directory_id(directory)?, &previous.directory_id),
+                || {
+                    Ok(same_page_identity(
+                        &directory_id(&records)?,
+                        &previous.records_id,
+                    ))
+                },
+            )
         })?;
         if !continue_binding(source_matches, || {
-            continue_binding(directory_id(&archive)? == archive_id, archive_matches)
+            continue_binding(
+                same_page_identity(&directory_id(&archive)?, &archive_id),
+                archive_matches,
+            )
         })? {
             return Err("producer partition original owner changed".into());
         }
