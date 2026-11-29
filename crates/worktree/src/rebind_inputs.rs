@@ -3,7 +3,6 @@
 use super::maintenance_verification::unchanged_report;
 #[cfg(not(verus_keep_ghost))]
 use crate::maintenance::unchanged_report;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -32,7 +31,7 @@ pub(crate) fn same_file_input(a: &Option<FileIdentity>, b: &Option<FileIdentity>
     },
 {
     match (a, b) {
-        (Some(x), Some(y)) => <&str>::exec_eq(x.sha256.as_str(), y.sha256.as_str()) && x.size == y.size && x.mode == y.mode,
+        (Some(x), Some(y)) => x.sha256.as_str() == y.sha256.as_str() && x.size == y.size && x.mode == y.mode,
         (None, None) => true,
         _ => false,
     }
@@ -51,7 +50,7 @@ pub(crate) fn same_digest(a: &Option<String>, b: &Option<String>) -> (same: bool
         (Some(x), Some(y)) => x@ == y@, (None, None) => true, _ => false,
     },
 {
-    match (a,b) { (Some(x),Some(y)) => <&str>::exec_eq(x.as_str(),y.as_str()), (None,None) => true, _ => false }
+    match (a,b) { (Some(x),Some(y)) => x.as_str() == y.as_str(), (None,None) => true, _ => false }
 }
 
 pub(crate) fn same_expected(a: &Expected, b: &Expected) -> (same: bool)
@@ -60,7 +59,7 @@ pub(crate) fn same_expected(a: &Expected, b: &Expected) -> (same: bool)
     }) && a.visible@ == b.visible@),
 {
     rebind_observation_matches(same_file_input(&a.gitfile,&b.gitfile), same_digest(&a.metadata,&b.metadata),
-        <&str>::exec_eq(a.visible.as_str(),b.visible.as_str()))
+        a.visible.as_str() == b.visible.as_str())
 }
 
 pub fn physical_observation<T, E>(observation: Result<T,E>, missing: bool) -> (out: Result<Option<T>,E>)
@@ -86,9 +85,9 @@ pub enum RebindEntry { Symlink, File, Directory, Unsupported }
 /// exactly one normal component and never consumes the root.
 pub fn pop_pointer_parent<T>(parts: &mut Vec<T>) -> (out: Result<(), &'static str>)
     ensures if old(parts)@.len() == 0 {
-        out == Err::<(), &str>("Git pointer escapes filesystem root") && parts@ == old(parts)@
+        out == Err::<(), &str>("Git pointer escapes filesystem root") && final(parts)@ == old(parts)@
     } else {
-        out == Ok::<(), &str>(()) && parts@ == old(parts)@.drop_last()
+        out == Ok::<(), &str>(()) && final(parts)@ == old(parts)@.drop_last()
     },
 {
     match parts.pop() {

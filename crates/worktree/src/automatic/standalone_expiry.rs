@@ -1,6 +1,6 @@
 //! Roll the registered worktree report directory when no shared original owner is installed.
 //! Current Git source, inherited directory leases and enrollment references take precedence.
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::prelude::*;
 
 verus! {
 /// The observed document belongs to this publisher and this report address.
@@ -11,10 +11,10 @@ pub fn report_owner_matches(schema: &str, root_matches: bool,
         && expected_path@ == recorded_path@ && expected_token@ == recorded_token@
         && named@ == recorded@),
 {
-    <&str>::exec_eq(schema, "chrono-worktree-report/v1") && root_matches
-        && <&str>::exec_eq(expected_path, recorded_path)
-        && <&str>::exec_eq(expected_token, recorded_token)
-        && <&str>::exec_eq(named, recorded)
+    schema == "chrono-worktree-report/v1" && root_matches
+        && expected_path == recorded_path
+        && expected_token == recorded_token
+        && named == recorded
 }
 }
 

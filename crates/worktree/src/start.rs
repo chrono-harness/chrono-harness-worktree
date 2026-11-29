@@ -1,4 +1,3 @@
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -14,7 +13,7 @@ pub(crate) fn release_fetched_ref<D>(base: &str, peeled: &str, remove: D)
     ensures if base@ == peeled@ { remove.ensures((), result) }
         else { result.is_err() && result->Err_0@ == "fetched target is not a commit"@ },
 {
-    if <&str>::exec_eq(base, peeled) { remove() }
+    if base == peeled { remove() }
     else { Err("fetched target is not a commit".to_string()) }
 }
 
@@ -58,7 +57,7 @@ pub fn select_report_input_scope<S, T, R, E, O, P, C>(
 {
     let ghost initial = state;
     let ghost original = publication;
-    let maintenance = <&str>::exec_eq(operation, "maintain");
+    let maintenance = operation == "maintain";
     let selected = match publication {
         Some(publication) => if maintenance {
             outputs(state, publication)

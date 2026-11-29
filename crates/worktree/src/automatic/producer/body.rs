@@ -1,6 +1,5 @@
 //! Copied fixture inputs have a cache lifetime; their original bytes have evidence custody.
 //! Membership comes from the actual copy producer or a finite current-custodian plan.
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -11,7 +10,7 @@ verus! {
 pub(crate) fn copied_content_matches(digest: &str, length: u64, wanted: &str, wanted_length: u64) -> (matches: bool)
     ensures matches == (digest@ == wanted@ && length == wanted_length),
 {
-    <&str>::exec_eq(digest, wanted) && length == wanted_length
+    digest == wanted && length == wanted_length
 }
 
 /// A changed member takes precedence. Only an unchanged member needs its retained original rechecked.

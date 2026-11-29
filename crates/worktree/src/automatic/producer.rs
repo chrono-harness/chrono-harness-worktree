@@ -1,6 +1,5 @@
 //! Explicit per-object producer registrations; no shared mutable catalogue.
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -25,10 +24,10 @@ pub fn producer_namespace_member(name: &str) -> (member: ProducerNamespaceMember
             && name@ != "rolling-disposals"@,
     },
 {
-    if <&str>::exec_eq(name, "objects.json") { ProducerNamespaceMember::Owner }
-    else if <&str>::exec_eq(name, "producer-records") { ProducerNamespaceMember::Records }
-    else if <&str>::exec_eq(name, "rolling-metadata") { ProducerNamespaceMember::Metadata }
-    else if <&str>::exec_eq(name, "rolling-disposals") { ProducerNamespaceMember::Disposals }
+    if name == "objects.json" { ProducerNamespaceMember::Owner }
+    else if name == "producer-records" { ProducerNamespaceMember::Records }
+    else if name == "rolling-metadata" { ProducerNamespaceMember::Metadata }
+    else if name == "rolling-disposals" { ProducerNamespaceMember::Disposals }
     else { ProducerNamespaceMember::Unknown }
 }
 
@@ -96,7 +95,7 @@ pub fn find_producer_declaration<R: ProducerDeclarations>(rows: &R, producer: &s
             forall|j: int| 0 <= j < index ==> rows.name_at(j)@ != producer@,
         decreases count - index,
     {
-        if <&str>::exec_eq(rows.name(index), producer) {
+        if rows.name(index) == producer {
             if temporary && !rows.temporary(index) {
                 return Err(ProducerLookupError::NotTemporary(index));
             }

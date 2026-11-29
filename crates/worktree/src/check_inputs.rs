@@ -1,7 +1,6 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
 use super::facts;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -48,7 +47,7 @@ pub(crate) fn context_originals<'a>(
 pub fn accepts_input_entry(expected: &str, observed: &str, regular: bool) -> (valid: bool)
     ensures valid == (regular && expected@ == observed@),
 {
-    regular && <&str>::exec_eq(expected, observed)
+    regular && expected == observed
 }
 
 pub open spec fn usable_input_component(value: &str) -> bool {
@@ -61,8 +60,8 @@ pub fn dedicated_input_path(parts: &[&str]) -> (valid: bool)
         && parts@[1]@ == "state"@
         && forall|i: int| 2 <= i < parts.len() ==> usable_input_component(parts@[i])),
 {
-    if parts.len() < 4 || !<&str>::exec_eq(parts[0], ".chrono-harness")
-        || !<&str>::exec_eq(parts[1], "state") { return false; }
+    if parts.len() < 4 || parts[0] != ".chrono-harness"
+        || parts[1] != "state" { return false; }
     let mut i = 2;
     while i < parts.len()
         invariant 2 <= i <= parts.len(),
@@ -70,8 +69,8 @@ pub fn dedicated_input_path(parts: &[&str]) -> (valid: bool)
         decreases parts.len() - i,
     {
         let part = parts[i];
-        if <&str>::exec_eq(part, "") || <&str>::exec_eq(part, ".")
-            || <&str>::exec_eq(part, "..") || <&str>::exec_eq(part, ".git") {
+        if part == "" || part == "."
+            || part == ".." || part == ".git" {
             return false;
         }
         i += 1;
@@ -87,7 +86,7 @@ pub fn unchanged_input(first: Option<(&str, u64)>, last: Option<(&str, u64)>) ->
     },
 {
     match (first, last) {
-        (Some((a, n)), Some((b, m))) => <&str>::exec_eq(a, b) && n == m,
+        (Some((a, n)), Some((b, m))) => a == b && n == m,
         (None, None) => true,
         _ => false,
     }
@@ -96,7 +95,7 @@ pub fn unchanged_input(first: Option<(&str, u64)>, last: Option<(&str, u64)>) ->
 pub fn full_paths_distinct(origin: &str, context: &str, manifest: &str) -> (valid: bool)
     ensures valid == (origin@ != context@ && origin@ != manifest@ && context@ != manifest@),
 {
-    !<&str>::exec_eq(origin, context) && !<&str>::exec_eq(origin, manifest) && !<&str>::exec_eq(context, manifest)
+    origin != context && origin != manifest && context != manifest
 }
 }
 

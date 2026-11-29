@@ -1,6 +1,5 @@
 //! Bound processes launched by this worktree. Owned work is joined through native
 //! descriptors before an operation is allowed to publish terminal evidence.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
@@ -13,7 +12,7 @@ pub(crate) fn transport_limit(bytes: usize) -> (valid: bool)
 pub(crate) fn executable_matches(expected: Option<&str>, actual: &str) -> (accepted: bool)
     ensures accepted == match expected { None => true, Some(digest) => digest@ == actual@ },
 {
-    match expected { None => true, Some(digest) => <&str>::exec_eq(digest, actual) }
+    match expected { None => true, Some(digest) => digest == actual }
 }
 }
 

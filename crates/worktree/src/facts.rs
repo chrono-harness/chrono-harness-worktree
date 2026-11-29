@@ -1,7 +1,24 @@
 //! Git object and checkout observations consumed by lifecycle operations.
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::prelude::*;
 
 verus! {
+pub(crate) fn equal_bytes(left: &[u8], right: &[u8]) -> (equal: bool)
+    ensures equal == (left@ == right@),
+{
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len()
+        invariant i <= left.len() == right.len(),
+            forall|j: int| 0 <= j < i ==> left@[j] == right@[j],
+        decreases left.len() - i,
+    {
+        if left[i] != right[i] { return false; }
+        i += 1;
+    }
+    assert(left@ =~= right@);
+    true
+}
+
 pub(crate) open spec fn names(value: Option<&str>, wanted: Seq<char>) -> bool {
     match value { Some(value) => value@ == wanted, None => false }
 }
@@ -9,7 +26,7 @@ pub(crate) open spec fn names(value: Option<&str>, wanted: Seq<char>) -> bool {
 pub(crate) fn identity_text(value: Option<&str>, wanted: &str) -> (same: bool)
     ensures same == names(value, wanted@),
 {
-    match value { Some(value) => <&str>::exec_eq(value, wanted), None => false }
+    match value { Some(value) => value == wanted, None => false }
 }
 
 pub open spec fn lowercase_hex(b: u8) -> bool {
@@ -66,7 +83,7 @@ pub(crate) fn parent_header(line: &[u8]) -> (result: ParentLine<'_>)
             assert(head.deep_view() =~= head@);
             assert(prefix.deep_view() =~= prefix@);
         }
-        if <&[u8]>::exec_eq(head, prefix) { return ParentLine::Parent(rest); }
+        if equal_bytes(head, prefix) { return ParentLine::Parent(rest); }
     }
     ParentLine::Other
 }

@@ -1,4 +1,4 @@
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 use crate::document::sha256;
@@ -75,7 +75,7 @@ pub(crate) fn select_path(changed: Option<String>, declared: Option<(String, Act
 {
     match (changed, declared) {
         (None, None) => Selection::Done,
-        (Some(path), Some((choice, action))) if <&str>::exec_eq(path.as_str(), choice.as_str()) => {
+        (Some(path), Some((choice, action))) if path.as_str() == choice.as_str() => {
             match action {
                 Action::Carry => Selection::Carry(path),
                 Action::Retire => Selection::Retire,

@@ -1,5 +1,4 @@
 //! A pre-fetch identity does not assert that fetching completed or identify its result.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
@@ -15,9 +14,9 @@ pub(crate) fn unresolved_fetch_report(
             Some(None) => false,
         }),
 {
-    <&str>::exec_eq(reference, expected) && removed == Some(false) && match base {
+    reference == expected && removed == Some(false) && match base {
         None => true,
-        Some(Some(value)) => <&str>::exec_eq(value, head),
+        Some(Some(value)) => value == head,
         Some(None) => false,
     }
 }

@@ -3,7 +3,6 @@
 use super::policy;
 #[cfg(not(verus_keep_ghost))]
 use chrono_worktree::verified_lifecycle as policy;
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
@@ -394,13 +393,13 @@ fn rebind_rejects_changed_source_and_preserves_each_original_error() {
     use policy::{RebindIdentity, check_rebind_identity};
     expect(check_rebind_identity(RebindIdentity::Plan, true).is_ok());
     let err = check_rebind_identity(RebindIdentity::Plan, false).unwrap_err();
-    expect(<&str>::exec_eq(err, "rebind plan changed"));
+    expect(err == "rebind plan changed");
     let err = check_rebind_identity(RebindIdentity::Source, false).unwrap_err();
-    expect(<&str>::exec_eq(err, "rebind source or branch changed"));
+    expect(err == "rebind source or branch changed");
     let err = check_rebind_identity(RebindIdentity::Config, false).unwrap_err();
-    expect(<&str>::exec_eq(err, "rebind configuration changed"));
+    expect(err == "rebind configuration changed");
     let err = check_rebind_identity(RebindIdentity::BranchIndex, false).unwrap_err();
-    expect(<&str>::exec_eq(err, "rebind branch HEAD or explicit index tree mismatch"));
+    expect(err == "rebind branch HEAD or explicit index tree mismatch");
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

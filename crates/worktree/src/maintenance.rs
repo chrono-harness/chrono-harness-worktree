@@ -2,7 +2,6 @@
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
 use super::facts;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -23,11 +22,7 @@ pub(crate) fn failed_report_identity(
 pub(crate) fn unchanged_report(actual: &[u8], original: &[u8]) -> (same: bool)
     ensures same == (actual@ == original@),
 {
-    proof {
-        assert(actual.deep_view() =~= actual@);
-        assert(original.deep_view() =~= original@);
-    }
-    <&[u8]>::exec_eq(actual, original)
+    facts::equal_bytes(actual, original)
 }
 
 pub(crate) fn direct_reference(symbolic_exit: i32) -> (direct: bool)

@@ -2,10 +2,6 @@
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use vstd::contrib::exec_spec::ExecSpecEq;
-#[cfg(verus_keep_ghost)]
-use vstd::contrib::exec_spec::ExecSpecEq;
-#[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -14,7 +10,7 @@ verus! {
 pub fn main_cache_target(cache_only: bool, status: &str, main: bool) -> (admitted: bool)
     ensures admitted == (cache_only && status@ == "active"@ && main),
 {
-    cache_only && <&str>::exec_eq(status, "active") && main
+    cache_only && status == "active" && main
 }
 
 pub fn custody_declaration(schema: &str, same_path: bool, released: bool, reason_present: bool,
@@ -22,7 +18,7 @@ pub fn custody_declaration(schema: &str, same_path: bool, released: bool, reason
     ensures valid == (schema@ == "chrono-main-cache-custody/v1"@ && same_path && released
         && reason_present && artifacts > 0),
 {
-    <&str>::exec_eq(schema, "chrono-main-cache-custody/v1") && same_path && released
+    schema == "chrono-main-cache-custody/v1" && same_path && released
         && reason_present && artifacts > 0
 }
 
@@ -33,7 +29,7 @@ pub fn current_main_custody(schema: &str, same_path: bool, declared_head: &str, 
         && declared_head@ == actual_head@ && released && reason_present && artifacts > 0),
 {
     custody_declaration(schema, same_path, released, reason_present, artifacts)
-        && <&str>::exec_eq(declared_head, actual_head)
+        && declared_head == actual_head
 }
 
 pub fn custody_paths(requested: usize, distinct: usize, all_declared: bool) -> (valid: bool)

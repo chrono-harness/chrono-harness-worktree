@@ -1,6 +1,6 @@
 //! Finite current custody of released file aliases; original outcomes remain data.
 #![allow(unexpected_cfgs)]
-use vstd::{contrib::exec_spec::ExecSpecEq, prelude::*};
+use vstd::prelude::*;
 
 verus! {
 pub(crate) struct FileSignature {
@@ -33,7 +33,7 @@ pub(crate) fn checkout_matches(root_matches: bool, observed_head: &str, head: &s
     observed_branch: &str, branch: &str) -> (matches: bool)
     ensures matches == (root_matches && observed_head@ == head@ && observed_branch@ == branch@),
 {
-    root_matches && <&str>::exec_eq(observed_head, head) && <&str>::exec_eq(observed_branch, branch)
+    root_matches && observed_head == head && observed_branch == branch
 }
 
 /// A missing alias can be replayed. A new entry at a formerly missing path is retained.
@@ -60,7 +60,7 @@ pub(crate) fn current_custody(schema: &str, root_matches: bool, released: bool,
     ensures valid == (schema@ == "chrono-evidence-custody/v1"@ && root_matches && released
         && reason@.len() != 0 && members != 0 && branch@.len() != 0),
 {
-    <&str>::exec_eq(schema, "chrono-evidence-custody/v1") && root_matches && released
+    schema == "chrono-evidence-custody/v1" && root_matches && released
         && !reason.is_empty() && members != 0 && !branch.is_empty()
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn stored_spelling<T>(confirmed: Option<T>, first: Option<T>, multipl
 pub(crate) fn content_identity(actual: &str, bytes: u64, expected: &str, length: u64) -> (same: bool)
     ensures same == (actual@ == expected@ && bytes == length),
 {
-    <&str>::exec_eq(actual, expected) && bytes == length
+    actual == expected && bytes == length
 }
 
 pub(crate) fn policy_owner(committed: bool, schema: &str, directory: bool, physical: bool, git_main: bool)
@@ -99,7 +99,7 @@ pub(crate) fn policy_owner(committed: bool, schema: &str, directory: bool, physi
     ensures bound == (committed && schema@ == "chrono-worktree-automatic-cleanup/v2"@
         && directory && (physical || git_main)),
 {
-    committed && <&str>::exec_eq(schema, "chrono-worktree-automatic-cleanup/v2")
+    committed && schema == "chrono-worktree-automatic-cleanup/v2"
         && directory && (physical || git_main)
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn owner_directory(state_member: bool, trailing_slash: bool) -> (vali
 pub(crate) fn current_entry(target: bool, status: &str) -> (current: bool)
     ensures current == (target && status@ != "disposed"@),
 {
-    target && !<&str>::exec_eq(status, "disposed")
+    target && status != "disposed"
 }
 
 pub(crate) fn git_ownership(rows: usize, locked: bool, prunable: bool) -> (owned: bool)
@@ -131,7 +131,7 @@ pub(crate) fn git_ownership(rows: usize, locked: bool, prunable: bool) -> (owned
 pub(crate) fn available_enrollment(status: &str, terminal: bool, uses: usize) -> (available: bool)
     ensures available == (status@ == "active"@ && !terminal && uses == 0),
 {
-    <&str>::exec_eq(status, "active") && !terminal && uses == 0
+    status == "active" && !terminal && uses == 0
 }
 
 /// Main checkout observations are full references. Linked entries record short names or HEAD.
