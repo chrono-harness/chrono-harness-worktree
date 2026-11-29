@@ -177,9 +177,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     io::Write,
+    os::unix::fs::{DirEntryExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -228,6 +230,99 @@ fn state_member(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err("file custody selects only declared evidence state members".into());
     }
     no_symlink_parents(root, path)
+}
+/// Compare names within the actual parent directory. Two hard links may share
+/// every file metadata field and still be independently removable names.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Default)]
+pub struct SelectedEntries {
+    selected: BTreeMap<(u64, u64), BTreeSet<PathBuf>>,
+    directory_names: BTreeMap<(u64, u64), BTreeMap<OsString, u64>>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl SelectedEntries {
+    /// Insertion returns true for a new entry; lookup returns true for an existing selection.
+    fn observe(&mut self, path: &Path, insert: bool) -> Result<bool, String> {
+        // Preserve missing aliases on retry, even when their parent was also removed.
+        for parent in path.ancestors().skip(1) {
+            let metadata = match fs::metadata(parent) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", parent.display())),
+            };
+            let id = (metadata.dev(), metadata.ino());
+            if !insert && !self.selected.contains_key(&id) {
+                return Ok(false);
+            }
+            let suffix = path.strip_prefix(parent).map_err(|e| e.to_string())?;
+            let mut name = suffix.to_owned();
+            if suffix.components().count() == 1 {
+                let names = match self.directory_names.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let members = fs::read_dir(parent)
+                            .and_then(|items| {
+                                items
+                                    .map(|item| item.map(|e| (e.file_name(), e.ino())))
+                                    .collect()
+                            })
+                            .map_err(|e| format!("{}: {e}", parent.display()))?;
+                        entry.insert(members)
+                    }
+                };
+                if !names.contains_key(suffix.as_os_str()) && present(path)? {
+                    let inode = fs::symlink_metadata(path).map_err(|e| e.to_string())?.ino();
+                    // Some filesystems return their stored spelling through realpath. Verify
+                    // it against this directory; other filesystems may echo the input spelling.
+                    let actual = fs::canonicalize(path).map_err(|e| e.to_string())?;
+                    let stored = actual.file_name().filter(|n| names.get(*n) == Some(&inode));
+                    name = if let Some(stored) = stored {
+                        stored.into()
+                    } else {
+                        let mut matches = names.iter().filter(|(_, i)| **i == inode);
+                        match (matches.next(), matches.next()) {
+                            (Some((stored, _)), None) => stored.into(),
+                            _ => {
+                                return Err(format!(
+                                    "cannot identify directory entry: {}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    };
+                }
+            }
+            let selected = self.selected.entry(id).or_default();
+            return Ok(if insert {
+                selected.insert(name)
+            } else {
+                selected.contains(&name)
+            });
+        }
+        Err(format!("missing custody parent: {}", path.display()))
+    }
+
+    pub fn insert(&mut self, path: &Path) -> Result<bool, String> {
+        self.observe(path, true)
+    }
+
+    pub fn contains(&mut self, path: &Path) -> Result<bool, String> {
+        self.observe(path, false)
+    }
+
+    fn overlaps<'a>(
+        &mut self,
+        root: &Path,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<bool, String> {
+        for path in paths {
+            if self.contains(&root.join(path))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 // Keep path identity, content identity and read stability separate from release authority.
 #[cfg(not(verus_keep_ghost))]
@@ -321,17 +416,22 @@ impl Custody {
         ) {
             return Err("current evidence custody requires exact root, finite objects and explicit consumer release".into());
         }
-        let mut selected = BTreeSet::new();
+        let guard = self.exclusion.acquire(r, root)?;
+        let mut selected = SelectedEntries::default();
+        let mut originally_absent = BTreeSet::new();
         for object in &self.objects {
+            let path = state_member(root, &object.original.path)?;
+            if !present(&path)? {
+                originally_absent.insert(path.clone());
+            }
             if !declared_member(
-                selected.insert(object.original.path.as_str()),
+                selected.insert(&path)?,
                 object.owner.trim(),
                 object.reason.trim(),
                 crate::document::valid_digest(&object.original.sha256),
             ) {
                 return Err("repeated or incomplete evidence custody member".into());
             }
-            state_member(root, &object.original.path)?;
             state_member(root, &object.survivor)?;
             maintenance::artifacts(registrations, &[&object.original.path, &object.survivor])?;
         }
@@ -339,19 +439,18 @@ impl Custody {
             .as_str()
             .ok_or("missing attempt path")?
             .to_owned();
+        let effects_path = format!("{report_path}.effects.jsonl");
         if protects_selection(
-            selected.contains(self.authority.path.as_str()),
-            selected.contains(plan_path),
-            selected.contains(report_path.as_str()),
-            self.objects
-                .iter()
-                .any(|o| selected.contains(o.survivor.as_str())),
+            selected.contains(&state_member(root, &self.authority.path)?)?,
+            selected.contains(&state_member(root, plan_path)?)?,
+            selected.contains(&state_member(root, &report_path)?)?
+                || selected.contains(&state_member(root, &effects_path)?)?,
+            selected.overlaps(root, self.objects.iter().map(|o| &o.survivor))?,
         ) {
             return Err("custody would retire a survivor or its own authority/input/output".into());
         }
         maintenance::artifacts(registrations, &[&self.authority.path])?;
         verified(root, &self.authority.path, &self.authority)?;
-        let guard = self.exclusion.acquire(r, root)?;
         let check = |r: &mut Runner| -> Result<(), String> {
             let observed = r.checkout_identity(root)?;
             if observed.top != root
@@ -368,15 +467,12 @@ impl Custody {
         check(r)?;
         let tree = r.tree(root, head)?;
         let index = start::paths(r.git(root, &["ls-files", "-z"])?)?;
-        if selected.iter().any(|p| {
-            protected_source(
-                tree.contains_key(*p),
-                index.iter().any(|i| i.as_str() == *p),
-            )
-        }) {
+        if protected_source(
+            selected.overlaps(root, tree.keys())?,
+            selected.overlaps(root, &index)?,
+        ) {
             return Err("file custody cannot retire committed or staged source".into());
         }
-        let effects_path = format!("{report_path}.effects.jsonl");
         maintenance::artifacts(registrations, &[&effects_path])?;
         let mut effects = fs::OpenOptions::new()
             .write(true)
@@ -404,6 +500,9 @@ impl Custody {
                 let path = state_member(root, &object.original.path)?;
                 if !present(&path)? {
                     return Ok(AliasOutcome::ObservedAbsent);
+                }
+                if originally_absent.contains(&path) {
+                    return Err("evidence alias appeared after custody selection".into());
                 }
                 let (path, alias_id) = verified(root, &object.original.path, &object.original)?;
                 journal(

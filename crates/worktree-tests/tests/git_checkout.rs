@@ -161,6 +161,53 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn custody_protects_actual_entries_and_keeps_distinct_hard_link_names() {
+    use chrono_worktree::SelectedEntries;
+    let root = tempfile::tempdir().unwrap();
+    let evidence = root.path().join("Evidence");
+    let other = root.path().join("Other");
+    fs::create_dir(&evidence).unwrap();
+    fs::create_dir(&other).unwrap();
+    let alias = evidence.join("Café");
+    let survivor = evidence.join("Survivor");
+    let elsewhere = other.join("Café");
+    fs::write(&alias, b"original").unwrap();
+    fs::hard_link(&alias, &survivor).unwrap();
+    fs::hard_link(&alias, &elsewhere).unwrap();
+
+    // Each protected role uses the same actual-directory-entry lookup.
+    let mut selected = SelectedEntries::default();
+    assert!(selected.insert(&alias).unwrap());
+    assert!(!selected.insert(&evidence.join("./Café")).unwrap());
+    for name in [
+        "Evidence//Café",
+        "Evidence/./Café",
+        "evidence/Café",
+        "Evidence/Cafe\u{301}",
+        "Evidence/CAFÉ",
+    ] {
+        let spelling = root.path().join(name);
+        assert_eq!(selected.contains(&spelling).unwrap(), spelling.exists());
+    }
+    assert!(!selected.contains(&survivor).unwrap());
+    assert!(!selected.contains(&elsewhere).unwrap());
+    assert!(!selected.contains(&evidence.join("SURVIVOR")).unwrap());
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(fs::read(&survivor).unwrap(), b"original");
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"original");
+
+    // A fresh attempt can identify an already-absent name with a missing parent.
+    let mut replay = SelectedEntries::default();
+    assert!(replay.insert(&alias).unwrap());
+    assert!(replay.contains(&evidence.join("./Café")).unwrap());
+    let missing = evidence.join("missing/alias");
+    assert!(replay.insert(&missing).unwrap());
+    assert!(replay.contains(&evidence.join("missing/./alias")).unwrap());
+    assert!(!replay.contains(&survivor).unwrap());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn separate_callers_share_reads_and_exclude_an_overlapping_write() {
     use chrono_worktree::conflicting_paths;
     use std::path::PathBuf;
