@@ -578,7 +578,11 @@ fn retained_directories_and_physical_inputs() {
     use policy::rebind_inputs::*;
     use policy::rebind_steps::{retained_name,RetainedDirectory};
     let backup = RetainedDirectory::Backup; let donor = RetainedDirectory::Donor;
-    proof { reveal_strlit(".git"); reveal_strlit("gitfile"); reveal_strlit("metadata"); }
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit(".git"); reveal_strlit("gitfile"); reveal_strlit("metadata");
+        assert(".git"@.len() < "gitfile"@.len() < "metadata"@.len());
+    }
     expect(retained_name(&backup,Some("gitfile"))); expect(retained_name(&backup,Some("metadata")));
     expect(!retained_name(&backup,None)); expect(!retained_name(&backup,Some(".git")));
     expect(retained_name(&donor,Some(".git"))); expect(!retained_name(&donor,Some("metadata")));
