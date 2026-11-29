@@ -1,4 +1,8 @@
 //! Observed filesystem identities for an explicitly selected recovery scope.
+#[cfg(verus_keep_ghost)]
+use super::maintenance_verification::unchanged_report;
+#[cfg(not(verus_keep_ghost))]
+use crate::maintenance::unchanged_report;
 use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -13,6 +17,12 @@ pub(crate) struct FileIdentity {
     pub(crate) sha256: String,
     pub(crate) size: u64,
     pub(crate) mode: u32,
+}
+pub(crate) open spec fn file_input_spec(a: &Option<FileIdentity>, b: &Option<FileIdentity>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.sha256@ == y.sha256@ && x.size == y.size && x.mode == y.mode,
+        (None, None) => true, _ => false,
+    }
 }
 pub(crate) fn same_file_input(a: &Option<FileIdentity>, b: &Option<FileIdentity>) -> (same: bool)
     ensures same == match (a, b) {
@@ -45,7 +55,9 @@ pub(crate) fn same_digest(a: &Option<String>, b: &Option<String>) -> (same: bool
 }
 
 pub(crate) fn same_expected(a: &Expected, b: &Expected) -> (same: bool)
-    ensures same == (a.gitfile == b.gitfile && a.metadata == b.metadata && a.visible@ == b.visible@),
+    ensures same == (file_input_spec(&a.gitfile,&b.gitfile) && (match (&a.metadata,&b.metadata) {
+        (Some(x),Some(y)) => x@ == y@, (None,None) => true, _ => false
+    }) && a.visible@ == b.visible@),
 {
     rebind_observation_matches(same_file_input(&a.gitfile,&b.gitfile), same_digest(&a.metadata,&b.metadata),
         <&str>::exec_eq(a.visible.as_str(),b.visible.as_str()))
@@ -62,7 +74,11 @@ pub fn physical_observation<T, E>(observation: Result<T,E>, missing: bool) -> (o
 
 pub fn exclude_git_entry(exclude: bool, relative: &[u8]) -> (skip: bool)
     ensures skip == (exclude && relative@ == seq![46u8,103u8,105u8,116u8]),
-{ exclude && relative.len() == 4 && relative[0] == 46 && relative[1] == 103 && relative[2] == 105 && relative[3] == 116 }
+{
+    let literal = [46u8,103u8,105u8,116u8];
+    proof { assert(literal@ =~= seq![46u8,103u8,105u8,116u8]); }
+    exclude && unchanged_report(relative, literal.as_slice())
+}
 
 pub enum RebindEntry { Symlink, File, Directory, Unsupported }
 
