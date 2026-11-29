@@ -67,12 +67,16 @@ pub struct PageArchive<'a> {
     pub directory_id: Option<&'a str>,
 }
 
+pub open spec fn archive_string(field: Option<&str>, expected: &str) -> bool {
+    match field { Some(actual) => actual@ == expected@, None => false }
+}
+
 pub fn page_archive_matches(observed: &PageArchive, owner: &str, records: &str, directory: &str)
     -> (valid: bool)
     ensures valid == (observed.members == Some(4usize)
-        && observed.schema == Some("chrono-producer-layout-source/v1")
-        && observed.owner_sha256 == Some(owner) && observed.records_id == Some(records)
-        && observed.directory_id == Some(directory)),
+        && archive_string(observed.schema, "chrono-producer-layout-source/v1")
+        && archive_string(observed.owner_sha256, owner) && archive_string(observed.records_id, records)
+        && archive_string(observed.directory_id, directory)),
 {
     match (observed.members, observed.schema, observed.owner_sha256,
         observed.records_id, observed.directory_id) {
