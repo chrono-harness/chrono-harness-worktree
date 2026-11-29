@@ -217,7 +217,7 @@ pub(crate) fn execute(
         return Err("continuation plan must have its own path".into());
     }
     let original_bytes = recovery::state_bytes(root, &intent.plan_path)?;
-    if sha256(&original_bytes) != intent.plan_sha256 {
+    if !facts::identity_text(Some(&sha256(&original_bytes)), &intent.plan_sha256) {
         return Err("original rebind plan digest mismatch".into());
     }
     let original: OriginalPlan = decode(&original_bytes)?;
@@ -233,8 +233,10 @@ pub(crate) fn execute(
         head,
         &expected.visible,
         &intent.visible_before,
-    ) || wire::digest(&value!(expected))? != intent.expected_inputs_digest
-    {
+    ) || !facts::identity_text(
+        Some(&wire::digest(&value!(expected))?),
+        &intent.expected_inputs_digest,
+    ) {
         return Err("original rebind plan differs from retained intent".into());
     }
     let evidence = recovery::observe_rebind_result(

@@ -7,6 +7,48 @@ use vstd::prelude::*;
 
 verus! {
 
+pub enum PointerState { Original, Attached, Missing, Disagreement }
+pub fn allocation_pointers(old: bool, donor: bool, target: bool, agree: bool) -> (state: PointerState)
+    ensures (state is Missing) == (!old && !target),
+        (state is Disagreement) == (!old && target && donor && !agree),
+        (state is Original) == (old || (!target && old)),
+        (state is Attached) == (!old && target && (!donor || agree)),
+{
+    if old { PointerState::Original }
+    else if !target { PointerState::Missing }
+    else if donor && !agree { PointerState::Disagreement }
+    else { PointerState::Attached }
+}
+pub fn distinct_member<F: FnOnce() -> Result<bool, String>>(same_parent: bool, original: bool, directory: F) -> (out: Result<bool, String>)
+    requires same_parent && !original ==> directory.requires(()),
+    ensures if same_parent && !original { directory.ensures((),out) } else { out == Ok::<bool,String>(false) },
+{ if same_parent && !original { directory() } else { Ok(false) } }
+
+pub fn allowed_backlink(donor: bool, target: bool) -> (ok: bool) ensures ok == (donor || target) { donor || target }
+
+pub fn head_state(detached: bool, branch: bool) -> (valid: bool) ensures valid == (detached || branch) { detached || branch }
+
+pub enum Update { Keep, Write, Reject }
+/// An unlocked association is observation-only. Only the actual transaction
+/// owner can fill a missing index or set the branch in its allocated metadata.
+pub fn metadata_update(locked: bool, matches: bool) -> (next: Update)
+    ensures (next is Keep) == matches, (next is Write) == (locked && !matches),
+        (next is Reject) == (!locked && !matches),
+{ if matches { Update::Keep } else if locked { Update::Write } else { Update::Reject } }
+
+pub fn save_original(already_saved: bool, expected: bool) -> (save: bool)
+    ensures save == (!already_saved && expected), { !already_saved && expected }
+
+pub fn incomplete_allocation<F: FnOnce() -> Result<bool, String>>(allocated: bool, inventory: F) -> (out: Result<bool,String>)
+    requires !allocated ==> inventory.requires(()),
+    ensures if allocated { out == Ok::<bool,String>(false) } else { inventory.ensures((),out) },
+{ if allocated { Ok(false) } else { inventory() } }
+
+pub fn pointer_publication(original: bool, attached: bool) -> (next: Update)
+    ensures (next is Write) == original, (next is Keep) == (!original && attached),
+        (next is Reject) == (!original && !attached),
+{ if original { Update::Write } else if attached { Update::Keep } else { Update::Reject } }
+
 pub enum BackupPointer { Preserved, CheckOriginal, Reject }
 
 pub fn rebind_backup_pointer(matches: bool, complete: bool, saved: bool) -> (next: BackupPointer)
@@ -109,11 +151,10 @@ fn text(path: &Path) -> Result<&str, String> {
 }
 #[cfg(not(verus_keep_ghost))]
 fn directory(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string()),
-        Ok(m) if m.is_dir() => Ok(true),
-        Ok(_) => Err(format!(
+    match inputs::physical_metadata(path)? {
+        None => Ok(false),
+        Some(m) if m.is_dir() => Ok(true),
+        Some(_) => Err(format!(
             "rebind directory is not physical: {}",
             path.display()
         )),
@@ -173,13 +214,16 @@ impl Scope<'_> {
         entries(self.backup, &["gitfile", "metadata"])?;
         let saved_pointer = inputs::identity(&self.backup.join("gitfile"))?;
         match rebind_backup_pointer(
-            saved_pointer == self.expected.gitfile,
+            inputs::same_file_input(&saved_pointer, &self.expected.gitfile),
             complete,
             saved_pointer.is_some(),
         ) {
             BackupPointer::Preserved => (),
             BackupPointer::CheckOriginal => {
-                if inputs::identity(&self.target.join(".git"))? != self.expected.gitfile {
+                if !inputs::same_file_input(
+                    &inputs::identity(&self.target.join(".git"))?,
+                    &self.expected.gitfile,
+                ) {
                     return Err("preserved Git pointer identity changed or is missing".into());
                 }
             }
@@ -191,43 +235,56 @@ impl Scope<'_> {
         let original = digest(self.metadata)?;
         if rebind_metadata_preserved(
             complete,
-            saved == self.expected.metadata,
+            inputs::same_digest(&saved, &self.expected.metadata),
             original.is_none(),
             saved.is_none(),
-            original == self.expected.metadata,
+            inputs::same_digest(&original, &self.expected.metadata),
         ) {
             return Ok(());
         }
         Err("preserved metadata identity changed, duplicated or is missing".into())
     }
     fn visible(&self) -> Result<(), String> {
-        if inputs::snapshot(self.target, true)?["sha256"] != self.expected.visible {
+        if !super::facts::identity_text(
+            inputs::snapshot(self.target, true)?["sha256"].as_str(),
+            &self.expected.visible,
+        ) {
             return Err("visible work changed during metadata rebind".into());
         }
         Ok(())
     }
     fn allocation(&self) -> Result<Option<(PathBuf, bool)>, String> {
         entries(self.donor, &[".git"])?;
-        let old_pointer = inputs::identity(&self.target.join(".git"))? == self.expected.gitfile;
+        let old_pointer = inputs::same_file_input(
+            &inputs::identity(&self.target.join(".git"))?,
+            &self.expected.gitfile,
+        );
         let from_donor = pointer(self.donor)?;
         let from_target = if old_pointer {
             None
         } else {
             pointer(self.target)?
         };
-        if !old_pointer && from_target.is_none() {
-            return Err("target Git pointer changed".into());
-        }
-        if from_donor.is_some() && from_target.is_some() && from_donor != from_target {
-            return Err("donor and target point to different metadata".into());
+        match allocation_pointers(
+            old_pointer,
+            from_donor.is_some(),
+            from_target.is_some(),
+            from_donor == from_target,
+        ) {
+            PointerState::Missing => return Err("target Git pointer changed".into()),
+            PointerState::Disagreement => {
+                return Err("donor and target point to different metadata".into());
+            }
+            PointerState::Original | PointerState::Attached => (),
         }
         let Some(metadata) = from_donor.or(from_target.clone()) else {
             return Ok(None);
         };
-        if metadata.parent() != self.metadata.parent()
-            || metadata == self.metadata
-            || !directory(&metadata)?
-        {
+        if !distinct_member(
+            metadata.parent() == self.metadata.parent(),
+            metadata == self.metadata,
+            || directory(&metadata),
+        )? {
             return Err("new metadata is not a distinct physical common-repository member".into());
         }
         let common = self.metadata.parent().unwrap().parent().unwrap();
@@ -239,7 +296,10 @@ impl Scope<'_> {
         let raw = bytes(&metadata.join("gitdir"))?;
         let raw = std::str::from_utf8(&raw).map_err(|_| "metadata backlink is not UTF-8")?;
         let backlink = inputs::pointer(&metadata, raw.trim_end_matches('\n'))?;
-        if backlink != self.donor.join(".git") && backlink != self.target.join(".git") {
+        if !allowed_backlink(
+            backlink == self.donor.join(".git"),
+            backlink == self.target.join(".git"),
+        ) {
             return Err("new metadata belongs to another checkout".into());
         }
         let lock = inputs::identity(&metadata.join("locked"))?;
@@ -267,13 +327,17 @@ impl Scope<'_> {
             }
         }
         let head = bytes(&metadata.join("HEAD"))?;
-        if head != format!("{}\n", self.head).as_bytes()
-            && head != format!("ref: {}\n", self.branch).as_bytes()
-        {
+        if !head_state(
+            crate::maintenance::unchanged_report(&head, format!("{}\n", self.head).as_bytes()),
+            crate::maintenance::unchanged_report(
+                &head,
+                format!("ref: {}\n", self.branch).as_bytes(),
+            ),
+        ) {
             return Err("donor HEAD or branch changed".into());
         }
         for name in ["index.lock", "HEAD.lock"] {
-            if fs::symlink_metadata(metadata.join(name)).is_ok() {
+            if inputs::physical_metadata(&metadata.join(name))?.is_some() {
                 return Err("preserve interrupted Git lock; reconcile it before resuming".into());
             }
         }
@@ -305,12 +369,12 @@ impl Scope<'_> {
         if let Some((metadata, _)) = &allocation {
             self.index(r, metadata)?;
         }
-        if allocation.is_none()
-            && r.inventory(self.root)?.iter().any(|row| {
+        if incomplete_allocation(allocation.is_some(), || {
+            Ok(r.inventory(self.root)?.iter().any(|row| {
                 row.get("worktree")
                     .is_some_and(|p| Path::new(p) == self.donor)
-            })
-        {
+            }))
+        })? {
             return Err("donor metadata is incomplete; reconcile the retained allocation".into());
         }
         stable(r, report)?;
@@ -318,9 +382,10 @@ impl Scope<'_> {
             fs::create_dir(self.backup).map_err(|e| format!("rebind backup: {e}"))?;
         }
         report["phase"] = value!("backup-created");
-        if inputs::identity(&self.backup.join("gitfile"))?.is_none()
-            && self.expected.gitfile.is_some()
-        {
+        if save_original(
+            inputs::identity(&self.backup.join("gitfile"))?.is_some(),
+            self.expected.gitfile.is_some(),
+        ) {
             let original = bytes(&self.target.join(".git"))?;
             // Publish complete bytes atomically; incomplete temporary data never replaces the saved pointer.
             let mut f = tempfile::Builder::new()
@@ -376,48 +441,64 @@ impl Scope<'_> {
         self.visible()?;
         self.preserved(true)?;
         stable(r, report)?;
-        if !locked {
-            if bytes(&metadata.join("HEAD"))? != format!("ref: {}\n", self.branch).as_bytes()
-                || !self.index(r, &metadata)?
-            {
-                return Err("unlocked attachment has wrong branch or index".into());
-            }
-        } else {
-            if bytes(&metadata.join("HEAD"))? != format!("ref: {}\n", self.branch).as_bytes() {
+        let head_matches = crate::maintenance::unchanged_report(
+            &bytes(&metadata.join("HEAD"))?,
+            format!("ref: {}\n", self.branch).as_bytes(),
+        );
+        match metadata_update(locked, head_matches) {
+            Update::Reject => return Err("unlocked attachment has wrong branch or index".into()),
+            Update::Write => {
                 r.git(location, &["symbolic-ref", "HEAD", self.branch])?;
             }
-            if !self.index(r, &metadata)? {
+            Update::Keep => (),
+        }
+        match metadata_update(locked, self.index(r, &metadata)?) {
+            Update::Reject => return Err("unlocked attachment has wrong branch or index".into()),
+            Update::Write => {
                 r.git(location, &["read-tree", self.tree])?;
             }
-            if pointer(self.target).ok().flatten().as_ref() != Some(&metadata) {
-                if inputs::identity(&self.target.join(".git"))? != self.expected.gitfile {
-                    return Err("original work changed before attachment".into());
+            Update::Keep => (),
+        }
+        if locked {
+            let original = inputs::same_file_input(
+                &inputs::identity(&self.target.join(".git"))?,
+                &self.expected.gitfile,
+            );
+            let attached = if original {
+                false
+            } else {
+                pointer(self.target)?.as_ref() == Some(&metadata)
+            };
+            match pointer_publication(original, attached) {
+                Update::Reject => return Err("original work changed before attachment".into()),
+                Update::Keep => (),
+                Update::Write => {
+                    self.visible()?;
+                    self.preserved(true)?;
+                    stable(r, report)?;
+                    let new_gitfile = bytes(&self.donor.join(".git"))?;
+                    let pointer_mode = inputs::identity(&self.donor.join(".git"))?
+                        .ok_or("donor pointer disappeared")?
+                        .mode;
+                    let mut replacement = tempfile::Builder::new()
+                        .prefix(".chrono-rebind-")
+                        .tempfile_in(self.target)
+                        .map_err(|e| e.to_string())?;
+                    replacement
+                        .write_all(&new_gitfile)
+                        .map_err(|e| e.to_string())?;
+                    replacement
+                        .as_file()
+                        .set_permissions(fs::Permissions::from_mode(pointer_mode))
+                        .map_err(|e| e.to_string())?;
+                    replacement
+                        .as_file()
+                        .sync_all()
+                        .map_err(|e| e.to_string())?;
+                    replacement
+                        .persist(self.target.join(".git"))
+                        .map_err(|e| format!("new Git pointer publication: {e}"))?;
                 }
-                self.visible()?;
-                self.preserved(true)?;
-                stable(r, report)?;
-                let new_gitfile = bytes(&self.donor.join(".git"))?;
-                let pointer_mode = inputs::identity(&self.donor.join(".git"))?
-                    .ok_or("donor pointer disappeared")?
-                    .mode;
-                let mut replacement = tempfile::Builder::new()
-                    .prefix(".chrono-rebind-")
-                    .tempfile_in(self.target)
-                    .map_err(|e| e.to_string())?;
-                replacement
-                    .write_all(&new_gitfile)
-                    .map_err(|e| e.to_string())?;
-                replacement
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(pointer_mode))
-                    .map_err(|e| e.to_string())?;
-                replacement
-                    .as_file()
-                    .sync_all()
-                    .map_err(|e| e.to_string())?;
-                replacement
-                    .persist(self.target.join(".git"))
-                    .map_err(|e| format!("new Git pointer publication: {e}"))?;
             }
             report["phase"] = value!("pointer-published");
             self.visible()?;
