@@ -125,7 +125,9 @@ fn source_identity_and_prepared_inventory_precede_activation() {
     expect_protected(policy::source_inventory_matches(true, 7, 7, same));
     expect_protected(!policy::source_inventory_matches(false, 7, 7, same));
     expect_protected(!policy::source_inventory_matches(true, 7, 6, same));
-    expect_protected(!policy::source_inventory_matches(true, 7, 7, changed));
+    let matched = policy::source_inventory_matches(true, 7, 7, changed);
+    proof { if matched { assert(changed.ensures((2usize,), true)); } }
+    expect_protected(!matched);
     expect_protected(policy::prepared_member(None).is_err());
     let empty = Vec::<u8>::new();
     expect_protected(policy::prepared_member(Some(&empty)).is_ok());
