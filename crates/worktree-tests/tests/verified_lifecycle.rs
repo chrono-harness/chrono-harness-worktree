@@ -315,9 +315,12 @@ fn current_alias_and_checkout(head: &str, branch: &str, other: &str)
     expect(!checkout_matches(false, head, head, branch, branch));
     expect(!checkout_matches(true, other, head, branch, branch));
     expect(!checkout_matches(true, head, head, branch, other));
-    expect(observe_alias(false, false) == Ok::<bool, &str>(false));
-    expect(observe_alias(false, true) == Ok::<bool, &str>(false));
-    expect(observe_alias(true, false) == Ok::<bool, &str>(true));
+    let decision = observe_alias(false, false);
+    assert(decision == Ok::<bool, &str>(false));
+    let decision = observe_alias(false, true);
+    assert(decision == Ok::<bool, &str>(false));
+    let decision = observe_alias(true, false);
+    assert(decision == Ok::<bool, &str>(true));
     expect(observe_alias(true, true).is_err());
     expect(confirm_removal(false).is_ok());
     expect(confirm_removal(true).is_err());
