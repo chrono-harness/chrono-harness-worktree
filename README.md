@@ -6,6 +6,14 @@
 
 [固定来源](https://github.com/ChronoAIProject/chrono-harness/tree/5f6892dfa2f73675a84e4ebdc3b06eb83b824d6e/crates/worktree)
 
+## 固定历史提交的工作树
+
+自行管理工作树的宿主可从主检出运行下列命令。使用当前主检出已提交的 .chrono-harness/worktree.json 选择 Git 和报告目录。目标目录必须尚未创建。历史提交只需在本地对象库中可读，可以早于宿主配置。命令报告成功后，目标登记为该提交的 detached HEAD。宿主管理后续使用与移除。已启用 automatic_cleanup 的主检出继续使用其登记入口。
+
+```sh
+chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ../historical
+```
+
 ## 到期工作树在哪一轮进入清理
 
 `maintain` 枚举协调者登记的工作树，按路径排序并逐项处理。对普通关联工作树，年龄取自物理目录创建时间。宿主配置复用窗口 R 和删除窗口 D，要求 0 < R < D。协调者和仅管理缓存的目录由各自的策略清理。[枚举](crates/worktree/src/automatic/service.rs) · [年龄读取](crates/worktree/src/automatic/age.rs)
