@@ -389,6 +389,17 @@ verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn detached_checkout_requires_the_requested_commit_and_unique_detached_registration() {
+    use policy::detached_checkout_matches;
+    broadcast use vstd::string::group_string_axioms;
+    proof { reveal_strlit("commit"); reveal_strlit("other"); assert("commit"@.len() != "other"@.len()); }
+    expect(detached_checkout_matches("commit", "commit", true, true));
+    expect(!detached_checkout_matches("commit", "other", true, true));
+    expect(!detached_checkout_matches("commit", "commit", false, true));
+    expect(!detached_checkout_matches("commit", "commit", true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn rebind_rejects_changed_source_and_preserves_each_original_error() {
     use policy::{RebindIdentity, check_rebind_identity};
     expect(check_rebind_identity(RebindIdentity::Plan, true).is_ok());

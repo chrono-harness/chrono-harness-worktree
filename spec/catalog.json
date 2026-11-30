@@ -20,6 +20,20 @@
       ]
     },
     {
+      "id": "worktree/checkout-detached",
+      "title": "从固定历史提交建立独立工作树",
+      "behavior": "自行管理工作树的宿主在主检出运行 checkout-detached，以主检出已提交的配置选择 Git 和报告目录，将本地对象库中的完整提交 OID 检出到尚未创建的目标目录。历史提交可以早于宿主配置。",
+      "acceptance": [
+        "成功后 Git 登记和实际路径指向同一物理工作树，与主检出共享仓库，detached HEAD 等于指定 OID。",
+        "已启用 automatic_cleanup、目标已占用或 OID 对应非提交对象时拒绝操作。部分失败保留原现场，后续使用及移除归调用宿主。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/148",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/149"
+      ]
+    },
+    {
       "id": "worktree/checkout-lifecycle",
       "title": "登记物理工作树及其未办事项",
       "behavior": "协调宿主在创建前保存 intent，为每个实际工作树维护独立的持久登记。创建、重建、导入、使用、交接和清理均沿该记录进行。记录保存仓库、物理附件与代际、路径、分支或 HEAD、原操作回执、使用保护及已有交付证据。",
