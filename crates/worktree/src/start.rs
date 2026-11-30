@@ -5,6 +5,14 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Successful detached checkout evidence binds the sole Git registration to the requested commit.
+pub fn detached_checkout_matches(requested: &str, head: &str, detached: bool,
+    unique_registration: bool) -> (accepted: bool)
+    ensures accepted == (requested@ == head@ && detached && unique_registration),
+{
+    requested == head && detached && unique_registration
+}
+
 /// A failed peel or Git deletion leaves the temporary reference unresolved in the report.
 pub(crate) fn release_fetched_ref<D>(base: &str, peeled: &str, remove: D)
     -> (result: Result<(), String>)
@@ -410,6 +418,94 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
         Err(e) => Err(e.to_string()),
     }
 }
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn detached(args: &[String]) -> Result<Value, String> {
+    let [_, root_key, root, commit_key, commit, path_key, path] = args else {
+        return Err("usage: chrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION".into());
+    };
+    if root_key != "--host-root" || commit_key != "--commit" || path_key != "--path" {
+        return Err("expected --host-root ROOT --commit OID --path DESTINATION".into());
+    }
+    facts::full_oid(commit)?;
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let config_path = ".chrono-harness/worktree.json";
+    let (config, bytes) = crate::configuration(&root, config_path)?;
+    if config.automatic_cleanup.is_some() {
+        return Err("detached checkout requires a host-managed worktree lifecycle".into());
+    }
+    with_report(
+        &root,
+        config_path,
+        config,
+        &bytes,
+        "checkout-detached",
+        "created",
+        |r, _, report| {
+            let source = r.checkout_identity(&root)?;
+            if fs::canonicalize(source.top).map_err(|e| e.to_string())? != root {
+                return Err("host root must be the actual Git checkout root".into());
+            }
+            if r.blob(&root, &source.head, config_path)? != bytes {
+                return Err("worktree configuration differs from source commit".into());
+            }
+            let target = destination(&root.join(path))?;
+            let inventory = r.inventory(&root)?;
+            // A linked checkout may be older than the coordinator's committed lifecycle policy.
+            // This standalone entry is owned by the actual coordinator.
+            if inventory
+                .first()
+                .and_then(|row| row.get("worktree"))
+                .map(Path::new)
+                != Some(root.as_path())
+            {
+                return Err("run detached checkout from the main worktree".into());
+            }
+            if inventory
+                .iter()
+                .any(|row| target.starts_with(Path::new(&row["worktree"])))
+            {
+                return Err("destination overlaps a registered worktree".into());
+            }
+            if r.oid(&root, &format!("{commit}^{{commit}}"))? != *commit {
+                return Err("requested object must itself be a commit".into());
+            }
+            let path = target.to_str().ok_or("destination is not UTF-8")?;
+            report["base"] = value!(commit);
+            report["destination"] = value!(target);
+            // Reserve an absent path atomically. Git accepts the resulting empty directory.
+            fs::create_dir(&target).map_err(|e| format!("reserve new destination: {e}"))?;
+            r.git(&root, &["worktree", "add", "--detach", "--", path, commit])?;
+            let rows = r.inventory(&root)?;
+            let mut records = rows
+                .iter()
+                .filter(|row| row.get("worktree").is_some_and(|p| p == path));
+            let row = records
+                .next()
+                .ok_or("missing detached worktree registration")?;
+            if !detached_checkout_matches(
+                commit,
+                row.get("HEAD").map(String::as_str).unwrap_or(""),
+                row.contains_key("detached") && !row.contains_key("branch"),
+                records.next().is_none(),
+            ) {
+                return Err("detached worktree registration differs from requested commit".into());
+            }
+            let observed = r.checkout_identity(&target)?;
+            if !detached_checkout_matches(
+                commit,
+                &observed.head,
+                observed.branch == "HEAD",
+                fs::canonicalize(observed.top).map_err(|e| e.to_string())? == target
+                    && fs::canonicalize(observed.common).map_err(|e| e.to_string())?
+                        == fs::canonicalize(source.common).map_err(|e| e.to_string())?,
+            ) {
+                return Err("detached checkout identity differs from registration".into());
+            }
+            Ok(())
+        },
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn ensure_identity(
     r: &mut Runner,

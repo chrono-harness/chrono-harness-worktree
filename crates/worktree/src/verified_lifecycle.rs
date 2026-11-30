@@ -123,9 +123,9 @@ pub use check_inputs::{
 #[path = "start.rs"]
 pub(crate) mod start_verification;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::start::select_report_input_scope;
+pub use crate::start::{detached_checkout_matches, select_report_input_scope};
 #[cfg(verus_keep_ghost)]
-pub use start_verification::select_report_input_scope;
+pub use start_verification::{detached_checkout_matches, select_report_input_scope};
 
 #[cfg(verus_keep_ghost)]
 #[path = "automatic.rs"]
