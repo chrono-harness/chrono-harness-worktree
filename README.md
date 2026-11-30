@@ -4,8 +4,6 @@
 
 在仓库根目录运行 `mise exec -- ./check.sh`。检查脚本通过 mise 安装并选择仓库固定版本的 Verus，再运行本次变更涉及的检查。[工具版本](.config/mise/conf.d/chrono-harness.toml) · [安装脚本](.chrono-harness/ci/install.sh)
 
-[固定来源](https://github.com/ChronoAIProject/chrono-harness/tree/5f6892dfa2f73675a84e4ebdc3b06eb83b824d6e/crates/worktree)
-
 ## 到期工作树在哪一轮进入清理
 
 `maintain` 枚举协调者登记的工作树，按路径排序并逐项处理。对普通关联工作树，年龄取自物理目录创建时间。宿主配置复用窗口 R 和删除窗口 D，要求 0 < R < D。协调者和仅管理缓存的目录由各自的策略清理。[枚举](crates/worktree/src/automatic/service.rs) · [年龄读取](crates/worktree/src/automatic/age.rs)
@@ -66,9 +64,9 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 维护命令结束后，先读退出码和本次输出给出的原报告路径。退出失败时，按报告中的逐项效果继续处理。
 
-- Git 工作树的元数据受损时，用 `inspect-rebind` 观察工作目录、分支、HEAD 和索引，再用返回的计划执行 `rebind`。发生中断时保留原 intent、失败结果及其摘要和备份。沿同一事务的 `resume-rebind` 计划继续，核对暂存与未暂存内容、文件模式和符号链接。[重绑验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/127) · [计划与保全约定](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/SPEC.md#L930)
-- `migrate --partition-producer` 准备当前登记时遇到内容冲突，先保留冲突文件、原 owner 和已经写好的登记。确认冲突输入的归属并移开自己保管的冲突文件后，用相同输入重入。核对被复用的登记、回执指向的原记录与尚未释放的引用。已完成的同一迁移返回 `already-current`。[旧分页验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/128) · [迁移回执约定](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/docs/worktree.md#L1081)
-- `retire-evidence` 按保管计划逐件处置证据别名。将报告中的 `removed`、`observed_absent`、`failed` 与效果记录、权威原件和幸存副本逐项核对。即使操作最终失败，先前的删除也可能已经生效。[别名退役验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/129) · [保管计划格式](https://github.com/ChronoAIProject/chrono-harness/blob/f619e1c48f332429e53f30cddc5ab77dff048bdb/docs/worktree.md#L1025)
+- Git 工作树的元数据受损时，用 `inspect-rebind` 观察工作目录、分支、HEAD 和索引，再用返回的计划执行 `rebind`。发生中断时保留原 intent、失败结果及其摘要和备份。沿同一事务的 `resume-rebind` 计划继续，核对暂存与未暂存内容、文件模式和符号链接。[重绑验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/127)
+- `migrate --partition-producer` 准备当前登记时遇到内容冲突，先保留冲突文件、原 owner 和已经写好的登记。确认冲突输入的归属并移开自己保管的冲突文件后，用相同输入重入。核对被复用的登记、回执指向的原记录与尚未释放的引用。已完成的同一迁移返回 `already-current`。[旧分页验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/128)
+- `retire-evidence` 按保管计划逐件处置证据别名。将报告中的 `removed`、`observed_absent`、`failed` 与效果记录、权威原件和幸存副本逐项核对。即使操作最终失败，先前的删除也可能已经生效。[别名退役验收](https://github.com/chrono-harness/chrono-harness-worktree/issues/129)
 
 ## 本仓本地检查的清理
 
@@ -86,4 +84,4 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 同一日历批次共用截止时刻。调度器在运行且取得排他租约时回收已登记的空闲目录。首次登记前已有的目录需要核对、转存并显式接管。普通任务工作树在超过 24 小时且唯一源码已保全后可整树回收；仍在使用的原件继续保管。工作树日志和处置报告在一天的窗口及当前使用方结束后滚动。工具包位于 mise 共享安装目录，本仓的 bin/ 只保存链接。
 
-新功能或公开行为变化在实现 PR 中同步更新对应条款及验收依据。可按稳定 ID 查阅依赖及已登记的版本记录。[本产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
+在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list worktree` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
