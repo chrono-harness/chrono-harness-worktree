@@ -1,38 +1,135 @@
 {
-  "schema": 1,
+  "schema": 2,
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
-      "id": "worktree/section-registry-lifecycle",
-      "title": "工作树登记、恢复与清理",
-      "requires": [],
-      "text": "#### 工作树登记、恢复与清理\n\nworktree 工具必须把创建、重建、导入、复用、使用、交接和清理接到同一个本地生命周期记录。状态保存在存活的协调宿主，不能只留在待清理工作树内。创建前登记 intent，随后绑定实际仓库、物理附件及代际、路径、分支／HEAD、创建结果、当前使用保护，以及已有的任务／PR／落地证据；没有 PR 或尚未取得结果时明确缺失。命令返回后，记录仍须足以接续该工作树，不能只有一份“创建成功”报告。\n\n创建／重建的 intent、原结果及对象登记须绑定实际调用 agent 的明确身份，后续操作保持原创建者不变。身份来自宿主登记的调用方输入；缺失或无效时明确为 unknown，不能用 PID、用户名、目录、分支名或当前接管者推定创建者。显式导入只能登记当前保管者，未知的历史创建者仍为 unknown；创建者身份不授予删除权限，也不替代内核租约、工作保全或真实终态核验。\n\n执行 worktree 创建、重建、导入、复用、使用、交接及维护时，沿同一协调宿主的登记提醒当前 agent：它创建的哪些工作树尚未进入工作及清理的完整终态。提醒绑定原创建者和实际对象，列出路径、分支、当前工作／清理状态、仍未完成的责任、阻碍及下一步维护方式；已交接但仍保留或清理受阻的对象继续提示。当前对象仍活跃时提醒及时维护，在完成工作并加入自有任务后交接；不据提醒自动 finish 或删除。其他 agent 创建的对象不归到当前 agent 名下。无身份、漏登、忙碌或损坏导致观察不完整时明确说明已知范围与 unknown，不伪报“没有待维护对象”，也不阻断独立的合法操作。\n\n提醒由现有 worktree 记录即时产生，不另建重复状态索引、后台扫描器或短周期提醒循环；提醒输出及其原件沿现役有限保留机制退出。相关操作的实际消费者必须能够看到提醒，不能只写入无人消费的日志。进入完整终态并满足保留条件的对象按本节政策滚出后，不再作为未完成对象提醒。\n\n宿主采用的其他客户端创建或复用工作树时，也须接入同一所有者，在开始受管使用前完成登记或当前保管的明确接管。维护可核对 Git 自身登记与已有生命周期声明，逐项报告漏登、空记录、附件变化和未知所有权，按明确目标补齐当前保管；不能只处理已有完整条目，使漏登对象永久不可见。补登保留历史结果 unknown，不伪造历史创建成功、任务终态或消费者释放，也不根据目录名、年龄或分支名推断删除资格。\n\n每棵工作树分别记录工作／交付状态与清理状态。清理记录须明确待处理对象、原尝试及结果、当前阻碍和恢复条件，并区分待清理、受阻、按政策保留和已核实移除。只回收缓存不算工作树移除，PR 合并或 finish 返回也不单独证明可删。创建、使用、交接或清理中断，以及调用方漏调 finish 时，后续入口须沿原记录恢复；生产者在发布阶段结果前持久保存尚未完成的交接／清理责任，不依赖 AI 记得补做。真实终态仍按 §7.4 核验，实际处置仍按 §10.1 排除消费者和保全工作。\n\n保留必须指出具体仍需的源码、提交、证据或消费者，以及解除条件和后续处理入口。不能只因 bin／state 目录存在，就把整棵工作树永久留住。必要原件可由现有保管所有者迁至登记位置并核验原字节、身份及消费者引用；满足释放和保留条件后，原工作树继续进入清理。未知或仍在使用的原件继续保护，不用复制另一整套 state 代替释放。独立目标的失败保留原结果，维护继续处理其他合格目标。\n\n实际移除后须核对物理路径及 Git 登记；可选分支处置另核请求与预期 OID，部分效果仍保持待恢复。只在工作树已核实移除、无未完成清理责任且相关消费者释放后，清理过程记录才按同一政策滚动退出。仍被保留或复用的工作树保有当前对象记录，历史尝试可按条件轮转，不能先丢状态再留下无人接续的目录。\n\n自动生命周期内部产生的不可变回执和保留字节也须登记到同一原件保留所有者。发布时先保护所属地址的使用方引用，再写原字节；回执明确声明其实际输入依赖。账本发布后按当前字段收窄引用，仍在返回或发布报告的调用方由原件能力保护，报告接收依赖后才结束交接。终态历史滚出只释放该地址的引用；其他报告、恢复任务或使用方仍消费的原件继续保留。未明确接管的历史原件不能因启用新政策而被扫描或补写成功。\n\n工作树代际退出时，其内核租约也须退出；先在同一地址登记已核实的退休责任，再重新排除使用方并按精确物理身份回收租约，不能删掉条目后留下无人负责的能力文件。地址没有当前／历史条目、待交接或待退休责任，且工作树已不存在也未在 Git 登记时，维护可回收所属 metadata 文件和空地址目录。清理须持该目录与 metadata 的内核排除，删除前保存有限的恢复声明并逐项核身份和原字节；中断后沿同一声明接续。未知成员、身份变化或活使用方继续保护，不按年龄清目录；真正空的登记目录可以在目录排除下直接回收。\n\n\n\n自行管理工作树的宿主可在主检出用 checkout-detached 将一个完整的本地 commit OID 检出到新的独立目录。主检出的已提交 worktree 配置选择 Git 和报告目录。工具核对 Git 登记及实际检出的路径、共享仓库、detached HEAD 和固定 OID。已采用自动清理政策、已占用的目标和非提交对象均被拒绝。部分失败保留现场供宿主处理。\n",
-      "origin": [
-        817,
-        838
-      ]
-    },
-    {
-      "id": "worktree/section-10-2",
-      "title": "10.2 兼容工作树复用、协作与交接（目标合同）",
-      "requires": [],
-      "text": "### 10.2 兼容工作树复用、协作与交接（目标合同）\n\n每个 worktree 的现役生命周期所有者维护本地持久状态，复用逐地址登记与原件，不另建跨对象可变成员账本。AI 开始及交接时须能查询未终结事项；日常目标入口提醒当前未完成工作、未知状态及清理保留条件。任务终态与实际清理结果分别展示，缓存已清不表示工作完成，终态保留不表示检出已移除。状态缺失、损坏或附件不符保留未知，不补造历史成功；单项错误不遮住可观察同级对象。提醒不增加人审门、定时扫描器或删除授权，删除仍即时重验既有条件。\n\n选工作区先核已有检出的 Git 登记、实际仓库身份、分支／固定提交、工具和输入绑定、已有材料及当前操作范围；兼容且在授权隔离区内就复用，需要隔离时才创建。会话与目录没有永久一一对应关系，兼容复用也不得覆盖其他任务的未保存工作、索引或提交。只读搜索、diff 与固定修订读取可使用合适的既有检出，固定读取直接消费 Git 对象，不为读取切换共享检出的分支。有写副作用的构建、测试和验证按写操作处理。创建或续接的新 feature／integration 分支仍遵守本节从当时最新 dev 创建及固定证据的合同；复用目录不豁免新鲜度、integration 或原检查义务。\n\n协作参与者显式声明实际语义读取和写入范围，在现有生命周期／操作所有者处协调冲突；互不冲突的编辑可并行。复合暂存／提交等 Git 操作保护实际 index 和受影响 ref；切换检出、重建等整树变换只在该操作期间排除冲突使用，不持有会话全程整树写入独占。使用保护须覆盖仍在访问资源的自有子孙，无法延续保护的子孙须在使用前重新进入。一个参与者退出或释放自己的保护不释放其他参与者／子孙的保护，也不证明整树可删除；实际任务加入归 §7.4 的宿主与调用方，清理资格归 §10.1，不按目录、进程名称或会话身份猜测。\n\n交接须分别说明源码／提交是否已保存、自有操作与子孙是否已加入、适用检查的实际结果、交付是否已落地，以及其他消费者和清理条件是否仍未满足。保存的提交只证明保存字节；操作退出、检查通过或一个参与者交还不证明全部消费者结束或实际落地。调用方按本节核实际交付并交接后，才能调用既有生命周期完成入口；未知项保留，不以交接文字生成成功状态或删除资格。兼容后续任务可在核对已保存工作、已加入自有操作及下一任务绑定后继续复用，冲突或未知使用仍受原保护合同约束。\n\n",
-      "origin": [
-        1025,
-        1034
-      ]
-    },
-    {
-      "id": "worktree/scenario-079",
-      "title": "固定版本读取，或继续使用兼容的现有工作树",
-      "requires": [
-        "worktree/issue-16",
-        "example/issue-94"
+      "id": "worktree/adopt-unregistered-checkout",
+      "title": "补登其他客户端创建的工作树",
+      "behavior": "维护按 Git 的工作树库存与逐地址登记比对，指出漏项、空记录、漂移附件和未知所有权。受管使用前显式导入当前保管。",
+      "acceptance": [
+        "另一个客户端创建的工作树可在维护差异中看到；补登保留历史创建者、任务结果或消费者状态的 unknown。"
       ],
-      "text": "| 固定修订只读或兼容既有检出承接后续任务 | 只读不切共享分支；复用核身份、已有工作和绑定，新分支仍从最新 dev 创建且保留原验收义务 |\n",
-      "origin": [
-        1194,
-        1194
+      "requires": [
+        "worktree/concurrent-host-acceptance",
+        "example/scheduled-maintenance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/94",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163779842"
+      ]
+    },
+    {
+      "id": "worktree/checkout-detached",
+      "title": "从固定历史提交建立独立工作树",
+      "behavior": "自行管理工作树的宿主在主检出运行 checkout-detached，以主检出已提交的配置选择 Git 和报告目录，将本地对象库中的完整提交 OID 检出到尚未创建的目标目录。历史提交可以早于宿主配置。",
+      "acceptance": [
+        "成功后 Git 登记和实际路径指向同一物理工作树，与主检出共享仓库，detached HEAD 等于指定 OID。",
+        "已启用 automatic_cleanup、目标已占用或 OID 对应非提交对象时拒绝操作。部分失败保留原现场，后续使用及移除归调用宿主。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/148",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/149"
+      ]
+    },
+    {
+      "id": "worktree/checkout-lifecycle",
+      "title": "登记物理工作树及其未办事项",
+      "behavior": "协调宿主在创建前保存 intent，为每个实际工作树维护独立的持久登记。创建、重建、导入、使用、交接和清理均沿该记录进行。记录保存仓库、物理附件与代际、路径、分支或 HEAD、原操作回执、使用保护及已有交付证据。",
+      "acceptance": [
+        "日常入口向当前创建者列出待维护的工作树、工作状态、清理状态、阻碍和下一步。保留创立时的明确身份，导入者只接管当前保管。",
+        "登记缺失、损坏或忙碌时报告已知对象和缺口，其他可观察目标仍可操作。",
+        "清理中断后可从协调宿主接续原操作；核实 Git 登记及物理路径均移除后才报告已回收。"
+      ],
+      "details": "必要源码、提交、证据和活跃消费者须有明确保留及释放条件。完成工作与清理检出分别登记。后续入口可恢复漏调 finish 的责任，提醒本身不授予删除资格。",
+      "requires": []
+    },
+    {
+      "id": "worktree/checkout-reuse",
+      "title": "复用兼容工作树并交接协作范围",
+      "behavior": "按实际仓库、分支或固定提交、输入与工具绑定、已有工作的保存情况和读写范围选择工作树。在授权隔离区复用兼容检出，需要隔离时从当时最新 dev 创建 feature 或 integration 分支。",
+      "acceptance": [
+        "只读固定提交直接读取 Git 对象。构建等有写入的操作受到相应使用保护。",
+        "参与者声明语义读写范围；交接分别给出源码、任务、检查、落地和清理的已知结果。"
+      ],
+      "details": "写 index、更新 ref 与切换整树仅在相应操作期间排除冲突。每个参与者及仍用资源的子孙持续持有自己的保护。",
+      "requires": []
+    },
+    {
+      "id": "worktree/cleanup-leases",
+      "title": "以逐目标租约保护缓存处置",
+      "behavior": "automatic_cleanup/v2 以目标 metadata 租约和物理附件代际的共享或独占租约管理使用与回收。普通操作、check 和 bootstrap 将使用保护传给仍在访问资源的自有子孙，统一维护在取得独占后恢复未调用 finish 的处置。",
+      "acceptance": [
+        "活跃子进程保持租约时释放父进程不会使目标合格。",
+        "独占后，仅两端已登记且具备对应释放条件的 dispose 或 finish-dispose 产物可回收；每次恢复有独立原件及处置回执。"
+      ],
+      "details": "finish-dispose 的资格来自明确 finish 释放、实际检出处置，或严格超过宿主登记的删除阈值并完成源码保全。只保留 bin 或证据的检出仍可释放其他合格缓存。",
+      "requires": []
+    },
+    {
+      "id": "worktree/cleanup-state",
+      "title": "分别报告交付和工作树移除",
+      "behavior": "工作树实际存在时持续登记其清理阶段。缓存释放或 PR 合并后仍要核实际消费者、提交是否保全及保留条件。",
+      "acceptance": [
+        "缓存清理完成、已合并 PR、已移除检出可在状态中区分。仍存在的检出列出当前阻碍或可执行的下一步。"
+      ],
+      "requires": [
+        "worktree/concurrent-host-acceptance",
+        "example/scheduled-maintenance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/94",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152"
+      ]
+    },
+    {
+      "id": "worktree/concurrent-host-acceptance",
+      "title": "在实际宿主验证并行工作树保全和回收",
+      "behavior": "宿主用已安装的工作树工具同时运行实际工作，检查兼容复用、源码保全及漏调 finish 后由登记调度触发的维护。",
+      "acceptance": [
+        "两个并行消费者中一个退出时另一个仍可访问原资源。",
+        "漏调 finish 后由实际宿主触发维护，按政策回收合格产物，并可核对未完成源码和原结果。"
+      ],
+      "requires": [
+        "runner/operation-object-state",
+        "judge-workflow/branch-integration-evidence",
+        "runner/artifact-lifetime",
+        "worktree/checkout-reuse",
+        "worktree/maintenance-round"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16"
+      ]
+    },
+    {
+      "id": "worktree/concurrent-worktree-access",
+      "title": "协调编辑和 Git 索引、引用的冲突",
+      "behavior": "协作者在实际工作树所有者处保护读写范围、Git index、受影响 ref 和整树变换。互不冲突的编辑可并行。",
+      "acceptance": [
+        "两个操作争用同一 index、ref 或重建目标时只在冲突期互斥。",
+        "释放一个参与者的租约后，仍访问检出的其他参与者和子进程继续受保护。"
+      ],
+      "requires": [
+        "worktree/concurrent-host-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7164084579"
+      ]
+    },
+    {
+      "id": "worktree/fixed-revision-read",
+      "title": "读取固定修订并复用已有检出",
+      "behavior": "只读搜索与 diff 使用现有检出和固定 Git 对象。续接任务前核验物理检出、已保存工作、提交及任务输入。",
+      "acceptance": [
+        "读取另一修订后，共享检出的分支、索引及已有修改原样可用。",
+        "在复用目录创建新分支时能核对起点是当时最新 dev，原适用检查仍执行。"
+      ],
+      "requires": [
+        "worktree/concurrent-host-acceptance",
+        "example/scheduled-maintenance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
@@ -41,33 +138,16 @@
       ]
     },
     {
-      "id": "worktree/scenario-080",
-      "title": "协作者的编辑、index、ref 或整树操作重叠",
+      "id": "worktree/handoff-observations",
+      "title": "交接时核实工作和消费者",
+      "behavior": "交接记录源码是否保全、自有任务是否结束、检查原结果、实际落地提交及仍在使用的对象。保留每个缺口及恢复条件。",
+      "acceptance": [
+        "已保存提交且检查通过、仍有使用方或未取得落地证据时，分别输出已核实项与未完成项；工作树仍受原保护。"
+      ],
       "requires": [
-        "worktree/issue-16"
-      ],
-      "text": "| 协作编辑、index／ref 操作与整树变换发生范围冲突 | 在对应所有者协调实际读写及 Git 范围，只在冲突操作期间排除；其他参与者／子孙的使用保护持续有效 |\n",
-      "origin": [
-        1195,
-        1195
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7164084579"
-      ]
-    },
-    {
-      "id": "worktree/scenario-081",
-      "title": "工作已保存／检查，但仍有消费者或未核落地",
-      "requires": [
-        "worktree/issue-16",
-        "example/issue-94",
-        "judge-workflow/issue-13"
-      ],
-      "text": "| 已保存提交或检查通过，但尚有其他消费者或未核实际落地 | 交接分别报告保存、加入、检查、落地和清理边界，不据单一退出／成功释放其他消费者或删除工作树 |\n",
-      "origin": [
-        1196,
-        1196
+        "worktree/concurrent-host-acceptance",
+        "example/scheduled-maintenance",
+        "judge-workflow/full-host-delivery-certificate"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
@@ -77,33 +157,15 @@
       ]
     },
     {
-      "id": "worktree/scenario-088",
-      "title": "Git 工作树漏登／空记录／其他客户端创建",
+      "id": "worktree/import-detached-head",
+      "title": "导入分离 HEAD 并保护未解决索引",
+      "behavior": "按实际 detached 状态、提交与物理附件登记工作树，接受带未解决索引的显式导入并保护未完成源码。",
+      "acceptance": [
+        "导入后原 HEAD、冲突索引及源码均可读取。",
+        "年龄保全先保存原索引及 reflog 独有提交，再仅更新目标检出的 HEAD；合格处置不会删除其他分支。"
+      ],
       "requires": [
-        "worktree/issue-16",
-        "example/issue-94"
-      ],
-      "text": "| Git 登记的工作树没有对应生命周期条目、只有空记录，或由其他已采用客户端创建 | 维护逐项报告差异；受管使用前明确接管当前保管，历史结果保持 unknown，不猜删除资格 |\n",
-      "origin": [
-        1203,
-        1203
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-example/issues/94",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163779842"
-      ]
-    },
-    {
-      "id": "worktree/scenario-089",
-      "title": "旧格式／不同产物范围检出的显式导入与状态观察",
-      "requires": [
-        "worktree/issue-16"
-      ],
-      "text": "| 显式导入仍保存退休配置格式或不同产物登记的旧检出，或只查询其状态 | 导入按调用宿主现役政策绑定目标原提交的输入，保留原配置、源码、HEAD 和索引；观察登记不要求目标采用调用宿主的格式或全部产物范围。未提交输入拒绝，后续消费／迁移继续严格核现役格式及原绑定，实际处置仍核两端路径登记 |\n",
-      "origin": [
-        1204,
-        1204
+        "worktree/concurrent-host-acceptance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
@@ -111,15 +173,15 @@
       ]
     },
     {
-      "id": "worktree/scenario-090",
-      "title": "detached HEAD 及未解决索引的显式导入",
-      "requires": [
-        "worktree/issue-16"
+      "id": "worktree/import-existing-policy",
+      "title": "导入带有旧配置的工作树",
+      "behavior": "显式导入以调用宿主现行政策绑定目标在原提交中保存的输入。后续消费或迁移核现行格式和原绑定，处置按两端实际登记路径进行。",
+      "acceptance": [
+        "带旧配置或较少产物的检出可登记并观察状态，原配置、源码、HEAD、索引保持可读。",
+        "需要绑定的目标输入有未提交修改时拒绝导入并给出具体原因。"
       ],
-      "text": "| 显式导入 detached HEAD，包括尚有未解决索引的检出 | 保留原 HEAD、索引、源码和未知历史；按实际 detached 标志、提交和物理关联维护本地状态及提醒。未解决源码继续保护，合格清理不删除其他分支；年龄保存先保全原索引与 reflog，仅更新该检出的 HEAD |\n",
-      "origin": [
-        1205,
-        1205
+      "requires": [
+        "worktree/concurrent-host-acceptance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
@@ -127,54 +189,48 @@
       ]
     },
     {
-      "id": "worktree/scenario-091",
-      "title": "工作树创建／交接／清理中断或漏调 finish",
-      "requires": [
-        "worktree/issue-16",
-        "example/issue-94"
+      "id": "worktree/interrupted-checkout",
+      "title": "接续中断的创建、交接和清理",
+      "behavior": "协调宿主在发布操作结果前持久记录仍未交接和待清理责任，后续入口按同一对象、原尝试和阻碍恢复。",
+      "acceptance": [
+        "分别中断创建、交接、清理，或省略 finish，在新会话中可取得原身份和部分结果并继续；缺失的工作终态显示为 unknown。"
       ],
-      "text": "| 工作树创建／交接／清理中断，或漏调 finish | 存活协调宿主持久保留原身份、尝试、阻碍及待交接责任，后续入口恢复；不以进程退出制造任务终态 |\n",
-      "origin": [
-        1206,
-        1206
+      "requires": [
+        "worktree/concurrent-host-acceptance",
+        "example/scheduled-maintenance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
         "https://github.com/chrono-harness/chrono-harness-example/issues/94",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7165387837"
-      ],
-      "scope": "Git/GitHub 现场重查与现行交接义务适用。原件交接、活动使用方与删除前身份核对仍按负责仓验收。"
-    },
-    {
-      "id": "worktree/scenario-092",
-      "title": "缓存清理或 PR 合并后工作树仍存在",
-      "requires": [
-        "worktree/issue-16",
-        "example/issue-94"
-      ],
-      "text": "| 缓存已清理或 PR 已合并，但工作树仍存在 | 分别报告工作／交付状态与清理阶段；按实际保留项、消费者及提交保存条件继续处理，不报整树清理完成 |\n",
-      "origin": [
-        1207,
-        1207
-      ],
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-example/issues/94",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152"
       ]
     },
     {
-      "id": "worktree/scenario-093",
-      "title": "必要原件已释放或工作树仅部分移除",
-      "requires": [
-        "worktree/issue-16",
-        "runner/issue-54",
-        "example/issue-94"
+      "id": "worktree/maintenance-round",
+      "title": "按事件执行完整维护轮次",
+      "behavior": "同一物理协调者的显式 maintain 与 OS 事件激活共用独占维护租约。执行者阻塞等租约，有限批次消费事件，队列清空后退出；退出边界的新事件由 OS 再激活。",
+      "acceptance": [
+        "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
+        "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。"
       ],
-      "text": "| bin／state 中必要原件已由所有者接管并释放，或清理只完成一部分 | 核原件与引用后继续原工作树清理；核实路径及 Git 登记已移除前保留恢复状态，活跃／保留对象的当前记录不轮转丢失 |\n",
-      "origin": [
-        1208,
-        1208
+      "details": "单纯时间流逝不触发产品维护。宿主已登记的调度服务可以产生事件；收到事件与真正完成回收分别报告。",
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23"
+      ]
+    },
+    {
+      "id": "worktree/partial-disposal",
+      "title": "证据移交后继续未完成的清理",
+      "behavior": "证据所有者迁移必要原件时核对身份、字节及消费者引用。仅释放这些原件后才继续适用的工作树清理，保留部分移除的恢复登记。",
+      "acceptance": [
+        "原件及引用已接管时可独立回收符合条件的旧产物。",
+        "路径或 Git 登记任一仍在时保留原清理状态。活跃或保留对象在滚动后仍能接续。"
+      ],
+      "requires": [
+        "worktree/concurrent-host-acceptance",
+        "runner/custody-integration",
+        "example/scheduled-maintenance"
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
@@ -184,65 +240,26 @@
       ]
     },
     {
-      "id": "worktree/section-cleanup-leases",
-      "title": "清理与代际租约",
-      "requires": [],
-      "text": "`automatic_cleanup/v2` 以目标独立的 metadata 租约与附件代际 SH/EX 租约，在统一维护进程中恢复普通生命周期与已采用 check/bootstrap 留下的未调用 finish 会话中断，包含正常返回且没有遗留 use token 的情况。EX 取得后，准确的两端登记 dispose 产物以专属不可覆盖 intent、原缺失／失败输入和新真实回执重试；finish-dispose 复用缓存在明确 finish 释放、实际检出处置，或显式年龄维护核实超过删除阈值且完成源码保全后选择；bin／证据保留检出时仍可独立回收合格缓存；不创建持久自有 Git lock，不设 terminal，不删除源码、分支、未保留提交、bin/state 或证据。\n\n旧／缺失／漂移身份保留，整树 finish 保留真实交接合同。描述符由原进程 engine 的子副本与登记 Rust 转交方法明确传递，不推断通用继承。本地真实 Cargo test／原生子进程回归验证独立父子进程的租约转交，完整采用仍需已提交组合与支持平台验收；不从父进程退出、PID 缺失、年龄或空闲推断子孙终止。源与宿主政策同时修改，兼容协调者部署、旧生产者排除、已提交组合、支持平台验收、真实宿主切换和 Git/PR/发布仍归调用方。\n\n",
-      "origin": [
-        1361,
-        1364
-      ]
-    },
-    {
-      "id": "worktree/section-recovery-evidence",
-      "title": "工作树恢复、交接与证据保管",
-      "requires": [],
-      "text": "已登记 v2 birth 的封口中断由原 worktree owner 在正常入口取得实际排除、核原附件与政策后恢复；保留原缺失／部分结果及独立恢复回执，重复中断重用固定回执，不据恢复制造原成功或 finish。新消费在已发布缓存尝试后开启新代际、保留旧 intent/result；后续回收可绑定当前 HEAD。bootstrap 消费原 managed_command_failed 分类，原非零构建与后续生命周期拒绝及报告引用分别保留。\n\n自动清理政策的已登记 v2 内核附件可以显式迁移：从存活协调宿主调用 `chrono-worktree migrate --path <已登记工作树>`，在目标 metadata 与附件独占租约下核已提交的两端同政策／配置、原物理附件、有效 birth 和两端产物登记。原 birth 与回执不改写；旧新政策输入的原字节由固定 Git 提交持久保存。不可覆盖的临时迁移回执逐项核对这些字节，仅记录提交、路径、存在性、摘要及长度，不再复制临时输入；回执仍遵守 §10.1 的窗口。后续操作必需的单个当前绑定交给逐地址持久 enrollment，普通操作核绑定及实际已提交输入，不再依赖历史迁移记录。新报告先接住原回执依赖，再原子保存当前绑定并释放旧链引用；旧链仍在使用时，仅由显式 migrate 完整核验原回执、其输入副本和关联后转换，即使政策未变也须完成交接。当前绑定和旧链不得同时作为权威，缺失或改变的旧链不得靠当前文件猜补，原期限也不得刷新。迁移不删除、不更新 Git、不设完成；active 开新缓存代际，retained 保持已保留状态并要求新的 finish。该交接仅解除政策迁移链依赖，不证明其他原件、当前登记或完整维护进度已满足 §10.1。\n\n导入所采用的调用方清理政策也由当前 enrollment 的 `adopted_policy.policy_source` 绑定固定 Git 提交及两份输入摘要，目标原提交和输入绑定保持独立。新导入在登记前核验并保存这个来源，不把临时导入报告当成永久政策输入。旧导入在维护时由原消费者读取其已保护原件，核完整发布、报告身份、原输入、固定 Git 字节、namespace 和登记，再原子保存同一政策的来源；持久写入成功后才缩减导入报告引用。写入失败或中断保留旧引用，重进从持久状态继续；不得刷新原窗口或把政策来源交接当作目标格式升级、显式迁移、任务完成或处置授权。\n\n同一物理检出的显式分支采用，在候选资格核对及原租约稳定性复核后，复用现有所有者交接已封存的完成结果并协调本对象已静止的中断 use，再核最终采用条件，不依赖全局 maintain。中断 use 须核原 intent 的附件与租约绑定，保留原结果或其缺席及 unknown／not-claimed 状态；活租约、缺失／漂移 intent、不合格的完成结果交接及终态保护仍拒绝。后续采用失败保留先前已证实的局部协调，不补写原任务完成。\n\nv2 可显式登记创建年龄政策。普通 use／check／bootstrap 保留正在使用的检出与缓存，不因创建年龄先提交源码、改写索引或回收缓存；显式 maintain 或明确 finish 后的维护在严格超过复用阈值时，先保全当前源码、原索引及 checkout reflog 的独有提交到真实分支，再按登记处置普通 dispose 产物。仅超过复用阈值时，finish-dispose 缓存继续保留；严格超过删除阈值且完成源码保全后，可选择已声明的 finish-dispose 产物，并在每次删除前复核资格、身份、路径和实际排除。bin、必要证据或其它保留条件延期整树移除时，不连带保留这些合格缓存，也不发布任务终态；后续 use 可重新构建。严格超过删除阈值时也可请求检出回收，仍须通过整树处置条件。主检出、当前调用者、活跃／未知使用方、必要证据及未知创建时间继续保护。年龄不独自授予删除权，不替代实时所有权、身份、Git 锁、源码保全与原处置检查；回收不宣称任务成功。已有意图及中断结果不覆盖，原状态和清理提醒继续反映实际结果。宿主可选择 7200／14400 秒；实际采用须由兼容所有者消费已提交政策并核宿主行为。\n\n缺失／损坏原证据、未知租约、未封口 birth、待执行终态删除及协调锚／状态地址／政策地址搬迁不自动解释。发布迁移记录但尚未登记的中断允许按同一绑定重试；普通入口只消费当前登记格式。当前 binary 部署、实际宿主切换、未登记写入加入及落地验证仍由调用方完成。\n\n所有者升级允许保留完全缺失且已排除消费者的已登记工作树：原路径、原 Git metadata 及 inventory 的路径／分支关联均缺失，原独占租约、空 use、适用的有效 birth／政策回执与账本字节须贯穿发布并重验。报告明确当前 HEAD 未知；不退役该记录、不改分支或任务状态，后续本地状态继续提醒处理。部分附件、未知所有权和活消费者仍拒绝升级。\n\n已存在的关联检出切换本地分支或进入 detached HEAD 时，共享所有者部署以本次固定 inventory 的当前引用和 HEAD 核原物理附件及原登记租约，持续排除真实使用方并重核 inventory。部署报告分别保留登记分支和当前引用，不迁移登记、改写工作或授予处置权；普通消费、finish 与清理继续核原身份。部署期间引用、HEAD、附件、租约或登记漂移仍拒绝。\n\n显式生产者登记迁移须支持仍有实际消费者的旧分页 v2 数据，保留绑定的 owner／逐项原字节和原消费者状态，在持续排除原写入者后启用当前登记。不释放诊断、不宣称历史完成，不把旧保管声明变成新的整目录删除资格；准备／归档中断可重入，未知与漂移拒绝，普通入口只读当前格式。\n\nGit main 的已登记历史可重建产物可经同一生命周期所有者 `migrate --path <main> --adopt-cache <state-input>` 接管当前 custody。`chrono-main-cache-custody/v1` 输入显式绑定物理 main、当前完整 HEAD、逐项 dispose 路径、`current_consumers_released:true` 与当前工程原因；操作方须实际加入或排除旧的未登记消费者，不据目录、年龄或静默猜 release。\n\n目标 metadata／附件独占租约保护 active main；源码、index、bin／证据、未知路径及活的已采用消费者仍拒绝。不可覆盖的独立接管回执保留原声明、附件与所有权 DELTA，历史 producer outcome 保持 unknown，原 producer／disposal outcome 保留，不制造 terminal。现有 `reconcile_uses` 可追加中断消费历史并移除过期 token，mutable enrollment／uses 不保证字节不变。\n\n已托管项重入不增接管历史，未登记的独立对象不否决已选择的合法兄弟；发布中断可按同绑定重试。接管本身不删除，新 pending 代际由现有普通入口／maintain drain 回收；后续普通构建及中断恢复继续使用同一租约。该局部源与行为合同不证明 native、全 SPEC、PR 或发布完成。\n\n已结束历史复制路径消费的精确证据别名，可由 worktree 现役维护所有者执行 `retire-evidence`。当前 custodian 输入绑定物理 checkout、固定 HEAD／branch、明确结束消费、权威声明原件及逐项路径／长度／SHA256／保留原件／所有者／原因；等同字节不独自授权处置。复用目标独立 metadata 和附件租约，核现役单一 enrollment、Git 锁、干净源码与真实产物登记，不迁移历史源码或执行旧判官，不清理其它登记项。\n\n逐文件稳定身份／原件核验后删除，独立失败不阻断合格兄弟；独立原 intent/result 日志保留部分效果，重入只报告实际缺失，不制造原成功或 release。`removed` 只计完全核验的删除完成；unlink 后的核验失败可记 failed，因此 removed=0 不证明没有删除效果。回执依赖精确引用的 retained declaration／authority，不保证自包含副本。历史 manifest 可由当前 custodian 明确结束 replay，原字节仍保留。\n\n",
-      "origin": [
-        1383,
-        1410
-      ]
-    },
-    {
-      "id": "worktree/section-coordinator-exclusion",
-      "title": "物理工作树与协调者独占范围",
-      "requires": [],
-      "text": "当前独立工作树的生命周期登记按物理工作树地址分别存储和互斥，不得使用跨工作树的可变成员账本或全局准入独占锁。一个工作树的登记占用、损坏或清理失败只阻断该目标及显式依赖，维护继续处理可用的独立目标。普通 start／reconstruct／use／check／bootstrap／finish 只持久交接本目标责任并非阻塞请求维护，不等待扫描／处置，也不以 busy／timeout／retry 反复拒绝合法业务。跨目标回收由统一维护执行者完成；完整 footprint、producer、retention 和无关扫描不得保留 main 的 metadata 排他，继续处理可用的独立目标。共享执行程序的替换须排除其全部实际使用者；普通操作对该程序持共享保护。当前登记的历史格式不构成兼容义务，切换须保护并迁移仍在使用的原状态。详见 docs/worktree.md。\n\n",
-      "origin": [
-        1414,
-        1415
-      ]
-    },
-    {
-      "id": "worktree/section-maintenance",
-      "title": "统一维护进程与完整轮次",
-      "requires": [],
-      "text": "### 统一维护进程与完整轮次\n\n每个物理协调者只有一个实际执行维护轮次的进程，显式 maintain 和事件激活共享同一独占租约。OS 在服务缺席时持有激活端点；程序不自行 detach，不建立平行任务或业务准入账本。服务在内核中等待已有执行者释放租约，随后按有限批次消费事件。队列为空就退出，退出交界到达的事件留给 OS 再次激活。单纯经过时间不会启动维护。重复／合并事件只作提示，权威责任、代际和保护来自原所有者。事件接受、轮次完成和实际回收分别报告；wake 失败保留恢复责任和原件，业务原退出／流不被覆盖。\n\n每个实际轮次沿现有完整库存来源保存未抽样工作树与已登记产物、占用方法／单位／测量窗口／新鲜度、资格／阻碍、真实动作及原回执。枚举、测量、IO、发布失败保持 unknown／partial，不能把缺失当零或以 ACK 代替结果。观察副本不授予处置权；效果前仍核同对象租约、源保全、身份、当前代际和已采用政策。轮次内部的报告发布及仍受保护对象不得生成无限即时重试或阻止退出。所有自有工作加入后才发布最终状态。\n\n产品、消费者和宿主采用政策同步迁移；行为、证明、固定 DELTA、生成、独立评审、双段交付、实际采用与连续真实事件触发的回收分别保留验收边界。具体接口和待测成本见 docs/unified-maintenance.md；本节是合同，不表示已经在宿主验收。\n",
-      "origin": [
-        1481,
-        1487
+      "id": "worktree/per-checkout-locks",
+      "title": "按物理工作树隔离登记和锁",
+      "behavior": "每个物理工作树独立保存生命周期登记及互斥。start、reconstruct、use、check、bootstrap、finish 只持久交接本目标责任并通知维护，由统一执行者处理跨目标回收。共享程序替换须排除全部实际使用方。",
+      "acceptance": [
+        "一个目标忙碌、登记损坏或清理失败时，其余无依赖工作树仍可使用和维护。",
+        "全库存、产物和保留扫描期间，其他目标的合法业务可进入，无须等待 main metadata 的长期排他锁。"
       ],
-      "scope": "当前维护由宿主业务事件触发，按实际成功处理的轮次验收。",
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23"
-      ]
+      "requires": []
     },
     {
-      "id": "worktree/issue-16",
-      "title": "对真实并行工作树验证复用、保全和无 finish 的定时清理",
-      "requires": [
-        "runner/section-7-5",
-        "judge-workflow/section-10",
-        "runner/section-10-1",
-        "worktree/section-10-2",
-        "worktree/section-maintenance"
+      "id": "worktree/recover-checkout-state",
+      "title": "恢复工作树登记、证据与当前保管",
+      "behavior": "协调者在目标租约下核实物理附件、当前政策及固定 Git 输入，以独立回执恢复中断的 birth、导入、迁移和处置。新消费建立新代际并保留旧 intent 与结果。",
+      "acceptance": [
+        "migrate --path 核验原 birth 与两端登记，将已核验的当前绑定原子写入逐地址 enrollment。中断保留原结果及引用，重入从该绑定继续。",
+        "严格超过已登记的年龄阈值时先保全源码、原索引和 reflog 独有提交，再按当前保护和两端产物登记处置。主检出、活跃或未知使用方及必要原件仍受保护。",
+        "导入政策绑定固定的来源提交与输入摘要。原证据缺失、租约未知、附件或引用漂移时保留原件和失败原因。"
       ],
-      "text": "对真实并行工作树验证复用、保全和无 finish 的定时清理",
-      "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
-        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
-      ]
+      "details": "明确接管 main 的历史缓存时，migrate --adopt-cache 核实物理 main、完整 HEAD、逐项 dispose 路径及消费者释放，产生不可覆盖回执。已结束使用的证据别名可按 retire-evidence 逐项核路径、长度、摘要、保留原件、所有者及真实删除结果。分支或 detached 状态、已登记但完全缺失的检出，以及有消费者的旧分页数据，在核实原身份与排除条件后才可进行相应所有者升级。",
+      "requires": []
     }
   ],
   "deliveries": []
