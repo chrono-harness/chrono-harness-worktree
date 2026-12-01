@@ -59,3 +59,9 @@ name = "mock-cleanup-git"
 path = "tests/fixtures/cleanup_git.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "mock-publication-git"
+path = "tests/fixtures/publication_git.rs"
+test = false
+bench = false

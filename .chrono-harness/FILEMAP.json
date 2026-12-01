@@ -613,6 +613,18 @@
       ]
     },
     {
+      "path": "crates/worktree-tests/tests/fixtures/publication_git.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ]
+    },
+    {
       "path": "crates/worktree-tests/tests/git_checkout.rs",
       "owner": "worktree-tests",
       "surface": "test",
