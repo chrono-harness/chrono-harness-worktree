@@ -39,19 +39,17 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| panic!("unexpected Git call {call}"));
     assert_eq!(call, step["call"], "Git call {}", next + 1);
 
-    if let Some(writes) = step["writes"].as_array() {
-        for write in writes {
-            fs::write(
-                write["path"].as_str().unwrap(),
-                write["bytes"].as_str().unwrap(),
-            )
-            .unwrap();
-        }
+    if let Some(path) = step["write"]["path"].as_str() {
+        fs::write(path, step["write"]["bytes"].as_str().unwrap()).unwrap();
     }
     if let Some(path) = step["save_stdin"].as_str() {
         fs::write(path, stdin).unwrap();
     }
-    print!("{}", step["stdout"].as_str().unwrap());
+    if let Some(path) = step["stdout_file"].as_str() {
+        io::stdout().write_all(&fs::read(path).unwrap()).unwrap();
+    } else {
+        print!("{}", step["stdout"].as_str().unwrap());
+    }
     if let Some(stderr) = step["stderr"].as_str() {
         eprint!("{stderr}");
     }
