@@ -9,6 +9,8 @@
 
 `chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。宿主向同目录的 `requests/` 写入以 UUID 十六进制命名的空文件。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。具名删除及到龄清理可加 `--summary` 输出逐项收据。
 
+宿主可用 `allocation.removal_timeout_seconds` 单独指定原生 Git 删除的时限。其余 Git 调用沿用 `timeout_seconds`。若原生删除在指针移除后中断，具名重试核对操作前记录的目录与登记身份，将所有剩余文件和登记元数据保存到收据的 `recovery_directory` 后再注销登记。没有匹配记录的异常检出保留现场，自动维护也会保留它们。失败收据包含已经保全的本地引用。
+
 在 `allocation.retained_ignored_directories` 中可显式选择需要随清理保全的已忽略目录。程序按原始字节和 Git 可执行位保存常规文件，删除前再次核对整棵树。结果中的 `retained_ignored_repository` 是 Git common directory 内的独立保管库；在该目录执行恢复命令。结果项中的 `retained_ignored_ref` 指向其中的 `refs/chrono-worktree/retained-ignored/`。可用 `git ls-tree -r <ref>` 查看内容，`git show <ref>:<path>` 取回文件；拥有者确认已完成恢复，且没有其他消费者后，可用 `git update-ref -d <ref> <tree-oid>` 解除保留。相同内容共享同一个树引用。未声明的忽略文件、符号链接及嵌套仓库留在原位置。大仓可按实际 `git ls-files -v -z` 字节数配置 `allocation.index_observation_limit_bytes`。[清理协议](spec/catalog.json)
 
 

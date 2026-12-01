@@ -1030,7 +1030,21 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         &main,
         &["config", "user.email", "retention@example.invalid"],
     );
-    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated"]}});
+    use std::os::unix::fs::PermissionsExt;
+    let shim = tmp.path().join("controlled-git");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$2" = worktree ] && [ "$3" = remove ] && [ -f "$5/.test-interrupt" ]; then
+    rm -f -- "$5/.git" "$5/.test-interrupt"
+    exit 75
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":shim},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated", ".test-interrupt"],"removal_timeout_seconds":90}});
     fs::write(
         main.join(".chrono-harness/worktree.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -1038,7 +1052,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     .unwrap();
     fs::write(
         main.join(".gitignore"),
-        ".chrono-harness/state/\ngenerated/\nunclaimed\n",
+        ".chrono-harness/state/\ngenerated/\nunclaimed\n.test-interrupt\n",
     )
     .unwrap();
     fs::write(main.join("source"), "source").unwrap();
@@ -1106,6 +1120,57 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         &main,
         &["worktree", "add", "-b", "older", old.to_str().unwrap()],
     );
+    let interrupted = tmp.path().join("interrupted");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "interrupted",
+            interrupted.to_str().unwrap(),
+        ],
+    );
+    let admin = Path::new(&git(&interrupted, &["rev-parse", "--absolute-git-dir"])).to_owned();
+    fs::write(interrupted.join(".test-interrupt"), "").unwrap();
+    fs::create_dir_all(interrupted.join("generated")).unwrap();
+    fs::write(interrupted.join("generated/recover-me"), b"raw\0bytes").unwrap();
+    let failed = invoke("remove-named", "--names", "interrupted", 2);
+    let item = &failed["items"][0];
+    assert_eq!(item["outcome"], "failed");
+    assert_eq!(item["git_pointer_exists"], false);
+    assert!(item["registration"]["prunable"].is_string());
+    let retained = item["retained_ignored_ref"].as_str().unwrap();
+    let recovered_blob = Command::new("git")
+        .args(["show", &format!("{retained}:generated/recover-me")])
+        .current_dir(item["retained_ignored_repository"].as_str().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(recovered_blob.stdout, b"raw\0bytes");
+    let intent = admin.join("chrono-worktree-host-removal.json");
+    let stamp = fs::read(&intent).unwrap();
+    fs::remove_file(&intent).unwrap();
+    assert_eq!(
+        invoke("remove-named", "--names", "interrupted", 2)["items"][0]["outcome"],
+        "retained"
+    );
+    fs::write(&intent, stamp).unwrap();
+    fs::write(interrupted.join("new-source"), b"remaining bytes").unwrap();
+    let index = fs::read(admin.join("index")).unwrap();
+    let recovered = invoke("remove-named", "--names", "interrupted", 0);
+    let item = &recovered["items"][0];
+    assert_eq!(item["retained_ignored_ref"], retained);
+    let directory = Path::new(item["recovery_directory"].as_str().unwrap());
+    assert_eq!(
+        fs::read(directory.join("checkout/new-source")).unwrap(),
+        b"remaining bytes"
+    );
+    assert_eq!(
+        fs::read(directory.join("git-metadata/index")).unwrap(),
+        index
+    );
+    assert!(!interrupted.exists() && !admin.exists());
+    assert_eq!(git(&main, &["rev-parse", "refs/heads/interrupted"]), head);
     let historical = tmp.path().join("historical");
     git(
         &main,
