@@ -24,6 +24,13 @@ pub fn complete_pending_view(identified: bool, unknown: usize) -> (complete: boo
 {
     identified && unknown == 0
 }
+
+/// Explicit selectors may supply attribution only when no policy selectors are active.
+pub fn accept_identity_options(policy_present: bool) -> (accept: bool)
+    ensures accept <==> !policy_present,
+{
+    !policy_present
+}
 /// Only the birth of an unrecorded registration can supply a historical creator.
 pub fn assign_creator(created: bool, existing: bool, identified: bool) -> (assign: bool)
     ensures assign == (created && !existing && identified),
@@ -40,7 +47,7 @@ pub fn replace_allocation(identified: bool, matching_branch: bool) -> (replace: 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{record_allocation, run};
+pub(crate) use native::{record_allocation, run, valid_selector};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -78,6 +85,15 @@ mod native {
             && token
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    }
+
+    pub(crate) fn valid_selector(choice: &str) -> bool {
+        let (name, scope) = choice
+            .split_once('=')
+            .map_or((choice, None), |(n, s)| (n, Some(s)));
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && scope.is_none_or(|s| valid_id(&format!("{s}:x")))
     }
 
     struct Request<'a> {

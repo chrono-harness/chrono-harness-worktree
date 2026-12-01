@@ -128,6 +128,9 @@ fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
     let unknown = policy::agent_pending::complete_pending_view(true,1);
     proof { reveal_strlit("refs/heads/a"); reveal_strlit("refs/heads/b"); reveal_strlit("agent:x"); reveal_strlit("a"); reveal_strlit("b"); reveal_strlit(""); }
     assert(allocation && !other && !detached && !stale && released && !changed && !unknown);
+    let command_line = policy::agent_pending::accept_identity_options(false);
+    let double_declaration = policy::agent_pending::accept_identity_options(true);
+    assert(command_line && !double_declaration);
     let fresh=policy::agent_pending::assign_creator(true,false,true);
     let historical=policy::agent_pending::assign_creator(false,false,true);
     let already=policy::agent_pending::assign_creator(true,true,true);
@@ -371,7 +374,7 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
         let root = PathBuf::from(root);
         let path = env::var("CHRONO_TEST_ATTRIBUTION_PATH").unwrap();
         let name = env::var("CHRONO_TEST_ATTRIBUTION_NAME").unwrap();
-        let args = [
+        let mut args = [
             "allocate",
             "--host-root",
             root.to_str().unwrap(),
@@ -388,7 +391,11 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
             "--allow-low-disk",
             "1",
         ]
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .to_vec();
+        if let Ok(options) = env::var("CHRONO_TEST_ATTRIBUTION_OPTIONS") {
+            args.extend(options.split_whitespace().map(str::to_owned));
+        }
         let result = chrono_worktree::run(&args);
         let response =
             json!({"exit":result.exit_code,"stdout":result.stdout,"stderr":result.stderr});
@@ -422,7 +429,7 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
     git(&main, &["config", "user.email", "fixture@example.invalid"]);
     fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
     fs::write(main.join("pin"), "one").unwrap();
-    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","attribution_identity_env":["CHRONO_TEST_ATTRIBUTION_ID"]}});
+    let mut config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","attribution_identity_env":["CHRONO_TEST_ATTRIBUTION_ID"]}});
     fs::write(
         main.join(".chrono-harness/worktree.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -430,7 +437,7 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
     .unwrap();
     git(&main, &["add", "."]);
     git(&main, &["commit", "-m", "source"]);
-    let invoke = |dest: &Path, name: &str, id: Option<&str>, code: u8| -> Value {
+    let call = |dest: &Path, name: &str, id: Option<&str>, code: u8, options: &str| -> Value {
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -438,6 +445,7 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
             "--nocapture",
         ])
         .env(ROOT, &main)
+        .env("CHRONO_TEST_ATTRIBUTION_OPTIONS", options)
         .env("CHRONO_TEST_ATTRIBUTION_PATH", dest)
         .env("CHRONO_TEST_ATTRIBUTION_NAME", name)
         .env_remove("CHRONO_TEST_ATTRIBUTION_ID");
@@ -453,8 +461,13 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
         let r: Value =
             serde_json::from_slice(&fs::read(base.join("result.json")).unwrap()).unwrap();
         assert_eq!(r["exit"], code, "{r}");
+        if r["stdout"] == "" {
+            return r["stderr"].clone();
+        }
         serde_json::from_str(r["stdout"].as_str().unwrap()).unwrap()
     };
+    let invoke =
+        |dest: &Path, name: &str, id: Option<&str>, code: u8| call(dest, name, id, code, "");
     let record = |dir: &Path| {
         PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])).join("agent-state.json")
     };
@@ -503,4 +516,43 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
     let broken = base.join("broken");
     invoke(&broken, "broken", Some("codex:early"), 2);
     assert_eq!(read(&broken)["creator"], "codex:early");
+    fs::remove_file(main.join(".git/hooks/post-checkout")).unwrap();
+    let independent = base.join("independent");
+    let options =
+        "--identity-env CHRONO_TEST_ATTRIBUTION_ID --identity-env CHRONO_TEST_ATTRIBUTION_ID=other";
+    let conflict = call(&independent, "independent", Some("codex:cli"), 2, options);
+    assert!(
+        conflict
+            .as_str()
+            .unwrap()
+            .contains("both policy and arguments")
+    );
+    assert!(!independent.exists());
+    config["allocation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("attribution_identity_env");
+    fs::write(
+        main.join(".chrono-harness/worktree.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    git(&main, &["commit", "-am", "Shared worktree policy"]);
+    for invalid in [
+        "--identity-env",
+        "--bad ENV",
+        "--identity-env BAD-NAME",
+        "--identity-env ID=invalid:scope",
+    ] {
+        let failure = call(&independent, "independent", Some("codex:cli"), 2, invalid);
+        assert!(failure.as_str().unwrap().contains("identity selector"));
+        assert!(!independent.exists());
+        assert!(git(&main, &["branch", "--list", "lane/math/independent"]).is_empty());
+    }
+    call(&independent, "independent", Some("codex:cli"), 0, options);
+    assert_eq!(read(&independent)["creator"], "codex:cli");
+    let plain = base.join("plain");
+    let report = invoke(&plain, "plain", Some("codex:plain"), 0);
+    assert!(report.get("attribution").is_none());
+    assert!(!record(&plain).exists());
 }

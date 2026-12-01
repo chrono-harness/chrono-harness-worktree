@@ -103,6 +103,7 @@ mod native {
             selection,
             disk_key,
             override_disk,
+            identity_options @ ..,
         ] = args
         else {
             return Err("expected allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1".into());
@@ -138,10 +139,26 @@ mod native {
         let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
         let config_path = ".chrono-harness/worktree.json";
         let (config, bytes) = crate::configuration(&root, config_path)?;
-        let policy = config
+        let mut policy = config
             .allocation
             .clone()
             .ok_or("host allocation policy is missing")?;
+        if !identity_options.is_empty() {
+            use crate::verified_attention::agent_pending;
+            if !agent_pending::accept_identity_options(!policy.attribution_identity_env.is_empty())
+            {
+                return Err("allocation identity specified in both policy and arguments".into());
+            }
+            for pair in identity_options.chunks(2) {
+                let [flag, selector] = pair else {
+                    return Err("missing allocation identity selector".into());
+                };
+                if flag != "--identity-env" || !agent_pending::valid_selector(selector) {
+                    return Err("invalid allocation identity selector".into());
+                }
+                policy.attribution_identity_env.push(selector.clone());
+            }
+        }
         if config.automatic_cleanup.is_some()
             || !policy.kinds.contains(kind)
             || kind.contains('/')
