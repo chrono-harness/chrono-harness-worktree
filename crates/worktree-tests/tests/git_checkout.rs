@@ -824,7 +824,7 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             .output()
             .unwrap();
         assert!(
-            out.status.success(),
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
             "{}\n{}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
@@ -833,16 +833,24 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         return;
     };
     let home = Path::new(&home);
+    assert_eq!(env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    assert_eq!(Path::new(&env::var_os("PATH").unwrap()), home.join("bin"));
+    assert_eq!(
+        fs::read_link(home.join("bin/git")).unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_mock-publication-git"))
+    );
     let main = home.join("main");
     let topic = home.join("topic");
+    let other = home.join("other");
     let remote = home.join("bare");
     let common = main.join(".git");
     let metadata = common.join("worktrees/topic");
     let local_ref = common.join(REF);
+    let different = common.join("refs/heads/different");
     let remote_ref = remote.join(REF);
     let index = metadata.join("index");
     let message = metadata.join("COMMIT_EDITMSG");
-    let stale_ref = common.join("branch.topic.worktreeStaleHead");
+    let git_config = common.join("config");
     let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":4,"maximum_age_seconds":6,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init"}}).to_string();
     for root in [&main, &topic] {
         fs::create_dir_all(root.join(".chrono-harness")).unwrap();
@@ -891,7 +899,7 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         step
     };
     let write = |mut step: Value, path: &Path, bytes: &str| {
-        step["writes"] = json!([{"path":path,"bytes":bytes}]);
+        step["write"] = json!({"path":path,"bytes":bytes});
         step
     };
     let identity = |root: &Path, head: &str| {
@@ -929,6 +937,18 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 topic_head.as_str()
             }
         };
+        let mut inventory = format!(
+            "worktree {}\0HEAD {BASE}\0branch refs/heads/main\0\0worktree {}\0HEAD {topic_head}\0branch {REF}\0\0",
+            main.display(),
+            topic.display()
+        );
+        if different.exists() {
+            inventory.push_str(&format!(
+                "worktree {}\0HEAD {}\0branch refs/heads/different\0\0",
+                other.display(),
+                read_ref(&different)
+            ));
+        }
         let mut plan = vec![
             git(
                 root,
@@ -942,15 +962,7 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 &["show", &format!("{}:{CONFIG}", head(root))],
                 &config,
             ),
-            git(
-                root,
-                &["worktree", "list", "--porcelain", "-z"],
-                &format!(
-                    "worktree {}\0HEAD {BASE}\0branch refs/heads/main\0\0worktree {}\0HEAD {topic_head}\0branch {REF}\0\0",
-                    main.display(),
-                    topic.display()
-                ),
-            ),
+            git(root, &["worktree", "list", "--porcelain", "-z"], &inventory),
             identity(target, head(target)),
         ];
         plan.extend_from_slice(body);
@@ -975,6 +987,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         assert_eq!(out.exit_code, code, "{op}: {} {}", out.stdout, out.stderr);
         serde_json::from_str::<Value>(&out.stdout).unwrap()
     };
+    let in_topic =
+        |op, args: &[&str], code, body: &[Value]| invoke(op, &topic, &topic, args, code, body);
     let unmerged = |bytes: &str| git(&topic, &["ls-files", "--unmerged", "-z"], bytes);
     let add = |staged: &str| write(git(&topic, &["add", "-A", "--", "."], ""), &index, staged);
     let diff = |code| {
@@ -986,7 +1000,11 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     };
     let commit = |stdin: &str, head: &str| {
         let mut step = write(
-            git(&topic, &["commit", "-F", "-"], ""),
+            git(
+                &topic,
+                &["commit", "-F", "-"],
+                &format!("[topic {}] {}\n", &head[..7], stdin.lines().next().unwrap()),
+            ),
             &local_ref,
             &format!("{head}\n"),
         );
@@ -1032,7 +1050,7 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             git(&topic, &argv, &format!("{tip}\t{REF}\n"))
         }
     };
-    let fetch = |oid| {
+    let fetch = |oid: &str| {
         git(
             &topic,
             &[
@@ -1047,11 +1065,12 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         )
     };
     let push = |oid: &str| git(&topic, &["push", "--", url, &format!("{oid}:{REF}")], "");
-    let update_remote = |oid: &str| write(push(oid), &remote_ref, &format!("{oid}\n"));
-    let checkpoint = invoke(
+    let update_remote = |oid: &str, status: &str| {
+        let pushed = exit(push(oid), 0, &format!("To {url}\n {status}\n"));
+        write(pushed, &remote_ref, &format!("{oid}\n"))
+    };
+    let checkpoint = in_topic(
         "checkpoint",
-        &topic,
-        &topic,
         &["--message-file", msg.to_str().unwrap()],
         0,
         &[
@@ -1068,10 +1087,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     assert_eq!(checkpoint["commit"], head);
     assert_eq!(fs::read(&message).unwrap(), MESSAGE.as_bytes());
     assert_eq!(
-        invoke(
+        in_topic(
             "checkpoint",
-            &topic,
-            &topic,
             &["--message-file", ""],
             0,
             &[
@@ -1087,10 +1104,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
 
     fs::write(topic.join("later"), "pending").unwrap();
     for (branch, joined) in [("topic", "0"), ("wrong", "1")] {
-        let result = invoke(
+        let result = in_topic(
             "finalize",
-            &topic,
-            &topic,
             &["--branch", branch, "--writers-joined", joined],
             2,
             &[],
@@ -1107,10 +1122,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
 
     let pub_args = ["--branch", "topic", "--commit", "HEAD"];
     assert_eq!(
-        invoke(
+        in_topic(
             "publish",
-            &topic,
-            &topic,
             &pub_args,
             0,
             &[
@@ -1120,17 +1133,15 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 push_url(&remote),
                 endpoint(&remote, &remote),
                 advertise(""),
-                update_remote(&head),
+                update_remote(&head, &format!("* [new branch]      {head} -> topic")),
                 advertise(&head),
             ]
         )["observed_tip"],
         head
     );
     assert_eq!(
-        invoke(
+        in_topic(
             "publish",
-            &topic,
-            &topic,
             &["--branch", "topic", "--commit", BASE],
             0,
             &[
@@ -1147,10 +1158,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         "ancestor"
     );
     assert_eq!(
-        invoke(
+        in_topic(
             "finalize",
-            &topic,
-            &topic,
             &["--branch", "topic", "--writers-joined", "1"],
             0,
             &[
@@ -1166,7 +1175,10 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 advertise(&head),
                 fetch(&head),
                 ancestor(LANDED, &head, 1),
-                update_remote(LANDED),
+                update_remote(
+                    LANDED,
+                    &format!("  {}..{}  {LANDED} -> topic", &head[..7], &LANDED[..7])
+                ),
                 advertise(LANDED),
             ]
         )["status"],
@@ -1177,13 +1189,12 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     assert_eq!(fs::read(&message).unwrap(), DEFAULT_MESSAGE.as_bytes());
 
     // The alternate history descends from the first checkpoint, as does the finalized tip.
-    let different = common.join("refs/heads/different");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("conflict"), "other history").unwrap();
     fs::write(&different, format!("{DIVERGENT}\n")).unwrap();
     let divergent = read_ref(&different);
-    let outside = invoke(
+    let outside = in_topic(
         "publish",
-        &topic,
-        &topic,
         &["--branch", "topic", "--commit", &divergent],
         2,
         &[
@@ -1198,10 +1209,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     );
     assert_eq!(read_ref(&remote_ref), landed);
     fs::write(&remote_ref, format!("{divergent}\n")).unwrap();
-    let rejected = invoke(
+    let rejected = in_topic(
         "publish",
-        &topic,
-        &topic,
         &pub_args,
         2,
         &[
@@ -1230,10 +1239,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     );
     assert_eq!(read_ref(&remote_ref), divergent);
     assert_eq!(read_ref(&local_ref), landed);
-    let self_push = invoke(
+    let self_push = in_topic(
         "publish",
-        &topic,
-        &topic,
         &pub_args,
         2,
         &[
@@ -1250,6 +1257,7 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     );
     assert_eq!(read_ref(&remote_ref), divergent);
 
+    let stale_config = format!("[branch \"topic\"]\n\tworktreeStaleHead = {landed}\n");
     let stale = invoke(
         "mark-stale",
         &main,
@@ -1268,28 +1276,26 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 ],
                 "",
             ),
-            &stale_ref,
-            &landed,
+            &git_config,
+            &stale_config,
         )],
     );
     assert_eq!(stale["head"], landed);
-    assert_eq!(read_ref(&stale_ref), landed);
+    assert_eq!(fs::read_to_string(&git_config).unwrap(), stale_config);
     let main_stale = invoke("mark-stale", &main, &main, &["--path", "."], 2, &[]);
     assert_eq!(main_stale["error"], "main worktree cannot be returned");
+    assert_eq!(fs::read_to_string(&git_config).unwrap(), stale_config);
 
-    let blob = hex::encode(sha2::Sha256::digest(b"blob 5\0topic"));
-    let stages =
-        format!("100644 {blob} 1\tsource\x00100644 {blob} 2\tsource\x00100644 {blob} 3\tsource\0");
+    // SHA-1 of the Git blob containing "topic".
+    let blob = "b750dfcd4b4efc4028075b010ab2244c59b02f3a";
+    let stages = (1..=3)
+        .map(|stage| format!("100644 {blob} {stage}\tsource\0"))
+        .collect::<String>();
     fs::write(&index, stages.as_bytes()).unwrap();
     // The ordered trace ends at the unmerged read, forbidding add, diff and commit.
-    let conflict = invoke(
-        "checkpoint",
-        &topic,
-        &topic,
-        &["--message-file", ""],
-        2,
-        &[unmerged(&stages)],
-    );
+    let mut read_conflict = unmerged("");
+    read_conflict["stdout_file"] = json!(index);
+    let conflict = in_topic("checkpoint", &["--message-file", ""], 2, &[read_conflict]);
     assert_eq!(conflict["error"], "unmerged index");
     assert_eq!(fs::read(&index).unwrap(), stages.as_bytes());
     assert_eq!(read_ref(&local_ref), landed);

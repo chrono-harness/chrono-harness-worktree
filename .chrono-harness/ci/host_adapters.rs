@@ -210,7 +210,13 @@ mod native {
                     "https://github.com/{repository}/releases/download/v{value}/{command}-{suffix}"
                 );
                 let pinned_url = format!(r#"{{{{ {pin}["url"] }}}}"#);
-                let url = when_selected(&selected, &asset, &pinned_url);
+                let url = if linux {
+                    when_selected(&selected, &asset, &pinned_url)
+                } else {
+                    let selected_asset = format!("{asset}?download=1");
+                    let url = when_selected(&selected, &selected_asset, &pinned_url);
+                    format!("{url}{{{{ vars.ci_download_request }}}}")
+                };
                 let checksum = installed_field_expression(false, command, index)
                     .replace("SELECTED", &selected)
                     .replace("PLATFORM", &pin);
