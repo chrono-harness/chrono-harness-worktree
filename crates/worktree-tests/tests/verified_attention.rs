@@ -304,12 +304,12 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
                 "pending_view_reads_existing_records_and_preserves_branch_attribution",
                 "--nocapture",
             ])
+            .env_clear()
             .env(ROOT, &root)
+            .env("TMPDIR", &base)
             .env("PATH", &bin)
             .env("HOME", &base)
-            .env("CHRONO_TEST_PENDING_REPORT", &report)
-            .env_remove("CHRONO_TEST_PENDING_EXPLICIT")
-            .env_remove("CHRONO_TEST_PENDING_SESSION");
+            .env("CHRONO_TEST_PENDING_REPORT", &report);
         if let Some(id) = explicit {
             child.env("CHRONO_TEST_PENDING_EXPLICIT", id);
         }
