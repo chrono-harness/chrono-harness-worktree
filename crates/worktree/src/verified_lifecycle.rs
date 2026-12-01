@@ -310,6 +310,14 @@ pub use crate::allocation::{allocatable_head, allocation_can_switch};
 #[cfg(verus_keep_ghost)]
 pub use allocation::{allocatable_head, allocation_can_switch};
 
+#[cfg(verus_keep_ghost)]
+#[path = "publication.rs"]
+mod publication;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::publication::finalization_allowed;
+#[cfg(verus_keep_ghost)]
+pub use publication::finalization_allowed;
+
 verus! {
 /// Classify one Git index row against the commit whose checkout is being cleaned.
 pub fn index_entry_changed(stage: &str, mode: &str, oid: &str, expected: Option<(&str, &str)>)

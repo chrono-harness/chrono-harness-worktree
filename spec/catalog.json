@@ -170,6 +170,22 @@
       ]
     },
     {
+      "id": "worktree/host-publication",
+      "title": "在登记检出中提交检查点并确认远端保全",
+      "behavior": "宿主操作在工作树租约内使用普通 Git 提交检查点、快进发布或按分支 HEAD 标记归还。宿主声明写者已汇合后才允许 finalize。",
+      "acceptance": [
+        "检查点拒绝未合并索引，清洁检出保持同一提交，消息文件按字节交给 Git。",
+        "发布只接受当前分支上的提交，目标分支已包含该提交时可直接确认。对发生分叉的目标保留双方提交；目标必须为独立远端。",
+        "未汇合写者或目标分支不符时，在提交和推送前拒绝 finalize。标记归还只改登记分支的宿主配置。"
+      ],
+      "requires": [
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/154"
+      ]
+    },
+    {
       "id": "worktree/import-detached-head",
       "title": "导入分离 HEAD 并保护未解决索引",
       "behavior": "按实际 detached 状态、提交与物理附件登记工作树，接受带未解决索引的显式导入并保护未完成源码。",

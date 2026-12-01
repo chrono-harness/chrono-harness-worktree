@@ -207,6 +207,35 @@ mod native {
         Lease::acquire(&path, None, true, true, None)
     }
 
+    impl Policy {
+        pub(crate) fn checkout_leases(
+            &self,
+            common: &Path,
+            path: &Path,
+        ) -> Result<(Lease, Lease), String> {
+            let coordinator =
+                lock(common, &self.maintenance_lock)?.ok_or("host maintenance is busy")?;
+            let relative = format!(
+                "{}/{}.lock",
+                self.initialization_locks,
+                sha256(path.as_os_str().as_bytes())
+            );
+            let checkout = lock(common, &relative)?.ok_or("checkout initialization is busy")?;
+            Ok((coordinator, checkout))
+        }
+        pub(crate) fn stale_key(&self, branch: &str) -> Result<String, String> {
+            if self.stale_config_key.is_empty()
+                || !self
+                    .stale_config_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("invalid host stale marker setting".into());
+            }
+            Ok(format!("branch.{branch}.{}", self.stale_config_key))
+        }
+    }
+
     fn resolve_base(
         r: &mut Runner,
         main: &Path,

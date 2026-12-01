@@ -1,0 +1,420 @@
+//! Git checkpoint and fast-forward publication for host-managed worktrees.
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// A host finalization can checkpoint and publish only after its writers join
+/// and its requested branch matches the observed attached checkout.
+pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bool)
+    ensures allowed == (joined && matching_branch),
+{
+    joined && matching_branch
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::run;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use crate::facts::full_oid;
+    use crate::process::{CommandSpec, run_process};
+    use crate::start::{CheckoutIdentity, Runner};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+
+    const CONFIG: &str = ".chrono-harness/worktree.json";
+
+    enum Operation<'a> {
+        Checkpoint(&'a str),
+        Publish { branch: &'a str, revision: &'a str },
+        Finalize { branch: &'a str, joined: bool },
+        Stale(&'a str),
+    }
+
+    pub(crate) fn run(args: &[String]) -> Result<Value, String> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (root, operation, status) = match args.as_slice() {
+            ["checkpoint", "--host-root", root, "--message-file", file] => {
+                (root, Operation::Checkpoint(file), "committed")
+            }
+            [
+                "publish",
+                "--host-root",
+                root,
+                "--branch",
+                branch,
+                "--commit",
+                revision,
+            ] => (root, Operation::Publish { branch, revision }, "confirmed"),
+            [
+                "finalize",
+                "--host-root",
+                root,
+                "--branch",
+                branch,
+                "--writers-joined",
+                joined @ ("0" | "1"),
+            ] => (
+                root,
+                Operation::Finalize {
+                    branch,
+                    joined: *joined == "1",
+                },
+                "confirmed",
+            ),
+            ["mark-stale", "--host-root", root, "--path", target] => {
+                (root, Operation::Stale(target), "stale")
+            }
+            _ => return Err("invalid host publication arguments".into()),
+        };
+        let root = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+        // Read policy from Git so that a checkpoint can include edits to its own configuration.
+        let bootstrap = CommandSpec {
+            program: "git".into(),
+            args: vec![
+                "--no-replace-objects".into(),
+                "cat-file".into(),
+                "blob".into(),
+                format!("HEAD:{CONFIG}"),
+            ],
+            env: BTreeMap::from([(
+                "PATH".into(),
+                std::env::var("PATH").map_err(|e| e.to_string())?,
+            )]),
+            timeout_seconds: 30,
+            output_limit_bytes: 1024 * 1024,
+        };
+        let result = run_process(&root, &bootstrap, &[])?;
+        if result.exit_code != 0 {
+            return Err(format!(
+                "could not read committed worktree policy: {}",
+                result.stderr
+            ));
+        }
+        let (config, bytes) = crate::parse_configuration(result.stdout_bytes)?;
+        let policy = config
+            .allocation
+            .clone()
+            .ok_or("host allocation locks are not declared")?;
+        let remote = config.remote.clone();
+        let target = match &operation {
+            Operation::Stale(input) if !input.is_empty() => root.join(input),
+            _ => root.clone(),
+        }
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+        crate::start::with_report(
+            &root,
+            CONFIG,
+            config,
+            &bytes,
+            args[0],
+            status,
+            |r, _, report| {
+                let invoking = r.checkout_identity(&root)?;
+                if invoking.top.canonicalize().map_err(|e| e.to_string())? != root
+                    || r.blob(&root, &invoking.head, CONFIG)? != bytes
+                {
+                    return Err("invoking checkout or committed policy changed".into());
+                }
+                let common = invoking.common.canonicalize().map_err(|e| e.to_string())?;
+                let _leases = policy.checkout_leases(&common, &target)?;
+                let rows = r.inventory(&root)?;
+                let id = r.checkout_identity(&target)?;
+                let matching = rows
+                    .iter()
+                    .filter(|row| row.get("worktree").is_some_and(|p| Path::new(p) == target));
+                let mut matching = matching.collect::<Vec<_>>();
+                if matching.len() != 1 {
+                    return Err("target must be registered in the invoking repository".into());
+                }
+                let row = matching.pop().unwrap();
+                if row.get("branch") != Some(&id.branch)
+                    || row.get("HEAD") != Some(&id.head)
+                    || id.common.canonicalize().map_err(|e| e.to_string())? != common
+                    || id.top.canonicalize().map_err(|e| e.to_string())? != target
+                {
+                    return Err("worktree registration or attachment changed".into());
+                }
+                let branch = id
+                    .branch
+                    .strip_prefix("refs/heads/")
+                    .ok_or("attached branch required")?;
+                match operation {
+                    Operation::Checkpoint(file) => {
+                        checkpoint(r, &target, &id, file, report)?;
+                    }
+                    Operation::Publish {
+                        branch: selected,
+                        revision,
+                    } => {
+                        if branch != selected {
+                            return Err("publication branch differs from current checkout".into());
+                        }
+                        let commit = r.oid(&target, &format!("{revision}^{{commit}}"))?;
+                        publish(r, &target, &common, &remote, branch, &commit, report)?;
+                    }
+                    Operation::Finalize {
+                        branch: selected,
+                        joined,
+                    } => {
+                        if !super::finalization_allowed(joined, branch == selected) {
+                            return Err(
+                                "finalization requires joined writers and a matching branch".into(),
+                            );
+                        }
+                        let commit = checkpoint(r, &target, &id, "", report)?;
+                        publish(r, &target, &common, &remote, branch, &commit, report)?;
+                    }
+                    Operation::Stale(_) => {
+                        if rows
+                            .first()
+                            .and_then(|row| row.get("worktree"))
+                            .is_some_and(|p| Path::new(p) == target)
+                        {
+                            return Err("main worktree cannot be returned".into());
+                        }
+                        let key = policy.stale_key(branch)?;
+                        r.git(
+                            &root,
+                            &["config", "--local", "--replace-all", &key, &id.head],
+                        )?;
+                        report["event"] = json!("worktree_stale");
+                        report["path"] = json!(target);
+                        report["branch"] = json!(branch);
+                        report["head"] = json!(id.head);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn checkpoint(
+        r: &mut Runner,
+        path: &Path,
+        id: &CheckoutIdentity,
+        file: &str,
+        report: &mut Value,
+    ) -> Result<String, String> {
+        let message = if file.is_empty() {
+            b"Checkpoint working tree before publication\n".to_vec()
+        } else {
+            fs::read(path.join(file)).map_err(|e| e.to_string())?
+        };
+        if !r.git(path, &["ls-files", "--unmerged", "-z"])?.is_empty() {
+            return Err("unmerged index".into());
+        }
+        r.git(path, &["add", "-A", "--", "."])?;
+        let diff = r.command(path, &["diff", "--cached", "--quiet", "--exit-code"])?;
+        let status = match diff.exit_code {
+            0 => "unchanged",
+            1 => {
+                let result = r.input(path, &["commit", "-F", "-"], &message)?;
+                if result.exit_code != 0 {
+                    return Err(format!("Git commit failed: {}", result.stderr));
+                }
+                "committed"
+            }
+            _ => return Err(format!("Git index comparison failed: {}", diff.stderr)),
+        };
+        let after = r.checkout_identity(path)?;
+        if after.branch != id.branch {
+            return Err("checkout branch changed during checkpoint".into());
+        }
+        report["event"] = json!("worktree_checkpoint");
+        report["checkpoint"] = json!(status);
+        report["commit"] = json!(after.head);
+        report["parent"] = json!(id.head);
+        report["branch"] = json!(id.branch);
+        Ok(after.head)
+    }
+
+    fn file_url_path(url: &str) -> Result<PathBuf, String> {
+        let path = url.strip_prefix("file://").ok_or("expected file URL")?;
+        let path = path
+            .strip_prefix("localhost/")
+            .map(|p| format!("/{p}"))
+            .unwrap_or_else(|| path.to_string());
+        if !path.starts_with('/') {
+            return Err("file remote must be local".into());
+        }
+        let mut input = path.bytes();
+        let mut decoded = Vec::new();
+        while let Some(byte) = input.next() {
+            if byte == b'%' {
+                let mut digit = || {
+                    input
+                        .next()
+                        .and_then(|b| (b as char).to_digit(16))
+                        .ok_or("invalid file remote encoding")
+                };
+                decoded.push((digit()? * 16 + digit()?) as u8);
+            } else {
+                decoded.push(byte);
+            }
+        }
+        Ok(OsString::from_vec(decoded).into())
+    }
+
+    fn endpoint(
+        r: &mut Runner,
+        path: &Path,
+        common: &Path,
+        remote: &str,
+    ) -> Result<String, String> {
+        let urls = r.text(
+            path,
+            &["remote", "get-url", "--push", "--all", "--", remote],
+        )?;
+        let mut lines = urls.lines();
+        let url = lines
+            .next()
+            .filter(|u| !u.is_empty())
+            .ok_or("push endpoint is empty")?;
+        if lines.next().is_some() {
+            return Err("publication requires one push endpoint".into());
+        }
+        let local = if url.starts_with("file://") {
+            Some(file_url_path(url)?)
+        } else if !url.contains(':')
+            || url.starts_with('/')
+            || url.starts_with("./")
+            || url.starts_with("../")
+        {
+            Some(path.join(url))
+        } else {
+            None
+        };
+        if let Some(local) = local {
+            let local = local.canonicalize().map_err(|e| e.to_string())?;
+            let git_common = r.text(
+                &local,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            if Path::new(git_common.trim_end())
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                == common
+            {
+                return Err("publication remote is the local repository".into());
+            }
+            return local
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "non-UTF8 remote".into());
+        }
+        Ok(url.to_owned())
+    }
+
+    fn remote_tip(
+        r: &mut Runner,
+        path: &Path,
+        url: &str,
+        reference: &str,
+    ) -> Result<Option<String>, String> {
+        let observed = r.command(
+            path,
+            &["ls-remote", "--exit-code", "--heads", "--", url, reference],
+        )?;
+        if observed.exit_code == 2 && observed.stdout_bytes.is_empty() {
+            return Ok(None);
+        }
+        if observed.exit_code != 0 {
+            return Err(format!("remote observation failed: {}", observed.stderr));
+        }
+        let output = String::from_utf8(observed.stdout_bytes).map_err(|e| e.to_string())?;
+        let (oid, name) = output
+            .strip_suffix('\n')
+            .unwrap_or(&output)
+            .split_once('\t')
+            .ok_or("invalid remote advertisement")?;
+        if name != reference {
+            return Err("unexpected remote branch advertisement".into());
+        }
+        full_oid(oid)?;
+        Ok(Some(oid.to_owned()))
+    }
+
+    fn ancestor(r: &mut Runner, path: &Path, commit: &str, tip: &str) -> Result<bool, String> {
+        let result = r.command(path, &["merge-base", "--is-ancestor", commit, tip])?;
+        match result.exit_code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(format!(
+                "Git ancestry observation failed: {}",
+                result.stderr
+            )),
+        }
+    }
+
+    fn retained(
+        r: &mut Runner,
+        path: &Path,
+        url: &str,
+        reference: &str,
+        commit: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(tip) = remote_tip(r, path, url, reference)? else {
+            return Ok(None);
+        };
+        if tip == commit {
+            return Ok(Some(tip));
+        }
+        r.git(
+            path,
+            &[
+                "fetch",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--",
+                url,
+                &tip,
+            ],
+        )?;
+        Ok(ancestor(r, path, commit, &tip)?.then_some(tip))
+    }
+
+    fn publish(
+        r: &mut Runner,
+        path: &Path,
+        common: &Path,
+        remote: &str,
+        branch: &str,
+        commit: &str,
+        report: &mut Value,
+    ) -> Result<(), String> {
+        let reference = format!("refs/heads/{branch}");
+        r.git(path, &["check-ref-format", &reference])?;
+        if !ancestor(r, path, commit, "HEAD")? {
+            return Err("publication commit is outside the current branch".into());
+        }
+        let url = endpoint(r, path, common, remote)?;
+        let tip = match retained(r, path, &url, &reference, commit)? {
+            Some(tip) => tip,
+            None => {
+                r.git(
+                    path,
+                    &["push", "--", &url, &format!("{commit}:{reference}")],
+                )?;
+                retained(r, path, &url, &reference, commit)?
+                    .ok_or("remote does not retain the published commit")?
+            }
+        };
+        report["event"] = json!("worktree_publication");
+        report["remote"] = json!(remote);
+        report["endpoint"] = json!(url);
+        report["branch"] = json!(branch);
+        report["required_commit"] = json!(commit);
+        report["observed_tip"] = json!(tip);
+        report["relation"] = json!(if tip == commit { "equal" } else { "ancestor" });
+        Ok(())
+    }
+}
