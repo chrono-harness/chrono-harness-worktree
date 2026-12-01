@@ -42,5 +42,5 @@ fn main() -> ExitCode {
     if let Some(stderr) = step["stderr"].as_str() {
         eprint!("{stderr}");
     }
-    ExitCode::from(step["exit"].as_u64().unwrap().try_into().unwrap())
+    ExitCode::from(u8::try_from(step["exit"].as_u64().unwrap()).unwrap())
 }

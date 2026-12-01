@@ -1068,8 +1068,8 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             "",
         )
     };
-    let push = |oid| git(&topic, &["push", "--", url, &format!("{oid}:{REF}")], "");
-    let update_remote = |oid| write(push(oid), &remote_ref, &format!("{oid}\n"));
+    let push = |oid: &str| git(&topic, &["push", "--", url, &format!("{oid}:{REF}")], "");
+    let update_remote = |oid: &str| write(push(oid), &remote_ref, &format!("{oid}\n"));
     let checkpoint = invoke(
         "checkpoint",
         &topic,
