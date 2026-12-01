@@ -720,7 +720,7 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     git(&main, &["config", "user.email", "fixture@example.invalid"]);
     fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
     fs::write(main.join("pin"), "one").unwrap();
-    let policy = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization"}});
+    let policy = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","preparation":[{"program":"unused-command-when-pin-is-absent","args":[],"timeout_seconds":1,"when_file":"optional.lock"}]}});
     fs::write(
         main.join(".chrono-harness/worktree.json"),
         serde_json::to_vec(&policy).unwrap(),

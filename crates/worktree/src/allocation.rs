@@ -63,6 +63,8 @@ mod native {
         timeout_seconds: u64,
         #[serde(default)]
         on_resume: bool,
+        #[serde(default)]
+        when_file: Option<String>,
     }
 
     type Row = BTreeMap<String, String>;
@@ -643,6 +645,17 @@ mod native {
             source: &Path,
             branch: &str,
         ) -> Result<(), String> {
+            if let Some(relative) = &self.when_file {
+                let path = no_symlink_parents(target, relative)?;
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => {
+                        return Err(format!("preparation condition is not a file: {relative}"));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
             let args = self
                 .args
                 .iter()
