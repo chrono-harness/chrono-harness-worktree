@@ -59,6 +59,8 @@ mod native {
         pub(crate) retained_ignored_directories: Vec<String>,
         #[serde(default)]
         pub(crate) index_observation_limit_bytes: Option<usize>,
+        #[serde(default)]
+        pub(crate) removal_timeout_seconds: Option<u64>,
     }
 
     #[derive(Clone, Deserialize)]

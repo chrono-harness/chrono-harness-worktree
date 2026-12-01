@@ -170,7 +170,7 @@ impl Runner {
         args: &[&str],
         input: &[u8],
     ) -> Result<ProcessResult, String> {
-        self.observe(root, args, input, false, None)
+        self.observe(root, args, input, false, None, self.config.timeout_seconds)
     }
     fn observe(
         &mut self,
@@ -179,6 +179,7 @@ impl Runner {
         input: &[u8],
         literal_inventory: bool,
         input_limit: Option<usize>,
+        timeout_seconds: u64,
     ) -> Result<ProcessResult, String> {
         let mut environment = self.environment.clone();
         if literal_inventory {
@@ -199,7 +200,7 @@ impl Runner {
                 .into(),
             args: argv.clone(),
             env: environment,
-            timeout_seconds: self.config.timeout_seconds,
+            timeout_seconds,
             output_limit_bytes: self.config.output_limit_bytes,
         };
         let _custody = crate::retention::forward_scope()?;
@@ -238,9 +239,26 @@ impl Runner {
         let process = self.command(root, args)?;
         Self::output(process, args)
     }
+    pub(crate) fn remove_host_checkout(
+        &mut self,
+        root: &Path,
+        path: &str,
+        seconds: u64,
+    ) -> Result<(), String> {
+        let args = ["worktree", "remove", "--", path];
+        let result = self.observe(root, &args, &[], false, None, seconds)?;
+        Self::output(result, &args).map(|_| ())
+    }
     pub(crate) fn index_flags(&mut self, root: &Path, limit: usize) -> Result<Vec<u8>, String> {
         let args = ["ls-files", "-v", "-z"];
-        let result = self.observe(root, &args, &[], false, Some(limit))?;
+        let result = self.observe(
+            root,
+            &args,
+            &[],
+            false,
+            Some(limit),
+            self.config.timeout_seconds,
+        )?;
         if let Some(record) = self.processes.last_mut().and_then(Value::as_object_mut) {
             if let Some(transport) = record.remove("immutable_input_transport") {
                 record.insert("index_observation_transport".into(), transport);
@@ -253,7 +271,7 @@ impl Runner {
         root: &Path,
         args: &[&str],
     ) -> Result<Vec<u8>, String> {
-        let process = self.observe(root, args, &[], true, None)?;
+        let process = self.observe(root, args, &[], true, None, self.config.timeout_seconds)?;
         Self::output(process, args)
     }
     fn output(process: ProcessResult, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -329,7 +347,14 @@ impl Runner {
         // checkout bytes, attachment and policy comparisons still run each time.
         let bytes = if let Some(limit) = self.config.immutable_input_limits.get(path).copied() {
             facts::acquire_immutable_input(oid, path, limit, |args, input, transport| {
-                let process = self.observe(root, args, input, false, transport)?;
+                let process = self.observe(
+                    root,
+                    args,
+                    input,
+                    false,
+                    transport,
+                    self.config.timeout_seconds,
+                )?;
                 Self::output(process, args)
             })?
         } else {

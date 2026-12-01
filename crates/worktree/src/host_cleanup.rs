@@ -24,6 +24,7 @@ mod native {
     use crate::publication::committed_configuration;
     use crate::start::Runner;
     use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
     use std::{
         collections::{BTreeMap, BTreeSet},
         path::{Path, PathBuf},
@@ -34,7 +35,7 @@ mod native {
 
     enum Outcome {
         Retained(String),
-        Removed { ignored_ref: Option<String> },
+        Removed,
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
@@ -108,6 +109,8 @@ mod native {
                 let mut classified_exit = 0u64;
                 for row in selected {
                     let path = Path::new(&row["worktree"]);
+                    let mut item =
+                        json!({"path":path,"head":row.get("HEAD"),"branch":row.get("branch")});
                     match remove(
                         r,
                         &root,
@@ -117,21 +120,24 @@ mod native {
                         &policy,
                         names.is_some(),
                         &coordinator,
+                        &mut item,
                     ) {
-                        Ok(Outcome::Removed { ignored_ref }) => {
-                            results.push(json!({"path":path,"outcome":"removed","branch":row.get("branch"),"head":row.get("HEAD"),"retained_ignored_ref":ignored_ref}));
-                        }
+                        Ok(Outcome::Removed) => item["outcome"] = json!("removed"),
                         Ok(Outcome::Retained(reason)) => {
                             if names.is_some() {
                                 classified_exit = classified_exit.max(73);
                             }
-                            results.push(json!({"path":path,"outcome":"retained","reason":reason}));
+                            item["outcome"] = json!("retained");
+                            item["reason"] = json!(reason);
                         }
                         Err(reason) => {
                             classified_exit = 74;
-                            results.push(json!({"path":path,"outcome":"failed","reason":reason,"root_exists":path.try_exists().ok()}));
+                            item["outcome"] = json!("failed");
+                            item["reason"] = json!(reason);
+                            item["root_exists"] = json!(path.try_exists().ok());
                         }
                     }
+                    results.push(item);
                 }
                 report["retained_ignored_repository"] =
                     json!(common.join("chrono-worktree-retained-files.git"));
@@ -340,10 +346,8 @@ mod native {
         policy: &Policy,
         named: bool,
         coordinator: &Lease,
+        item: &mut Value,
     ) -> Result<Outcome, String> {
-        if path.canonicalize().map_err(|e| e.to_string())? != path {
-            return Err("checkout path changed".into());
-        }
         let Some(checkout) = policy.initialization_lease(common, path)? else {
             return Ok(Outcome::Retained("checkout initialization is busy".into()));
         };
@@ -359,8 +363,28 @@ mod native {
         {
             return Err("registration changed or contains a nested checkout".into());
         }
-        if row.contains_key("locked") || row.contains_key("prunable") {
-            return Ok(Outcome::Retained("locked or prunable registration".into()));
+        if row.contains_key("locked") {
+            return Ok(Outcome::Retained("locked registration".into()));
+        }
+        if row.contains_key("prunable") {
+            if named {
+                return recover_registration(
+                    r,
+                    root,
+                    common,
+                    path,
+                    row,
+                    coordinator,
+                    &checkout,
+                    item,
+                );
+            }
+            return Ok(Outcome::Retained(
+                "prunable registration requires named recovery".into(),
+            ));
+        }
+        if path.canonicalize().map_err(|e| e.to_string())? != path {
+            return Err("checkout path changed".into());
         }
         let id = r.checkout_identity(path)?;
         let pointer = path.join(".git");
@@ -471,6 +495,8 @@ mod native {
         if let Some(tree) = &original {
             let reference = format!("refs/chrono-worktree/retained-ignored/{tree}");
             retain_ref(r, &custody, &reference, tree)?;
+            item["retained_ignored_repository"] = json!(custody);
+            item["retained_ignored_ref"] = json!(reference);
         }
         let retained_head = if detached {
             let name = format!("refs/chrono-worktree/retained-head/{}", id.head);
@@ -510,7 +536,27 @@ mod native {
             return Err("pending source, changed lease or changed attachment".into());
         }
         let relative = path.to_str().ok_or("non-UTF8 checkout")?;
-        r.git(root, &["worktree", "remove", "--", relative])?;
+        let stamp = RemovalIntent::new(
+            path,
+            &id.metadata,
+            &id.head,
+            &retained_head,
+            item["retained_ignored_ref"].as_str(),
+        )?;
+        stamp.save(&id.metadata)?;
+        let timeout = policy
+            .removal_timeout_seconds
+            .unwrap_or(r.config.timeout_seconds);
+        if let Err(error) = r.remove_host_checkout(root, relative, timeout) {
+            item["git_directory"] = json!(id.metadata);
+            item["git_pointer_exists"] = json!(pointer.try_exists().ok());
+            item["retained_head_ref"] = json!(retained_head);
+            item["registration"] = json!(r.inventory(root).ok().and_then(|rows| {
+                rows.into_iter()
+                    .find(|entry| entry.get("worktree") == row.get("worktree"))
+            }));
+            return Err(error);
+        }
         if path.try_exists().map_err(|e| e.to_string())?
             || r.inventory(root)?.iter().any(|row| {
                 row.get("worktree")
@@ -520,9 +566,241 @@ mod native {
         {
             return Err("removal or retained branch could not be confirmed".into());
         }
-        Ok(Outcome::Removed {
-            ignored_ref: original.map(|oid| format!("refs/chrono-worktree/retained-ignored/{oid}")),
-        })
+        Ok(Outcome::Removed)
+    }
+
+    const INTENT: &str = "chrono-worktree-host-removal.json";
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RemovalIntent {
+        path: PathBuf,
+        head: String,
+        retained_head: String,
+        ignored_ref: Option<String>,
+        checkout_identity: (u64, u64),
+        registration_identity: (u64, u64),
+    }
+
+    fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
+        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() {
+            return Err("expected physical checkout directory".into());
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    impl RemovalIntent {
+        fn new(
+            path: &Path,
+            metadata: &Path,
+            head: &str,
+            retained_head: &str,
+            ignored_ref: Option<&str>,
+        ) -> Result<Self, String> {
+            Ok(Self {
+                path: path.to_owned(),
+                head: head.to_owned(),
+                retained_head: retained_head.to_owned(),
+                ignored_ref: ignored_ref.map(str::to_owned),
+                checkout_identity: directory_identity(path)?,
+                registration_identity: directory_identity(metadata)?,
+            })
+        }
+
+        fn save(&self, metadata: &Path) -> Result<(), String> {
+            let path = crate::document::no_symlink_parents(metadata, INTENT)?;
+            let mut file = tempfile::NamedTempFile::new_in(metadata).map_err(|e| e.to_string())?;
+            serde_json::to_writer(file.as_file_mut(), self).map_err(|e| e.to_string())?;
+            file.as_file().sync_all().map_err(|e| e.to_string())?;
+            file.persist(path).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+
+    /// A failed native removal can unlink .git before it finishes deleting the
+    /// payload. Preserve every remaining byte and let Git remove only the now
+    /// absent worktree registration. A prunable row alone never authorizes this.
+    fn recover_registration(
+        r: &mut Runner,
+        root: &Path,
+        common: &Path,
+        path: &Path,
+        row: &Row,
+        coordinator: &Lease,
+        checkout: &Lease,
+        item: &mut Value,
+    ) -> Result<Outcome, String> {
+        let refused = |reason: &str| Ok(Outcome::Retained(reason.into()));
+        let parent = path.parent().ok_or("checkout has no physical parent")?;
+        if parent.canonicalize().map_err(|e| e.to_string())? != parent {
+            return refused("checkout parent changed");
+        }
+        let residue = match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => true,
+            Ok(_) => return refused("checkout is not a physical directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        let pointer = path.join(".git");
+        match pointer.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Ok(_) => return refused("checkout contains a Git pointer or replacement repository"),
+            Err(e) => return Err(e.to_string()),
+        }
+        // The admin-side backlink is independent of the missing checkout pointer.
+        let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
+        let mut matches = Vec::new();
+        for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let metadata = entry.path();
+            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
+            if std::fs::read_to_string(backlink)
+                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
+            {
+                matches.push(metadata);
+            }
+        }
+        let [metadata] = matches.as_slice() else {
+            return refused("registration backlink must uniquely identify this checkout");
+        };
+        let intent_path = crate::document::no_symlink_parents(metadata, INTENT)?;
+        let bytes = match std::fs::read(&intent_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return refused("registration has no interrupted host removal");
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let intent: RemovalIntent = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if intent.path != path
+            || intent.registration_identity != directory_identity(metadata)?
+            || (residue && intent.checkout_identity != directory_identity(path)?)
+        {
+            return refused("interrupted removal identifies a different checkout");
+        }
+        let native_common = r.text(
+            metadata,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let head = row.get("HEAD").ok_or("registration has no HEAD")?;
+        let branch = row.get("branch");
+        if Path::new(native_common.trim_end()) != common || r.oid(metadata, "HEAD")? != *head {
+            return refused("registered source identity changed");
+        }
+        let observed = r.command(metadata, &["symbolic-ref", "--quiet", "HEAD"])?;
+        let retained = match (branch, observed.exit_code) {
+            (Some(branch), 0)
+                if branch.starts_with("refs/heads/") && observed.stdout.trim_end() == branch =>
+            {
+                branch.clone()
+            }
+            (None, 1) if row.contains_key("detached") => {
+                format!("refs/chrono-worktree/retained-head/{head}")
+            }
+            _ => return refused("registered branch differs from its metadata"),
+        };
+        if intent.head != *head
+            || intent.retained_head != retained
+            || r.oid(root, &retained)? != *head
+        {
+            return refused("registered HEAD needs its retained reference");
+        }
+        if let Some(reference) = &intent.ignored_ref {
+            let tree = reference
+                .strip_prefix("refs/chrono-worktree/retained-ignored/")
+                .ok_or("invalid retained ignored tree")?;
+            crate::facts::full_oid(tree)?;
+            let custody =
+                crate::document::no_symlink_parents(common, "chrono-worktree-retained-files.git")?;
+            if r.oid(&custody, reference)? != tree {
+                return Err("ignored tree retention changed".into());
+            }
+            item["retained_ignored_repository"] = json!(custody);
+            item["retained_ignored_ref"] = json!(reference);
+        }
+        // Even an interrupted index transaction is retained in the original
+        // registration until its owner has completed it.
+        for name in [
+            "index.lock",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "BISECT_START",
+            "sequencer",
+            "chrono-worktree-allocation-pending",
+        ] {
+            if metadata
+                .join(name)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return refused("checkout metadata contains an unfinished operation");
+            }
+        }
+        // Preserve the entire administration directory as well: the index and
+        // HEAD reflog can contain work that a branch reference does not cover.
+        let keeper = tempfile::Builder::new()
+            .prefix(".chrono-worktree-recovery-")
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?
+            .keep();
+        item["recovery_directory"] = json!(keeper);
+        copy_metadata(metadata, &keeper.join("git-metadata"))?;
+        if !r.inventory(root)?.contains(row) || r.oid(metadata, "HEAD")? != *head {
+            return Err("registration changed during metadata preservation".into());
+        }
+        coordinator.stable()?;
+        checkout.stable()?;
+        if residue {
+            if !matches!(pointer.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                || directory_identity(path)? != intent.checkout_identity
+            {
+                return Err("checkout changed before preservation".into());
+            }
+            std::fs::rename(path, keeper.join("checkout")).map_err(|e| e.to_string())?;
+        }
+        let pending_source =
+            !matches!(path.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+        let leased = coordinator.stable().is_ok() && checkout.stable().is_ok();
+        let attached = r.inventory(root)?.contains(row)
+            && r.oid(metadata, "HEAD")? == *head
+            && directory_identity(metadata)? == intent.registration_identity;
+        if !super::host_removal_allowed(true, leased, attached, pending_source) {
+            return Err("checkout or registration changed before unregistering".into());
+        }
+        let relative = path.to_str().ok_or("non-UTF8 checkout")?;
+        r.git(root, &["worktree", "remove", "--", relative])?;
+        if r.inventory(root)?
+            .iter()
+            .any(|entry| entry.get("worktree") == row.get("worktree"))
+            || r.oid(root, &retained)? != *head
+        {
+            return Err("registration recovery could not be confirmed".into());
+        }
+        Ok(Outcome::Removed)
+    }
+
+    fn copy_metadata(source: &Path, destination: &Path) -> Result<(), String> {
+        std::fs::create_dir(destination).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let target = destination.join(entry.file_name());
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if file_type.is_dir() {
+                copy_metadata(&entry.path(), &target)?;
+            } else if file_type.is_file() {
+                std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
+            } else {
+                return Err("checkout metadata contains a non-regular path".into());
+            }
+        }
+        Ok(())
     }
 
     fn retain_ref(r: &mut Runner, root: &Path, reference: &str, oid: &str) -> Result<(), String> {
