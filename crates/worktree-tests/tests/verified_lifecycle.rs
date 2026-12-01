@@ -82,6 +82,10 @@ mod allocation_git_fixture;
 mod cleanup_git_fixture;
 
 #[cfg(verus_keep_ghost)]
+#[path = "fixtures/process.rs"]
+mod process_fixture;
+
+#[cfg(verus_keep_ghost)]
 #[path = "fixtures/publication_git.rs"]
 mod publication_git_fixture;
 

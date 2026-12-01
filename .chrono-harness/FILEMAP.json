@@ -661,7 +661,16 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree-tests/tests/fixtures/publication_git.rs",

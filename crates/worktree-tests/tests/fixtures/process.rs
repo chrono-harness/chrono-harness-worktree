@@ -1,9 +1,21 @@
+use vstd::prelude::*;
+
+verus! {
+fn accepts_stdin(bytes: usize) -> (accepted: bool)
+    ensures accepted == (bytes == 0),
+{
+    bytes == 0
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env,
     io::{Read, Write},
     process::{Command, Stdio},
     time::Duration,
 };
+#[cfg(not(verus_keep_ghost))]
 fn main() {
     let mut args = env::args();
     let program = args.next().unwrap();
@@ -42,6 +54,7 @@ fn main() {
 }
 
 // The pending-view test gives the child a PATH containing only this fixture.
+#[cfg(not(verus_keep_ghost))]
 fn pending_git(args: Vec<String>) {
     use std::{fs, path::PathBuf};
     let dir = PathBuf::from(env::var_os("PATH").unwrap());
@@ -55,7 +68,7 @@ fn pending_git(args: Vec<String>) {
             && args.first().map(String::as_str) == Some("--no-replace-objects")
             && response["args"] == serde_json::json!(&args[1..])
     });
-    let Some(response) = expected.filter(|_| stdin.is_empty()) else {
+    let Some(response) = expected.filter(|_| accepts_stdin(stdin.len())) else {
         fs::write(
             dir.join("unexpected"),
             format!("{cwd:?}: {args:?}, stdin={stdin:?}"),
