@@ -186,6 +186,22 @@
       ]
     },
     {
+      "id": "worktree/host-agent-attribution",
+      "title": "在原生分配时记录贡献者归属",
+      "behavior": "宿主以 attribution_identity_env 声明有序的身份输入。分配器在创建、重分配及同分支续作时更新 Git 登记目录中的版本一记录。",
+      "acceptance": [
+        "新工作树登记后先写创建者与分配，再 checkout 和调用 post-checkout。分支重分配后、准备前写分配。成功续作只更新当前分支。",
+        "已知和未知创建者均保留，未知调用者保留已有同分支分配。登记更换、锁竞争和损坏记录在分配结果中表示观察失败。"
+      ],
+      "requires": [
+        "worktree/host-agent-pending",
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/160"
+      ]
+    },
+    {
       "id": "worktree/host-checkout-removal",
       "title": "按登记名称及 HEAD 年龄保全和清理贡献工作树",
       "behavior": "精确名称须在任何删除前全部解析。在协调者和初始化租约下核验登记、HEAD 与源码，并仅对满足条件的关联检出执行原生 Git 移除。",

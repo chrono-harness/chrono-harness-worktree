@@ -128,6 +128,13 @@ fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
     let unknown = policy::agent_pending::complete_pending_view(true,1);
     proof { reveal_strlit("refs/heads/a"); reveal_strlit("refs/heads/b"); reveal_strlit("agent:x"); reveal_strlit("a"); reveal_strlit("b"); reveal_strlit(""); }
     assert(allocation && !other && !detached && !stale && released && !changed && !unknown);
+    let fresh=policy::agent_pending::assign_creator(true,false,true);
+    let historical=policy::agent_pending::assign_creator(false,false,true);
+    let already=policy::agent_pending::assign_creator(true,true,true);
+    let preserve=policy::agent_pending::replace_allocation(false,true);
+    let claim=policy::agent_pending::replace_allocation(true,true);
+    assert(fresh && !historical && !already && !preserve && claim);
+
 }
 
 }
@@ -347,4 +354,153 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         "agent_state_budget_exhausted"
     );
     assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
+    use serde_json::{Value, json};
+    use std::{
+        env, fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+    const ROOT: &str = "CHRONO_TEST_ATTRIBUTION_ROOT";
+    if let Some(root) = env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let path = env::var("CHRONO_TEST_ATTRIBUTION_PATH").unwrap();
+        let name = env::var("CHRONO_TEST_ATTRIBUTION_NAME").unwrap();
+        let args = [
+            "allocate",
+            "--host-root",
+            root.to_str().unwrap(),
+            "--kind",
+            "math",
+            "--name",
+            &name,
+            "--path",
+            &path,
+            "--base",
+            "dev",
+            "--selection",
+            "exact",
+            "--allow-low-disk",
+            "1",
+        ]
+        .map(str::to_owned);
+        let result = chrono_worktree::run(&args);
+        let response =
+            json!({"exit":result.exit_code,"stdout":result.stdout,"stderr":result.stderr});
+        fs::write(
+            root.parent().unwrap().join("result.json"),
+            serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let main = base.join("source");
+    let topic = base.join("topic");
+    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    git(&main, &["init", "-b", "dev"]);
+    git(&main, &["config", "user.name", "Fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
+    fs::write(main.join("pin"), "one").unwrap();
+    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","attribution_identity_env":["CHRONO_TEST_ATTRIBUTION_ID"]}});
+    fs::write(
+        main.join(".chrono-harness/worktree.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-m", "source"]);
+    let invoke = |dest: &Path, name: &str, id: Option<&str>, code: u8| -> Value {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "allocation_records_birth_claim_and_recovery_at_the_native_attachment",
+            "--nocapture",
+        ])
+        .env(ROOT, &main)
+        .env("CHRONO_TEST_ATTRIBUTION_PATH", dest)
+        .env("CHRONO_TEST_ATTRIBUTION_NAME", name)
+        .env_remove("CHRONO_TEST_ATTRIBUTION_ID");
+        if let Some(id) = id {
+            cmd.env("CHRONO_TEST_ATTRIBUTION_ID", id);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r: Value =
+            serde_json::from_slice(&fs::read(base.join("result.json")).unwrap()).unwrap();
+        assert_eq!(r["exit"], code, "{r}");
+        serde_json::from_str(r["stdout"].as_str().unwrap()).unwrap()
+    };
+    let record = |dir: &Path| {
+        PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])).join("agent-state.json")
+    };
+    let read =
+        |dir: &Path| -> Value { serde_json::from_slice(&fs::read(record(dir)).unwrap()).unwrap() };
+    let hook = main.join(".git/hooks/post-checkout");
+    fs::write(&hook,"#!/bin/sh\nstate=$(git rev-parse --absolute-git-dir)/agent-state.json\ntest -f \"$state\" || exit 79\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let born = invoke(&topic, "first", Some("codex:creator"), 0);
+    assert_eq!(born["attribution"]["recorded"], true);
+    assert_eq!(read(&topic)["creator"], "codex:creator");
+    invoke(&topic, "first", Some("codex:resume"), 0);
+    assert_eq!(read(&topic)["allocation"]["agent"], "codex:resume");
+    invoke(&topic, "first", None, 0);
+    assert_eq!(read(&topic)["allocation"]["agent"], "codex:resume");
+    let head = git(&topic, &["rev-parse", "HEAD"]);
+    git(
+        &main,
+        &["config", "branch.lane/math/first.worktreeStaleHead", &head],
+    );
+    invoke(&topic, "next", Some("codex:next"), 0);
+    assert_eq!(
+        read(&topic)["allocation"],
+        json!({"agent":"codex:next","branch":"refs/heads/lane/math/next"})
+    );
+    assert_eq!(read(&topic)["creator"], "codex:creator");
+    fs::remove_file(record(&topic)).unwrap();
+    invoke(&topic, "next", Some("codex:now"), 0);
+    assert!(read(&topic)["creator"].is_null());
+    let state = record(&topic);
+    let lock = fs::File::open(state.parent().unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(
+        invoke(&topic, "next", Some("codex:busy"), 0)["attribution"]["recorded"],
+        false
+    );
+    assert_eq!(read(&topic)["allocation"]["agent"], "codex:now");
+    drop(lock);
+    fs::write(&state, b"{").unwrap();
+    assert_eq!(
+        invoke(&topic, "next", Some("codex:now"), 0)["attribution"]["recorded"],
+        false
+    );
+    assert_eq!(fs::read(&state).unwrap(), b"{");
+    fs::write(hook, "#!/bin/sh\nexit 78\n").unwrap();
+    let broken = base.join("broken");
+    invoke(&broken, "broken", Some("codex:early"), 2);
+    assert_eq!(read(&broken)["creator"], "codex:early");
 }
