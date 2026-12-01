@@ -701,103 +701,83 @@ fn digest_stream_size_counts_the_last_bytes_without_wrapping() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "fixtures/allocation.rs"]
+mod allocation_fixture;
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
-    use serde_json::{Value, json};
-    use std::{fs, path::Path, process::Command};
-    let tmp = tempfile::tempdir().unwrap();
-    let main = tmp.path().join("source");
-    let topic = tmp.path().join("topic");
-    let next = tmp.path().join("next");
-    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let git = |cwd: &Path, args: &[&str]| {
-        let result = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8(result.stdout).unwrap().trim().to_owned()
-    };
-    git(&main, &["init", "-b", "dev"]);
-    git(&main, &["config", "user.name", "fixture"]);
-    git(&main, &["config", "user.email", "fixture@example.invalid"]);
-    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
-    fs::write(main.join("pin"), "one").unwrap();
-    let policy = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","preparation":[{"program":"unused-command-when-pin-is-absent","args":[],"timeout_seconds":1,"when_file":"optional.lock"}]}});
-    fs::write(
-        main.join(".chrono-harness/worktree.json"),
-        serde_json::to_vec(&policy).unwrap(),
-    )
-    .unwrap();
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-m", "source"]);
-    let head = git(&main, &["rev-parse", "HEAD"]);
-    let invoke = |dest: &Path, name: &str, selection: &str, base: &str, code: u8| -> Value {
-        let args = [
-            "allocate",
-            "--host-root",
-            main.to_str().unwrap(),
-            "--kind",
-            "math",
-            "--name",
-            name,
-            "--path",
-            dest.to_str().unwrap(),
-            "--base",
-            base,
-            "--selection",
-            selection,
-            "--allow-low-disk",
-            "0",
-        ]
-        .map(str::to_owned);
-        let out = chrono_worktree::run(&args);
-        assert_eq!(out.exit_code, code, "{} {}", out.stderr, out.stdout);
-        serde_json::from_str(&out.stdout).unwrap()
-    };
-    git(
-        &main,
-        &["remote", "add", "upstream", main.to_str().unwrap()],
+    use allocation_fixture::{Host, run_child};
+    use serde_json::json;
+    use std::path::Path;
+
+    if run_child() {
+        return;
+    }
+    let host = Host::new(
+        "live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees",
+        json!({"preparation":[{
+            "program":"unused-command-when-pin-is-absent",
+            "args":[],
+            "timeout_seconds":1,
+            "when_file":"optional.lock"
+        }]}),
     );
+    let topic = host.base.join("topic");
+    let next = host.base.join("next");
+    let first = host.common.join("refs/heads/lane/math/first");
+    let second = host.common.join("refs/heads/lane/math/second");
+    let head = fs::read_to_string(host.common.join("refs/heads/dev")).unwrap();
+    let invoke = |dest: &Path, name, selection, base, code| {
+        host.invoke(
+            dest,
+            name,
+            &[
+                "--base",
+                base,
+                "--selection",
+                selection,
+                "--allow-low-disk",
+                "0",
+            ],
+            None,
+            code,
+        )
+    };
+    fs::write(host.common.join("fixture-upstream"), "").unwrap();
     assert_eq!(
         invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
         "succeeded"
     );
     assert_eq!(
-        git(&main, &["rev-parse", "refs/remotes/upstream/dev"]),
+        fs::read_to_string(host.common.join("refs/remotes/upstream/dev")).unwrap(),
         head
     );
     fs::write(topic.join("local-work"), "keep").unwrap();
-    assert_eq!(invoke(&next, "first", "any", &head, 0)["status"], "reused");
-    git(
-        &main,
-        &["config", "branch.lane/math/first.worktreeStaleHead", &head],
-    );
     assert_eq!(
-        invoke(&topic, "second", "exact", "dev", 2)["status"],
-        "failed"
+        invoke(&next, "first", "any", head.trim_end(), 0)["status"],
+        "reused"
     );
+    host.mark_stale("lane/math/first", head.trim_end());
+    let dirty = invoke(&topic, "second", "exact", "dev", 2);
+    assert_eq!(dirty["status"], "failed");
+    assert_eq!(dirty["error"], "reassignment requires a clean checkout");
     assert_eq!(
         fs::read_to_string(topic.join("local-work")).unwrap(),
         "keep"
     );
+    assert!(!second.exists());
     fs::remove_file(topic.join("local-work")).unwrap();
     let lease = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(main.join(".git/worktree-maintenance/lock"))
+        .open(host.common.join("worktree-maintenance/lock"))
         .unwrap();
     lease.try_lock().unwrap();
-    assert_eq!(
-        invoke(&topic, "second", "exact", "dev", 2)["status"],
-        "failed"
-    );
+    let leased = invoke(&topic, "second", "exact", "dev", 2);
+    assert_eq!(leased["status"], "failed");
+    assert_eq!(leased["error"], "occupied destination cannot be claimed");
+    assert!(!second.exists());
     drop(lease);
     assert_eq!(
         invoke(&next, "second", "any", "dev", 0)["status"],
@@ -805,13 +785,11 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     );
     assert!(!next.exists());
     assert_eq!(
-        git(&topic, &["branch", "--show-current"]),
-        "lane/math/second"
+        fs::read_to_string(host.common.join("worktrees/topic/HEAD")).unwrap(),
+        "ref: refs/heads/lane/math/second\n"
     );
-    assert_eq!(
-        git(&main, &["rev-parse", "refs/heads/lane/math/first"]),
-        head
-    );
+    assert_eq!(fs::read_to_string(first).unwrap(), head);
+    assert_eq!(fs::read_to_string(second).unwrap(), head);
 }
 
 #[cfg(not(verus_keep_ghost))]

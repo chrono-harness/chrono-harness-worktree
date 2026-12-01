@@ -65,3 +65,9 @@ name = "mock-publication-git"
 path = "tests/fixtures/publication_git.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "mock-allocation-git"
+path = "tests/fixtures/allocation_git.rs"
+test = false
+bench = false
