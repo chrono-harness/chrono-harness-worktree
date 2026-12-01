@@ -45,7 +45,7 @@ mod native {
         pins: Vec<String>,
         stale_config_key: String,
         reuse_after_seconds: u64,
-        maximum_age_seconds: u64,
+        pub(crate) maximum_age_seconds: u64,
         minimum_available_percent: u64,
         maintenance_lock: String,
         initialization_locks: String,
@@ -53,6 +53,10 @@ mod native {
         preparation: Vec<Command>,
         #[serde(default)]
         notification: Option<Command>,
+        #[serde(default)]
+        pub(crate) retained_ignored_directories: Vec<String>,
+        #[serde(default)]
+        pub(crate) index_observation_limit_bytes: Option<usize>,
     }
 
     #[derive(Clone, Deserialize)]
@@ -208,20 +212,41 @@ mod native {
     }
 
     impl Policy {
-        pub(crate) fn checkout_leases(
+        pub(crate) fn coordinator_lease(&self, common: &Path) -> Result<Option<Lease>, String> {
+            lock(common, &self.maintenance_lock)
+        }
+        pub(crate) fn initialization_lease(
             &self,
             common: &Path,
             path: &Path,
-        ) -> Result<(Lease, Lease), String> {
-            let coordinator =
-                lock(common, &self.maintenance_lock)?.ok_or("host maintenance is busy")?;
+        ) -> Result<Option<Lease>, String> {
             let relative = format!(
                 "{}/{}.lock",
                 self.initialization_locks,
                 sha256(path.as_os_str().as_bytes())
             );
-            let checkout = lock(common, &relative)?.ok_or("checkout initialization is busy")?;
+            lock(common, &relative)
+        }
+        pub(crate) fn checkout_leases(
+            &self,
+            common: &Path,
+            path: &Path,
+        ) -> Result<(Lease, Lease), String> {
+            let coordinator = self
+                .coordinator_lease(common)?
+                .ok_or("host maintenance is busy")?;
+            let checkout = self
+                .initialization_lease(common, path)?
+                .ok_or("checkout initialization is busy")?;
             Ok((coordinator, checkout))
+        }
+        pub(crate) fn queue_directory(&self, common: &Path) -> Result<PathBuf, String> {
+            let lock = no_symlink_parents(common, &self.maintenance_lock)?;
+            let directory = lock.parent().ok_or("missing maintenance directory")?;
+            if directory == common {
+                return Err("host maintenance requires a dedicated state directory".into());
+            }
+            Ok(directory.to_owned())
         }
         pub(crate) fn stale_key(&self, branch: &str) -> Result<String, String> {
             if self.stale_config_key.is_empty()

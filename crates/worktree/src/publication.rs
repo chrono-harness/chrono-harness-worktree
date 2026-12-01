@@ -15,7 +15,7 @@ pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{committed_configuration, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -36,6 +36,33 @@ mod native {
         Publish { branch: &'a str, revision: &'a str },
         Finalize { branch: &'a str, joined: bool },
         Stale(&'a str),
+    }
+
+    pub(crate) fn committed_configuration(root: &Path) -> Result<(crate::Config, Vec<u8>), String> {
+        // Read policy from Git so that a checkpoint can include edits to its own configuration.
+        let bootstrap = CommandSpec {
+            program: "git".into(),
+            args: vec![
+                "--no-replace-objects".into(),
+                "cat-file".into(),
+                "blob".into(),
+                format!("HEAD:{CONFIG}"),
+            ],
+            env: BTreeMap::from([(
+                "PATH".into(),
+                std::env::var("PATH").map_err(|e| e.to_string())?,
+            )]),
+            timeout_seconds: 30,
+            output_limit_bytes: 1024 * 1024,
+        };
+        let result = run_process(&root, &bootstrap, &[])?;
+        if result.exit_code != 0 {
+            return Err(format!(
+                "could not read committed worktree policy: {}",
+                result.stderr
+            ));
+        }
+        crate::parse_configuration(result.stdout_bytes)
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
@@ -75,30 +102,7 @@ mod native {
             _ => return Err("invalid host publication arguments".into()),
         };
         let root = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
-        // Read policy from Git so that a checkpoint can include edits to its own configuration.
-        let bootstrap = CommandSpec {
-            program: "git".into(),
-            args: vec![
-                "--no-replace-objects".into(),
-                "cat-file".into(),
-                "blob".into(),
-                format!("HEAD:{CONFIG}"),
-            ],
-            env: BTreeMap::from([(
-                "PATH".into(),
-                std::env::var("PATH").map_err(|e| e.to_string())?,
-            )]),
-            timeout_seconds: 30,
-            output_limit_bytes: 1024 * 1024,
-        };
-        let result = run_process(&root, &bootstrap, &[])?;
-        if result.exit_code != 0 {
-            return Err(format!(
-                "could not read committed worktree policy: {}",
-                result.stderr
-            ));
-        }
-        let (config, bytes) = crate::parse_configuration(result.stdout_bytes)?;
+        let (config, bytes) = committed_configuration(&root)?;
         let policy = config
             .allocation
             .clone()

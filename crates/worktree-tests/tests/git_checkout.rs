@@ -391,6 +391,11 @@ fn expect(value: bool) requires value { if !value { panic!(); } }
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     use policy::{allocatable_head, allocation_can_switch};
+    expect(policy::host_removal_allowed(true,true,true,false));
+    expect(!policy::host_removal_allowed(false,true,true,false));
+    expect(!policy::host_removal_allowed(true,false,true,false));
+    expect(!policy::host_removal_allowed(true,true,false,false));
+    expect(!policy::host_removal_allowed(true,true,true,true));
     expect(policy::finalization_allowed(true,true));
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
@@ -994,4 +999,172 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     invoke("checkpoint", &topic, &["--message-file", ""], 2);
     assert_eq!(git(&topic, &["ls-files", "--unmerged"]), unmerged);
     assert_eq!(git(&topic, &["rev-parse", "HEAD"]), landed);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
+    use serde_json::{Value, json};
+    use std::{fs, path::Path, process::Command};
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("coordinator");
+    let task = tmp.path().join("disposable");
+    let old = tmp.path().join("older");
+    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
+    let git = |root: &Path, args: &[&str]| {
+        let result = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_string()
+    };
+    git(&main, &["init", "-b", "main"]);
+    git(&main, &["config", "user.name", "Retention"]);
+    git(
+        &main,
+        &["config", "user.email", "retention@example.invalid"],
+    );
+    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated"]}});
+    fs::write(
+        main.join(".chrono-harness/worktree.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        main.join(".gitignore"),
+        ".chrono-harness/state/\ngenerated/\nunclaimed\n",
+    )
+    .unwrap();
+    fs::write(main.join("source"), "source").unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-m", "base"]);
+    let head = git(&main, &["rev-parse", "HEAD"]);
+    git(
+        &main,
+        &["worktree", "add", "-b", "task", task.to_str().unwrap()],
+    );
+    let invoke = |op, key, value, code| {
+        let args = [op, "--host-root", main.to_str().unwrap(), key, value].map(str::to_string);
+        let result = chrono_worktree::run(&args);
+        assert_eq!(
+            result.exit_code, code,
+            "{op}: {} {}",
+            result.stdout, result.stderr
+        );
+        serde_json::from_str::<Value>(&result.stdout).unwrap()
+    };
+    invoke("remove-named", "--names", "disposable nonexistent", 2);
+    assert!(task.is_dir());
+    invoke("remove-named", "--names", "coordinator", 2);
+    fs::write(task.join("source"), "uncommitted").unwrap();
+    invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(
+        fs::read_to_string(task.join("source")).unwrap(),
+        "uncommitted"
+    );
+    git(&task, &["restore", "source"]);
+    fs::write(task.join("unclaimed"), "ignored work").unwrap();
+    invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(
+        fs::read_to_string(task.join("unclaimed")).unwrap(),
+        "ignored work"
+    );
+    fs::remove_file(task.join("unclaimed")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(main.join(".git/host/lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    invoke("remove-named", "--names", "disposable", 2);
+    assert!(task.is_dir());
+    drop(lock);
+    git(&main, &["worktree", "lock", task.to_str().unwrap()]);
+    invoke("remove-named", "--names", "disposable", 2);
+    git(&main, &["worktree", "unlock", task.to_str().unwrap()]);
+    fs::create_dir_all(task.join("generated/data")).unwrap();
+    fs::write(task.join("generated/data/bytes"), b"\0content\r\n").unwrap();
+    let result = invoke("remove-named", "--names", "disposable", 0);
+    assert!(!task.exists());
+    let reference = result["items"][0]["retained_ignored_ref"].as_str().unwrap();
+    let raw = Command::new("git")
+        .arg("show")
+        .arg(format!("{reference}:generated/data/bytes"))
+        .current_dir(result["retained_ignored_repository"].as_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, b"\0content\r\n");
+    assert_eq!(git(&main, &["rev-parse", "refs/heads/task"]), head);
+    git(
+        &main,
+        &["worktree", "add", "-b", "older", old.to_str().unwrap()],
+    );
+    let historical = tmp.path().join("historical");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            historical.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let historical_result = invoke("remove-named", "--names", "historical", 0);
+    assert_eq!(historical_result["items"][0]["outcome"], "removed");
+    assert_eq!(
+        git(
+            &main,
+            &[
+                "rev-parse",
+                &format!("refs/chrono-worktree/retained-head/{head}")
+            ]
+        ),
+        head
+    );
+    let old_commit = Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "Old"])
+        .current_dir(&old)
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+    assert!(old_commit.status.success());
+    let oldest = git(&old, &["rev-parse", "HEAD"]);
+    let requests = main.join(".git/host/requests");
+    fs::create_dir_all(&requests).unwrap();
+    let signal = requests.join("0".repeat(32));
+    fs::write(&signal, b"").unwrap();
+    fs::write(requests.join("unrelated"), b"keep").unwrap();
+    let round = || {
+        let args = ["host-maintenance", "--host-root", main.to_str().unwrap()].map(str::to_owned);
+        let output = chrono_worktree::run(&args);
+        assert_eq!(output.exit_code, 0, "{} {}", output.stdout, output.stderr);
+        serde_json::from_str::<Value>(&output.stdout).unwrap()
+    };
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(main.join(".git/host/lock"))
+        .unwrap();
+    lease.try_lock().unwrap();
+    assert_eq!(round()["requests_consumed"], 0);
+    assert!(old.exists() && signal.is_file());
+    drop(lease);
+    let sweep = round();
+    assert_eq!(sweep["requests_consumed"], 1);
+    assert_eq!(sweep["items"][0]["outcome"], "removed");
+    let status: Value =
+        serde_json::from_slice(&fs::read(main.join(".git/host/status.json")).unwrap()).unwrap();
+    assert_eq!(status["requests_consumed"], 1);
+    assert!(!signal.exists() && requests.join("unrelated").is_file());
+    assert_eq!(round()["requests_consumed"], 0);
+    assert!(!old.exists());
+    assert_eq!(git(&main, &["rev-parse", "refs/heads/older"]), oldest);
 }

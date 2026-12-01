@@ -170,6 +170,21 @@
       ]
     },
     {
+      "id": "worktree/host-checkout-removal",
+      "title": "按登记名称及 HEAD 年龄保全和清理贡献工作树",
+      "behavior": "精确名称须在任何删除前全部解析。在协调者和初始化租约下核验登记、HEAD 与源码，并仅对满足条件的关联检出执行原生 Git 移除。",
+      "acceptance": [
+        "主检出、调用检出、活动租约、未完成 Git 操作与含待保全源码的检出被保留。符合年龄阈值的干净检出及显式选择的干净检出可以移除，原分支仍可读取。",
+        "宿主显式登记的忽略目录可在本克隆的独立 Git 引用中保全常规文件及执行位。清理前再次核验字节树与引用，其余忽略文件保留在原检出。"
+      ],
+      "requires": [
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/156"
+      ]
+    },
+    {
       "id": "worktree/host-publication",
       "title": "在登记检出中提交检查点并确认远端保全",
       "behavior": "宿主操作在工作树租约内使用普通 Git 提交检查点、快进发布或按分支 HEAD 标记归还。宿主声明写者已汇合后才允许 finalize。",
