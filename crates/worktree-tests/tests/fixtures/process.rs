@@ -1,11 +1,28 @@
+use vstd::prelude::*;
+
+verus! {
+fn accepts_stdin(bytes: usize) -> (accepted: bool)
+    ensures accepted == (bytes == 0),
+{
+    bytes == 0
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env,
     io::{Read, Write},
     process::{Command, Stdio},
     time::Duration,
 };
+#[cfg(not(verus_keep_ghost))]
 fn main() {
-    let mut args = env::args().skip(1);
+    let mut args = env::args();
+    let program = args.next().unwrap();
+    if std::path::Path::new(&program).file_name() == Some(std::ffi::OsStr::new("git")) {
+        pending_git(args.collect());
+        return;
+    }
     match args.next().as_deref() {
         Some("streams") => {
             let mut bytes = vec![];
@@ -34,4 +51,36 @@ fn main() {
         }
         _ => std::process::exit(90),
     }
+}
+
+// The pending-view test gives the child a PATH containing only this fixture.
+#[cfg(not(verus_keep_ghost))]
+fn pending_git(args: Vec<String>) {
+    use std::{fs, path::PathBuf};
+    let dir = PathBuf::from(env::var_os("PATH").unwrap());
+    let cwd = env::current_dir().unwrap();
+    let mut stdin = Vec::new();
+    std::io::stdin().read_to_end(&mut stdin).unwrap();
+    let script: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("replies.json")).unwrap()).unwrap();
+    let expected = script.as_array().unwrap().iter().find(|response| {
+        response["cwd"].as_str() == cwd.to_str()
+            && args.first().map(String::as_str) == Some("--no-replace-objects")
+            && response["args"] == serde_json::json!(&args[1..])
+    });
+    let Some(response) = expected.filter(|_| accepts_stdin(stdin.len())) else {
+        fs::write(
+            dir.join("unexpected"),
+            format!("{cwd:?}: {args:?}, stdin={stdin:?}"),
+        )
+        .unwrap();
+        std::process::exit(90);
+    };
+    if dir.join("timeout").exists() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+    std::io::stdout()
+        .write_all(response["stdout"].as_str().unwrap().as_bytes())
+        .unwrap();
+    std::process::exit(response["code"].as_i64().unwrap() as i32);
 }

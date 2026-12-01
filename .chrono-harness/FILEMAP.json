@@ -589,6 +589,69 @@
       }
     },
     {
+      "path": "crates/worktree-tests/tests/fixtures/allocation.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/worktree-tests/tests/fixtures/allocation_git.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/worktree-tests/tests/fixtures/cleanup_git.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/worktree-tests/tests/fixtures/process.rs",
       "owner": "worktree-tests",
       "surface": "test",
@@ -598,7 +661,37 @@
           "kind": "test-execution",
           "to": "test:worktree-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/worktree-tests/tests/fixtures/publication_git.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/worktree-tests/tests/git_checkout.rs",

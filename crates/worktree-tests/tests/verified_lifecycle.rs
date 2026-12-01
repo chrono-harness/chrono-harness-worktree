@@ -70,6 +70,26 @@ mod fixture_body_boundaries;
 mod inventory_failure_owner;
 
 #[cfg(verus_keep_ghost)]
+#[path = "fixtures/allocation.rs"]
+mod allocation_fixture;
+
+#[cfg(verus_keep_ghost)]
+#[path = "fixtures/allocation_git.rs"]
+mod allocation_git_fixture;
+
+#[cfg(verus_keep_ghost)]
+#[path = "fixtures/cleanup_git.rs"]
+mod cleanup_git_fixture;
+
+#[cfg(verus_keep_ghost)]
+#[path = "fixtures/process.rs"]
+mod process_fixture;
+
+#[cfg(verus_keep_ghost)]
+#[path = "fixtures/publication_git.rs"]
+mod publication_git_fixture;
+
+#[cfg(verus_keep_ghost)]
 #[path = "git_checkout.rs"]
 mod git_checkout_boundaries;
 

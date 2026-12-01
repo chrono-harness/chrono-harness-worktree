@@ -189,8 +189,8 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     use serde_json::{Value, json};
     use std::{
         env, fs,
-        os::unix::fs::{MetadataExt, PermissionsExt},
-        path::{Path, PathBuf},
+        os::unix::fs::{MetadataExt, symlink},
+        path::Path,
         process::Command,
         time::{Duration, Instant},
     };
@@ -225,24 +225,78 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     let root = base.join("main");
     let topic = base.join("working tree");
     let report = base.join("report.json");
-    fs::create_dir(&root).unwrap();
-    let git = |root: &Path, args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?} {}",
-            String::from_utf8_lossy(&output.stderr)
+    let common = root.join(".git");
+    let admin = common.join("worktrees/topic");
+    let bin = base.join("bin");
+    fs::create_dir_all(&admin).unwrap();
+    fs::create_dir(&topic).unwrap();
+    fs::create_dir(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_mock-worktree-child"), bin.join("git")).unwrap();
+    fs::write(topic.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", topic.join(".git").display()),
+    )
+    .unwrap();
+
+    let head = "a".repeat(40);
+    let configure_git = |marker: &str, branch: Option<&str>| {
+        let detached = branch.is_none();
+        let topic_branch = branch
+            .map(|name| format!("branch {name}"))
+            .unwrap_or_else(|| "detached".into());
+        let inventory = format!(
+            "worktree {}\0HEAD {head}\0branch refs/heads/main\0\0worktree {}\0HEAD {head}\0{topic_branch}\0\0",
+            root.display(),
+            topic.display()
         );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .to_owned()
+        let reply = |cwd: &Path, args: &[&str], code: i32, stdout: &str| json!({"cwd":cwd,"args":args,"code":code,"stdout":stdout});
+        let marker_value = format!("branch.topic.worktreestalehead\n{marker}\0");
+        let responses = [
+            reply(
+                &root,
+                &["worktree", "list", "--porcelain", "-z"],
+                0,
+                &inventory,
+            ),
+            reply(
+                &root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                0,
+                common.to_str().unwrap(),
+            ),
+            reply(
+                &root,
+                &[
+                    "config",
+                    "--local",
+                    "--null",
+                    "--get-regexp",
+                    "^branch\\..*\\.worktreestalehead$",
+                ],
+                i32::from(marker.is_empty()),
+                if marker.is_empty() { "" } else { &marker_value },
+            ),
+            reply(
+                &topic,
+                &["symbolic-ref", "--quiet", "HEAD"],
+                i32::from(detached),
+                branch.unwrap_or(""),
+            ),
+            reply(
+                &topic,
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                0,
+                &head,
+            ),
+        ];
+        fs::write(
+            bin.join("replies.json"),
+            serde_json::to_vec(&responses).unwrap(),
+        )
+        .unwrap();
     };
-    let view = |explicit: Option<&str>, session: Option<&str>, path: Option<&Path>| -> Value {
+    let view = |explicit: Option<&str>, session: Option<&str>| -> Value {
         let mut child = Command::new(env::current_exe().unwrap());
         child
             .args([
@@ -250,18 +304,17 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
                 "pending_view_reads_existing_records_and_preserves_branch_attribution",
                 "--nocapture",
             ])
+            .env_clear()
             .env(ROOT, &root)
-            .env("CHRONO_TEST_PENDING_REPORT", &report)
-            .env_remove("CHRONO_TEST_PENDING_EXPLICIT")
-            .env_remove("CHRONO_TEST_PENDING_SESSION");
+            .env("TMPDIR", &base)
+            .env("PATH", &bin)
+            .env("HOME", &base)
+            .env("CHRONO_TEST_PENDING_REPORT", &report);
         if let Some(id) = explicit {
             child.env("CHRONO_TEST_PENDING_EXPLICIT", id);
         }
         if let Some(id) = session {
             child.env("CHRONO_TEST_PENDING_SESSION", id);
-        }
-        if let Some(dir) = path {
-            child.env("PATH", dir);
         }
         let out = child.output().unwrap();
         assert!(
@@ -270,87 +323,65 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(
+            !bin.join("unexpected").exists(),
+            "unexpected Git invocation: {:?}",
+            fs::read_to_string(bin.join("unexpected"))
+        );
         serde_json::from_slice(&fs::read(&report).unwrap()).unwrap()
     };
-    git(&root, &["init", "-b", "main"]);
-    git(
-        &root,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    );
-    let head = git(&root, &["rev-parse", "HEAD"]);
-    git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "topic",
-            topic.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let admin = PathBuf::from(git(&topic, &["rev-parse", "--absolute-git-dir"]));
     let meta = fs::metadata(&admin).unwrap();
     let record = admin.join("agent-state.json");
     let state = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":"codex:creator","allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
-    let missing = view(None, Some("creator"), None);
+    let attached = Some("refs/heads/topic");
+    configure_git("", attached);
+    let missing = view(None, Some("creator"));
     assert_eq!(missing["complete"], false);
     assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["unknown"][0]["reason"], "creator_unknown");
     fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
-    let creator = view(None, Some("creator"), None);
+    let creator = view(None, Some("creator"));
     assert_eq!(creator["complete"], true);
     assert_eq!(creator["pending"][0]["matched_by"], json!(["creator"]));
     assert_eq!(creator["pending"][0]["reason"], "no_stale_marker");
     assert_eq!(
-        view(Some("codex:claimant"), Some("creator"), None)["pending"][0]["matched_by"],
+        view(Some("codex:claimant"), Some("creator"))["pending"][0]["matched_by"],
         json!(["allocation"])
     );
     assert_eq!(
-        view(Some("bad"), Some("creator"), None)["identity_reason"],
+        view(Some("bad"), Some("creator"))["identity_reason"],
         "malformed:CHRONO_TEST_PENDING_EXPLICIT"
     );
-    assert_eq!(view(None, None, None)["identity_reason"], "identity_absent");
-    git(&root, &["config", "branch.topic.worktreeStaleHead", &head]);
-    assert_eq!(view(None, Some("creator"), None)["pending"], json!([]));
-    git(&root, &["config", "branch.topic.worktreeStaleHead", "bad"]);
+    assert_eq!(view(None, None)["identity_reason"], "identity_absent");
+    configure_git(&head, attached);
+    assert_eq!(view(None, Some("creator"))["pending"], json!([]));
+    configure_git("bad", attached);
     assert_eq!(
-        view(None, Some("creator"), None)["pending"][0]["reason"],
+        view(None, Some("creator"))["pending"][0]["reason"],
         "stale_head_mismatch"
     );
-    git(&topic, &["switch", "--detach"]);
+    configure_git("bad", None);
     assert_eq!(
-        view(None, Some("creator"), None)["pending"][0]["reason"],
+        view(None, Some("creator"))["pending"][0]["reason"],
         "detached_head"
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap()["allocation"],
         Value::Null
     );
-    git(&topic, &["switch", "topic"]);
-    assert_eq!(view(None, Some("claimant"), None)["pending"], json!([]));
+    configure_git("bad", attached);
+    assert_eq!(view(None, Some("claimant"))["pending"], json!([]));
     let lock = fs::File::open(&admin).unwrap();
     lock.try_lock().unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    assert_eq!(view(None, Some("creator"))["complete"], false);
     drop(lock);
     fs::write(&record, b"invalid").unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    assert_eq!(view(None, Some("creator"))["complete"], false);
     fs::remove_dir_all(&topic).unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
-    let bin = base.join("slow");
-    fs::create_dir(&bin).unwrap();
-    fs::write(bin.join("git"), "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(view(None, Some("creator"))["complete"], false);
+    fs::write(bin.join("timeout"), b"").unwrap();
     let start = Instant::now();
-    let timed = view(None, Some("creator"), Some(&bin));
+    let timed = view(None, Some("creator"));
     assert_eq!(timed["complete"], false);
     assert_eq!(
         timed["unknown"][0]["reason"],
@@ -360,134 +391,65 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "fixtures/allocation.rs"]
+mod allocation_fixture;
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
+    use allocation_fixture::{Host, run_child};
     use serde_json::{Value, json};
-    use std::{
-        env, fs,
-        os::unix::fs::PermissionsExt,
-        path::{Path, PathBuf},
-        process::Command,
-    };
-    const ROOT: &str = "CHRONO_TEST_ATTRIBUTION_ROOT";
-    if let Some(root) = env::var_os(ROOT) {
-        let root = PathBuf::from(root);
-        let path = env::var("CHRONO_TEST_ATTRIBUTION_PATH").unwrap();
-        let name = env::var("CHRONO_TEST_ATTRIBUTION_NAME").unwrap();
-        let mut args = [
-            "allocate",
-            "--host-root",
-            root.to_str().unwrap(),
-            "--kind",
-            "math",
-            "--name",
-            &name,
-            "--path",
-            &path,
+    use std::{fs, path::Path};
+
+    if run_child() {
+        return;
+    }
+    let host = Host::new(
+        "allocation_records_birth_claim_and_recovery_at_the_native_attachment",
+        json!({"attribution_identity_env":["CHRONO_TEST_ATTRIBUTION_ID"]}),
+    );
+    let topic = host.base.join("topic");
+    let call = |dest: &Path, name, identity, code, options: &[&str]| {
+        let mut args = vec![
             "--base",
             "dev",
             "--selection",
             "exact",
             "--allow-low-disk",
             "1",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        if let Ok(options) = env::var("CHRONO_TEST_ATTRIBUTION_OPTIONS") {
-            args.extend(options.split_whitespace().map(str::to_owned));
-        }
-        let result = chrono_worktree::run(&args);
-        let response =
-            json!({"exit":result.exit_code,"stdout":result.stdout,"stderr":result.stderr});
-        fs::write(
-            root.parent().unwrap().join("result.json"),
-            serde_json::to_vec(&response).unwrap(),
-        )
-        .unwrap();
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
-    let main = base.join("source");
-    let topic = base.join("topic");
-    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+        ];
+        args.extend_from_slice(options);
+        host.invoke(dest, name, &args, identity, code)
     };
-    git(&main, &["init", "-b", "dev"]);
-    git(&main, &["config", "user.name", "Fixture"]);
-    git(&main, &["config", "user.email", "fixture@example.invalid"]);
-    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
-    fs::write(main.join("pin"), "one").unwrap();
-    let mut config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","attribution_identity_env":["CHRONO_TEST_ATTRIBUTION_ID"]}});
-    fs::write(
-        main.join(".chrono-harness/worktree.json"),
-        serde_json::to_vec(&config).unwrap(),
-    )
-    .unwrap();
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-m", "source"]);
-    let call = |dest: &Path, name: &str, id: Option<&str>, code: u8, options: &str| -> Value {
-        let mut cmd = Command::new(env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "allocation_records_birth_claim_and_recovery_at_the_native_attachment",
-            "--nocapture",
-        ])
-        .env(ROOT, &main)
-        .env("CHRONO_TEST_ATTRIBUTION_OPTIONS", options)
-        .env("CHRONO_TEST_ATTRIBUTION_PATH", dest)
-        .env("CHRONO_TEST_ATTRIBUTION_NAME", name)
-        .env_remove("CHRONO_TEST_ATTRIBUTION_ID");
-        if let Some(id) = id {
-            cmd.env("CHRONO_TEST_ATTRIBUTION_ID", id);
-        }
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let r: Value =
-            serde_json::from_slice(&fs::read(base.join("result.json")).unwrap()).unwrap();
-        assert_eq!(r["exit"], code, "{r}");
-        if r["stdout"] == "" {
-            return r["stderr"].clone();
-        }
-        serde_json::from_str(r["stdout"].as_str().unwrap()).unwrap()
-    };
-    let invoke =
-        |dest: &Path, name: &str, id: Option<&str>, code: u8| call(dest, name, id, code, "");
+    let invoke = |dest: &Path, name, identity, code| call(dest, name, identity, code, &[]);
     let record = |dir: &Path| {
-        PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])).join("agent-state.json")
+        host.common
+            .join("worktrees")
+            .join(dir.file_name().unwrap())
+            .join("agent-state.json")
     };
     let read =
         |dir: &Path| -> Value { serde_json::from_slice(&fs::read(record(dir)).unwrap()).unwrap() };
-    let hook = main.join(".git/hooks/post-checkout");
-    fs::write(&hook,"#!/bin/sh\nstate=$(git rev-parse --absolute-git-dir)/agent-state.json\ntest -f \"$state\" || exit 79\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let hook = host.common.join("hooks/post-checkout");
+    fs::create_dir(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "require-attribution").unwrap();
     let born = invoke(&topic, "first", Some("codex:creator"), 0);
     assert_eq!(born["attribution"]["recorded"], true);
     assert_eq!(read(&topic)["creator"], "codex:creator");
+    let head = fs::read_to_string(host.common.join("refs/heads/lane/math/first")).unwrap();
+    assert_eq!(
+        fs::read_to_string(host.common.join("worktrees/topic/fixture-post-checkout")).unwrap(),
+        format!(
+            "{}\n{}\n1\n",
+            "0".repeat(head.trim_end().len()),
+            head.trim_end()
+        )
+    );
     invoke(&topic, "first", Some("codex:resume"), 0);
     assert_eq!(read(&topic)["allocation"]["agent"], "codex:resume");
     invoke(&topic, "first", None, 0);
     assert_eq!(read(&topic)["allocation"]["agent"], "codex:resume");
-    let head = git(&topic, &["rev-parse", "HEAD"]);
-    git(
-        &main,
-        &["config", "branch.lane/math/first.worktreeStaleHead", &head],
-    );
+    host.mark_stale("lane/math/first", head.trim_end());
     invoke(&topic, "next", Some("codex:next"), 0);
     assert_eq!(
         read(&topic)["allocation"],
@@ -512,15 +474,27 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
         false
     );
     assert_eq!(fs::read(&state).unwrap(), b"{");
-    fs::write(hook, "#!/bin/sh\nexit 78\n").unwrap();
-    let broken = base.join("broken");
-    invoke(&broken, "broken", Some("codex:early"), 2);
+    fs::write(&hook, "fail").unwrap();
+    let broken = host.base.join("broken");
+    let failure = invoke(&broken, "broken", Some("codex:early"), 2);
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("Git hook exited 78")
+    );
     assert_eq!(read(&broken)["creator"], "codex:early");
-    fs::remove_file(main.join(".git/hooks/post-checkout")).unwrap();
-    let independent = base.join("independent");
-    let options =
-        "--identity-env CHRONO_TEST_ATTRIBUTION_ID --identity-env CHRONO_TEST_ATTRIBUTION_ID=other";
-    let conflict = call(&independent, "independent", Some("codex:cli"), 2, options);
+    fs::remove_file(hook).unwrap();
+
+    let independent = host.base.join("independent");
+    let independent_ref = host.common.join("refs/heads/lane/math/independent");
+    let options = [
+        "--identity-env",
+        "CHRONO_TEST_ATTRIBUTION_ID",
+        "--identity-env",
+        "CHRONO_TEST_ATTRIBUTION_ID=other",
+    ];
+    let conflict = call(&independent, "independent", Some("codex:cli"), 2, &options);
     assert!(
         conflict
             .as_str()
@@ -528,30 +502,21 @@ fn allocation_records_birth_claim_and_recovery_at_the_native_attachment() {
             .contains("both policy and arguments")
     );
     assert!(!independent.exists());
-    config["allocation"]
-        .as_object_mut()
-        .unwrap()
-        .remove("attribution_identity_env");
-    fs::write(
-        main.join(".chrono-harness/worktree.json"),
-        serde_json::to_vec(&config).unwrap(),
-    )
-    .unwrap();
-    git(&main, &["commit", "-am", "Shared worktree policy"]);
+    host.commit_policy("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", json!({}));
     for invalid in [
-        "--identity-env",
-        "--bad ENV",
-        "--identity-env BAD-NAME",
-        "--identity-env ID=invalid:scope",
+        ["--identity-env"].as_slice(),
+        &["--bad", "ENV"],
+        &["--identity-env", "BAD-NAME"],
+        &["--identity-env", "ID=invalid:scope"],
     ] {
         let failure = call(&independent, "independent", Some("codex:cli"), 2, invalid);
         assert!(failure.as_str().unwrap().contains("identity selector"));
         assert!(!independent.exists());
-        assert!(git(&main, &["branch", "--list", "lane/math/independent"]).is_empty());
+        assert!(!independent_ref.exists());
     }
-    call(&independent, "independent", Some("codex:cli"), 0, options);
+    call(&independent, "independent", Some("codex:cli"), 0, &options);
     assert_eq!(read(&independent)["creator"], "codex:cli");
-    let plain = base.join("plain");
+    let plain = host.base.join("plain");
     let report = invoke(&plain, "plain", Some("codex:plain"), 0);
     assert!(report.get("attribution").is_none());
     assert!(!record(&plain).exists());

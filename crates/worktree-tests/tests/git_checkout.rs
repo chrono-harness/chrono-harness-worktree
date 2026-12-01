@@ -701,103 +701,83 @@ fn digest_stream_size_counts_the_last_bytes_without_wrapping() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "fixtures/allocation.rs"]
+mod allocation_fixture;
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
-    use serde_json::{Value, json};
-    use std::{fs, path::Path, process::Command};
-    let tmp = tempfile::tempdir().unwrap();
-    let main = tmp.path().join("source");
-    let topic = tmp.path().join("topic");
-    let next = tmp.path().join("next");
-    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let git = |cwd: &Path, args: &[&str]| {
-        let result = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8(result.stdout).unwrap().trim().to_owned()
-    };
-    git(&main, &["init", "-b", "dev"]);
-    git(&main, &["config", "user.name", "fixture"]);
-    git(&main, &["config", "user.email", "fixture@example.invalid"]);
-    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
-    fs::write(main.join("pin"), "one").unwrap();
-    let policy = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization","preparation":[{"program":"unused-command-when-pin-is-absent","args":[],"timeout_seconds":1,"when_file":"optional.lock"}]}});
-    fs::write(
-        main.join(".chrono-harness/worktree.json"),
-        serde_json::to_vec(&policy).unwrap(),
-    )
-    .unwrap();
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-m", "source"]);
-    let head = git(&main, &["rev-parse", "HEAD"]);
-    let invoke = |dest: &Path, name: &str, selection: &str, base: &str, code: u8| -> Value {
-        let args = [
-            "allocate",
-            "--host-root",
-            main.to_str().unwrap(),
-            "--kind",
-            "math",
-            "--name",
-            name,
-            "--path",
-            dest.to_str().unwrap(),
-            "--base",
-            base,
-            "--selection",
-            selection,
-            "--allow-low-disk",
-            "0",
-        ]
-        .map(str::to_owned);
-        let out = chrono_worktree::run(&args);
-        assert_eq!(out.exit_code, code, "{} {}", out.stderr, out.stdout);
-        serde_json::from_str(&out.stdout).unwrap()
-    };
-    git(
-        &main,
-        &["remote", "add", "upstream", main.to_str().unwrap()],
+    use allocation_fixture::{Host, run_child};
+    use serde_json::json;
+    use std::path::Path;
+
+    if run_child() {
+        return;
+    }
+    let host = Host::new(
+        "live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees",
+        json!({"preparation":[{
+            "program":"unused-command-when-pin-is-absent",
+            "args":[],
+            "timeout_seconds":1,
+            "when_file":"optional.lock"
+        }]}),
     );
+    let topic = host.base.join("topic");
+    let next = host.base.join("next");
+    let first = host.common.join("refs/heads/lane/math/first");
+    let second = host.common.join("refs/heads/lane/math/second");
+    let head = fs::read_to_string(host.common.join("refs/heads/dev")).unwrap();
+    let invoke = |dest: &Path, name, selection, base, code| {
+        host.invoke(
+            dest,
+            name,
+            &[
+                "--base",
+                base,
+                "--selection",
+                selection,
+                "--allow-low-disk",
+                "0",
+            ],
+            None,
+            code,
+        )
+    };
+    fs::write(host.common.join("fixture-upstream"), "").unwrap();
     assert_eq!(
         invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
         "succeeded"
     );
     assert_eq!(
-        git(&main, &["rev-parse", "refs/remotes/upstream/dev"]),
+        fs::read_to_string(host.common.join("refs/remotes/upstream/dev")).unwrap(),
         head
     );
     fs::write(topic.join("local-work"), "keep").unwrap();
-    assert_eq!(invoke(&next, "first", "any", &head, 0)["status"], "reused");
-    git(
-        &main,
-        &["config", "branch.lane/math/first.worktreeStaleHead", &head],
-    );
     assert_eq!(
-        invoke(&topic, "second", "exact", "dev", 2)["status"],
-        "failed"
+        invoke(&next, "first", "any", head.trim_end(), 0)["status"],
+        "reused"
     );
+    host.mark_stale("lane/math/first", head.trim_end());
+    let dirty = invoke(&topic, "second", "exact", "dev", 2);
+    assert_eq!(dirty["status"], "failed");
+    assert_eq!(dirty["error"], "reassignment requires a clean checkout");
     assert_eq!(
         fs::read_to_string(topic.join("local-work")).unwrap(),
         "keep"
     );
+    assert!(!second.exists());
     fs::remove_file(topic.join("local-work")).unwrap();
     let lease = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(main.join(".git/worktree-maintenance/lock"))
+        .open(host.common.join("worktree-maintenance/lock"))
         .unwrap();
     lease.try_lock().unwrap();
-    assert_eq!(
-        invoke(&topic, "second", "exact", "dev", 2)["status"],
-        "failed"
-    );
+    let leased = invoke(&topic, "second", "exact", "dev", 2);
+    assert_eq!(leased["status"], "failed");
+    assert_eq!(leased["error"], "occupied destination cannot be claimed");
+    assert!(!second.exists());
     drop(lease);
     assert_eq!(
         invoke(&next, "second", "any", "dev", 0)["status"],
@@ -805,124 +785,364 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     );
     assert!(!next.exists());
     assert_eq!(
-        git(&topic, &["branch", "--show-current"]),
-        "lane/math/second"
+        fs::read_to_string(host.common.join("worktrees/topic/HEAD")).unwrap(),
+        "ref: refs/heads/lane/math/second\n"
     );
-    assert_eq!(
-        git(&main, &["rev-parse", "refs/heads/lane/math/first"]),
-        head
-    );
+    assert_eq!(fs::read_to_string(first).unwrap(), head);
+    assert_eq!(fs::read_to_string(second).unwrap(), head);
 }
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     use serde_json::{Value, json};
-    use std::{fs, path::Path, process::Command};
-    let tmp = tempfile::tempdir().unwrap();
-    let main = tmp.path().join("main");
-    let topic = tmp.path().join("topic");
-    let remote = tmp.path().join("bare");
-    let other = tmp.path().join("other");
-    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let git = |root: &Path, args: &[&str]| {
-        let o = Command::new("git")
-            .args(args)
-            .current_dir(root)
+    use std::{env, path::Path, process::Command};
+
+    const CHILD: &str = "host_checkpoint_and_publication_preserve_local_and_remote_work";
+    const CONFIG: &str = ".chrono-harness/worktree.json";
+    const REF: &str = "refs/heads/topic";
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const LANDED: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const DIVERGENT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const MESSAGE: &str = "Keep the change\n\nTwo paragraphs.\n";
+    const DEFAULT_MESSAGE: &str = "Checkpoint working tree before publication\n";
+
+    // Bootstrap and configured Git both resolve through this child's PATH.
+    let Some(home) = env::var_os("CHRONO_PUBLICATION_TEST_HOME") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        symlink(env!("CARGO_BIN_EXE_mock-publication-git"), bin.join("git")).unwrap();
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--nocapture"])
+            .env_clear()
+            .env("PATH", bin)
+            .env("HOME", &home)
+            .env("CHRONO_PUBLICATION_TEST_HOME", &home)
             .output()
             .unwrap();
         assert!(
-            o.status.success(),
-            "{:?}: {}",
-            args,
-            String::from_utf8_lossy(&o.stderr)
+            out.status.success(),
+            "{}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+        return;
     };
-    git(&main, &["init", "-b", "main"]);
-    git(&main, &["config", "user.name", "Contributor"]);
-    git(
-        &main,
-        &["config", "user.email", "contributor@example.invalid"],
-    );
-    git(&main, &["init", "--bare", remote.to_str().unwrap()]);
-    git(
-        &main,
-        &["remote", "add", "origin", remote.to_str().unwrap()],
-    );
-    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":4,"maximum_age_seconds":6,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init"}});
+    let home = Path::new(&home);
+    let main = home.join("main");
+    let topic = home.join("topic");
+    let remote = home.join("bare");
+    let common = main.join(".git");
+    let metadata = common.join("worktrees/topic");
+    let local_ref = common.join(REF);
+    let remote_ref = remote.join(REF);
+    let index = metadata.join("index");
+    let message = metadata.join("COMMIT_EDITMSG");
+    let stale_ref = common.join("branch.topic.worktreeStaleHead");
+    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":4,"maximum_age_seconds":6,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init"}}).to_string();
+    for root in [&main, &topic] {
+        fs::create_dir_all(root.join(".chrono-harness")).unwrap();
+        fs::write(root.join(CONFIG), &config).unwrap();
+        fs::write(root.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
+    }
+    for dir in [
+        local_ref.parent().unwrap(),
+        remote_ref.parent().unwrap(),
+        &metadata,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(common.join("refs/heads/main"), format!("{BASE}\n")).unwrap();
+    fs::write(&local_ref, format!("{BASE}\n")).unwrap();
+    fs::write(metadata.join("HEAD"), format!("ref: {REF}\n")).unwrap();
+    fs::write(metadata.join("commondir"), "../..\n").unwrap();
     fs::write(
-        main.join(".chrono-harness/worktree.json"),
-        serde_json::to_vec(&config).unwrap(),
+        metadata.join("gitdir"),
+        format!("{}/.git\n", topic.display()),
     )
     .unwrap();
-    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
+    fs::write(
+        topic.join(".git"),
+        format!("gitdir: {}\n", metadata.display()),
+    )
+    .unwrap();
     fs::write(main.join("source"), "base").unwrap();
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-m", "base"]);
-    let base = git(&main, &["rev-parse", "HEAD"]);
-    git(
-        &main,
-        &["worktree", "add", "-b", "topic", topic.to_str().unwrap()],
-    );
-    let invoke = |op: &str, path: &Path, args: &[&str], exit: u8| {
-        let mut argv = vec![
-            op.to_owned(),
-            "--host-root".into(),
-            path.to_str().unwrap().into(),
-        ];
-        argv.extend(args.iter().map(|a| a.to_string()));
-        let out = chrono_worktree::run(&argv);
-        assert_eq!(out.exit_code, exit, "{op}: {} {}", out.stdout, out.stderr);
-        serde_json::from_str::<Value>(&out.stdout).unwrap()
-    };
-    let msg = tmp.path().join("message");
-    fs::write(&msg, "Keep the change\n\nTwo paragraphs.\n").unwrap();
     fs::write(topic.join("source"), "topic").unwrap();
     fs::write(topic.join("new"), "new file").unwrap();
+    fs::write(&index, "source\0").unwrap();
+    let msg = home.join("message");
+    fs::write(&msg, MESSAGE).unwrap();
+
+    let read_ref = |path: &Path| fs::read_to_string(path).unwrap().trim_end().to_owned();
+    let git = |cwd: &Path, argv: &[&str], stdout: &str| {
+        let argv: Vec<_> = std::iter::once("--no-replace-objects")
+            .chain(argv.iter().copied())
+            .collect();
+        json!({"call":{"cwd":cwd,"argv":argv,"stdin":""},"stdout":stdout,"exit":0})
+    };
+    let exit = |mut step: Value, code: u8, stderr: &str| {
+        step["exit"] = json!(code);
+        step["stderr"] = json!(stderr);
+        step
+    };
+    let write = |mut step: Value, path: &Path, bytes: &str| {
+        step["writes"] = json!([{"path":path,"bytes":bytes}]);
+        step
+    };
+    let identity = |root: &Path, head: &str| {
+        let (gitdir, branch) = if root == main {
+            (&common, "refs/heads/main")
+        } else {
+            assert_eq!(root, topic);
+            (&metadata, REF)
+        };
+        git(
+            root,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &format!(
+                "{}\n{}\n{}\n{head}\n{branch}\n",
+                root.display(),
+                common.display(),
+                gitdir.display()
+            ),
+        )
+    };
+    let invoke = |op: &str, root: &Path, target: &Path, args: &[&str], code: u8, body: &[Value]| {
+        let topic_head = read_ref(&local_ref);
+        let head = |path: &Path| {
+            if path == main {
+                BASE
+            } else {
+                topic_head.as_str()
+            }
+        };
+        let mut plan = vec![
+            git(
+                root,
+                &["cat-file", "blob", &format!("HEAD:{CONFIG}")],
+                &config,
+            ),
+            json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+            identity(root, head(root)),
+            git(
+                root,
+                &["show", &format!("{}:{CONFIG}", head(root))],
+                &config,
+            ),
+            git(
+                root,
+                &["worktree", "list", "--porcelain", "-z"],
+                &format!(
+                    "worktree {}\0HEAD {BASE}\0branch refs/heads/main\0\0worktree {}\0HEAD {topic_head}\0branch {REF}\0\0",
+                    main.display(),
+                    topic.display()
+                ),
+            ),
+            identity(target, head(target)),
+        ];
+        plan.extend_from_slice(body);
+        fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        fs::write(home.join("git-trace"), []).unwrap();
+        let argv = [op, "--host-root", root.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let out = chrono_worktree::run(&argv);
+        let trace = fs::read_to_string(home.join("git-trace")).unwrap();
+        let actual: Vec<Value> = trace
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<_> = plan
+            .into_iter()
+            .map(|mut step| step["call"].take())
+            .collect();
+        assert_eq!(actual, expected, "{op} {args:?}: {}", out.stderr);
+        assert_eq!(out.exit_code, code, "{op}: {} {}", out.stdout, out.stderr);
+        serde_json::from_str::<Value>(&out.stdout).unwrap()
+    };
+    let unmerged = |bytes: &str| git(&topic, &["ls-files", "--unmerged", "-z"], bytes);
+    let add = |staged: &str| write(git(&topic, &["add", "-A", "--", "."], ""), &index, staged);
+    let diff = |code| {
+        exit(
+            git(&topic, &["diff", "--cached", "--quiet", "--exit-code"], ""),
+            code,
+            "",
+        )
+    };
+    let commit = |stdin: &str, head: &str| {
+        let mut step = write(
+            git(&topic, &["commit", "-F", "-"], ""),
+            &local_ref,
+            &format!("{head}\n"),
+        );
+        step["call"]["stdin"] = json!(stdin);
+        step["save_stdin"] = json!(message);
+        step
+    };
+    let verify = |rev: &str, oid: &str| {
+        git(
+            &topic,
+            &["rev-parse", "--verify", "--end-of-options", rev],
+            &format!("{oid}\n"),
+        )
+    };
+    let ref_format = || git(&topic, &["check-ref-format", REF], "");
+    let ancestor = |from, to, code| {
+        exit(
+            git(&topic, &["merge-base", "--is-ancestor", from, to], ""),
+            code,
+            "",
+        )
+    };
+    let push_url = |path: &Path| {
+        git(
+            &topic,
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            &format!("{}\n", path.display()),
+        )
+    };
+    let endpoint = |path: &Path, gitdir: &Path| {
+        git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &format!("{}\n", gitdir.display()),
+        )
+    };
+    let url = remote.to_str().unwrap();
+    let advertise = |tip: &str| {
+        let argv = ["ls-remote", "--exit-code", "--heads", "--", url, REF];
+        if tip.is_empty() {
+            exit(git(&topic, &argv, ""), 2, "")
+        } else {
+            git(&topic, &argv, &format!("{tip}\t{REF}\n"))
+        }
+    };
+    let fetch = |oid| {
+        git(
+            &topic,
+            &[
+                "fetch",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--",
+                url,
+                oid,
+            ],
+            "",
+        )
+    };
+    let push = |oid: &str| git(&topic, &["push", "--", url, &format!("{oid}:{REF}")], "");
+    let update_remote = |oid: &str| write(push(oid), &remote_ref, &format!("{oid}\n"));
     let checkpoint = invoke(
         "checkpoint",
         &topic,
+        &topic,
         &["--message-file", msg.to_str().unwrap()],
         0,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(1),
+            commit(MESSAGE, HEAD),
+            identity(&topic, HEAD),
+        ],
     );
-    assert_eq!(checkpoint["parent"], base);
+    assert_eq!(checkpoint["parent"], BASE);
     assert_eq!(checkpoint["status"], "committed");
-    let head = git(&topic, &["rev-parse", "HEAD"]);
+    let head = read_ref(&local_ref);
+    assert_eq!(checkpoint["commit"], head);
+    assert_eq!(fs::read(&message).unwrap(), MESSAGE.as_bytes());
     assert_eq!(
-        git(&topic, &["log", "-1", "--format=%B"]),
-        "Keep the change\n\nTwo paragraphs."
-    );
-    assert_eq!(
-        invoke("checkpoint", &topic, &["--message-file", ""], 0)["status"],
+        invoke(
+            "checkpoint",
+            &topic,
+            &topic,
+            &["--message-file", ""],
+            0,
+            &[
+                unmerged(""),
+                add("new\0source\0"),
+                diff(0),
+                identity(&topic, &head)
+            ]
+        )["status"],
         "unchanged"
     );
+    assert_eq!(read_ref(&local_ref), head);
+
     fs::write(topic.join("later"), "pending").unwrap();
-    invoke(
-        "finalize",
-        &topic,
-        &["--branch", "topic", "--writers-joined", "0"],
-        2,
-    );
-    invoke(
-        "finalize",
-        &topic,
-        &["--branch", "wrong", "--writers-joined", "1"],
-        2,
-    );
-    assert_eq!(git(&topic, &["rev-parse", "HEAD"]), head);
-    assert!(git(&remote, &["for-each-ref", "refs/heads"]).is_empty());
+    for (branch, joined) in [("topic", "0"), ("wrong", "1")] {
+        let result = invoke(
+            "finalize",
+            &topic,
+            &topic,
+            &["--branch", branch, "--writers-joined", joined],
+            2,
+            &[],
+        );
+        assert_eq!(
+            result["error"],
+            "finalization requires joined writers and a matching branch"
+        );
+    }
+    assert_eq!(read_ref(&local_ref), head);
+    assert!(!remote_ref.exists());
+    assert_eq!(fs::read(&index).unwrap(), b"new\0source\0");
+    assert_eq!(fs::read(topic.join("later")).unwrap(), b"pending");
+
     let pub_args = ["--branch", "topic", "--commit", "HEAD"];
     assert_eq!(
-        invoke("publish", &topic, &pub_args, 0)["observed_tip"],
+        invoke(
+            "publish",
+            &topic,
+            &topic,
+            &pub_args,
+            0,
+            &[
+                verify("HEAD^{commit}", &head),
+                ref_format(),
+                ancestor(&head, "HEAD", 0),
+                push_url(&remote),
+                endpoint(&remote, &remote),
+                advertise(""),
+                update_remote(&head),
+                advertise(&head),
+            ]
+        )["observed_tip"],
         head
     );
     assert_eq!(
         invoke(
             "publish",
             &topic,
-            &["--branch", "topic", "--commit", &base],
-            0
+            &topic,
+            &["--branch", "topic", "--commit", BASE],
+            0,
+            &[
+                verify(&format!("{BASE}^{{commit}}"), BASE),
+                ref_format(),
+                ancestor(BASE, "HEAD", 0),
+                push_url(&remote),
+                endpoint(&remote, &remote),
+                advertise(&head),
+                fetch(&head),
+                ancestor(BASE, &head, 0),
+            ]
         )["relation"],
         "ancestor"
     );
@@ -930,124 +1150,229 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         invoke(
             "finalize",
             &topic,
+            &topic,
             &["--branch", "topic", "--writers-joined", "1"],
-            0
+            0,
+            &[
+                unmerged(""),
+                add("later\0new\0source\0"),
+                diff(1),
+                commit(DEFAULT_MESSAGE, LANDED),
+                identity(&topic, LANDED),
+                ref_format(),
+                ancestor(LANDED, "HEAD", 0),
+                push_url(&remote),
+                endpoint(&remote, &remote),
+                advertise(&head),
+                fetch(&head),
+                ancestor(LANDED, &head, 1),
+                update_remote(LANDED),
+                advertise(LANDED),
+            ]
         )["status"],
         "confirmed"
     );
-    let landed = git(&remote, &["rev-parse", "refs/heads/topic"]);
-    assert_eq!(landed, git(&topic, &["rev-parse", "HEAD"]));
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "different",
-            other.to_str().unwrap(),
-            &head,
-        ],
-    );
-    fs::write(other.join("conflict"), "other history").unwrap();
-    git(&other, &["add", "conflict"]);
-    git(&other, &["commit", "-m", "other"]);
-    let divergent = git(&other, &["rev-parse", "HEAD"]);
-    invoke(
+    let landed = read_ref(&remote_ref);
+    assert_eq!(landed, read_ref(&local_ref));
+    assert_eq!(fs::read(&message).unwrap(), DEFAULT_MESSAGE.as_bytes());
+
+    // The alternate history descends from the first checkpoint, as does the finalized tip.
+    let different = common.join("refs/heads/different");
+    fs::write(&different, format!("{DIVERGENT}\n")).unwrap();
+    let divergent = read_ref(&different);
+    let outside = invoke(
         "publish",
+        &topic,
         &topic,
         &["--branch", "topic", "--commit", &divergent],
         2,
+        &[
+            verify(&format!("{divergent}^{{commit}}"), &divergent),
+            ref_format(),
+            ancestor(&divergent, "HEAD", 1),
+        ],
     );
-    git(
-        &other,
-        &["push", "--force", "origin", "HEAD:refs/heads/topic"],
-    );
-    invoke("publish", &topic, &pub_args, 2);
-    assert_eq!(git(&remote, &["rev-parse", "refs/heads/topic"]), divergent);
-    assert_eq!(git(&topic, &["rev-parse", "HEAD"]), landed);
-    git(
-        &topic,
-        &["config", "remote.origin.pushurl", topic.to_str().unwrap()],
-    );
-    invoke("publish", &topic, &pub_args, 2);
-    let stale = invoke("mark-stale", &main, &["--path", topic.to_str().unwrap()], 0);
-    assert_eq!(stale["head"], landed);
     assert_eq!(
-        git(&main, &["config", "branch.topic.worktreeStaleHead"]),
-        landed
+        outside["error"],
+        "publication commit is outside the current branch"
     );
-    invoke("mark-stale", &main, &["--path", "."], 2);
-    let blob = git(&topic, &["rev-parse", "HEAD:source"]);
-    let stage =
-        format!("100644 {blob} 1\tsource\n100644 {blob} 2\tsource\n100644 {blob} 3\tsource\n");
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut index = Command::new("git")
-        .args(["update-index", "--index-info"])
-        .current_dir(&topic)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    index
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stage.as_bytes())
-        .unwrap();
-    assert!(index.wait().unwrap().success());
-    let unmerged = git(&topic, &["ls-files", "--unmerged"]);
-    invoke("checkpoint", &topic, &["--message-file", ""], 2);
-    assert_eq!(git(&topic, &["ls-files", "--unmerged"]), unmerged);
-    assert_eq!(git(&topic, &["rev-parse", "HEAD"]), landed);
+    assert_eq!(read_ref(&remote_ref), landed);
+    fs::write(&remote_ref, format!("{divergent}\n")).unwrap();
+    let rejected = invoke(
+        "publish",
+        &topic,
+        &topic,
+        &pub_args,
+        2,
+        &[
+            verify("HEAD^{commit}", &landed),
+            ref_format(),
+            ancestor(&landed, "HEAD", 0),
+            push_url(&remote),
+            endpoint(&remote, &remote),
+            advertise(&divergent),
+            fetch(&divergent),
+            ancestor(&landed, &divergent, 1),
+            exit(
+                push(&landed),
+                1,
+                &format!(
+                    "To {url}\n ! [rejected]        {landed} -> topic (non-fast-forward)\nerror: failed to push some refs to '{url}'\n"
+                ),
+            ),
+        ],
+    );
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("non-fast-forward")
+    );
+    assert_eq!(read_ref(&remote_ref), divergent);
+    assert_eq!(read_ref(&local_ref), landed);
+    let self_push = invoke(
+        "publish",
+        &topic,
+        &topic,
+        &pub_args,
+        2,
+        &[
+            verify("HEAD^{commit}", &landed),
+            ref_format(),
+            ancestor(&landed, "HEAD", 0),
+            push_url(&topic),
+            endpoint(&topic, &common),
+        ],
+    );
+    assert_eq!(
+        self_push["error"],
+        "publication remote is the local repository"
+    );
+    assert_eq!(read_ref(&remote_ref), divergent);
+
+    let stale = invoke(
+        "mark-stale",
+        &main,
+        &topic,
+        &["--path", topic.to_str().unwrap()],
+        0,
+        &[write(
+            git(
+                &main,
+                &[
+                    "config",
+                    "--local",
+                    "--replace-all",
+                    "branch.topic.worktreeStaleHead",
+                    &landed,
+                ],
+                "",
+            ),
+            &stale_ref,
+            &landed,
+        )],
+    );
+    assert_eq!(stale["head"], landed);
+    assert_eq!(read_ref(&stale_ref), landed);
+    let main_stale = invoke("mark-stale", &main, &main, &["--path", "."], 2, &[]);
+    assert_eq!(main_stale["error"], "main worktree cannot be returned");
+
+    let blob = hex::encode(sha2::Sha256::digest(b"blob 5\0topic"));
+    let stages =
+        format!("100644 {blob} 1\tsource\x00100644 {blob} 2\tsource\x00100644 {blob} 3\tsource\0");
+    fs::write(&index, stages.as_bytes()).unwrap();
+    // The ordered trace ends at the unmerged read, forbidding add, diff and commit.
+    let conflict = invoke(
+        "checkpoint",
+        &topic,
+        &topic,
+        &["--message-file", ""],
+        2,
+        &[unmerged(&stages)],
+    );
+    assert_eq!(conflict["error"], "unmerged index");
+    assert_eq!(fs::read(&index).unwrap(), stages.as_bytes());
+    assert_eq!(read_ref(&local_ref), landed);
+    assert_eq!(fs::read(&message).unwrap(), DEFAULT_MESSAGE.as_bytes());
+    assert_eq!(fs::read(topic.join("source")).unwrap(), b"topic");
+    assert_eq!(fs::read(topic.join("new")).unwrap(), b"new file");
+    assert_eq!(fs::read(topic.join("later")).unwrap(), b"pending");
 }
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     use serde_json::{Value, json};
-    use std::{fs, path::Path, process::Command};
-    let tmp = tempfile::tempdir().unwrap();
-    let main = tmp.path().join("coordinator");
-    let task = tmp.path().join("disposable");
-    let old = tmp.path().join("older");
-    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let git = |root: &Path, args: &[&str]| {
-        let result = Command::new("git")
-            .args(args)
-            .current_dir(root)
+    use std::{env, path::Path, process::Command};
+
+    const CHILD_ROOT: &str = "CHRONO_TEST_HOST_CLEANUP_ROOT";
+    let Some(root) = env::var_os(CHILD_ROOT) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        let home = root.join("home");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&home).unwrap();
+        symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join("git")).unwrap();
+        // The committed policy lookup uses PATH before it can read git.program.
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host_cleanup_protects_leases_and_recovers_declared_ignored_bytes",
+                "--nocapture",
+            ])
+            .current_dir(&root)
+            .env_clear()
+            .env(CHILD_ROOT, &root)
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .env("TMPDIR", &root)
             .output()
             .unwrap();
         assert!(
-            result.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&result.stderr)
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
         );
-        String::from_utf8(result.stdout).unwrap().trim().to_string()
+        assert!(root.join("coordinator/.git/host/status.json").is_file());
+        return;
     };
-    git(&main, &["init", "-b", "main"]);
-    git(&main, &["config", "user.name", "Retention"]);
-    git(
-        &main,
-        &["config", "user.email", "retention@example.invalid"],
+    let root = Path::new(&root);
+    assert_eq!(
+        env::var_os("PATH").as_deref(),
+        Some(root.join("bin").as_os_str())
     );
-    use std::os::unix::fs::PermissionsExt;
-    let shim = tmp.path().join("controlled-git");
-    fs::write(
-        &shim,
-        r#"#!/bin/sh
-if [ "$2" = worktree ] && [ "$3" = remove ] && [ -f "$5/.test-interrupt" ]; then
-    rm -f -- "$5/.git" "$5/.test-interrupt"
-    exit 75
-fi
-exec git "$@"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        env::var_os("HOME").as_deref(),
+        Some(root.join("home").as_os_str())
+    );
+    let main = root.join("coordinator");
+    let task = root.join("disposable");
+    let old = root.join("older");
+    let common = main.join(".git");
+    let shim = root.join("bin/git");
+    let head = "a".repeat(64);
+    let oldest = "b".repeat(64);
+    let git_ref = |reference: &str| {
+        fs::read_to_string(common.join(reference))
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    fs::create_dir_all(common.join("refs/heads")).unwrap();
+    fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(common.join("refs/heads/main"), format!("{head}\n")).unwrap();
+    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
     let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":shim},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated", ".test-interrupt"],"removal_timeout_seconds":90}});
     fs::write(
         main.join(".chrono-harness/worktree.json"),
         serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    fs::copy(
+        main.join(".chrono-harness/worktree.json"),
+        common.join("committed-worktree.json"),
     )
     .unwrap();
     fs::write(
@@ -1056,13 +1381,50 @@ exec git "$@"
     )
     .unwrap();
     fs::write(main.join("source"), "source").unwrap();
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-m", "base"]);
-    let head = git(&main, &["rev-parse", "HEAD"]);
-    git(
-        &main,
-        &["worktree", "add", "-b", "task", task.to_str().unwrap()],
-    );
+    let linked = |path: &Path, branch: Option<&str>, oid: &str| {
+        let admin = common.join("worktrees").join(path.file_name().unwrap());
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(path.join(".chrono-harness")).unwrap();
+        for file in [".gitignore", ".chrono-harness/worktree.json", "source"] {
+            fs::copy(main.join(file), path.join(file)).unwrap();
+        }
+        let pointer = path.join(".git");
+        fs::write(&pointer, format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("gitdir"), format!("{}\n", pointer.display())).unwrap();
+        fs::write(admin.join("commondir"), b"../..\n").unwrap();
+        fs::write(admin.join("index"), b"DIRC\0fixture index").unwrap();
+        let checkout_head = if let Some(branch) = branch {
+            let reference = format!("refs/heads/{branch}");
+            fs::write(common.join(&reference), format!("{oid}\n")).unwrap();
+            format!("ref: {reference}\n")
+        } else {
+            format!("{oid}\n")
+        };
+        fs::write(admin.join("HEAD"), checkout_head).unwrap();
+        admin
+    };
+    let task_admin = linked(&task, Some("task"), &head);
+    let retained_bytes = |repo: &Value, reference: &str, path: &str| {
+        assert_eq!(
+            Path::new(repo.as_str().unwrap()),
+            common.join("chrono-worktree-retained-files.git")
+        );
+        let result = Command::new("git")
+            .args([
+                "--no-replace-objects",
+                "show",
+                &format!("{reference}:{path}"),
+            ])
+            .current_dir(repo.as_str().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
     let invoke = |op, key, value, code| {
         let args = [op, "--host-root", main.to_str().unwrap(), key, value].map(str::to_string);
         let result = chrono_worktree::run(&args);
@@ -1073,18 +1435,32 @@ exec git "$@"
         );
         serde_json::from_str::<Value>(&result.stdout).unwrap()
     };
-    invoke("remove-named", "--names", "disposable nonexistent", 2);
+    let batch = invoke("remove-named", "--names", "disposable nonexistent", 2);
+    assert_eq!(batch["items"][0]["outcome"], "batch_refused");
+    assert_eq!(batch["items"][1]["outcome"], "not_found");
     assert!(task.is_dir());
-    invoke("remove-named", "--names", "coordinator", 2);
+    let coordinator = invoke("remove-named", "--names", "coordinator", 2);
+    assert_eq!(
+        coordinator["items"][0]["outcome"],
+        "main_or_invoking_worktree"
+    );
     fs::write(task.join("source"), "uncommitted").unwrap();
-    invoke("remove-named", "--names", "disposable", 2);
+    let dirty = invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(
+        dirty["items"][0]["reason"],
+        "pending tracked or untracked source"
+    );
     assert_eq!(
         fs::read_to_string(task.join("source")).unwrap(),
         "uncommitted"
     );
-    git(&task, &["restore", "source"]);
+    fs::copy(main.join("source"), task.join("source")).unwrap();
     fs::write(task.join("unclaimed"), "ignored work").unwrap();
-    invoke("remove-named", "--names", "disposable", 2);
+    let unclaimed = invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(
+        unclaimed["items"][0]["reason"],
+        "ignored file requires preservation in the checkout: unclaimed"
+    );
     assert_eq!(
         fs::read_to_string(task.join("unclaimed")).unwrap(),
         "ignored work"
@@ -1093,45 +1469,34 @@ exec git "$@"
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(main.join(".git/host/lock"))
+        .open(common.join("host/lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    invoke("remove-named", "--names", "disposable", 2);
+    let busy = invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(busy["items"][0]["reason"], "host maintenance is busy");
     assert!(task.is_dir());
     drop(lock);
-    git(&main, &["worktree", "lock", task.to_str().unwrap()]);
-    invoke("remove-named", "--names", "disposable", 2);
-    git(&main, &["worktree", "unlock", task.to_str().unwrap()]);
+    fs::write(task_admin.join("locked"), b"").unwrap();
+    let locked = invoke("remove-named", "--names", "disposable", 2);
+    assert_eq!(locked["items"][0]["reason"], "locked registration");
+    fs::remove_file(task_admin.join("locked")).unwrap();
     fs::create_dir_all(task.join("generated/data")).unwrap();
     fs::write(task.join("generated/data/bytes"), b"\0content\r\n").unwrap();
     let result = invoke("remove-named", "--names", "disposable", 0);
-    assert!(!task.exists());
+    assert!(!task.exists() && !task_admin.exists());
     let reference = result["items"][0]["retained_ignored_ref"].as_str().unwrap();
-    let raw = Command::new("git")
-        .arg("show")
-        .arg(format!("{reference}:generated/data/bytes"))
-        .current_dir(result["retained_ignored_repository"].as_str().unwrap())
-        .output()
-        .unwrap();
-    assert!(raw.status.success());
-    assert_eq!(raw.stdout, b"\0content\r\n");
-    assert_eq!(git(&main, &["rev-parse", "refs/heads/task"]), head);
-    git(
-        &main,
-        &["worktree", "add", "-b", "older", old.to_str().unwrap()],
+    assert_eq!(
+        retained_bytes(
+            &result["retained_ignored_repository"],
+            reference,
+            "generated/data/bytes",
+        ),
+        b"\0content\r\n"
     );
-    let interrupted = tmp.path().join("interrupted");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "interrupted",
-            interrupted.to_str().unwrap(),
-        ],
-    );
-    let admin = Path::new(&git(&interrupted, &["rev-parse", "--absolute-git-dir"])).to_owned();
+    assert_eq!(git_ref("refs/heads/task"), head);
+    linked(&old, Some("older"), &oldest);
+    let interrupted = root.join("interrupted");
+    let admin = linked(&interrupted, Some("interrupted"), &head);
     fs::write(interrupted.join(".test-interrupt"), "").unwrap();
     fs::create_dir_all(interrupted.join("generated")).unwrap();
     fs::write(interrupted.join("generated/recover-me"), b"raw\0bytes").unwrap();
@@ -1140,20 +1505,31 @@ exec git "$@"
     assert_eq!(item["outcome"], "failed");
     assert_eq!(item["git_pointer_exists"], false);
     assert!(item["registration"]["prunable"].is_string());
+    assert!(interrupted.is_dir() && admin.is_dir());
+    assert!(!interrupted.join(".test-interrupt").exists());
     let retained = item["retained_ignored_ref"].as_str().unwrap();
-    let recovered_blob = Command::new("git")
-        .args(["show", &format!("{retained}:generated/recover-me")])
-        .current_dir(item["retained_ignored_repository"].as_str().unwrap())
-        .output()
-        .unwrap();
-    assert_eq!(recovered_blob.stdout, b"raw\0bytes");
+    assert_eq!(
+        item["reason"],
+        "Git worktree exited 75: fixture interrupted worktree removal\n"
+    );
+    assert_eq!(
+        retained_bytes(
+            &item["retained_ignored_repository"],
+            retained,
+            "generated/recover-me",
+        ),
+        b"raw\0bytes"
+    );
     let intent = admin.join("chrono-worktree-host-removal.json");
     let stamp = fs::read(&intent).unwrap();
     fs::remove_file(&intent).unwrap();
+    let refused = invoke("remove-named", "--names", "interrupted", 2);
+    assert_eq!(refused["items"][0]["outcome"], "retained");
     assert_eq!(
-        invoke("remove-named", "--names", "interrupted", 2)["items"][0]["outcome"],
-        "retained"
+        refused["items"][0]["reason"],
+        "registration has no interrupted host removal"
     );
+    assert!(interrupted.is_dir() && admin.is_dir());
     fs::write(&intent, stamp).unwrap();
     fs::write(interrupted.join("new-source"), b"remaining bytes").unwrap();
     let index = fs::read(admin.join("index")).unwrap();
@@ -1170,38 +1546,15 @@ exec git "$@"
         index
     );
     assert!(!interrupted.exists() && !admin.exists());
-    assert_eq!(git(&main, &["rev-parse", "refs/heads/interrupted"]), head);
-    let historical = tmp.path().join("historical");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            historical.to_str().unwrap(),
-            &head,
-        ],
-    );
+    assert_eq!(git_ref("refs/heads/interrupted"), head);
+    let historical = root.join("historical");
+    linked(&historical, None, &head);
     let historical_result = invoke("remove-named", "--names", "historical", 0);
     assert_eq!(historical_result["items"][0]["outcome"], "removed");
     assert_eq!(
-        git(
-            &main,
-            &[
-                "rev-parse",
-                &format!("refs/chrono-worktree/retained-head/{head}")
-            ]
-        ),
+        git_ref(&format!("refs/chrono-worktree/retained-head/{head}")),
         head
     );
-    let old_commit = Command::new("git")
-        .args(["commit", "--allow-empty", "-m", "Old"])
-        .current_dir(&old)
-        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
-        .output()
-        .unwrap();
-    assert!(old_commit.status.success());
-    let oldest = git(&old, &["rev-parse", "HEAD"]);
     let requests = main.join(".git/host/requests");
     fs::create_dir_all(&requests).unwrap();
     let signal = requests.join("0".repeat(32));
@@ -1231,5 +1584,5 @@ exec git "$@"
     assert!(!signal.exists() && requests.join("unrelated").is_file());
     assert_eq!(round()["requests_consumed"], 0);
     assert!(!old.exists());
-    assert_eq!(git(&main, &["rev-parse", "refs/heads/older"]), oldest);
+    assert_eq!(git_ref("refs/heads/older"), oldest);
 }

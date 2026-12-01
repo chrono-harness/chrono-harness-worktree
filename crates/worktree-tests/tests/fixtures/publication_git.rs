@@ -1,0 +1,59 @@
+use vstd::prelude::*;
+
+verus! {
+fn exit_code(value: u64) -> (code: Option<u8>)
+    ensures match code { Some(v) => value <= 255 && v as u64 == value, None => value > 255 },
+{
+    if value <= 255 { Some(value as u8) } else { None }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+#[cfg(not(verus_keep_ghost))]
+fn main() -> ExitCode {
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let plan: Vec<Value> =
+        serde_json::from_slice(&fs::read(home.join("git-plan")).unwrap()).unwrap();
+    let mut stdin = String::new();
+    io::stdin().read_to_string(&mut stdin).unwrap();
+    let call = json!({
+        "cwd": env::current_dir().unwrap(),
+        "argv": env::args().skip(1).collect::<Vec<_>>(),
+        "stdin": stdin,
+    });
+    let trace = home.join("git-trace");
+    let next = fs::read_to_string(&trace).unwrap().lines().count();
+    let mut trace = fs::OpenOptions::new().append(true).open(trace).unwrap();
+    writeln!(trace, "{call}").unwrap();
+    let step = plan
+        .get(next)
+        .unwrap_or_else(|| panic!("unexpected Git call {call}"));
+    assert_eq!(call, step["call"], "Git call {}", next + 1);
+
+    if let Some(writes) = step["writes"].as_array() {
+        for write in writes {
+            fs::write(
+                write["path"].as_str().unwrap(),
+                write["bytes"].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    if let Some(path) = step["save_stdin"].as_str() {
+        fs::write(path, stdin).unwrap();
+    }
+    print!("{}", step["stdout"].as_str().unwrap());
+    if let Some(stderr) = step["stderr"].as_str() {
+        eprint!("{stderr}");
+    }
+    ExitCode::from(exit_code(step["exit"].as_u64().unwrap()).unwrap())
+}
