@@ -1,5 +1,6 @@
 //! Process-boundary fixture for the two host allocation scenarios.
 
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -7,26 +8,38 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(not(verus_keep_ghost))]
 const DEV: &str = "refs/heads/dev";
+#[cfg(not(verus_keep_ghost))]
 const UPSTREAM: &str = "refs/remotes/upstream/dev";
 
-fn lane(branch: &str) -> bool {
-    matches!(
-        branch,
-        "lane/math/first"
-            | "lane/math/second"
-            | "lane/math/next"
-            | "lane/math/broken"
-            | "lane/math/independent"
-            | "lane/math/plain"
-    )
+use vstd::prelude::*;
+
+verus! {
+fn lane(branch: &str) -> (accepted: bool)
+    ensures accepted == (branch@ == "lane/math/first"@
+        || branch@ == "lane/math/second"@
+        || branch@ == "lane/math/next"@
+        || branch@ == "lane/math/broken"@
+        || branch@ == "lane/math/independent"@
+        || branch@ == "lane/math/plain"@),
+{
+    branch == "lane/math/first"
+        || branch == "lane/math/second"
+        || branch == "lane/math/next"
+        || branch == "lane/math/broken"
+        || branch == "lane/math/independent"
+        || branch == "lane/math/plain"
+}
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn head(admin: &Path) -> String {
     let pointer = fs::read_to_string(admin.join("HEAD")).unwrap();
     pointer.trim_end().strip_prefix("ref: ").unwrap().to_owned()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn oid(common: &Path, reference: &str) -> String {
     fs::read_to_string(common.join(reference))
         .unwrap()
@@ -34,6 +47,7 @@ fn oid(common: &Path, reference: &str) -> String {
         .to_owned()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn new_ref(common: &Path, reference: &str, value: &str) {
     let path = common.join(reference);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -41,11 +55,13 @@ fn new_ref(common: &Path, reference: &str, value: &str) {
     writeln!(file, "{value}").unwrap();
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn checkout(common: &Path, worktree: &Path, revision: &str) {
     let pin = common.join("fixture-commits").join(revision).join("pin");
     fs::copy(pin, worktree.join("pin")).unwrap();
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run_hook(common: &Path, admin: &Path, old: &str, new: &str) -> ExitCode {
     let hook = common.join("hooks/post-checkout");
     if !hook.exists() {
@@ -70,6 +86,7 @@ fn run_hook(common: &Path, admin: &Path, old: &str, new: &str) -> ExitCode {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let bin = PathBuf::from(env::var_os("PATH").unwrap());
     let base = bin.parent().unwrap().to_owned();
@@ -322,6 +339,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn print_row(worktree: &Path, common: &Path, admin: &Path) {
     let reference = head(admin);
     let revision = oid(common, &reference);

@@ -1,4 +1,16 @@
+use vstd::prelude::*;
+
+verus! {
+fn object_id_digit(byte: u8) -> (valid: bool)
+    ensures valid == ((48 <= byte && byte <= 57) || (97 <= byte && byte <= 102)),
+{
+    (b'0' <= byte && byte <= b'9') || (b'a' <= byte && byte <= b'f')
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -6,15 +18,24 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(not(verus_keep_ghost))]
 const CHECKOUTS: [&str; 4] = ["disposable", "historical", "interrupted", "older"];
+#[cfg(not(verus_keep_ghost))]
 const CONFIG: &str = ".chrono-harness/worktree.json";
+#[cfg(not(verus_keep_ghost))]
 const INTENT: &str = "chrono-worktree-host-removal.json";
+#[cfg(not(verus_keep_ghost))]
 const IGNORED_REF: &str = "refs/chrono-worktree/retained-ignored/";
+#[cfg(not(verus_keep_ghost))]
 const HEAD_REF: &str = "refs/chrono-worktree/retained-head/";
+#[cfg(not(verus_keep_ghost))]
 const DATA: &str = "generated/data/bytes";
+#[cfg(not(verus_keep_ghost))]
 const RECOVERY: &str = "generated/recover-me";
+#[cfg(not(verus_keep_ghost))]
 const MARKER: &str = ".test-interrupt";
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     // The policy bootstrap passes only PATH. Use the private bin directory to
     // find the fixture state for this and all configured invocations.
@@ -314,6 +335,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn removable<'a>(case: &Path, target: &'a str) -> &'a str {
     let name = Path::new(target)
         .strip_prefix(case)
@@ -327,6 +349,7 @@ fn removable<'a>(case: &Path, target: &'a str) -> &'a str {
     name
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn is_retention_ref(cwd: &Path, main: &Path, custody: &Path, reference: &str) -> bool {
     let prefix = if cwd == main {
         HEAD_REF
@@ -335,14 +358,12 @@ fn is_retention_ref(cwd: &Path, main: &Path, custody: &Path, reference: &str) ->
     } else {
         return false;
     };
-    reference.strip_prefix(prefix).is_some_and(|oid| {
-        oid.len() == 64
-            && oid
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    reference
+        .strip_prefix(prefix)
+        .is_some_and(|oid| oid.len() == 64 && oid.bytes().all(object_id_digit))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn ref_path(cwd: &Path, common: &Path, custody: &Path, reference: &str) -> std::path::PathBuf {
     if cwd == custody {
         custody.join(reference)
@@ -353,6 +374,7 @@ fn ref_path(cwd: &Path, common: &Path, custody: &Path, reference: &str) -> std::
 
 // Keep the mock blobs and mktree wire records in the same independent custody
 // directory across invocations. Object IDs are content-derived fixture IDs.
+#[cfg(not(verus_keep_ghost))]
 fn object_id(kind: &str, data: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(format!("{kind} {}\0", data.len()));
@@ -360,12 +382,14 @@ fn object_id(kind: &str, data: &[u8]) -> String {
     hex::encode(hash.finalize())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn store_object(custody: &Path, kind: &str, bytes: &[u8]) -> String {
     let oid = object_id(kind, bytes);
     fs::write(custody.join("objects").join(&oid), bytes).unwrap();
     oid
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn retained_trees() -> [String; 5] {
     let blob = |name, bytes: &[u8]| format!("100644 blob {}\t{name}\0", object_id("blob", bytes));
     let directory = |name, tree: &str| {
@@ -382,6 +406,7 @@ fn retained_trees() -> [String; 5] {
     [data, generated, retained, recovery, partial]
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read_blob(custody: &Path, oid: &str, path: &str) -> Vec<u8> {
     let mut oid = oid.to_owned();
     let mut components = path.split('/').peekable();

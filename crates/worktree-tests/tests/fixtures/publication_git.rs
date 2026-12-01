@@ -1,4 +1,16 @@
+use vstd::prelude::*;
+
+verus! {
+fn exit_code(value: u64) -> (code: Option<u8>)
+    ensures match code { Some(v) => value <= 255 && v as u64 == value, None => value > 255 },
+{
+    if value <= 255 { Some(value as u8) } else { None }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -6,6 +18,7 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     let plan: Vec<Value> =
@@ -42,5 +55,5 @@ fn main() -> ExitCode {
     if let Some(stderr) = step["stderr"].as_str() {
         eprint!("{stderr}");
     }
-    ExitCode::from(u8::try_from(step["exit"].as_u64().unwrap()).unwrap())
+    ExitCode::from(exit_code(step["exit"].as_u64().unwrap()).unwrap())
 }

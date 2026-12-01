@@ -1,6 +1,18 @@
 //! Physical checkout state and isolated production CLI calls for allocation tests.
 
+use vstd::prelude::*;
+
+verus! {
+fn has_report(raw: &str) -> (available: bool)
+    ensures available == (raw@ != ""@),
+{
+    raw != ""
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     os::unix::fs::symlink,
@@ -9,12 +21,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(not(verus_keep_ghost))]
 const CHILD: &str = "CHRONO_TEST_ALLOCATION_CHILD";
+#[cfg(not(verus_keep_ghost))]
 const REQUEST: &str = "CHRONO_TEST_ALLOCATION_REQUEST";
+#[cfg(not(verus_keep_ghost))]
 const IDENTITY: &str = "CHRONO_TEST_ATTRIBUTION_ID";
+#[cfg(not(verus_keep_ghost))]
 const FIRST_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+#[cfg(not(verus_keep_ghost))]
 const POLICY: &str = ".chrono-harness/worktree.json";
 
+#[cfg(not(verus_keep_ghost))]
 pub fn run_child() -> bool {
     let Some(base) = env::var_os(CHILD).map(PathBuf::from) else {
         return false;
@@ -31,6 +49,7 @@ pub fn run_child() -> bool {
     true
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub struct Host {
     _temp: tempfile::TempDir,
     test: &'static str,
@@ -39,6 +58,7 @@ pub struct Host {
     pub common: PathBuf,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Host {
     pub fn new(test: &'static str, allocation: Value) -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -158,7 +178,7 @@ impl Host {
         let result: Value = serde_json::from_slice(&fs::read(&response).unwrap()).unwrap();
         fs::remove_file(response).unwrap();
         assert_eq!(result["exit"], exit, "{result}");
-        if result["stdout"] == "" {
+        if !has_report(result["stdout"].as_str().unwrap()) {
             return result["stderr"].clone();
         }
         serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap()
