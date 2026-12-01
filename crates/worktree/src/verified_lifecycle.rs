@@ -302,8 +302,15 @@ pub mod log_retention;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::log_retention;
 
-verus! {
+#[cfg(verus_keep_ghost)]
+#[path = "allocation.rs"]
+mod allocation;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::allocation::{allocatable_head, allocation_can_switch};
+#[cfg(verus_keep_ghost)]
+pub use allocation::{allocatable_head, allocation_can_switch};
 
+verus! {
 /// Classify one Git index row against the commit whose checkout is being cleaned.
 pub fn index_entry_changed(stage: &str, mode: &str, oid: &str, expected: Option<(&str, &str)>)
     -> (out: Result<bool, &'static str>)

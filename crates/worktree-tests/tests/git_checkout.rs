@@ -389,6 +389,23 @@ verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
+    use policy::{allocatable_head, allocation_can_switch};
+    expect(allocation_can_switch(true, true, true, true));
+    expect(!allocation_can_switch(false, true, true, true));
+    expect(!allocation_can_switch(true, false, true, true));
+    expect(!allocation_can_switch(true, true, false, true));
+    expect(!allocation_can_switch(true, true, true, false));
+    expect(allocatable_head(true, false, 0, 4, 6));
+    expect(allocatable_head(false, true, 0, 4, 6));
+    expect(!allocatable_head(false, false, 4, 4, 6));
+    expect(allocatable_head(false, false, 5, 4, 6));
+    expect(allocatable_head(true, true, 6, 4, 6));
+    expect(!allocatable_head(true, true, 7, 4, 6));
+    expect(!allocatable_head(true, true, 0, 6, 6));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn detached_checkout_requires_the_requested_commit_and_unique_detached_registration() {
     use policy::detached_checkout_matches;
     broadcast use vstd::string::group_string_axioms;
@@ -672,4 +689,118 @@ fn digest_stream_size_counts_the_last_bytes_without_wrapping() {
     expect(matches!(policy::add_stream_bytes(u64::MAX - 8, 8), Some(n) if n == u64::MAX));
     expect(policy::add_stream_bytes(u64::MAX - 8, 9).is_none());
 }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
+    use serde_json::{Value, json};
+    use std::{fs, path::Path, process::Command};
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("source");
+    let topic = tmp.path().join("topic");
+    let next = tmp.path().join("next");
+    fs::create_dir_all(main.join(".chrono-harness")).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let result = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    git(&main, &["init", "-b", "dev"]);
+    git(&main, &["config", "user.name", "fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(main.join(".gitignore"), ".chrono-harness/state/\n").unwrap();
+    fs::write(main.join("pin"), "one").unwrap();
+    let policy = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":["pin"],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"worktree-maintenance/lock","initialization_locks":"worktree-initialization"}});
+    fs::write(
+        main.join(".chrono-harness/worktree.json"),
+        serde_json::to_vec(&policy).unwrap(),
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-m", "source"]);
+    let head = git(&main, &["rev-parse", "HEAD"]);
+    let invoke = |dest: &Path, name: &str, selection: &str, base: &str, code: u8| -> Value {
+        let args = [
+            "allocate",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--kind",
+            "math",
+            "--name",
+            name,
+            "--path",
+            dest.to_str().unwrap(),
+            "--base",
+            base,
+            "--selection",
+            selection,
+            "--allow-low-disk",
+            "0",
+        ]
+        .map(str::to_owned);
+        let out = chrono_worktree::run(&args);
+        assert_eq!(out.exit_code, code, "{} {}", out.stderr, out.stdout);
+        serde_json::from_str(&out.stdout).unwrap()
+    };
+    git(
+        &main,
+        &["remote", "add", "upstream", main.to_str().unwrap()],
+    );
+    assert_eq!(
+        invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        git(&main, &["rev-parse", "refs/remotes/upstream/dev"]),
+        head
+    );
+    fs::write(topic.join("local-work"), "keep").unwrap();
+    assert_eq!(invoke(&next, "first", "any", &head, 0)["status"], "reused");
+    git(
+        &main,
+        &["config", "branch.lane/math/first.worktreeStaleHead", &head],
+    );
+    assert_eq!(
+        invoke(&topic, "second", "exact", "dev", 2)["status"],
+        "failed"
+    );
+    assert_eq!(
+        fs::read_to_string(topic.join("local-work")).unwrap(),
+        "keep"
+    );
+    fs::remove_file(topic.join("local-work")).unwrap();
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(main.join(".git/worktree-maintenance/lock"))
+        .unwrap();
+    lease.try_lock().unwrap();
+    assert_eq!(
+        invoke(&topic, "second", "exact", "dev", 2)["status"],
+        "failed"
+    );
+    drop(lease);
+    assert_eq!(
+        invoke(&next, "second", "any", "dev", 0)["status"],
+        "claimed"
+    );
+    assert!(!next.exists());
+    assert_eq!(
+        git(&topic, &["branch", "--show-current"]),
+        "lane/math/second"
+    );
+    assert_eq!(
+        git(&main, &["rev-parse", "refs/heads/lane/math/first"]),
+        head
+    );
 }
