@@ -238,6 +238,16 @@ impl Runner {
         let process = self.command(root, args)?;
         Self::output(process, args)
     }
+    pub(crate) fn index_flags(&mut self, root: &Path, limit: usize) -> Result<Vec<u8>, String> {
+        let args = ["ls-files", "-v", "-z"];
+        let result = self.observe(root, &args, &[], false, Some(limit))?;
+        if let Some(record) = self.processes.last_mut().and_then(Value::as_object_mut) {
+            if let Some(transport) = record.remove("immutable_input_transport") {
+                record.insert("index_observation_transport".into(), transport);
+            }
+        }
+        Self::output(result, &args)
+    }
     pub(crate) fn literal_inventory(
         &mut self,
         root: &Path,
@@ -1039,7 +1049,9 @@ pub(crate) fn with_report_for_consumer<T>(
                 report["checkpoint"].clone()
             } else if operation == "allocate" {
                 report["allocation"].clone()
-            } else if operation == "maintain" && report["round_started"] == false {
+            } else if matches!(operation, "maintain" | "host-maintenance" | "sweep-expired")
+                && report["round_started"] == false
+            {
                 value!("maintenance-requested")
             } else {
                 value!(success)

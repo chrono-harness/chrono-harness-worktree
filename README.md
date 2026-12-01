@@ -5,6 +5,13 @@
 
 贡献工作树可用 `chrono-worktree checkpoint --host-root . --message-file FILE` 提交工作目录和索引中的当前改动，空消息路径使用默认消息。重复执行清洁检出会返回同一个提交。使用 `chrono-worktree publish --host-root . --branch BRANCH --commit REV` 将当前分支上的提交发布到配置的远端；结果中的 `required_commit` 和 `observed_tip` 可核对远端保全关系。宿主汇合任务写者后，可调用 `chrono-worktree finalize --host-root . --branch BRANCH --writers-joined 1` 一次完成两步。使用 `chrono-worktree mark-stale --host-root . --path WORKTREE` 把登记的关联工作树标记到其当前 HEAD。[发布协议](spec/catalog.json)
 
+`chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。
+
+`chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。宿主向同目录的 `requests/` 写入以 UUID 十六进制命名的空文件。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。具名删除及到龄清理可加 `--summary` 输出逐项收据。
+
+在 `allocation.retained_ignored_directories` 中可显式选择需要随清理保全的已忽略目录。程序按原始字节和 Git 可执行位保存常规文件，删除前再次核对整棵树。结果中的 `retained_ignored_repository` 是 Git common directory 内的独立保管库；在该目录执行恢复命令。结果项中的 `retained_ignored_ref` 指向其中的 `refs/chrono-worktree/retained-ignored/`。可用 `git ls-tree -r <ref>` 查看内容，`git show <ref>:<path>` 取回文件；拥有者确认已完成恢复，且没有其他消费者后，可用 `git update-ref -d <ref> <tree-oid>` 解除保留。相同内容共享同一个树引用。未声明的忽略文件、符号链接及嵌套仓库留在原位置。大仓可按实际 `git ls-files -v -z` 字节数配置 `allocation.index_observation_limit_bytes`。[清理协议](spec/catalog.json)
+
+
 
 创建、管理与清理任务工作树。
 
