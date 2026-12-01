@@ -52,6 +52,8 @@ mod native {
         #[serde(default)]
         preparation: Vec<Command>,
         #[serde(default)]
+        attribution_identity_env: Vec<String>,
+        #[serde(default)]
         notification: Option<Command>,
         #[serde(default)]
         pub(crate) retained_ignored_directories: Vec<String>,
@@ -248,6 +250,30 @@ mod native {
             }
             Ok(directory.to_owned())
         }
+        fn attribute(
+            &self,
+            path: &Path,
+            common: &Path,
+            branch: &str,
+            created: bool,
+            report: &mut Value,
+        ) {
+            if self.attribution_identity_env.is_empty() {
+                return;
+            }
+            let result = crate::verified_attention::agent_pending::record_allocation(
+                path,
+                common,
+                branch,
+                created,
+                &self.attribution_identity_env,
+            );
+            report["attribution"] = match result {
+                Ok(observation) => observation,
+                Err(error) => json!({"recorded":false,"reason":error.to_string()}),
+            };
+        }
+
         pub(crate) fn stale_key(&self, branch: &str) -> Result<String, String> {
             if self.stale_config_key.is_empty()
                 || !self
@@ -460,6 +486,7 @@ mod native {
                     ],
                 )?;
                 report["previous_head"] = json!(identity.head);
+                policy.attribute(&path, &source_common, &branch_ref, false, report);
                 report["previous_branch"] =
                     json!(identity.branch.trim_start_matches("refs/heads/"));
                 (path, "claimed", held)
@@ -505,16 +532,44 @@ mod native {
                 } else {
                     &base_ref
                 };
-                r.git(
-                    main,
-                    &["worktree", "add", "-b", &req.branch, "--", target, start],
-                )?;
+                let mut add = vec!["worktree", "add"];
+                let native_attribution = !policy.attribution_identity_env.is_empty();
+                if native_attribution {
+                    add.push("--no-checkout");
+                }
+                add.extend(["-b", &req.branch, "--", target, start]);
+                r.git(main, &add)?;
                 let identity = r.checkout_identity(&req.target)?;
                 if identity.head != base || identity.branch != branch_ref {
                     return Err(
                         "created checkout differs from the selected base; preserve for recovery"
                             .into(),
                     );
+                }
+                if native_attribution {
+                    if identity.common.canonicalize().map_err(|e| e.to_string())? != source_common
+                        || identity.top.canonicalize().map_err(|e| e.to_string())? != req.target
+                    {
+                        return Err("newly registered checkout identity differs".into());
+                    }
+                    policy.attribute(&req.target, &source_common, &branch_ref, true, report);
+                    r.git(
+                        &req.target,
+                        &["reset", "--hard", "--no-recurse-submodules", "HEAD"],
+                    )?;
+                    r.git(
+                        &req.target,
+                        &[
+                            "hook",
+                            "run",
+                            "--ignore-missing",
+                            "post-checkout",
+                            "--",
+                            &"0".repeat(identity.head.len()),
+                            &identity.head,
+                            "1",
+                        ],
+                    )?;
                 }
                 (req.target.clone(), "succeeded", None)
             }
@@ -566,6 +621,9 @@ mod native {
         let key = format!("branch.{}.{}", req.branch, policy.stale_config_key);
         if config_value(r, main, &key)?.as_deref() == Some(&current.head) {
             r.git(main, &["config", "--local", "--unset-all", &key])?;
+        }
+        if outcome == "reused" {
+            policy.attribute(&path, &source_common, &branch_ref, false, report);
         }
         report["allocation"] = json!(outcome);
         Ok(())

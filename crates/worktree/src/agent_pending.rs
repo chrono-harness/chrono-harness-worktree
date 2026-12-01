@@ -24,10 +24,23 @@ pub fn complete_pending_view(identified: bool, unknown: usize) -> (complete: boo
 {
     identified && unknown == 0
 }
+/// Only the birth of an unrecorded registration can supply a historical creator.
+pub fn assign_creator(created: bool, existing: bool, identified: bool) -> (assign: bool)
+    ensures assign == (created && !existing && identified),
+{
+    created && !existing && identified
+}
+
+pub fn replace_allocation(identified: bool, matching_branch: bool) -> (replace: bool)
+    ensures replace == (identified || !matching_branch),
+{
+    identified || !matching_branch
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{record_allocation, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -74,11 +87,36 @@ mod native {
         hint: Option<&'a str>,
     }
 
+    fn caller<'a>(
+        variables: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Result<String, String>, Error> {
+        let mut selected = None;
+        for choice in variables {
+            let (name, scope) = choice
+                .split_once('=')
+                .map_or((choice, None), |(n, s)| (n, Some(s)));
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err("invalid identity environment name".into());
+            }
+            if let Some(raw) = std::env::var_os(name).filter(|_| selected.is_none()) {
+                let id = raw.into_string().ok().map(|value| match scope {
+                    Some(n) => format!("{n}:{value}"),
+                    None => value,
+                });
+                selected = Some(
+                    id.filter(|id| valid_id(id))
+                        .ok_or_else(|| format!("malformed:{name}")),
+                );
+            }
+        }
+        Ok(selected.unwrap_or_else(|| Err("identity_absent".into())))
+    }
+
     impl<'a> Request<'a> {
         fn parse(args: &'a [String]) -> Result<Self, Error> {
             let mut root = None;
             let mut key = None;
-            let mut identity = None;
+            let mut identity_vars = Vec::new();
             let mut hint = None;
             for pair in args.chunks(2) {
                 let [flag, value] = pair else {
@@ -96,33 +134,14 @@ mod native {
                         key = Some(value.as_str())
                     }
                     "--hint" if hint.is_none() => hint = Some(value.as_str()),
-                    "--identity-env" => {
-                        let (name, namespace) = value
-                            .split_once('=')
-                            .map_or((value.as_str(), None), |(n, s)| (n, Some(s)));
-                        if name.is_empty()
-                            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                        {
-                            return Err("invalid identity environment name".into());
-                        }
-                        if let Some(v) = std::env::var_os(name).filter(|_| identity.is_none()) {
-                            let id = v.into_string().ok().map(|v| match namespace {
-                                Some(s) => format!("{s}:{v}"),
-                                None => v,
-                            });
-                            identity = Some(
-                                id.filter(|v| valid_id(v))
-                                    .ok_or_else(|| format!("malformed:{name}")),
-                            );
-                        }
-                    }
+                    "--identity-env" => identity_vars.push(value.as_str()),
                     _ => return Err(format!("invalid agent-pending option {flag}").into()),
                 }
             }
             Ok(Self {
                 root: root.ok_or("missing --host-root")?,
                 key: key.ok_or("missing --stale-key")?,
-                identity: identity.unwrap_or_else(|| Err("identity_absent".into())),
+                identity: caller(identity_vars)?,
                 hint,
             })
         }
@@ -283,7 +302,7 @@ mod native {
             Ok(())
         }
 
-        fn clear_allocation(
+        fn publish(
             &self,
             state: &Value,
             verify_branch: impl FnOnce() -> Result<(), Error>,
@@ -341,6 +360,48 @@ mod native {
             return Err("malformed_agent_allocation".into());
         }
         Ok(state)
+    }
+
+    pub(crate) fn record_allocation(
+        path: &Path,
+        common: &Path,
+        branch: &str,
+        created: bool,
+        identity_vars: &[String],
+    ) -> Result<Value, Error> {
+        let scan = Scan {
+            deadline: Instant::now() + Duration::from_secs(4),
+        };
+        let registration = Registration::open(path, common)?;
+        let check = || -> Result<(), Error> {
+            if scan
+                .git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
+                .trim_end()
+                != branch
+            {
+                return Err("allocation_branch_changed".into());
+            }
+            Ok(())
+        };
+        check()?;
+        let identity = caller(identity_vars.iter().map(String::as_str))?;
+        let id = identity.as_ref().ok();
+        let prior = read_at(&registration.dir, RECORD)?;
+        let mut state = match prior.as_deref() {
+            Some(raw) => record(raw, registration.stamp)?,
+            None => {
+                json!({"version":1,"registration":registration.stamp,"creator":null,"allocation":null})
+            }
+        };
+        if super::assign_creator(created, prior.is_some(), id.is_some()) {
+            state["creator"] = json!(id);
+        }
+        let matches = state["allocation"]["branch"].as_str() == Some(branch);
+        if super::replace_allocation(id.is_some(), matches) {
+            state["allocation"] = json!({"agent":id,"branch":branch});
+        }
+        registration.publish(&state, check)?;
+        Ok(json!({"recorded":true,"identity_reason":identity.err()}))
     }
 
     fn scan(
@@ -408,7 +469,7 @@ mod native {
                 let allocation = &state["allocation"];
                 if !allocation.is_null() && allocation["branch"].as_str() != branch {
                     state["allocation"] = Value::Null;
-                    registration.clear_allocation(&state, verify_branch)?;
+                    registration.publish(&state, verify_branch)?;
                 }
                 let allocation = &state["allocation"];
                 let creator = state["creator"].as_str().unwrap_or("");
