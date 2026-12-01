@@ -185,7 +185,7 @@ pub(crate) fn capture(
     child: Child,
     lineage: UnixStream,
     mut input: &[u8],
-    timeout: u64,
+    timeout: Duration,
     limits: [usize; 2],
     mut originals: [Option<std::fs::File>; 2],
 ) -> io::Result<Captured> {
@@ -201,7 +201,7 @@ pub(crate) fn capture(
     let (reader, notify) = UnixStream::pair()?;
     let mut terminal = Some(reader);
     let mut deadline = Instant::now()
-        .checked_add(Duration::from_secs(timeout))
+        .checked_add(timeout)
         .ok_or_else(|| io::Error::other("timeout cannot be represented"))?;
     let mut captured_out = Stream::new(limits[0]);
     let mut captured_err = Stream::new(limits[1]);

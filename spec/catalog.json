@@ -170,6 +170,22 @@
       ]
     },
     {
+      "id": "worktree/host-agent-pending",
+      "title": "读取贡献者工作树的待办归属",
+      "behavior": "从 Git 工作树登记及其 version 1 agent-state.json 读取创建者与当前分支分配。调用方选择身份环境变量和 stale 配置键。",
+      "acceptance": [
+        "按优先级选取首个已设置的身份。附着分支只在 stale 标记等于当前 HEAD 时归还。分离 HEAD 的创建者仍能看到工作树。",
+        "切换分支后在登记目录锁内清除旧分配，返回原分支须重新认领。主检出不进入待办。",
+        "记录缺失、损坏、锁竞争和四秒扫描预算耗尽均返回不完整观察。以标准输出返回 JSON，以标准错误输出摘要和宿主提供的维护提示。"
+      ],
+      "requires": [
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/158"
+      ]
+    },
+    {
       "id": "worktree/host-checkout-removal",
       "title": "按登记名称及 HEAD 年龄保全和清理贡献工作树",
       "behavior": "精确名称须在任何删除前全部解析。在协调者和初始化租约下核验登记、HEAD 与源码，并仅对满足条件的关联检出执行原生 Git 移除。",

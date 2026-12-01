@@ -398,23 +398,29 @@ impl Runner {
         root: &Path,
     ) -> Result<Vec<BTreeMap<String, String>>, String> {
         let text = self.text(root, &["worktree", "list", "--porcelain", "-z"])?;
-        let mut rows = vec![];
-        for record in text.split("\0\0").filter(|r| !r.is_empty()) {
-            let mut fields = BTreeMap::new();
-            for field in record.split('\0').filter(|s| !s.is_empty()) {
-                let (key, v) = field.split_once(' ').unwrap_or((field, ""));
-                if fields.insert(key.into(), v.into()).is_some() {
-                    return Err("duplicate Git worktree inventory field".into());
-                }
-            }
-            if !fields.contains_key("worktree") {
-                return Err("missing Git worktree inventory path".into());
-            }
-            rows.push(fields);
-        }
-        Ok(rows)
+        parse_inventory(&text)
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let mut rows = vec![];
+    for record in text.split("\0\0").filter(|r| !r.is_empty()) {
+        let mut fields = BTreeMap::new();
+        for field in record.split('\0').filter(|s| !s.is_empty()) {
+            let (key, v) = field.split_once(' ').unwrap_or((field, ""));
+            if fields.insert(key.into(), v.into()).is_some() {
+                return Err("duplicate Git worktree inventory field".into());
+            }
+        }
+        if !fields.contains_key("worktree") {
+            return Err("missing Git worktree inventory path".into());
+        }
+        rows.push(fields);
+    }
+    Ok(rows)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn destination(path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("destination has no parent")?;
