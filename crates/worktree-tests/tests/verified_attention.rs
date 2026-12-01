@@ -117,6 +117,19 @@ fn pending_agent_reminders_require_the_same_nonempty_creator_and_unfinished_clea
 }
 
 
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
+    let allocation = policy::agent_pending::current_allocation("agent:x","agent:x","refs/heads/a","refs/heads/a");
+    let other = policy::agent_pending::current_allocation("agent:x","agent:x","refs/heads/b","refs/heads/a");
+    let detached = policy::agent_pending::host_released(true,"","a","a");
+    let stale = policy::agent_pending::host_released(true,"refs/heads/a","a","b");
+    let released = policy::agent_pending::host_released(true,"refs/heads/a","a","a");
+    let changed = policy::agent_pending::host_released(false,"refs/heads/a","a","a");
+    let unknown = policy::agent_pending::complete_pending_view(true,1);
+    proof { reveal_strlit("refs/heads/a"); reveal_strlit("refs/heads/b"); reveal_strlit("agent:x"); reveal_strlit("a"); reveal_strlit("b"); reveal_strlit(""); }
+    assert(allocation && !other && !detached && !stale && released && !changed && !unknown);
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -158,4 +171,180 @@ fn closing_the_maintenance_notice_reader_preserves_the_handoff() {
     drop(reader);
     let closed = child.stderr(writer).output().unwrap();
     assert!(closed.status.success(), "child returned {}", closed.status);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
+    use serde_json::{Value, json};
+    use std::{
+        env, fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::{Path, PathBuf},
+        process::Command,
+        time::{Duration, Instant},
+    };
+    const ROOT: &str = "CHRONO_TEST_PENDING_CHECKOUT";
+    if let Some(root) = env::var_os(ROOT) {
+        let args = [
+            "agent-pending",
+            "--host-root",
+            root.to_str().unwrap(),
+            "--stale-key",
+            "worktreeStaleHead",
+            "--identity-env",
+            "CHRONO_TEST_PENDING_EXPLICIT",
+            "--identity-env",
+            "CHRONO_TEST_PENDING_SESSION=codex",
+            "--hint",
+            "Maintain the selected checkout.",
+        ]
+        .map(String::from);
+        let report = chrono_worktree::run(&args);
+        assert_eq!(report.exit_code, 0, "{}", report.stderr);
+        assert_eq!(report.stderr.matches("WORKTREE_AGENT_PENDING ").count(), 1);
+        fs::write(
+            env::var_os("CHRONO_TEST_PENDING_REPORT").unwrap(),
+            report.stdout,
+        )
+        .unwrap();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("main");
+    let topic = base.join("working tree");
+    let report = base.join("report.json");
+    fs::create_dir(&root).unwrap();
+    let git = |root: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    let view = |explicit: Option<&str>, session: Option<&str>, path: Option<&Path>| -> Value {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "pending_view_reads_existing_records_and_preserves_branch_attribution",
+                "--nocapture",
+            ])
+            .env(ROOT, &root)
+            .env("CHRONO_TEST_PENDING_REPORT", &report)
+            .env_remove("CHRONO_TEST_PENDING_EXPLICIT")
+            .env_remove("CHRONO_TEST_PENDING_SESSION");
+        if let Some(id) = explicit {
+            child.env("CHRONO_TEST_PENDING_EXPLICIT", id);
+        }
+        if let Some(id) = session {
+            child.env("CHRONO_TEST_PENDING_SESSION", id);
+        }
+        if let Some(dir) = path {
+            child.env("PATH", dir);
+        }
+        let out = child.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&fs::read(&report).unwrap()).unwrap()
+    };
+    git(&root, &["init", "-b", "main"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "topic",
+            topic.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let admin = PathBuf::from(git(&topic, &["rev-parse", "--absolute-git-dir"]));
+    let meta = fs::metadata(&admin).unwrap();
+    let record = admin.join("agent-state.json");
+    let state = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":"codex:creator","allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
+    let missing = view(None, Some("creator"), None);
+    assert_eq!(missing["complete"], false);
+    assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
+    fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
+    let creator = view(None, Some("creator"), None);
+    assert_eq!(creator["complete"], true);
+    assert_eq!(creator["pending"][0]["matched_by"], json!(["creator"]));
+    assert_eq!(creator["pending"][0]["reason"], "no_stale_marker");
+    assert_eq!(
+        view(Some("codex:claimant"), Some("creator"), None)["pending"][0]["matched_by"],
+        json!(["allocation"])
+    );
+    assert_eq!(
+        view(Some("bad"), Some("creator"), None)["identity_reason"],
+        "malformed:CHRONO_TEST_PENDING_EXPLICIT"
+    );
+    assert_eq!(view(None, None, None)["identity_reason"], "identity_absent");
+    git(&root, &["config", "branch.topic.worktreeStaleHead", &head]);
+    assert_eq!(view(None, Some("creator"), None)["pending"], json!([]));
+    git(&root, &["config", "branch.topic.worktreeStaleHead", "bad"]);
+    assert_eq!(
+        view(None, Some("creator"), None)["pending"][0]["reason"],
+        "stale_head_mismatch"
+    );
+    git(&topic, &["switch", "--detach"]);
+    assert_eq!(
+        view(None, Some("creator"), None)["pending"][0]["reason"],
+        "detached_head"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap()["allocation"],
+        Value::Null
+    );
+    git(&topic, &["switch", "topic"]);
+    assert_eq!(view(None, Some("claimant"), None)["pending"], json!([]));
+    let lock = fs::File::open(&admin).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    drop(lock);
+    fs::write(&record, b"invalid").unwrap();
+    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    fs::remove_dir_all(&topic).unwrap();
+    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    let bin = base.join("slow");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("git"), "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let timed = view(None, Some("creator"), Some(&bin));
+    assert_eq!(timed["complete"], false);
+    assert_eq!(
+        timed["unknown"][0]["reason"],
+        "agent_state_budget_exhausted"
+    );
+    assert!(start.elapsed() < Duration::from_secs(8));
 }

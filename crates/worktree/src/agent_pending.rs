@@ -1,0 +1,518 @@
+//! Advisory view over Git registrations carrying version-one attribution records.
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// Only a stable, attached HEAD can be released by its own marker.
+pub fn host_released(stable: bool, branch: &str, head: &str, marker: &str) -> (released: bool)
+    ensures released <==> stable && branch@ != ""@ && head@ != ""@ && head@ == marker@,
+{
+    stable && branch != "" && head != "" && head == marker
+}
+
+pub fn current_allocation(current: &str, claimant: &str, branch: &str, recorded: &str) -> (matches: bool)
+    ensures matches <==> current@ != ""@ && current@ == claimant@
+        && branch@ != ""@ && branch@ == recorded@,
+{
+    current != "" && current == claimant && branch != "" && branch == recorded
+}
+
+pub fn complete_pending_view(identified: bool, unknown: usize) -> (complete: bool)
+    ensures complete <==> identified && unknown == 0,
+{
+    identified && unknown == 0
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::run;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use crate::{CliOutput, verified_attention as policy};
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+    use serde_json::{Value, json};
+    use std::{
+        collections::BTreeMap,
+        fmt::Write as _,
+        fs::{self, File},
+        io::{Read, Write},
+        os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    type Row = BTreeMap<String, String>;
+    type Error = Box<dyn std::error::Error>;
+    const RECORD: &str = "agent-state.json";
+    const LIMIT: u64 = 16384;
+
+    fn valid_id(value: &str) -> bool {
+        let Some((scope, token)) = value.split_once(':') else {
+            return false;
+        };
+        (1..=32).contains(&scope.len())
+            && scope.as_bytes()[0].is_ascii_lowercase()
+            && scope
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            && (1..=160).contains(&token.len())
+            && token.as_bytes()[0].is_ascii_alphanumeric()
+            && token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    }
+
+    struct Request<'a> {
+        root: &'a Path,
+        key: &'a str,
+        identity: Result<String, String>,
+        hint: Option<&'a str>,
+    }
+
+    impl<'a> Request<'a> {
+        fn parse(args: &'a [String]) -> Result<Self, Error> {
+            let mut root = None;
+            let mut key = None;
+            let mut identity = None;
+            let mut hint = None;
+            for pair in args.chunks(2) {
+                let [flag, value] = pair else {
+                    return Err("missing agent-pending option value".into());
+                };
+                match flag.as_str() {
+                    "--host-root" if root.is_none() => root = Some(Path::new(value)),
+                    "--stale-key"
+                        if key.is_none()
+                            && !value.is_empty()
+                            && value
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || c == b'-') =>
+                    {
+                        key = Some(value.as_str())
+                    }
+                    "--hint" if hint.is_none() => hint = Some(value.as_str()),
+                    "--identity-env" => {
+                        let (name, namespace) = value
+                            .split_once('=')
+                            .map_or((value.as_str(), None), |(n, s)| (n, Some(s)));
+                        if name.is_empty()
+                            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        {
+                            return Err("invalid identity environment name".into());
+                        }
+                        if let Some(v) = std::env::var_os(name).filter(|_| identity.is_none()) {
+                            let id = v.into_string().ok().map(|v| match namespace {
+                                Some(s) => format!("{s}:{v}"),
+                                None => v,
+                            });
+                            identity = Some(
+                                id.filter(|v| valid_id(v))
+                                    .ok_or_else(|| format!("malformed:{name}")),
+                            );
+                        }
+                    }
+                    _ => return Err(format!("invalid agent-pending option {flag}").into()),
+                }
+            }
+            Ok(Self {
+                root: root.ok_or("missing --host-root")?,
+                key: key.ok_or("missing --stale-key")?,
+                identity: identity.unwrap_or_else(|| Err("identity_absent".into())),
+                hint,
+            })
+        }
+    }
+
+    struct Scan {
+        deadline: Instant,
+    }
+
+    impl Scan {
+        fn remaining(&self) -> Result<Duration, Error> {
+            self.deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| "agent_state_budget_exhausted".into())
+        }
+
+        fn git(&self, root: &Path, args: &[&str], allow_missing: bool) -> Result<String, Error> {
+            let remaining = self.remaining()?;
+            let (lineage, carrier) = UnixStream::pair()?;
+            let mut cmd = Command::new("git");
+            cmd.arg("--no-replace-objects")
+                .args(args)
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("LC_ALL", "C")
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            use std::os::fd::AsFd;
+            crate::process_fds::forward_command(&mut cmd, &[carrier.as_fd()])?;
+            let child = cmd.spawn()?;
+            drop(cmd);
+            drop(carrier);
+            let out = crate::child_io::capture(
+                child,
+                lineage,
+                &[],
+                remaining,
+                [8 << 20, 65536],
+                [None, None],
+            )?;
+            self.remaining()?;
+            if let Some(message) = out.failure {
+                return Err(message.into());
+            }
+            if allow_missing && out.status.code() == Some(1) {
+                return Ok(String::new());
+            }
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr.bytes)
+                    .trim()
+                    .to_owned()
+                    .into());
+            }
+            if !out.joined || !out.stdout.complete || !out.stderr.complete {
+                return Err("incomplete_git_observation".into());
+            }
+            Ok(String::from_utf8(out.stdout.bytes)?)
+        }
+
+        fn inventory(&self, root: &Path) -> Result<Vec<Row>, Error> {
+            Ok(crate::start::parse_inventory(&self.git(
+                root,
+                &["worktree", "list", "--porcelain", "-z"],
+                false,
+            )?)?)
+        }
+    }
+
+    fn regular(file: File) -> Result<String, Error> {
+        if !file.metadata()?.is_file() {
+            return Err("expected_regular_file".into());
+        }
+        let mut buf = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut buf)?;
+        if buf.len() as u64 > LIMIT {
+            return Err("agent_state_too_large".into());
+        }
+        Ok(buf)
+    }
+
+    fn read_at(dir: &File, name: &str) -> Result<Option<String>, Error> {
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(dir, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(regular(File::from(fd))?)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    struct Registration {
+        dir: File,
+        admin: PathBuf,
+        pointer: PathBuf,
+        stamp: [u64; 2],
+    }
+
+    fn stamp(meta: &fs::Metadata) -> [u64; 2] {
+        [meta.dev(), meta.ino()]
+    }
+
+    impl Registration {
+        fn open(path: &Path, common: &Path) -> Result<Self, Error> {
+            if !fs::symlink_metadata(path)?.is_dir() {
+                return Err("missing_or_linked_tree".into());
+            }
+            let pointer = path.join(".git");
+            let admin = Self::target(&pointer)?;
+            if admin.parent() != Some(common.join("worktrees").as_path()) {
+                return Err("repository_identity".into());
+            }
+            let dir = File::open(&admin)?;
+            dir.try_lock()?;
+            let stamp = stamp(&dir.metadata()?);
+            let r = Self {
+                dir,
+                admin,
+                pointer,
+                stamp,
+            };
+            r.verify()?;
+            Ok(r)
+        }
+
+        fn target(pointer: &Path) -> Result<PathBuf, Error> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(pointer)?;
+            let text = regular(file)?;
+            let target = text
+                .trim_end_matches('\n')
+                .strip_prefix("gitdir: ")
+                .ok_or("git_pointer_identity")?;
+            Ok(pointer
+                .parent()
+                .ok_or("invalid git pointer")?
+                .join(target)
+                .canonicalize()?)
+        }
+
+        fn verify(&self) -> Result<(), Error> {
+            let backlink = read_at(&self.dir, "gitdir")?.ok_or("git_backlink")?;
+            if stamp(&fs::metadata(&self.admin)?) != self.stamp
+                || Self::target(&self.pointer)? != self.admin
+                || self
+                    .admin
+                    .join(backlink.trim_end_matches('\n'))
+                    .canonicalize()?
+                    != self.pointer
+            {
+                return Err("registration_changed".into());
+            }
+            Ok(())
+        }
+
+        fn clear_allocation(
+            &self,
+            state: &Value,
+            verify_branch: impl FnOnce() -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                ".agent-state-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut file = File::from(openat(
+                &self.dir,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let result = (|| -> Result<(), Error> {
+                serde_json::to_writer(&mut file, state)?;
+                file.write_all(b"\n")?;
+                file.sync_all()?;
+                self.verify()?;
+                verify_branch()?;
+                renameat(&self.dir, name.as_str(), &self.dir, RECORD)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+            }
+            result
+        }
+    }
+
+    fn valid_nullable_id(value: &Value) -> bool {
+        value.is_null() || value.as_str().is_some_and(valid_id)
+    }
+
+    fn record(raw: &str, stamp: [u64; 2]) -> Result<Value, Error> {
+        let state: Value = serde_json::from_str(raw)?;
+        let fields = state.as_object().ok_or("malformed_agent_state")?;
+        if fields.len() != 4
+            || fields.get("creator").is_none_or(|v| !valid_nullable_id(v))
+            || state["version"].as_u64() != Some(1)
+            || state["registration"] != json!(stamp)
+        {
+            return Err("malformed_agent_state".into());
+        }
+        let allocation = fields.get("allocation").ok_or("malformed_agent_state")?;
+        if !allocation.is_null()
+            && (allocation.as_object().is_none_or(|o| {
+                o.len() != 2 || o.get("agent").is_none_or(|v| !valid_nullable_id(v))
+            }) || !allocation["branch"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("refs/heads/")))
+        {
+            return Err("malformed_agent_allocation".into());
+        }
+        Ok(state)
+    }
+
+    fn scan(
+        req: &Request<'_>,
+        agent: &str,
+        pending: &mut Vec<Value>,
+        unknown: &mut Vec<Value>,
+    ) -> Result<(), Error> {
+        let scan = Scan {
+            deadline: Instant::now() + Duration::from_secs(4),
+        };
+        let root = req.root.canonicalize()?;
+        let rows = scan.inventory(&root)?;
+        if rows.is_empty() {
+            return Err("empty_worktree_inventory".into());
+        }
+        let common = PathBuf::from(
+            scan.git(
+                &root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                false,
+            )?
+            .trim_end_matches('\n'),
+        )
+        .canonicalize()?;
+        let mut markers = BTreeMap::new();
+        let key = req.key.to_ascii_lowercase();
+        for entry in scan
+            .git(
+                &root,
+                &[
+                    "config",
+                    "--local",
+                    "--null",
+                    "--get-regexp",
+                    &format!("^branch\\..*\\.{key}$"),
+                ],
+                true,
+            )?
+            .split_terminator('\0')
+        {
+            let (name, value) = entry.split_once('\n').ok_or("invalid_stale_marker")?;
+            let branch = name
+                .strip_prefix("branch.")
+                .and_then(|v| v.strip_suffix(&format!(".{key}")))
+                .ok_or("invalid_stale_marker")?;
+            markers.insert(format!("refs/heads/{branch}"), value.trim().to_owned());
+        }
+        for row in rows.iter().skip(1) {
+            scan.remaining()?;
+            let path = Path::new(&row["worktree"]);
+            let branch = row.get("branch").map(String::as_str);
+            let result = (|| -> Result<(), Error> {
+                let registration = Registration::open(path, &common)?;
+                let raw = read_at(&registration.dir, RECORD)?.ok_or("creator_unknown")?;
+                let mut state = record(&raw, registration.stamp)?;
+                let verify_branch = || -> Result<(), Error> {
+                    let actual = scan.git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?;
+                    if actual.trim_end() != branch.unwrap_or("") {
+                        return Err("native_state_changed".into());
+                    }
+                    Ok(())
+                };
+                verify_branch()?;
+                let allocation = &state["allocation"];
+                if !allocation.is_null() && allocation["branch"].as_str() != branch {
+                    state["allocation"] = Value::Null;
+                    registration.clear_allocation(&state, verify_branch)?;
+                }
+                let allocation = &state["allocation"];
+                let creator = state["creator"].as_str().unwrap_or("");
+                let mut matched = Vec::new();
+                if policy::pending_for_agent(creator, agent, true) {
+                    matched.push("creator");
+                }
+                if super::current_allocation(
+                    agent,
+                    allocation["agent"].as_str().unwrap_or(""),
+                    branch.unwrap_or(""),
+                    allocation["branch"].as_str().unwrap_or(""),
+                ) {
+                    matched.push("allocation");
+                }
+                let mut view = json!({"path":path,"branch":branch,"creator":state["creator"],"allocation":allocation,"metadata":"known","matched_by":matched});
+                let observed = (|| -> Result<bool, Error> {
+                    let head =
+                        scan.git(path, &["rev-parse", "--verify", "HEAD^{commit}"], false)?;
+                    let head = head.trim_end();
+                    if Some(head) != row.get("HEAD").map(String::as_str)
+                        || scan
+                            .git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
+                            .trim_end()
+                            != branch.unwrap_or("")
+                    {
+                        return Err("native_state_changed".into());
+                    }
+                    registration.verify()?;
+                    let marker = branch
+                        .and_then(|b| markers.get(b))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let released = super::host_released(true, branch.unwrap_or(""), head, marker);
+                    view["head"] = json!(head);
+                    view["status"] = json!(if released { "released" } else { "pending" });
+                    view["reason"] = json!(if released {
+                        "matching_stale_head"
+                    } else if branch.is_none() {
+                        "detached_head"
+                    } else if marker.is_empty() {
+                        "no_stale_marker"
+                    } else {
+                        "stale_head_mismatch"
+                    });
+                    Ok(released)
+                })();
+                let unavailable = observed.as_ref().err().map(ToString::to_string);
+                if let Some(reason) = &unavailable {
+                    view["status"] = json!("unavailable");
+                    view["reason"] = json!(reason);
+                }
+                if !matched.is_empty() && !observed.unwrap_or(false) {
+                    pending.push(view);
+                }
+                if creator.is_empty() {
+                    return Err("creator_unknown".into());
+                }
+                if let Some(reason) = unavailable {
+                    return Err(reason.into());
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                unknown.push(json!({"path":path,"branch":branch,"reason":e.to_string()}));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run(args: &[String]) -> CliOutput {
+        let req = match Request::parse(args) {
+            Ok(req) => req,
+            Err(e) => {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!("E_WORKTREE: {e}\n"),
+                };
+            }
+        };
+        let mut pending = Vec::new();
+        let mut unknown = Vec::new();
+        if let Ok(id) = &req.identity {
+            if let Err(e) = scan(&req, id, &mut pending, &mut unknown) {
+                unknown.push(json!({"reason":e.to_string()}));
+            }
+        }
+        let mut result = json!({"event":"worktree_agent_pending","agent":req.identity.as_ref().ok(),"identity_reason":req.identity.as_ref().err(),"complete":super::complete_pending_view(req.identity.is_ok(),unknown.len()),"pending":pending.len(),"unknown":unknown});
+        let mut stderr = format!("WORKTREE_AGENT_PENDING {result}\n");
+        for row in &pending {
+            writeln!(stderr, "WORKTREE_AGENT_TREE {row}").unwrap();
+        }
+        if let Some(hint) = req
+            .hint
+            .filter(|_| !pending.is_empty() || result["complete"] != true)
+        {
+            writeln!(stderr, "  {hint}").unwrap();
+        }
+        result["pending"] = json!(pending);
+        CliOutput {
+            exit_code: 0,
+            stdout: format!("{result}\n"),
+            stderr,
+        }
+    }
+}

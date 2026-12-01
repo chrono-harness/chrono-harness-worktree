@@ -4,6 +4,31 @@
   "status": "proposed",
   "files": [
     {
+      "path": "crates/worktree/src/agent_pending.rs",
+      "owner": "worktree",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_attention.rs",
+            "operation": "verify.worktree-attention"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_attention.rs",
+            "operation": "verify.worktree-attention-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/worktree/src/host_cleanup.rs",
       "owner": "worktree",
       "surface": "product",

@@ -243,7 +243,7 @@ pub(crate) fn observed(
         child,
         lineage,
         input,
-        s.timeout_seconds,
+        std::time::Duration::from_secs(s.timeout_seconds),
         [stdout_limit, s.output_limit_bytes],
         streams,
     )
