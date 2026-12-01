@@ -302,21 +302,15 @@ pub mod log_retention;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::log_retention;
 
-verus! {
-/// Allocation takes a live observation of HEAD age and a marker bound to the same HEAD.
-pub fn allocatable_head(same: bool, marked: bool, age: u64, reuse: u64, limit: u64) -> (accept: bool)
-    ensures accept == ((reuse < limit) && (age <= limit) && (same || marked || (age > reuse))),
-{
-    (reuse < limit) && (age <= limit) && (same || marked || (age > reuse))
-}
-/// Reassignment may dispatch a branch change only with both current leases, a stable
-/// attachment and a checkout observed without staged, unstaged or untracked work.
-pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachment: bool, clean: bool) -> (allowed: bool)
-    ensures allowed == (coordinator && path_lease && same_attachment && clean),
-{
-    coordinator && path_lease && same_attachment && clean
-}
+#[cfg(verus_keep_ghost)]
+#[path = "allocation.rs"]
+mod allocation;
+#[cfg(verus_keep_ghost)]
+pub use allocation::{allocatable_head, allocation_can_switch};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::allocation::{allocatable_head, allocation_can_switch};
 
+verus! {
 /// Classify one Git index row against the commit whose checkout is being cleaned.
 pub fn index_entry_changed(stage: &str, mode: &str, oid: &str, expected: Option<(&str, &str)>)
     -> (out: Result<bool, &'static str>)
