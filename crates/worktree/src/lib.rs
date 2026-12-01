@@ -8,7 +8,7 @@ verus! {
 pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
     ensures successful == match status {
         None => false,
-        Some(text) => text@ == "created"@
+        Some(text) => text@ == "created"@ || text@ == "succeeded"@ || text@ == "reused"@ || text@ == "claimed"@
                 || text@ == "reconstructed"@
                 || text@ == "recovered"@
                 || text@ == "cleaned"@
@@ -26,7 +26,7 @@ pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
 {
     match status {
         None => false,
-        Some(text) => text == "created"
+        Some(text) => text == "created" || text == "succeeded" || text == "reused" || text == "claimed"
             || text == "reconstructed"
             || text == "recovered"
             || text == "cleaned"
@@ -153,6 +153,8 @@ pub struct CliOutput {
 #[cfg(not(verus_keep_ghost))]
 mod fetch_recovery;
 #[cfg(not(verus_keep_ghost))]
+mod allocation;
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use std::{
@@ -188,6 +190,8 @@ pub struct MaintenanceOperation {
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
 pub struct Config {
+    #[serde(default)]
+    pub(crate) allocation: Option<allocation::Policy>,
     pub schema: String,
     #[serde(default)]
     pub automatic_cleanup: Option<String>,
@@ -314,7 +318,7 @@ pub fn run(args: &[String]) -> CliOutput {
         };
     }
     if args == ["--help"] {
-        return CliOutput { exit_code: 0, stdout: "chrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nLifecycle commands default to --host-root . --config .chrono-harness/worktree.json; require explicit automatic-cleanup adoption. Unified maintenance uses adopted OS socket activation; event-only policy is in maintenance.json. No PR/merge verdict.\n".into(), stderr: String::new() };
+        return CliOutput { exit_code: 0, stdout: "chrono-worktree allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1\nchrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nLifecycle commands default to --host-root . --config .chrono-harness/worktree.json; require explicit automatic-cleanup adoption. Unified maintenance uses adopted OS socket activation; event-only policy is in maintenance.json. No PR/merge verdict.\n".into(), stderr: String::new() };
     }
     if args.first().map(String::as_str) == Some("adopted-owner-v1") {
         return match automatic::adopted_owner(args) {
@@ -344,7 +348,9 @@ pub fn run(args: &[String]) -> CliOutput {
             },
         };
     }
-    let result = if args.first().map(String::as_str) == Some("checkout-detached") {
+    let result = if args.first().map(String::as_str) == Some("allocate") {
+        allocation::run(args)
+    } else if args.first().map(String::as_str) == Some("checkout-detached") {
         start::detached(args)
     } else if args.first().map(String::as_str) == Some("maintenance-service") {
         automatic::service::dispatch(args)

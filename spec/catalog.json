@@ -157,6 +157,19 @@
       ]
     },
     {
+      "id": "worktree/host-allocation",
+      "title": "按宿主基线创建和复用贡献工作树",
+      "behavior": "宿主声明分支命名空间、允许的任务类型、兼容文件、提交年龄窗口、租约及准备命令。调用方选择基线和精确目的地或允许从登记库存复用。",
+      "acceptance": [
+        "当前任务分支可保留脏源码并在相容基线上续作。不同分支只能在干净、未锁定、无进行中的 Git 操作、HEAD 标记或年龄及兼容文件均符合策略时复用。",
+        "实际登记路径、分支、HEAD 及基线可核对。新分配检查可用磁盘，保留既有分支和失败后现场。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/151"
+      ]
+    },
+    {
       "id": "worktree/import-detached-head",
       "title": "导入分离 HEAD 并保护未解决索引",
       "behavior": "按实际 detached 状态、提交与物理附件登记工作树，接受带未解决索引的显式导入并保护未完成源码。",

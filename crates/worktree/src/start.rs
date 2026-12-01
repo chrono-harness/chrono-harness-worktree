@@ -1035,7 +1035,9 @@ pub(crate) fn with_report_for_consumer<T>(
     let result = prepared.and_then(|(_, inputs)| execute(&mut runner, &name, &mut report, inputs));
     match result {
         Ok(()) => {
-            report["status"] = if operation == "maintain" && report["round_started"] == false {
+            report["status"] = if operation == "allocate" {
+                report["allocation"].clone()
+            } else if operation == "maintain" && report["round_started"] == false {
                 value!("maintenance-requested")
             } else {
                 value!(success)

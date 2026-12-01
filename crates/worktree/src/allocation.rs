@@ -1,0 +1,640 @@
+use crate::document::{no_symlink_parents, relative_path, sha256};
+use crate::ownership::Lease;
+use crate::process::{self, CommandSpec};
+use crate::start::{CheckoutIdentity, Runner};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Policy {
+    namespace: String,
+    kinds: Vec<String>,
+    pins: Vec<String>,
+    stale_config_key: String,
+    reuse_after_seconds: u64,
+    maximum_age_seconds: u64,
+    minimum_available_percent: u64,
+    maintenance_lock: String,
+    initialization_locks: String,
+    #[serde(default)]
+    preparation: Vec<Command>,
+    #[serde(default)]
+    notification: Option<Command>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    program: String,
+    args: Vec<String>,
+    timeout_seconds: u64,
+    #[serde(default)]
+    on_resume: bool,
+}
+
+type Row = BTreeMap<String, String>;
+
+struct Request<'a> {
+    root: PathBuf,
+    target: PathBuf,
+    branch: String,
+    base: &'a str,
+    any: bool,
+    allow_low_disk: bool,
+}
+
+pub(crate) fn run(args: &[String]) -> Result<Value, String> {
+    let [
+        _,
+        root_key,
+        root,
+        kind_key,
+        kind,
+        name_key,
+        name,
+        path_key,
+        path,
+        base_key,
+        base,
+        selection_key,
+        selection,
+        disk_key,
+        override_disk,
+    ] = args
+    else {
+        return Err("expected allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1".into());
+    };
+    if [
+        root_key,
+        kind_key,
+        name_key,
+        path_key,
+        base_key,
+        selection_key,
+        disk_key,
+    ]
+    .map(String::as_str)
+        != [
+            "--host-root",
+            "--kind",
+            "--name",
+            "--path",
+            "--base",
+            "--selection",
+            "--allow-low-disk",
+        ]
+        || !matches!(selection.as_str(), "any" | "exact")
+        || !matches!(override_disk.as_str(), "0" | "1")
+        || name.is_empty()
+        || name.contains('/')
+        || base.is_empty()
+        || base.starts_with('-')
+    {
+        return Err("invalid allocation arguments".into());
+    }
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let config_path = ".chrono-harness/worktree.json";
+    let (config, bytes) = crate::configuration(&root, config_path)?;
+    let policy = config
+        .allocation
+        .clone()
+        .ok_or("host allocation policy is missing")?;
+    if config.automatic_cleanup.is_some()
+        || !policy.kinds.contains(kind)
+        || kind.contains('/')
+        || policy.namespace.is_empty()
+        || policy.namespace.contains('/')
+        || policy.stale_config_key.is_empty()
+        || !policy
+            .stale_config_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || policy.reuse_after_seconds >= policy.maximum_age_seconds
+        || policy.minimum_available_percent > 100
+    {
+        return Err("invalid host allocation policy or branch kind".into());
+    }
+    for path in policy
+        .pins
+        .iter()
+        .chain([&policy.maintenance_lock, &policy.initialization_locks])
+    {
+        relative_path(path)?;
+    }
+    let target = root.join(path);
+    let parent = fs::canonicalize(target.parent().ok_or("missing destination parent")?)
+        .map_err(|e| e.to_string())?;
+    let target = parent.join(target.file_name().ok_or("missing destination name")?);
+    let req = Request {
+        root: root.clone(),
+        target,
+        branch: format!("{}/{kind}/{name}", policy.namespace),
+        base,
+        any: selection == "any",
+        allow_low_disk: override_disk == "1",
+    };
+    crate::start::with_report(
+        &root,
+        config_path,
+        config,
+        &bytes,
+        "allocate",
+        "created",
+        |r, _, report| {
+            let source = r.checkout_identity(&req.root)?;
+            if source.top.canonicalize().map_err(|e| e.to_string())? != req.root
+                || r.blob(&req.root, &source.head, config_path)? != bytes
+            {
+                return Err("allocation inputs differ from the invoking checkout".into());
+            }
+            let rows = r.inventory(&req.root)?;
+            let main = PathBuf::from(
+                rows.first()
+                    .and_then(|row| row.get("worktree"))
+                    .ok_or("empty worktree inventory")?,
+            );
+            let result = allocate(r, &req, &policy, &main, &source.common, report);
+            if let Some(command) = &policy.notification {
+                report["maintenance"] = match command.execute(r, &main, &main, &req.branch) {
+                    Ok(()) => json!({"status":"queued"}),
+                    Err(reason) => json!({"status":"unavailable","reason":reason}),
+                };
+            }
+            result
+        },
+    )
+}
+
+fn lock(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
+    let path = no_symlink_parents(common, relative)?;
+    fs::create_dir_all(path.parent().ok_or("invalid lock parent")?).map_err(|e| e.to_string())?;
+    Lease::acquire(&path, None, true, true, None)
+}
+
+fn resolve_base(r: &mut Runner, main: &Path, requested: &str) -> Result<(String, String), String> {
+    // A named remote may be configured before its first fetch.
+    if let Some((remote, branch)) = requested.split_once('/') {
+        if r.text(main, &["remote"])?
+            .lines()
+            .any(|name| name == remote)
+        {
+            let remote_ref = format!("refs/heads/{branch}");
+            r.git(main, &["check-ref-format", &remote_ref])?;
+            let mapping = format!("+{remote_ref}:refs/remotes/{remote}/{branch}");
+            r.git(
+                main,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    remote,
+                    &mapping,
+                ],
+            )?;
+        }
+    }
+    let reference = r
+        .text(
+            main,
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                "--verify",
+                "--end-of-options",
+                requested,
+            ],
+        )?
+        .trim()
+        .to_owned();
+    let base = r.oid(main, &format!("{requested}^{{commit}}"))?;
+    Ok((base, reference))
+}
+
+fn allocate(
+    r: &mut Runner,
+    req: &Request,
+    policy: &Policy,
+    main: &Path,
+    common: &Path,
+    report: &mut Value,
+) -> Result<(), String> {
+    let branch_ref = format!("refs/heads/{}", req.branch);
+    r.git(main, &["check-ref-format", &branch_ref])?;
+    let (base, base_ref) = resolve_base(r, &req.root, req.base)?;
+    let source_common = common.canonicalize().map_err(|e| e.to_string())?;
+    let maintenance = lock(&source_common, &policy.maintenance_lock)?;
+    let per_path = |p: &Path| {
+        format!(
+            "{}/{}.lock",
+            policy.initialization_locks,
+            sha256(p.as_os_str().as_bytes())
+        )
+    };
+    let initialization = lock(&source_common, &per_path(&req.target))?
+        .ok_or("destination initialization is busy")?;
+    let rows = r.inventory(main)?;
+    if rows.iter().any(|row| {
+        let other = Path::new(&row["worktree"]);
+        (req.target.starts_with(other) && (req.target != other || other == main))
+            || (other != req.target && other.starts_with(&req.target))
+    }) {
+        return Err("destination overlaps a registered worktree".into());
+    }
+    let expected = policy
+        .pins
+        .iter()
+        .map(|pin| r.blob(main, &base, pin).map(|bytes| (pin.clone(), bytes)))
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let occupied = match fs::symlink_metadata(&req.target) {
+        Ok(m) => {
+            if m.is_symlink() {
+                return Err("destination is a symbolic link".into());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    if occupied
+        && !rows
+            .iter()
+            .any(|row| Path::new(&row["worktree"]) == req.target)
+    {
+        return Err("occupied destination is not a registered checkout".into());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let mut selected = None;
+    let mut requested_refusal = None;
+    let mut refusals = vec![];
+    if maintenance.is_some() {
+        // An existing checkout of this branch takes precedence over reassignment.
+        let mut candidates = rows
+            .iter()
+            .skip(1)
+            .filter(|row| req.any || Path::new(&row["worktree"]) == req.target)
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|row| row.get("branch") != Some(&branch_ref));
+        for row in candidates {
+            let path = Path::new(&row["worktree"]);
+            let candidate_lock = if path != req.target {
+                match lock(&source_common, &per_path(path))? {
+                    Some(lease) => Some(lease),
+                    None => {
+                        refusals.push(json!({"path":path,"reason":"active initialization lease"}));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            match inspect(
+                r,
+                main,
+                &source_common,
+                row,
+                &branch_ref,
+                &base,
+                &expected,
+                policy,
+                now,
+            ) {
+                Ok((identity, same)) => {
+                    selected = Some((path.to_owned(), identity, same, candidate_lock));
+                    break;
+                }
+                Err(reason) if !req.any || row.get("branch") == Some(&branch_ref) => {
+                    return Err(reason);
+                }
+                Err(reason) => {
+                    if path == req.target {
+                        requested_refusal = Some(reason.clone());
+                    }
+                    refusals.push(json!({"path":path,"reason":reason}));
+                }
+            }
+        }
+    }
+    report["event"] = json!("worktree_init");
+    report["base_revision"] = json!(base);
+    report["branch"] = json!(req.branch);
+    report["removed_worktrees"] = json!([]);
+    report["candidate_refusals"] = json!(refusals);
+    let (path, outcome, held) = match selected {
+        Some((path, identity, true, held)) => {
+            report["previous_head"] = json!(identity.head);
+            (path, "reused", held)
+        }
+        Some((path, identity, false, held)) => {
+            let current = r.checkout_identity(&path)?;
+            let stable_attachment = current.head == identity.head
+                && current.branch == identity.branch
+                && current.metadata == identity.metadata
+                && current.common == identity.common
+                && current.top == identity.top;
+            let path_lease = held.as_ref().unwrap_or(&initialization);
+            let clean = r
+                .git(
+                    &path,
+                    &["status", "--porcelain=v1", "--untracked-files=normal"],
+                )?
+                .is_empty();
+            let coordinator = maintenance
+                .as_ref()
+                .is_some_and(|lease| lease.stable().is_ok());
+            if !crate::verified_lifecycle::allocation_can_switch(
+                coordinator,
+                path_lease.stable().is_ok(),
+                stable_attachment,
+                clean,
+            ) {
+                return Err("allocation lost its lease, identity or clean checkout".into());
+            }
+            r.git(
+                &path,
+                &[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-track",
+                    "-c",
+                    &req.branch,
+                    &base,
+                ],
+            )?;
+            report["previous_head"] = json!(identity.head);
+            report["previous_branch"] = json!(identity.branch.trim_start_matches("refs/heads/"));
+            (path, "claimed", held)
+        }
+        None => {
+            if let Some(reason) = requested_refusal {
+                return Err(reason);
+            }
+            if occupied {
+                return Err("occupied destination cannot be claimed".into());
+            }
+            if maintenance.is_none() {
+                report["maintenance_busy"] = json!(true);
+            }
+            if !req.allow_low_disk {
+                for path in [main, req.target.parent().ok_or("invalid destination")?] {
+                    let stat = rustix::fs::statvfs(path).map_err(|e| e.to_string())?;
+                    if stat.f_blocks == 0
+                        || u128::from(stat.f_bavail) * 100
+                            < u128::from(stat.f_blocks)
+                                * u128::from(policy.minimum_available_percent)
+                    {
+                        return Err("insufficient available disk space for a new worktree".into());
+                    }
+                }
+            }
+            let target = req.target.to_str().ok_or("destination is not UTF-8")?;
+            let existing = r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?;
+            if existing.exit_code != 1 {
+                return Err(if existing.exit_code == 0 {
+                    format!("branch already exists: {}", req.branch)
+                } else {
+                    existing.stderr
+                });
+            }
+            fs::create_dir(&req.target).map_err(|e| e.to_string())?;
+            // Git selects the configured branch tracking mode from the symbolic base.
+            let start = if base_ref.is_empty() {
+                &base
+            } else {
+                &base_ref
+            };
+            r.git(
+                main,
+                &["worktree", "add", "-b", &req.branch, "--", target, start],
+            )?;
+            let identity = r.checkout_identity(&req.target)?;
+            if identity.head != base || identity.branch != branch_ref {
+                return Err(
+                    "created checkout differs from the selected base; preserve for recovery".into(),
+                );
+            }
+            (req.target.clone(), "succeeded", None)
+        }
+    };
+    report["path"] = json!(path);
+    let current = r.checkout_identity(&path)?;
+    if current.branch != branch_ref
+        || fs::canonicalize(current.common).map_err(|e| e.to_string())? != source_common
+        || current.top.canonicalize().map_err(|e| e.to_string())? != path
+    {
+        return Err("allocated worktree identity differs".into());
+    }
+    check_pins(&path, &expected)?;
+    // Persist pending initialization on the physical Git attachment. A failed
+    // restore can then be completed by a repeated request for this same lane.
+    let pending = current.metadata.join("chrono-worktree-allocation-pending");
+    let identity = format!("{}\n{}\n", current.branch, current.head);
+    if outcome != "reused" {
+        use std::io::Write;
+        let mut marker = fs::File::create_new(&pending).map_err(|e| e.to_string())?;
+        marker
+            .write_all(identity.as_bytes())
+            .and_then(|()| marker.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    let retry = match fs::symlink_metadata(&pending) {
+        Ok(meta) => {
+            if !meta.is_file()
+                || fs::read(&pending).map_err(|e| e.to_string())? != identity.as_bytes()
+            {
+                return Err("incomplete initialization belongs to a different HEAD".into());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    for cmd in &policy.preparation {
+        if retry || cmd.on_resume {
+            cmd.execute(r, &path, main, &req.branch)?;
+        }
+    }
+    if retry {
+        fs::remove_file(pending).map_err(|e| e.to_string())?;
+    }
+    if let Some(lease) = held {
+        lease.stable()?;
+    }
+    let key = format!("branch.{}.{}", req.branch, policy.stale_config_key);
+    if config_value(r, main, &key)?.as_deref() == Some(&current.head) {
+        r.git(main, &["config", "--local", "--unset-all", &key])?;
+    }
+    report["allocation"] = json!(outcome);
+    Ok(())
+}
+
+fn config_value(r: &mut Runner, root: &Path, key: &str) -> Result<Option<String>, String> {
+    let cmd = r.command(root, &["config", "--local", "--get", key])?;
+    match cmd.exit_code {
+        0 => Ok(Some(cmd.stdout.trim().into())),
+        1 => Ok(None),
+        _ => Err(cmd.stderr),
+    }
+}
+
+fn check_pins(path: &Path, expected: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    for (name, bytes) in expected {
+        let file = no_symlink_parents(path, name)?;
+        if fs::read(file).map_err(|e| e.to_string())? != *bytes {
+            return Err(format!("incompatible pin {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn inspect(
+    r: &mut Runner,
+    main: &Path,
+    common: &Path,
+    row: &Row,
+    branch_ref: &str,
+    base: &str,
+    pins: &BTreeMap<String, Vec<u8>>,
+    policy: &Policy,
+    now: u64,
+) -> Result<(CheckoutIdentity, bool), String> {
+    let path = Path::new(&row["worktree"]);
+    let branch = row
+        .get("branch")
+        .and_then(|b| b.strip_prefix("refs/heads/"))
+        .ok_or("detached candidate")?;
+    if row.contains_key("locked")
+        || row.contains_key("prunable")
+        || path.canonicalize().map_err(|e| e.to_string())? != path
+    {
+        return Err("locked, prunable or linked candidate".into());
+    }
+    let id = r.checkout_identity(path)?;
+    if id.common.canonicalize().map_err(|e| e.to_string())? != common
+        || id.top.canonicalize().map_err(|e| e.to_string())? != path
+        || Some(&id.head) != row.get("HEAD")
+        || Some(&id.branch) != row.get("branch")
+    {
+        return Err("registered worktree identity differs".into());
+    }
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "BISECT_START",
+        "sequencer",
+        "index.lock",
+    ] {
+        if id
+            .metadata
+            .join(name)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err("worktree has an active Git operation".into());
+        }
+    }
+    let timestamp = r
+        .text(path, &["show", "-s", "--format=%ct", "HEAD"])?
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| e.to_string())?;
+    let same = id.branch == branch_ref;
+    if !same
+        && id
+            .metadata
+            .join("chrono-worktree-allocation-pending")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Err("previous lane initialization is incomplete".into());
+    }
+    let stale = config_value(
+        r,
+        main,
+        &format!("branch.{branch}.{}", policy.stale_config_key),
+    )?
+    .as_deref()
+        == Some(&id.head);
+    let age = now.saturating_sub(timestamp);
+    if !crate::verified_lifecycle::allocatable_head(
+        same,
+        stale,
+        age,
+        policy.reuse_after_seconds,
+        policy.maximum_age_seconds,
+    ) {
+        return Err("HEAD is outside its permitted reuse window".into());
+    }
+    check_pins(path, pins)?;
+    if same {
+        if r.command(path, &["merge-base", "--is-ancestor", base, "HEAD"])?
+            .exit_code
+            != 0
+        {
+            return Err("existing lane has an incompatible base".into());
+        }
+    } else if !r
+        .git(
+            path,
+            &["status", "--porcelain=v1", "--untracked-files=normal"],
+        )?
+        .is_empty()
+    {
+        return Err("reassignment requires a clean checkout".into());
+    }
+    Ok((id, same))
+}
+
+impl Command {
+    fn execute(
+        &self,
+        r: &Runner,
+        target: &Path,
+        source: &Path,
+        branch: &str,
+    ) -> Result<(), String> {
+        let args = self
+            .args
+            .iter()
+            .map(|arg| {
+                match arg.as_str() {
+                    "{source}" => source.as_os_str(),
+                    "{path}" => target.as_os_str(),
+                    "{branch}" => OsStr::new(branch),
+                    other => OsStr::new(other),
+                }
+                .to_str()
+                .map(str::to_owned)
+                .ok_or("non-UTF8 preparation argument")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let spec = CommandSpec {
+            program: self.program.clone(),
+            args,
+            env: r.environment.clone(),
+            timeout_seconds: self.timeout_seconds,
+            output_limit_bytes: r.config.output_limit_bytes,
+        };
+        let result = process::observed(target, &spec, &[], None, spec.output_limit_bytes, None)?;
+        if result.exit_code != 0 || result.failure.is_some() {
+            return Err(format!(
+                "host preparation {} failed: {} {}",
+                self.program, result.exit_code, result.stderr
+            ));
+        }
+        Ok(())
+    }
+}
