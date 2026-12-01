@@ -151,9 +151,9 @@ pub struct CliOutput {
     pub stderr: String,
 }
 #[cfg(not(verus_keep_ghost))]
-mod fetch_recovery;
-#[cfg(not(verus_keep_ghost))]
 mod allocation;
+#[cfg(not(verus_keep_ghost))]
+mod fetch_recovery;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
