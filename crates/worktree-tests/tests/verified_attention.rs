@@ -189,8 +189,8 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     use serde_json::{Value, json};
     use std::{
         env, fs,
-        os::unix::fs::{MetadataExt, PermissionsExt},
-        path::{Path, PathBuf},
+        os::unix::fs::{MetadataExt, symlink},
+        path::Path,
         process::Command,
         time::{Duration, Instant},
     };
@@ -225,24 +225,78 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     let root = base.join("main");
     let topic = base.join("working tree");
     let report = base.join("report.json");
-    fs::create_dir(&root).unwrap();
-    let git = |root: &Path, args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?} {}",
-            String::from_utf8_lossy(&output.stderr)
+    let common = root.join(".git");
+    let admin = common.join("worktrees/topic");
+    let bin = base.join("bin");
+    fs::create_dir_all(&admin).unwrap();
+    fs::create_dir(&topic).unwrap();
+    fs::create_dir(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_mock-worktree-child"), bin.join("git")).unwrap();
+    fs::write(topic.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", topic.join(".git").display()),
+    )
+    .unwrap();
+
+    let head = "a".repeat(40);
+    let configure_git = |marker: &str, branch: Option<&str>| {
+        let detached = branch.is_none();
+        let topic_branch = branch
+            .map(|name| format!("branch {name}"))
+            .unwrap_or_else(|| "detached".into());
+        let inventory = format!(
+            "worktree {}\0HEAD {head}\0branch refs/heads/main\0\0worktree {}\0HEAD {head}\0{topic_branch}\0\0",
+            root.display(),
+            topic.display()
         );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .to_owned()
+        let reply = |cwd: &Path, args: &[&str], code: i32, stdout: &str| json!({"cwd":cwd,"args":args,"code":code,"stdout":stdout});
+        let marker_value = format!("branch.topic.worktreestalehead\n{marker}\0");
+        let responses = [
+            reply(
+                &root,
+                &["worktree", "list", "--porcelain", "-z"],
+                0,
+                &inventory,
+            ),
+            reply(
+                &root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                0,
+                common.to_str().unwrap(),
+            ),
+            reply(
+                &root,
+                &[
+                    "config",
+                    "--local",
+                    "--null",
+                    "--get-regexp",
+                    "^branch\\..*\\.worktreestalehead$",
+                ],
+                i32::from(marker.is_empty()),
+                if marker.is_empty() { "" } else { &marker_value },
+            ),
+            reply(
+                &topic,
+                &["symbolic-ref", "--quiet", "HEAD"],
+                i32::from(detached),
+                branch.unwrap_or(""),
+            ),
+            reply(
+                &topic,
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                0,
+                &head,
+            ),
+        ];
+        fs::write(
+            bin.join("replies.json"),
+            serde_json::to_vec(&responses).unwrap(),
+        )
+        .unwrap();
     };
-    let view = |explicit: Option<&str>, session: Option<&str>, path: Option<&Path>| -> Value {
+    let view = |explicit: Option<&str>, session: Option<&str>| -> Value {
         let mut child = Command::new(env::current_exe().unwrap());
         child
             .args([
@@ -251,6 +305,8 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
                 "--nocapture",
             ])
             .env(ROOT, &root)
+            .env("PATH", &bin)
+            .env("HOME", &base)
             .env("CHRONO_TEST_PENDING_REPORT", &report)
             .env_remove("CHRONO_TEST_PENDING_EXPLICIT")
             .env_remove("CHRONO_TEST_PENDING_SESSION");
@@ -260,9 +316,6 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         if let Some(id) = session {
             child.env("CHRONO_TEST_PENDING_SESSION", id);
         }
-        if let Some(dir) = path {
-            child.env("PATH", dir);
-        }
         let out = child.output().unwrap();
         assert!(
             out.status.success(),
@@ -270,87 +323,65 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(
+            !bin.join("unexpected").exists(),
+            "unexpected Git invocation: {:?}",
+            fs::read_to_string(bin.join("unexpected"))
+        );
         serde_json::from_slice(&fs::read(&report).unwrap()).unwrap()
     };
-    git(&root, &["init", "-b", "main"]);
-    git(
-        &root,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    );
-    let head = git(&root, &["rev-parse", "HEAD"]);
-    git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "topic",
-            topic.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let admin = PathBuf::from(git(&topic, &["rev-parse", "--absolute-git-dir"]));
     let meta = fs::metadata(&admin).unwrap();
     let record = admin.join("agent-state.json");
     let state = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":"codex:creator","allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
-    let missing = view(None, Some("creator"), None);
+    let attached = Some("refs/heads/topic");
+    configure_git("", attached);
+    let missing = view(None, Some("creator"));
     assert_eq!(missing["complete"], false);
     assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["unknown"][0]["reason"], "creator_unknown");
     fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
-    let creator = view(None, Some("creator"), None);
+    let creator = view(None, Some("creator"));
     assert_eq!(creator["complete"], true);
     assert_eq!(creator["pending"][0]["matched_by"], json!(["creator"]));
     assert_eq!(creator["pending"][0]["reason"], "no_stale_marker");
     assert_eq!(
-        view(Some("codex:claimant"), Some("creator"), None)["pending"][0]["matched_by"],
+        view(Some("codex:claimant"), Some("creator"))["pending"][0]["matched_by"],
         json!(["allocation"])
     );
     assert_eq!(
-        view(Some("bad"), Some("creator"), None)["identity_reason"],
+        view(Some("bad"), Some("creator"))["identity_reason"],
         "malformed:CHRONO_TEST_PENDING_EXPLICIT"
     );
-    assert_eq!(view(None, None, None)["identity_reason"], "identity_absent");
-    git(&root, &["config", "branch.topic.worktreeStaleHead", &head]);
-    assert_eq!(view(None, Some("creator"), None)["pending"], json!([]));
-    git(&root, &["config", "branch.topic.worktreeStaleHead", "bad"]);
+    assert_eq!(view(None, None)["identity_reason"], "identity_absent");
+    configure_git(&head, attached);
+    assert_eq!(view(None, Some("creator"))["pending"], json!([]));
+    configure_git("bad", attached);
     assert_eq!(
-        view(None, Some("creator"), None)["pending"][0]["reason"],
+        view(None, Some("creator"))["pending"][0]["reason"],
         "stale_head_mismatch"
     );
-    git(&topic, &["switch", "--detach"]);
+    configure_git("bad", None);
     assert_eq!(
-        view(None, Some("creator"), None)["pending"][0]["reason"],
+        view(None, Some("creator"))["pending"][0]["reason"],
         "detached_head"
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap()["allocation"],
         Value::Null
     );
-    git(&topic, &["switch", "topic"]);
-    assert_eq!(view(None, Some("claimant"), None)["pending"], json!([]));
+    configure_git("bad", attached);
+    assert_eq!(view(None, Some("claimant"))["pending"], json!([]));
     let lock = fs::File::open(&admin).unwrap();
     lock.try_lock().unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    assert_eq!(view(None, Some("creator"))["complete"], false);
     drop(lock);
     fs::write(&record, b"invalid").unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
+    assert_eq!(view(None, Some("creator"))["complete"], false);
     fs::remove_dir_all(&topic).unwrap();
-    assert_eq!(view(None, Some("creator"), None)["complete"], false);
-    let bin = base.join("slow");
-    fs::create_dir(&bin).unwrap();
-    fs::write(bin.join("git"), "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(view(None, Some("creator"))["complete"], false);
+    fs::write(bin.join("timeout"), b"").unwrap();
     let start = Instant::now();
-    let timed = view(None, Some("creator"), Some(&bin));
+    let timed = view(None, Some("creator"));
     assert_eq!(timed["complete"], false);
     assert_eq!(
         timed["unknown"][0]["reason"],
