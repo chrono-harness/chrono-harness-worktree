@@ -53,3 +53,9 @@ bench = false
 [[test]]
 name = "process"
 path = "tests/process.rs"
+
+[[bin]]
+name = "mock-cleanup-git"
+path = "tests/fixtures/cleanup_git.rs"
+test = false
+bench = false

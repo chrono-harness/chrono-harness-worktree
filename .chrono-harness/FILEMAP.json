@@ -589,6 +589,18 @@
       }
     },
     {
+      "path": "crates/worktree-tests/tests/fixtures/cleanup_git.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ]
+    },
+    {
       "path": "crates/worktree-tests/tests/fixtures/process.rs",
       "owner": "worktree-tests",
       "surface": "test",
