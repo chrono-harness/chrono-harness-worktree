@@ -368,7 +368,7 @@ fn produce(
                 }
                 Ok(())
             };
-            start::cleanliness_at(r, root, &candidate, registrations.config())?;
+            start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
             let parents =
                 facts::commit_parents(&r.git(root, &["cat-file", "commit", &candidate])?)?;
             let initial = parents.is_empty();
@@ -382,7 +382,7 @@ fn produce(
                 if r.oid(root, "HEAD")? != candidate {
                     return Err("HEAD advanced during local preparation".into());
                 }
-                start::cleanliness_at(r, root, &candidate, registrations.config())?;
+                start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
                 verify_input()?;
                 req.validate(&r.config)?;
                 report["registry_digest"] = json!(digest);
@@ -568,7 +568,7 @@ fn produce(
             if !facts::identity_text(Some(&r.oid(root, "HEAD")?), &candidate) {
                 return Err("HEAD advanced during local preparation".into());
             }
-            start::cleanliness_at(r, root, &candidate, registrations.config())?;
+            start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
             verify_input()?;
             req.validate(&r.config)?;
             report["registry_digest"] = json!(digest);

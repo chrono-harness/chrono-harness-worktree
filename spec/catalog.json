@@ -57,6 +57,19 @@
       "requires": []
     },
     {
+      "id": "worktree/checkout-snapshot-gitlinks",
+      "title": "核对固定快照中的 Git 子模块",
+      "behavior": "工作树在交付本地检查输入前，按固定父树中的 .gitmodules、gitlink 和当前索引认定子模块边界。子模块提交用独立工作树的 Git 状态核对，父仓文件仍逐个核对。",
+      "acceptance": [
+        "索引 stage 0 的模式和 OID 与父树一致时，接受实际存在的空子模块目录，或 Git 根为该路径且 HEAD 等于 gitlink 的干净子模块检出。",
+        "未声明路径、缺失路径、符号链接替换、错误提交、索引冲突和脏子模块拒绝交付，并指明路径。空目录的快照只绑定父仓 gitlink，使用子模块文件的操作需要独立验证其输入。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/177"
+      ]
+    },
+    {
       "id": "worktree/cleanup-leases",
       "title": "以逐目标租约保护缓存处置",
       "behavior": "automatic_cleanup/v2 以目标 metadata 租约和物理附件代际的共享或独占租约管理使用与回收。普通操作、check 和 bootstrap 将使用保护传给仍在访问资源的自有子孙，统一维护在取得独占后恢复未调用 finish 的处置。",
