@@ -295,6 +295,19 @@
       ]
     },
     {
+      "id": "worktree/local-check-input-pair",
+      "title": "为本地完整检查采集两端原件",
+      "behavior": "在完整检查的 check_inputs 中登记 inputs_program 后，工作树根据本次获取的目标分支和已提交候选，用同一个已安装采集器从各自检出读取登记的输入并配对。无父提交的首次库存和轻量检查沿原入口执行。",
+      "acceptance": [
+        "使用正式工作树 start 和普通 check 交付两端提交、配置及原件路径；候选前移后按新端点重新采集。",
+        "相同输入的并发请求绑定相同配对，错误端点、安装内容不符或失败的采集不得交付为成功。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/180"
+      ]
+    },
+    {
       "id": "worktree/maintenance-round",
       "title": "按事件执行完整维护轮次",
       "behavior": "同一物理协调者的显式 maintain 与 OS 事件激活共用独占维护租约。执行者阻塞等租约，有限批次消费事件，队列清空后退出；退出边界的新事件由 OS 再激活。",

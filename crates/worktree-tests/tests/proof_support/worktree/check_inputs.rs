@@ -56,6 +56,19 @@ fn the_profile_and_birth_must_authorize_full_context() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn pair_binds_each_snapshot_to_its_requested_commit_and_configuration() {
+    proof {
+        reveal_strlit("a"); reveal_strlit("bbb");
+        assert("a"@.len() == 1 && "bbb"@.len() == 3);
+    }
+    if !input_policy::endpoint_matches(Some("a"), Some("bbb"), "a", "bbb")
+        || input_policy::endpoint_matches(Some("bbb"), Some("bbb"), "a", "bbb")
+        || input_policy::endpoint_matches(Some("a"), Some("a"), "a", "bbb")
+        || input_policy::endpoint_matches(None, Some("bbb"), "a", "bbb")
+        || input_policy::endpoint_matches(Some("a"), None, "a", "bbb") { panic!(); }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn presence_hash_and_length_must_stay_together() {
     proof {
         reveal_strlit("a"); reveal_strlit("bb");
