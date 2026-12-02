@@ -310,6 +310,16 @@ fn matches(root: &Path, name: &str, entry: &Entry) -> Result<bool, String> {
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn checkout_changes(root: &Path, expected: &Tree, index: &[u8]) -> Result<Vec<String>, String> {
+    checkout_changes_with_gitlinks(root, expected, index, |_, _| Ok(false))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn checkout_changes_with_gitlinks(
+    root: &Path,
+    expected: &Tree,
+    index: &[u8],
+    mut gitlink_matches: impl FnMut(&str, &str) -> Result<bool, String>,
+) -> Result<Vec<String>, String> {
     let mut stages = BTreeSet::new();
     let mut changed = BTreeSet::new();
     for row in records(index)? {
@@ -327,11 +337,103 @@ pub fn checkout_changes(root: &Path, expected: &Tree, index: &[u8]) -> Result<Ve
         }
     }
     for (path, entry) in expected {
-        if !stages.contains(&(path.as_str(), "0")) || !matches(root, path, entry)? {
+        let matched = if !stages.contains(&(path.as_str(), "0")) {
+            false
+        } else if entry.mode == "160000" && entry.kind == "commit" {
+            !changed.contains(path) && gitlink_matches(path, &entry.oid)?
+        } else {
+            matches(root, path, entry)?
+        };
+        if !matched {
             changed.insert(path.clone());
         }
     }
     Ok(changed.into_iter().collect())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn gitmodule_paths(config: &[u8]) -> Result<BTreeSet<&str>, String> {
+    let mut paths = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for row in records(config)? {
+        let (key, path) = row
+            .split_once('\n')
+            .ok_or("invalid Git submodule declaration")?;
+        relative_path(path)?;
+        if !keys.insert(key) || !paths.insert(path) {
+            return Err("duplicate Git submodule declaration".into());
+        }
+    }
+    Ok(paths)
+}
+
+/// Observe a declared gitlink as a separate checkout at the pinned commit.
+#[cfg(not(verus_keep_ghost))]
+pub fn gitlink_checkout_matches(
+    root: &Path,
+    name: &str,
+    oid: &str,
+    mut git: impl FnMut(&Path, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<bool, String> {
+    relative_path(name)?;
+    let Some(path) = physical(root, name)? else {
+        return Ok(false);
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() => (),
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
+    match fs::symlink_metadata(path.join(".git")) {
+        Ok(m) if m.is_file() || m.is_dir() => (),
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(fs::read_dir(&path)
+                .map_err(|e| e.to_string())?
+                .next()
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .is_none());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let identity = git(&path, &["rev-parse", "--show-toplevel", "HEAD^{commit}"])?;
+    let identity = std::str::from_utf8(&identity).map_err(|_| "invalid Git submodule identity")?;
+    let Some((top, head)) = identity.strip_suffix('\n').and_then(|s| s.split_once('\n')) else {
+        return Err("incomplete Git submodule identity".into());
+    };
+    full_oid(head)?;
+    if head != oid || path != Path::new(top) {
+        return Ok(false);
+    }
+    // Hidden index entries can suppress dirt in status. Nested gitlinks have
+    // their own checkout boundary and are outside this observation.
+    let index = git(&path, &["ls-files", "-v", "--stage", "-z"])?;
+    for row in records(&index)? {
+        let Some(entry) = row.strip_prefix("H ") else {
+            return Ok(false);
+        };
+        let ([mode, _, stage], _) = fields(entry, "submodule index")?;
+        if mode == "160000" || stage != "0" {
+            return Ok(false);
+        }
+    }
+    let status = git(
+        &path,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(status.is_empty())
 }
 
 /// The ls-tree, cat-file and index transports use the host's bound Git executable.

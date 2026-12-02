@@ -614,9 +614,80 @@ pub(crate) fn cleanliness_at(
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn exact_checkout(r: &mut Runner, target: &Path, tree: &str) -> Result<(), String> {
+    observe_checkout(r, target, tree, false)
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn check_input_cleanliness(
+    r: &mut Runner,
+    target: &Path,
+    candidate: &str,
+    config: &Value,
+) -> Result<(), String> {
+    observe_checkout(r, target, candidate, true)?;
+    untracked(r, target, config)
+}
+#[cfg(not(verus_keep_ghost))]
+fn observe_checkout(
+    r: &mut Runner,
+    target: &Path,
+    tree: &str,
+    observe_submodules: bool,
+) -> Result<(), String> {
     let expected = r.tree(target, tree)?;
     let index = r.git(target, &["ls-files", "--stage", "-z"])?;
-    if let Some(path) = facts::checkout_changes(target, &expected, &index)?.first() {
+    let mut declarations = None;
+    let changes = facts::checkout_changes_with_gitlinks(target, &expected, &index, |path, oid| {
+        // Lifecycle operations do not yet preserve a submodule's own repository.
+        if !observe_submodules {
+            return Ok(false);
+        }
+        let result = (|| {
+            if declarations.is_none() {
+                let paths = if expected.get(".gitmodules").is_some_and(|entry| {
+                    entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755")
+                }) {
+                    let object = format!("{tree}:.gitmodules");
+                    let args = [
+                        "config",
+                        "--no-includes",
+                        "--null",
+                        "--blob",
+                        &object,
+                        "--get-regexp",
+                        r"^submodule\..*\.path$",
+                    ];
+                    let observed = r.command(target, &args)?;
+                    if observed.exit_code == 1
+                        && observed.stdout_bytes.is_empty()
+                        && observed.stderr.is_empty()
+                    {
+                        BTreeSet::new()
+                    } else {
+                        facts::gitmodule_paths(&Runner::output(observed, &args)?)?
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect()
+                    }
+                } else {
+                    BTreeSet::new()
+                };
+                declarations = Some(paths);
+            }
+            if !declarations
+                .as_ref()
+                .is_some_and(|paths| paths.contains(path))
+            {
+                return Ok(false);
+            }
+            facts::gitlink_checkout_matches(target, path, oid, |directory, args| {
+                r.git(directory, args)
+            })
+        })();
+        result.map_err(|error: String| {
+            format!("E_SNAPSHOT_DIRTY: cannot verify submodule {path:?}: {error}")
+        })
+    })?;
+    if let Some(path) = changes.first() {
         return Err(format!(
             "E_SNAPSHOT_DIRTY: index or working tree differs from the requested snapshot at {path:?}; preserve it for recovery"
         ));

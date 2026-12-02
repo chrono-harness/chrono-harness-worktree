@@ -9,7 +9,8 @@ use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
 use chrono_worktree::facts::{
-    acquire_immutable_input, acquire_registry_blobs, checkout_changes, parse_tree,
+    acquire_immutable_input, acquire_registry_blobs, checkout_changes,
+    checkout_changes_with_gitlinks, gitlink_checkout_matches, parse_tree,
 };
 #[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
@@ -156,6 +157,113 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn gitlink_snapshot_requires_a_matching_index_and_an_empty_or_clean_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let name = "vendor/module with space";
+    let module = root.join(name);
+    let expected = parse_tree(format!("160000 commit {COMMIT}\t{name}\0").as_bytes()).unwrap();
+    let index = format!("160000 {COMMIT} 0\t{name}\0");
+    let observe_disk = |declared: bool, staged: &str| {
+        checkout_changes_with_gitlinks(&root, &expected, staged.as_bytes(), |path, oid| {
+            if !declared {
+                return Ok(false);
+            }
+            gitlink_checkout_matches(&root, path, oid, |_, _| panic!("unexpected Git command"))
+        })
+        .unwrap()
+    };
+    assert_eq!(observe_disk(true, &index), [name]);
+    fs::create_dir_all(&module).unwrap();
+    assert!(observe_disk(true, &index).is_empty());
+    assert_eq!(observe_disk(false, &index), [name]);
+    for staged in [
+        String::new(),
+        index.replace(COMMIT, CONTENT),
+        index.replace("160000", "100644"),
+        index.replace(" 0\t", " 2\t"),
+        format!("{index}{}", index.replace(" 0\t", " 1\t")),
+    ] {
+        assert_eq!(
+            checkout_changes_with_gitlinks(&root, &expected, staged.as_bytes(), |_, _| {
+                panic!("a dirty index must stop submodule observation")
+            })
+            .unwrap(),
+            [name]
+        );
+    }
+    fs::write(module.join("foreign"), b"untracked").unwrap();
+    assert_eq!(observe_disk(true, &index), [name]);
+    fs::remove_file(module.join("foreign")).unwrap();
+
+    fs::write(module.join(".git"), b"gitdir: ../metadata\n").unwrap();
+    let head = format!("{}\n{COMMIT}\n", module.display());
+    let tracked = format!("H 100644 {CONTENT} 0\tfile\0");
+    let configured = [
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+    ];
+    for (identity, child_index, status, matches, expected_calls) in [
+        (head.clone(), tracked.clone(), "", true, 3),
+        (head.replace(COMMIT, CONTENT), tracked.clone(), "", false, 1),
+        (
+            format!("{}\n{COMMIT}\n", root.display()),
+            tracked.clone(),
+            "",
+            false,
+            1,
+        ),
+        (head.clone(), tracked.replace('H', "h"), "", false, 2),
+        (
+            head.clone(),
+            tracked.replace("100644", "160000"),
+            "",
+            false,
+            2,
+        ),
+        (head.clone(), tracked.clone(), " M file\0", false, 3),
+        (head, tracked, "!! ignored\0", false, 3),
+    ] {
+        let mut calls = 0;
+        let seen = gitlink_checkout_matches(&root, name, COMMIT, |cwd, argv| {
+            assert_eq!(cwd, module);
+            calls += 1;
+            let (arguments, bytes) = match calls {
+                1 => (
+                    ["rev-parse", "--show-toplevel", "HEAD^{commit}"].as_slice(),
+                    identity.as_str(),
+                ),
+                2 => (
+                    ["ls-files", "-v", "--stage", "-z"].as_slice(),
+                    child_index.as_str(),
+                ),
+                3 => (configured.as_slice(), status),
+                _ => panic!("unexpected Git command"),
+            };
+            assert_eq!(argv, arguments);
+            Ok(bytes.as_bytes().to_vec())
+        });
+        assert_eq!(seen.unwrap(), matches);
+        assert_eq!(calls, expected_calls);
+    }
+    assert_eq!(
+        gitlink_checkout_matches(&root, name, COMMIT, |_, _| Err("Git failed".into())),
+        Err("Git failed".into())
+    );
+    fs::remove_dir_all(&module).unwrap();
+    symlink(temp.path(), &module).unwrap();
+    assert_eq!(observe_disk(true, &index), [name]);
 }
 
 #[test]
