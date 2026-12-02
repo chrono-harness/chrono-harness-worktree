@@ -94,7 +94,7 @@ impl Host {
             "host_config":".chrono-harness/config.json",
             "remote":"origin",
             "git":{"program":"git"},
-            "environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0"}},
+            "environment":{"inherit":["PATH","HOME"],"values":{"GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_PARAMETERS":"'core.fsmonitor'='true'"}},
             "timeout_seconds":30,
             "output_limit_bytes":1048576,
             "report_directory":".chrono-harness/state/worktrees/",

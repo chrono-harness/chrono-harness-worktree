@@ -208,6 +208,10 @@ fn main() -> ExitCode {
             print!("{}", fs::read_to_string(common.join(branch)).unwrap());
         }
         ["worktree", "remove", "--", target] if cwd == main => {
+            assert_eq!(
+                env::var("GIT_CONFIG_PARAMETERS").unwrap().trim(),
+                "'core.fsmonitor'='false'"
+            );
             let name = removable(case, target);
             let path = case.join(name);
             let admin = registrations.join(name);

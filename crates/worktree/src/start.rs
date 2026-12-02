@@ -1001,7 +1001,19 @@ pub(crate) fn with_report_for_consumer<T>(
     if fs::canonicalize(root).map_err(|e| e.to_string())? != root {
         return Err("host root must be canonical".into());
     }
-    let (inherited, environment) = environment(&config)?;
+    let (inherited, mut environment) = environment(&config)?;
+    if matches!(
+        operation,
+        "allocate" | "remove-named" | "sweep-expired" | "host-maintenance"
+    ) {
+        // Git children keep transaction leases while they work. A detached fsmonitor
+        // outlives the checkout, including when Git runs inside a preparation command.
+        // Append Git's command-scope setting so nested invocations inherit it too.
+        environment
+            .entry("GIT_CONFIG_PARAMETERS".into())
+            .or_default()
+            .push_str(" 'core.fsmonitor'='false'");
+    }
     if [
         "GIT_DIR",
         "GIT_WORK_TREE",
