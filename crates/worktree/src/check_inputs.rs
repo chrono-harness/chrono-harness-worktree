@@ -102,6 +102,8 @@ pub fn full_paths_distinct(origin: &str, context: &str, manifest: &str) -> (vali
 #[cfg(not(verus_keep_ghost))]
 use crate::{Config, configuration, start};
 #[cfg(not(verus_keep_ghost))]
+pub(crate) mod local_pair;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) mod observation_age;
 #[cfg(not(verus_keep_ghost))]
 use crate::document as wire;
@@ -147,6 +149,8 @@ pub enum Policy {
 pub struct FullPolicy {
     #[serde(default = "default_observation_age_program")]
     pub observation_age_program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_input_file: Option<String>,
     pub origin_path: String,
@@ -196,6 +200,12 @@ pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
     let Policy::Full(p) = policy else {
         return Ok(());
     };
+    if p.inputs_program
+        .as_deref()
+        .is_some_and(|program| program.is_empty() || program.contains('\0'))
+    {
+        return Err("full input capture requires a nonempty program".into());
+    }
     artifact_path(&p.origin_path)?;
     artifact_path(&p.context_path)?;
     if !full_paths_distinct(&p.origin_path, &p.context_path, &p.collection_manifest)
@@ -495,7 +505,22 @@ fn produce(
                 r.oid(root, &format!("{fork}^{{commit}}"))?;
                 let observed = OffsetDateTime::now_utc();
                 let mut ctx = json!({"schema_version":2,"base":base,"candidate":candidate,"dev_tip":base,"branch_ref":branch,"fork_point":fork,"branch_started_at":birth["branch_started_at"],"observed_at":observed.format(&Rfc3339).map_err(|e|e.to_string())?,"operation":"validate.delta","run_kind":origin["run_kind"],"integration_evidence":origin["integration_evidence"]});
-                if let Some(retained) = origin["retained_inputs"].as_str() {
+                let mut pair_guard = None;
+                if let Some(program) = &p.inputs_program {
+                    let (pair, guard) = local_pair::capture(
+                        r,
+                        root,
+                        &req.profile,
+                        &base,
+                        &candidate,
+                        registrations.config(),
+                        program,
+                        token,
+                        report,
+                    )?;
+                    ctx["retained_inputs"] = json!(pair);
+                    pair_guard = guard;
+                } else if let Some(retained) = origin["retained_inputs"].as_str() {
                     artifact_path(retained)?;
                     file_identity(&no_symlink_parents(root, retained)?)?;
                     ctx["retained_inputs"] = json!(retained);
@@ -553,6 +578,10 @@ fn produce(
                 }
                 // Keep the exact producer context immutable; the configured path is its current projection.
                 let retained = prepared::retain(root, "local-context", &ctx)?;
+                if let (Some(owner), Some(pair)) = (&retention, ctx["retained_inputs"].as_str()) {
+                    owner.dependencies_paths(&retained, &[pair.to_owned()])?;
+                }
+                drop(pair_guard);
                 let retained_raw =
                     fs::read(no_symlink_parents(root, &retained)?).map_err(|e| e.to_string())?;
                 publish(root, &p.context_path, &retained_raw, true)?;
