@@ -214,6 +214,10 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!common.join(reference).exists()));
         }
         ["worktree", "add", add @ ..] if primary => {
+            assert_eq!(
+                env::var("GIT_CONFIG_PARAMETERS").unwrap(),
+                "'core.fsmonitor'='true' 'core.fsmonitor'='false'"
+            );
             let (branch, path, start, no_checkout) = match add {
                 ["-b", "lane/math/first", "--", path, UPSTREAM]
                     if common.join(UPSTREAM).is_file() =>
