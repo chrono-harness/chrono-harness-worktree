@@ -1009,10 +1009,13 @@ pub(crate) fn with_report_for_consumer<T>(
         // Git children keep transaction leases while they work. A detached fsmonitor
         // outlives the checkout, including when Git runs inside a preparation command.
         // Append Git's command-scope setting so nested invocations inherit it too.
-        environment
+        let parameters = environment
             .entry("GIT_CONFIG_PARAMETERS".into())
-            .or_default()
-            .push_str(" 'core.fsmonitor'='false'");
+            .or_default();
+        if !parameters.is_empty() {
+            parameters.push(' ');
+        }
+        parameters.push_str("'core.fsmonitor'='false'");
     }
     if [
         "GIT_DIR",

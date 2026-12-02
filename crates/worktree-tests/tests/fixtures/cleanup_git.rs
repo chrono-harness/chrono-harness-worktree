@@ -209,7 +209,7 @@ fn main() -> ExitCode {
         }
         ["worktree", "remove", "--", target] if cwd == main => {
             assert_eq!(
-                env::var("GIT_CONFIG_PARAMETERS").unwrap().trim(),
+                env::var("GIT_CONFIG_PARAMETERS").unwrap(),
                 "'core.fsmonitor'='false'"
             );
             let name = removable(case, target);
