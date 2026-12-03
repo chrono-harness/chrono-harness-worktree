@@ -95,7 +95,7 @@
         "id": "chrono-judge-registration",
         "location": ".chrono-harness/bin/chrono-judge-registration",
         "presence": "present",
-        "sha256": "557874f67b2421714e3a874a7ec9359b6a77f2b62a50268f62d2b17d0c60cde6"
+        "sha256": "3e82b04ff778c31a13e5b21ce8f9e9913103e39c49a1f034102e8df00f840397"
       },
       {
         "id": "chrono-judge-filemap",
@@ -247,7 +247,7 @@
         "id": "proof-verus-launcher",
         "location": ".chrono-harness/bin/verus",
         "presence": "present",
-        "sha256": "f11f8a863103a3c8fcaf27e6189edfdba31081516591365b5e29b0a66f570451"
+        "sha256": "4d2e12162f1b1bb3e2c5875274f33a1e055249a344054fc6a2e322d7dcfb16e9"
       },
       {
         "id": "chrono-host-bootstrap",
@@ -1226,7 +1226,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-judge-registration 0.1.23"
+      "expected_version": "chrono-judge-registration 0.1.24"
     },
     {
       "id": "chrono-judge-filemap",
