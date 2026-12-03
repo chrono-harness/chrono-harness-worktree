@@ -28,6 +28,59 @@ const CONTENT: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
+    use chrono_worktree::verify_completed_checkout;
+    use serde_json::json;
+    use std::path::Path;
+
+    let path = Path::new("/task");
+    let branch = "integration/42-repair";
+    let started = "2026-12-03T08:09:10Z";
+    let process = |argv| {
+        json!({"root":"/source","argv":argv,
+        "process":{"exit_code":0,"failure":null,"owned_work_joined":true}})
+    };
+    let add = process(json!([
+        "--no-replace-objects",
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        "token",
+        "--no-track",
+        "-b",
+        branch,
+        "--",
+        path,
+        COMMIT
+    ]));
+    let unlock = process(json!(["--no-replace-objects", "worktree", "unlock", path]));
+    let original = json!({"base":COMMIT,"destination":path,"source_root":"/source","branch_ref":branch,
+        "branch_started_at":started,"lock_reason":"token","processes":[add,unlock],
+        "context":{"base":COMMIT,"candidate":COMMIT,"dev_tip":COMMIT,"fork_point":COMMIT,
+            "branch_ref":branch,"branch_started_at":started}});
+    assert!(verify_completed_checkout(&original, path, branch).is_ok());
+    assert!(verify_completed_checkout(&original, path, "feature/other").is_err());
+    assert!(verify_completed_checkout(&original, Path::new("/other"), branch).is_err());
+    for (pointer, changed) in [
+        ("/context/fork_point", json!(EMPTY)),
+        ("/processes/0/root", json!("/other")),
+        ("/processes/0/process/exit_code", json!(1)),
+        ("/processes/1/process/owned_work_joined", json!(false)),
+        ("/processes/1/process/failure", json!("timeout")),
+        ("/processes", json!([unlock, add])),
+    ] {
+        let mut v = original.clone();
+        *v.pointer_mut(pointer).unwrap() = changed;
+        assert!(
+            verify_completed_checkout(&v, path, branch).is_err(),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn immutable_reads_verify_exact_git_identity_and_keep_data_limit_separate() {
     let mut calls = 0;
     let run = acquire_immutable_input(COMMIT, "a file", 6, |argv, stdin, limit| {

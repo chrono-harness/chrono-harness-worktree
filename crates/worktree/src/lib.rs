@@ -402,6 +402,7 @@ pub fn run(args: &[String]) -> CliOutput {
             "inspect-rebind"
                 | "rebind"
                 | "resume-rebind"
+                | "resume-start"
                 | "recover"
                 | "recover-interrupted"
                 | "cleanup"
@@ -508,6 +509,11 @@ pub fn reconstruct(options: Start, plan_path: &str) -> Result<serde_json::Value,
 #[cfg(feature = "producer-birth-test")]
 #[cfg(not(verus_keep_ghost))]
 pub use automatic::service::maintain_host_operations;
+
+#[doc(hidden)]
+#[cfg(feature = "producer-birth-test")]
+#[cfg(not(verus_keep_ghost))]
+pub use maintenance::verify_completed_checkout;
 
 #[doc(hidden)]
 #[cfg(feature = "producer-birth-test")]

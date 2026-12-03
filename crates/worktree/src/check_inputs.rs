@@ -249,6 +249,45 @@ fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u6
     Ok(observed)
 }
 
+/// Replaying a completed recovery reuses the first finalized producer report.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn publish_resumed_origin(
+    source: &Path,
+    report: &Value,
+    p: &FullPolicy,
+) -> Result<(), String> {
+    let root = Path::new(
+        report["destination"]
+            .as_str()
+            .ok_or("origin destination missing")?,
+    );
+    let current = no_symlink_parents(root, &p.origin_path)?;
+    let bytes = match fs::read(current) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return publish_origin(source, report, p);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let origin: Value = decode(&bytes)?;
+    let path = origin["birth_report"]
+        .as_str()
+        .ok_or("missing existing origin producer")?;
+    artifact_path(path)?;
+    let birth: Value =
+        decode(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)?;
+    if birth["operation"] != "resume-start"
+        || birth["status"] != "created"
+        || birth["prior_report"]["receipt"] != report["prior_report"]["receipt"]
+        || birth["destination"] != report["destination"]
+        || birth["source_root"] != report["source_root"]
+        || birth["context"] != report["context"]
+    {
+        return Err("existing origin belongs to a different start".into());
+    }
+    publish_origin(source, &birth, p)
+}
+
 /// Publish the final original producer report in the destination, then its exact association.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {

@@ -5171,6 +5171,73 @@ pub(crate) fn create(
     Ok(())
 }
 
+/// Complete custody at the repaired HEAD. Historical Git creation stays in the
+/// original start report. The import records who took custody during recovery.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn resume_start(
+    r: &mut Runner,
+    root: &Path,
+    config_path: &str,
+    bytes: &[u8],
+    target: &Path,
+    head: &str,
+    token: &str,
+    report: &mut Value,
+) -> Result<Option<Lease>, String> {
+    let mut manager = Manager::open(r, root, config_path, bytes, token, target, false, true)?
+        .ok_or("start recovery requires automatic cleanup enrollment")?;
+    manager.protect_reports(r, root)?;
+    manager.stable(r)?;
+    let host_config = r.config.host_config.clone();
+    let (target_regs, _) = start::registrations(r, target, head, &host_config)?;
+    artifact_disposal::registered(
+        &manager
+            .inputs
+            .policy
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.path.clone())
+            .collect::<Vec<_>>(),
+        &[target_regs.config()],
+    )?;
+    let source = &report["prior_report"]["receipt"];
+    if let Some(i) = manager.current_entry(target) {
+        let entry = &manager.ledger.entries[i];
+        if entry.status != "active"
+            || entry.enrollment["kind"] != "import"
+            || &entry.enrollment["receipt"]["resumed_start"] != source
+        {
+            return Err("another enrollment already owns the recovery target".into());
+        }
+        manager.check_entry(r, entry, head, None)?;
+    } else {
+        manager.enroll(
+            r,
+            target,
+            "import",
+            value!({
+                "report_path":report["report_path"], "historical_birth":"not-claimed",
+                "custodian_agent":crate::AgentIdentity::from_report(report)?, "resumed_start":source
+            }),
+        )?;
+    }
+    manager.stable(r)?;
+    report["cleanup_enrollment"] = value!({"coordinator_root":manager.inputs.policy.coordinator_root,
+        "state_directory":manager.inputs.policy.state_directory,"kind":"import"});
+    let index = manager
+        .current_entry(target)
+        .ok_or("missing resumed enrollment")?;
+    let entry = &manager.ledger.entries[index];
+    if entry.ownership.is_some() {
+        return Ok(Some(
+            manager
+                .lease(entry, true)?
+                .ok_or("resumed enrollment is busy")?,
+        ));
+    }
+    Ok(None)
+}
+
 /// Preserve the original producer report at the surviving anchor before admitting use/finish.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn seal_birth(

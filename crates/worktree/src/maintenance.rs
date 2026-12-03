@@ -165,6 +165,14 @@ enum Plan {
         retention: Retention,
         allow_absent_ref: bool,
     },
+    #[serde(rename = "resume-start")]
+    ResumeStart {
+        schema: String,
+        receipt: Receipt,
+        path: PathBuf,
+        branch: String,
+        head: String,
+    },
     Recover {
         schema: String,
         receipt: Receipt,
@@ -222,7 +230,7 @@ pub(crate) enum Retention {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if args.len() != 7 {
-        return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
+        return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
     }
     let mut values = BTreeMap::new();
     for pair in args[1..].chunks_exact(2) {
@@ -263,6 +271,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             facts::full_oid(retained_commit)?;
             (schema, "cleanup-remote", head)
         }
+        Plan::ResumeStart { schema, head, .. } => (schema, "resume-start", head),
         Plan::Recover {
             schema,
             head,
@@ -338,13 +347,17 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if schema != "chrono-worktree-maintenance/v1" || args[0] != operation {
         return Err("maintenance schema or operation mismatch".into());
     }
-    start::with_report(
+    let origin = config.check_inputs.clone();
+    let mut resume_lease = None;
+    let result = start::with_report(
         &root,
         config_path,
         config,
         &config_bytes,
         operation,
-        if operation == "inspect-rebind" {
+        if operation == "resume-start" {
+            "created"
+        } else if operation == "inspect-rebind" {
             "observed"
         } else if matches!(operation, "rebind" | "resume-rebind") {
             "rebound"
@@ -468,6 +481,56 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                     }
                     Ok(())
                 }),
+                Plan::ResumeStart {
+                    receipt,
+                    path,
+                    branch,
+                    head,
+                    ..
+                } => {
+                    let (original, original_bytes) = failed_report(
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        &registrations,
+                        report,
+                        &receipt,
+                        &["start"],
+                    )?;
+                    verify_completed_checkout(&original, &path, &branch)?;
+                    let base = field(&original, "base")?;
+                    identity(r, &root, &path, &branch, &head, None)?;
+                    r.git(&path, &["merge-base", "--is-ancestor", base, &head])?;
+                    if state_bytes(&root, &receipt.path)? != original_bytes
+                        || state_bytes(&root, plan_path)? != bytes
+                    {
+                        return Err("start receipt or recovery plan changed".into());
+                    }
+                    resume_lease = crate::automatic::resume_start(
+                        r,
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        &path,
+                        &head,
+                        token,
+                        report,
+                    )?;
+                    identity(r, &root, &path, &branch, &head, None)?;
+                    for name in [
+                        "base",
+                        "base_tree",
+                        "branch_ref",
+                        "branch_started_at",
+                        "context",
+                        "creation_kind",
+                        "destination",
+                    ] {
+                        report[name] = original[name].clone();
+                    }
+                    report["reconciled_head"] = value!(head);
+                    Ok(())
+                }
                 Plan::Recover {
                     receipt,
                     head,
@@ -598,7 +661,66 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                 }
             }
         },
-    )
+    )?;
+    if operation == "resume-start" && result["status"] == "created" {
+        if let Some(crate::check_inputs::Policy::Full(policy)) = origin {
+            crate::check_inputs::publish_resumed_origin(&root, &result, &policy)?;
+        }
+    }
+    drop(resume_lease);
+    Ok(result)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn verify_completed_checkout(
+    original: &Value,
+    path: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    let base = field(original, "base")?;
+    facts::full_oid(base)?;
+    let started = field(original, "branch_started_at")?;
+    let token = field(original, "lock_reason")?;
+    if original["destination"] != value!(path)
+        || original["branch_ref"] != branch
+        || original["context"]
+            != value!({"base":base, "candidate":base, "dev_tip":base, "fork_point":base,
+            "branch_ref":branch, "branch_started_at":started})
+    {
+        return Err("start receipt does not bind the requested checkout and birth context".into());
+    }
+    let processes = original["processes"]
+        .as_array()
+        .ok_or("missing start processes")?;
+    let mut joined = processes
+        .iter()
+        .filter(|row| {
+            let process = &row["process"];
+            row["root"] == original["source_root"]
+                && process["exit_code"] == 0
+                && process["failure"].is_null()
+                && process["owned_work_joined"] == true
+        })
+        .map(|row| &row["argv"]);
+    let add = value!([
+        "--no-replace-objects",
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        token,
+        "--no-track",
+        "-b",
+        branch,
+        "--",
+        path,
+        base
+    ]);
+    let unlock = value!(["--no-replace-objects", "worktree", "unlock", path]);
+    if !joined.any(|argv| argv == &add) || !joined.any(|argv| argv == &unlock) {
+        return Err("start receipt has no completed Git creation and unlock".into());
+    }
+    Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn artifacts(registrations: &Registrations, paths: &[&str]) -> Result<(), String> {
