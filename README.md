@@ -19,6 +19,23 @@
 
 在仓库根目录运行 `mise exec -- ./check.sh`。检查脚本通过 mise 安装并选择仓库固定版本的 Verus，再运行本次变更涉及的检查。[工具版本](.config/mise/conf.d/chrono-harness.toml) · [安装脚本](.chrono-harness/ci/install.sh)
 
+## 续作登记失败的工作树
+
+若 `start` 已经创建并解锁分支，但清理目录漏登导致失败，先在该分支提交登记修复。从原协调检出运行 `chrono-worktree resume-start --host-root . --config .chrono-harness/worktree.json --plan .chrono-harness/state/worktrees/resume.json`。计划使用原收据的仓库相对路径和文件 SHA-256，以及目标的绝对路径、分支短名和当前完整提交。
+
+```json
+{
+  "schema": "chrono-worktree-maintenance/v1",
+  "operation": "resume-start",
+  "receipt": {"path": ".chrono-harness/state/worktrees/start-….json", "sha256": "<原件 SHA-256>"},
+  "path": "/absolute/path/to/worktree",
+  "branch": "integration/42-repair",
+  "head": "<当前提交 OID>"
+}
+```
+
+程序核对原 Git 创建、解锁和当前附件，在修复后的 HEAD 登记保管方。成功报告保留原分支的创建时间和分叉点。发布中断后可以重用原计划，或从已经发布的记录继续运行本仓检查。
+
 ## 固定历史提交的工作树
 
 自行管理工作树的宿主可从主检出运行下列命令。使用当前主检出已提交的 .chrono-harness/worktree.json 选择 Git 和报告目录。目标目录必须尚未创建。历史提交只需在本地对象库中可读，可以早于宿主配置。命令报告成功后，目标登记为该提交的 detached HEAD。宿主管理后续使用与移除。已启用 automatic_cleanup 的主检出继续使用其登记入口。
