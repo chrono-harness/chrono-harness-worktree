@@ -47,7 +47,11 @@ for tool do
     executable=
     if [ "$hosted" = 1 ]; then
         case $tool in
+            chrono-harness) executable=${CHRONO_CI_HARNESS_EXECUTABLE:?missing fixed executable from the installation Action} ;;
+            chrono-worktree) executable=${CHRONO_CI_WORKTREE_EXECUTABLE:?missing fixed executable from the installation Action} ;;
             chrono-diagnostics) executable=${CHRONO_CI_DIAGNOSTICS_EXECUTABLE:?missing fixed executable from the installation Action} ;;
+            chrono-judge-routes) executable=${CHRONO_CI_JUDGE_ROUTES_EXECUTABLE:?missing fixed executable from the installation Action} ;;
+            chrono-judge-registration) executable=${CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE:?missing fixed executable from the installation Action} ;;
             chrono-host-bootstrap) executable=${CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE:?missing fixed executable from the installation Action} ;;
         esac
     fi

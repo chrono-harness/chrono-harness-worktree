@@ -649,7 +649,7 @@ fn deployed_tool_selection_matches_the_host_template() {
     let selection = host_adapters::installed_config();
     assert_eq!(
         hex::encode(Sha256::digest(selection.as_bytes())),
-        "9cdeb2bf6533816f62d5e005aeeb1c3be2750e877416683671cc2011e2d98045"
+        "90a0c2214b2c71581559a35f13e4b8ee2fb0dca68f5b832cde4637b6f0777811"
     );
 }
 
