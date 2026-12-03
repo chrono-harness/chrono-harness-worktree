@@ -30,7 +30,8 @@
       "feature": "integration",
       "integration": "integration"
     },
-    "optional_input_file": ".chrono-harness/state/tool-selection/versions.toml"
+    "optional_input_file": ".chrono-harness/state/tool-selection/versions.toml",
+    "inputs_program": "chrono-inputs"
   },
   "automatic_cleanup": ".chrono-harness/cleanup.json"
 }
