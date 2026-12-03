@@ -63,9 +63,9 @@ pub fn deployed_ci_installer() -> (source: &'static str) {
 }
 
 pub fn ci_installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "76a8880ca0a1f0c962568612e5273093b805d4523c35a667284691ce0bc50778"@),
+    ensures accepted == (digest@ == "4e060af6f727b52c48d8d58e1b9b0732d0dc2470c64fc36aadba1b9bd0995b95"@),
 {
-    *digest == "76a8880ca0a1f0c962568612e5273093b805d4523c35a667284691ce0bc50778".to_string()
+    *digest == "4e060af6f727b52c48d8d58e1b9b0732d0dc2470c64fc36aadba1b9bd0995b95".to_string()
 }
 
 pub fn deployed_tool_installer() -> (source: &'static str) {
@@ -73,9 +73,9 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "e88d4e55d8a2e37d7b3a09b9b47e84cc7d4c70eadd42c75bc650da87d953f6da"@),
+    ensures accepted == (digest@ == "0e21ee4221adc3db8e71767d5f870ba3156117894c5af6cda87eafe330d7bf95"@),
 {
-    *digest == "e88d4e55d8a2e37d7b3a09b9b47e84cc7d4c70eadd42c75bc650da87d953f6da".to_string()
+    *digest == "0e21ee4221adc3db8e71767d5f870ba3156117894c5af6cda87eafe330d7bf95".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
@@ -95,9 +95,9 @@ pub fn roadmap_repository(checkout: bool, owner_id: u64, repo_id: u64) -> (accep
 }
 /// The native caller hashes the actual UTF-8 bytes embedded above.
 pub fn roadmap_matches(script: &String, workflow: &String) -> (accepted: bool)
-    ensures accepted == (script@ == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a"@ && workflow@ == "6b23af0294c9603b987e8c2ea2c2bb367d1cb13cdd7e8d793c0da465c9ad1c5f"@),
+    ensures accepted == (script@ == "e658d175ae45dd926038baeea0431ed0795d752c79d3413c1fd03dc0e9703ed0"@ && workflow@ == "6b23af0294c9603b987e8c2ea2c2bb367d1cb13cdd7e8d793c0da465c9ad1c5f"@),
 {
-    *script == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a".to_string() && *workflow == "6b23af0294c9603b987e8c2ea2c2bb367d1cb13cdd7e8d793c0da465c9ad1c5f".to_string()
+    *script == "e658d175ae45dd926038baeea0431ed0795d752c79d3413c1fd03dc0e9703ed0".to_string() && *workflow == "6b23af0294c9603b987e8c2ea2c2bb367d1cb13cdd7e8d793c0da465c9ad1c5f".to_string()
 }
 }
 
@@ -236,7 +236,10 @@ mod native {
                 } else {
                     let selected_asset = format!("{asset}?download=1");
                     let url = when_selected(&selected, &selected_asset, &pinned_url);
-                    format!("{url}{{{{ vars.ci_download_request }}}}")
+                    let query = format!(
+                        r#"{{% if vars.ci_download_request %}}{{% if {selected} or {pin}["url"] is matching(pat="[?]") %}}&{{% else %}}?{{% endif %}}{{{{ vars.ci_download_request }}}}{{% endif %}}"#
+                    );
+                    format!("{url}{query}")
                 };
                 let checksum = installed_field_expression(false, command, index)
                     .replace("SELECTED", &selected)

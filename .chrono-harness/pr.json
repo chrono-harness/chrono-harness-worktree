@@ -2,6 +2,7 @@
   "schema": "chrono-pr-config/v3",
   "repository": "chrono-harness/chrono-harness-worktree",
   "base": "dev",
+  "worktree_origin": {"program": ".chrono-harness/bin/chrono-ci", "context": ".chrono-harness/state/local/context.json"},
   "gh": "gh",
   "required_checks": ["check"],
   "api_timeout_seconds": 60,
