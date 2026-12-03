@@ -10,6 +10,17 @@ pub fn endpoint_matches(commit: Option<&str>, profile: Option<&str>, oid: &str, 
         _ => false,
     }
 }
+pub fn retained_tool_matches(declared: &str, recorded: Option<&str>, observed: &str,
+    recorded_length: Option<u64>, length: u64) -> (accepted: bool)
+    ensures accepted == (recorded is Some && recorded->Some_0@ == declared@
+        && observed@ == declared@ && recorded_length == Some(length)),
+{
+    match (recorded,recorded_length) {
+        (Some(hash), Some(size)) => hash == declared && observed == declared && size == length,
+        _ => false,
+    }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -17,7 +28,7 @@ pub(super) use native::capture;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::document::{decode, file_identity, no_symlink_parents, sha256};
+    use crate::document::{decode, digest, file_identity, no_symlink_parents, sha256};
     use crate::process::{CommandSpec, resolve_program, run_process_observed};
     use crate::retention::{self, Guard, Inventory};
     use crate::start::Runner;
@@ -26,10 +37,73 @@ mod native {
 
     const BASE_SNAPSHOT: &str = ".chrono-harness/state/local-base.json";
 
-    /// Bind only the current installation. The baseline capture compares its bytes
-    /// with the baseline declaration, so a changed installation fails explicitly.
-    fn link_installed_tools(root: &Path, checkout: &Path, config: &Value) -> Result<(), String> {
-        for tool in config["tools"].as_array().ok_or("missing baseline tools")? {
+    struct RetainedEndpoint {
+        snapshot: Value,
+        _pair_guard: Option<Guard>,
+    }
+
+    fn prior_endpoint(
+        root: &Path,
+        context_path: &str,
+        base: &str,
+        profile: &str,
+        config: &Value,
+    ) -> Result<Option<RetainedEndpoint>, String> {
+        let context = no_symlink_parents(root, context_path)?;
+        let bytes = match fs::read(context) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let context: Value = decode(&bytes)?;
+        let Some(pair_path) = context["retained_inputs"].as_str() else {
+            return Ok(None);
+        };
+        crate::prepared::artifact_path(pair_path)?;
+        let guard = retention::read_guard(root, pair_path)?;
+        let pair: Value =
+            decode(&fs::read(no_symlink_parents(root, pair_path)?).map_err(|e| e.to_string())?)?;
+        let configured = digest(config)?;
+        for side in ["base", "candidate"] {
+            let end = &pair[side];
+            if super::endpoint_matches(
+                end["commit"].as_str(),
+                end["config_path"].as_str(),
+                base,
+                profile,
+            ) && end["config_digest"] == configured
+            {
+                return Ok(Some(RetainedEndpoint {
+                    snapshot: end.clone(),
+                    _pair_guard: guard,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn tool_input<'a>(config: &'a Value, program: &str) -> Option<&'a Value> {
+        config["environment"]["inputs"]
+            .as_array()?
+            .iter()
+            .find(|input| input["location"] == program && input["sha256"].is_string())
+    }
+
+    /// A retained file is baseline data; capture still invokes the current producers.
+    fn link_installed_tools(
+        root: &Path,
+        checkout: &Path,
+        baseline: &Value,
+        candidate: &Value,
+        context_path: &str,
+        base: &str,
+        profile: &str,
+    ) -> Result<Option<RetainedEndpoint>, String> {
+        let mut retained = None;
+        for tool in baseline["tools"]
+            .as_array()
+            .ok_or("missing baseline tools")?
+        {
             let program = tool["program"].as_str().ok_or("missing tool program")?;
             let Some(name) = program.strip_prefix(".chrono-harness/bin/") else {
                 continue;
@@ -37,7 +111,38 @@ mod native {
             if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
                 return Err(format!("invalid installed tool path: {program}"));
             }
-            let target = root.join(program);
+            let mut target = root.join(program);
+            if let Some(input) = tool_input(baseline, program).filter(|pinned| {
+                tool_input(candidate, program).and_then(|x| x["sha256"].as_str())
+                    != pinned["sha256"].as_str()
+            }) {
+                let expected = input["sha256"].as_str().unwrap();
+                let id = input["id"].as_str().ok_or("baseline tool input ID")?;
+                if retained.is_none() {
+                    retained = prior_endpoint(root, context_path, base, profile, baseline)?;
+                }
+                if let Some(original) = &retained {
+                    let receipt = &original.snapshot["files"][id];
+                    let address = receipt["blob"]
+                        .as_str()
+                        .ok_or_else(|| format!("E_INPUT_IDENTITY: {id}: missing baseline blob"))?;
+                    crate::prepared::artifact_path(address)?;
+                    target = no_symlink_parents(root, address)?;
+                    let (observed, length) = file_identity(&target)
+                        .map_err(|e| format!("E_INPUT_IDENTITY: {id}: {e}"))?;
+                    if !super::retained_tool_matches(
+                        expected,
+                        receipt["sha256"].as_str(),
+                        &observed,
+                        receipt["length"].as_u64(),
+                        length,
+                    ) {
+                        return Err(format!(
+                            "E_INPUT_IDENTITY: {id}: retained baseline blob differs"
+                        ));
+                    }
+                }
+            }
             if !target.try_exists().map_err(|e| e.to_string())? {
                 continue;
             }
@@ -46,7 +151,7 @@ mod native {
             symlink(target.canonicalize().map_err(|e| e.to_string())?, dest)
                 .map_err(|e| format!("bind baseline tool {program}: {e}"))?;
         }
-        Ok(())
+        Ok(retained)
     }
 
     struct Inputs {
@@ -116,6 +221,7 @@ mod native {
         r: &mut Runner,
         root: &Path,
         profile: &str,
+        context_path: &str,
         base: &str,
         candidate: &str,
         config: &Value,
@@ -207,7 +313,15 @@ mod native {
                     base,
                 ],
             )?;
-            link_installed_tools(root, &checkout, baseline)?;
+            let _retained = link_installed_tools(
+                root,
+                &checkout,
+                baseline,
+                config,
+                context_path,
+                base,
+                profile,
+            )?;
             let cap = |oid| {
                 [
                     "capture",

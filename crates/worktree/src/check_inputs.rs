@@ -511,6 +511,7 @@ fn produce(
                         r,
                         root,
                         &req.profile,
+                        &p.context_path,
                         &base,
                         &candidate,
                         registrations.config(),
