@@ -2553,6 +2553,11 @@
   ],
   "project_edges": [
     {
+      "kind": "test-execution",
+      "from": "project:worktree",
+      "to": "test:worktree-tests"
+    },
+    {
       "kind": "runtime-input",
       "from": "tool:chrono-judge-registration",
       "to": "judge:registration"
