@@ -69,6 +69,20 @@ fn pair_binds_each_snapshot_to_its_requested_commit_and_configuration() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn baseline_tool_bytes_and_receipt_match_the_fixed_declaration() {
+    proof {
+        reveal_strlit("a"); reveal_strlit("bb");
+        assert("a"@.len() != "bb"@.len());
+    }
+    if !input_policy::retained_tool_matches("a",Some("a"),"a",Some(7),7)
+        || input_policy::retained_tool_matches("a",None,"a",Some(7),7)
+        || input_policy::retained_tool_matches("a",Some("bb"),"a",Some(7),7)
+        || input_policy::retained_tool_matches("a",Some("a"),"bb",Some(7),7)
+        || input_policy::retained_tool_matches("a",Some("a"),"a",None,7)
+        || input_policy::retained_tool_matches("a",Some("a"),"a",Some(8),7) { panic!(); }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn presence_hash_and_length_must_stay_together() {
     proof {
         reveal_strlit("a"); reveal_strlit("bb");
