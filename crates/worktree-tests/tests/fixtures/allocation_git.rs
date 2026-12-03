@@ -125,6 +125,7 @@ fn main() -> ExitCode {
         panic!("unexpected Git command in {cwd:?}: {args:?}");
     };
     let dev = oid(&common, DEV);
+    let scenario = fs::read_to_string(common.join("fixture-sync-case")).unwrap_or_default();
     match args {
         [
             "rev-parse",
@@ -146,14 +147,16 @@ fn main() -> ExitCode {
             );
         }
         ["show", revision] if primary => {
-            let object = match revision.split_once(':') {
-                Some((rev, "pin")) if rev == dev => "pin",
-                Some((rev, ".chrono-harness/worktree.json")) if rev == dev => "worktree.json",
+            let (rev, object) = match revision.split_once(':') {
+                Some((rev, "pin")) => (rev, "pin"),
+                Some((rev, ".chrono-harness/worktree.json")) if rev == dev => {
+                    (rev, "worktree.json")
+                }
                 _ => panic!("unexpected immutable input: {revision}"),
             };
             io::stdout()
                 .write_all(
-                    &fs::read(common.join("fixture-commits").join(&dev).join(object)).unwrap(),
+                    &fs::read(common.join("fixture-commits").join(rev).join(object)).unwrap(),
                 )
                 .unwrap();
         }
@@ -179,12 +182,116 @@ fn main() -> ExitCode {
             "upstream",
             "+refs/heads/dev:refs/remotes/upstream/dev",
         ] if primary && common.join("fixture-upstream").is_file() => {
-            new_ref(&common, UPSTREAM, &dev);
+            let tip = fs::read_to_string(common.join("fixture-upstream")).unwrap();
+            new_ref(&common, UPSTREAM, tip.trim_end());
             eprintln!(
                 "From {}\n * [new branch]      dev -> upstream/dev",
                 source.display()
             );
         }
+        ["ls-remote", "--symref", "--", "upstream", "HEAD"] if primary => {
+            assert!(!scenario.is_empty() && scenario != "disabled");
+            if scenario == "offline" {
+                eprintln!("fixture: remote unavailable");
+                return ExitCode::from(128);
+            }
+            let branch = if scenario == "renamed-default" {
+                "refs/heads/trunk"
+            } else {
+                DEV
+            };
+            let tip = if scenario == "remote-moved" {
+                "cccccccccccccccccccccccccccccccccccccccc".into()
+            } else {
+                oid(&common, UPSTREAM)
+            };
+            println!("ref: {branch}\tHEAD\n{tip}\tHEAD");
+            if scenario == "behind" {
+                println!(
+                    "ref: refs/remotes/other/topic\trefs/remotes/other/HEAD\n{tip}\trefs/remotes/other/HEAD"
+                );
+            }
+        }
+        [
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+            "--",
+            DEV,
+        ] if primary => {
+            let target = if scenario == "symbolic" {
+                "refs/heads/other"
+            } else {
+                ""
+            };
+            println!("{DEV}\t{dev}\t{target}");
+        }
+        ["merge-base", "--is-ancestor", old, new]
+            if primary && *old == dev && *new == oid(&common, UPSTREAM) =>
+        {
+            if scenario == "diverged" {
+                return ExitCode::from(1);
+            }
+        }
+        ["ls-files", "-v", "-z"] if primary => {
+            let flag = if scenario == "assume-unchanged" {
+                "h"
+            } else {
+                "H"
+            };
+            print!("{flag} pin\0");
+        }
+        [
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ] if primary => {
+            if fs::read(cwd.join("pin")).unwrap() == b"local edits" {
+                print!(" M pin\0");
+            }
+        }
+        [
+            "-c",
+            "submodule.recurse=false",
+            "merge",
+            "--ff-only",
+            "--no-squash",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            target,
+        ] if primary => {
+            assert_eq!(head(&admin), DEV);
+            assert_eq!(*target, oid(&common, UPSTREAM));
+            if scenario == "ignored-collision" {
+                eprintln!("fixture: ignored file would be overwritten");
+                return ExitCode::from(1);
+            }
+            assert_eq!(scenario, "behind");
+            fs::write(common.join(DEV), format!("{target}\n")).unwrap();
+            checkout(&common, &cwd, target);
+        }
+        [
+            "fetch",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            ".",
+            mapping,
+        ] if primary => {
+            assert_eq!(scenario, "unchecked");
+            let target = oid(&common, UPSTREAM);
+            assert_eq!(*mapping, format!("{target}:{DEV}"));
+            assert_ne!(head(&admin), DEV);
+            fs::write(common.join(DEV), format!("{target}\n")).unwrap();
+        }
+        ["rev-parse", "--verify", "--end-of-options", DEV] if primary => println!("{dev}"),
         ["check-ref-format", reference] if primary => {
             assert!(*reference == DEV || reference.strip_prefix("refs/heads/").is_some_and(lane));
         }

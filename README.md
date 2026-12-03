@@ -3,6 +3,10 @@
 
 宿主已有工作树维护服务时，可以通过 `chrono-worktree allocate --host-root . --kind KIND --name NAME --path DEST --base REV --selection exact --allow-low-disk 0` 取得贡献工作树。调用方从结果的 `path` 读取实际位置。把 `exact` 改为 `any` 后，程序先找已登记的同分支，再按宿主配置的 HEAD 年龄、stale 标记及兼容文件选择干净的工作树。新建、续作及改派的状态分别为 `succeeded`、`reused` 和 `claimed`。准备失败时保留分支及工作目录，可以用原请求重新进入准备阶段。[分配协议](spec/catalog.json)
 
+成功执行 `start`、`reconstruct`，或用 `allocate --base origin/trunk` 这样的远端分支分配工作树后，程序会核对登记远端的默认分支。抓取的分支名和提交均与远端 HEAD 一致时，程序快进已有的同名本地分支。主检出在该分支且干净时，索引和文件一起更新。如果默认分支由另一个任务工作树检出，程序会保留它。收据中的 `default_branch_sync` 给出结果及原因，包括本地领先、历史分叉、工作区有改动和远端已前移。使用固定提交或本地基线分配工作树时跳过同步。
+
+要关闭自动同步，在宿主的 `.chrono-harness/worktree.json` 顶层设置并提交 `"sync_default_branch": false`。省略该字段时启用。
+
 贡献工作树可用 `chrono-worktree checkpoint --host-root . --message-file FILE` 提交工作目录和索引中的当前改动，空消息路径使用默认消息。重复执行清洁检出会返回同一个提交。使用 `chrono-worktree publish --host-root . --branch BRANCH --commit REV` 将当前分支上的提交发布到配置的远端；结果中的 `required_commit` 和 `observed_tip` 可核对远端保全关系。宿主汇合任务写者后，可调用 `chrono-worktree finalize --host-root . --branch BRANCH --writers-joined 1` 一次完成两步。使用 `chrono-worktree mark-stale --host-root . --path WORKTREE` 把登记的关联工作树标记到其当前 HEAD。[发布协议](spec/catalog.json)
 
 `chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。

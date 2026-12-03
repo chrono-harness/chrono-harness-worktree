@@ -306,11 +306,12 @@ mod native {
         }
     }
 
-    fn resolve_base(
+    fn resolve_base<'a>(
         r: &mut Runner,
         main: &Path,
-        requested: &str,
-    ) -> Result<(String, String), String> {
+        requested: &'a str,
+    ) -> Result<(String, String, Option<&'a str>), String> {
+        let mut fetched_branch = None;
         // A named remote may be configured before its first fetch.
         if let Some((remote, branch)) = requested.split_once('/') {
             if r.text(main, &["remote"])?
@@ -331,6 +332,9 @@ mod native {
                         &mapping,
                     ],
                 )?;
+                if remote == r.config.remote {
+                    fetched_branch = Some(branch);
+                }
             }
         }
         let reference = r
@@ -347,7 +351,7 @@ mod native {
             .trim()
             .to_owned();
         let base = r.oid(main, &format!("{requested}^{{commit}}"))?;
-        Ok((base, reference))
+        Ok((base, reference, fetched_branch))
     }
 
     fn allocate(
@@ -360,7 +364,7 @@ mod native {
     ) -> Result<(), String> {
         let branch_ref = format!("refs/heads/{}", req.branch);
         r.git(main, &["check-ref-format", &branch_ref])?;
-        let (base, base_ref) = resolve_base(r, &req.root, req.base)?;
+        let (base, base_ref, fetched_branch) = resolve_base(r, &req.root, req.base)?;
         let source_common = common.canonicalize().map_err(|e| e.to_string())?;
         let maintenance = lock(&source_common, &policy.maintenance_lock)?;
         let per_path = |p: &Path| {
@@ -645,6 +649,7 @@ mod native {
             policy.attribute(&path, &source_common, &branch_ref, false, report);
         }
         report["allocation"] = json!(outcome);
+        report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
         Ok(())
     }
 
