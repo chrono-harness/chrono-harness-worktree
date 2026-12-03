@@ -153,6 +153,8 @@ pub struct CliOutput {
 #[cfg(not(verus_keep_ghost))]
 mod allocation;
 #[cfg(not(verus_keep_ghost))]
+mod default_branch;
+#[cfg(not(verus_keep_ghost))]
 mod fetch_recovery;
 #[cfg(not(verus_keep_ghost))]
 mod host_cleanup;
@@ -211,6 +213,8 @@ pub struct Config {
     pub maintenance_operations: BTreeMap<String, MaintenanceOperation>,
     pub host_config: String,
     pub remote: String,
+    #[serde(default = "sync_default_branch_by_default")]
+    pub sync_default_branch: bool,
     pub git: Git,
     pub environment: Environment,
     pub timeout_seconds: u64,
@@ -219,6 +223,11 @@ pub struct Config {
     pub immutable_input_limits: BTreeMap<String, usize>,
     pub report_directory: String,
 }
+#[cfg(not(verus_keep_ghost))]
+fn sync_default_branch_by_default() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]

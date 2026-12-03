@@ -380,6 +380,17 @@ fn independent_partial_effects_and_retry(n: u64, m: u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn default_branch_requires_the_advertised_ref_and_commit(branch: &str, other: &str, oid: &str, moved: &str)
+    requires branch@ != other@, oid@ != moved@,
+{
+    use policy::default_branch::matches_advertised_head;
+    let matched = matches_advertised_head(branch, oid, branch, oid);
+    let renamed = matches_advertised_head(branch, oid, other, oid);
+    let advanced = matches_advertised_head(branch, oid, branch, moved);
+    assert(matched && !renamed && !advanced);
+}
+
+#[cfg(verus_keep_ghost)]
 fn fetched_commit_and_deletion_result(base: &str, other: &str, original: String)
     requires base@ != other@,
 {

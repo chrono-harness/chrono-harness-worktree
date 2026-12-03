@@ -148,6 +148,22 @@ pub(crate) struct CheckoutIdentity {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Runner {
+    pub(crate) fn sync_default_branch(
+        &mut self,
+        root: &Path,
+        fetched_branch: Option<&str>,
+        base: &str,
+    ) -> Value {
+        if !self.config.sync_default_branch {
+            return value!({"status":"disabled"});
+        }
+        let Some(branch) = fetched_branch else {
+            return value!({"status":"skipped","reason":"base was not fetched from the configured remote"});
+        };
+        let remote = self.config.remote.clone();
+        crate::default_branch::sync(self, root, &remote, branch, base)
+    }
+
     pub(crate) fn registration(&mut self) -> Result<Arc<crate::registration::Client>, String> {
         if let Some(client) = &self.registration_client {
             return Ok(Arc::clone(client));
@@ -1184,6 +1200,13 @@ pub(crate) fn with_report_for_consumer<T>(
         {
             report["status"] = value!("failed");
             report["error"] = value!(error);
+        } else {
+            // Enrollment, reconstruction and sealing observe the original coordinator HEAD.
+            let branch = report["target_ref"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("refs/heads/"));
+            let base = report["base"].as_str().ok_or("missing fetched base")?;
+            report["default_branch_sync"] = runner.sync_default_branch(root, branch, base);
         }
     }
     report["processes"] = Value::Array(runner.processes);

@@ -3,6 +3,19 @@
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
+      "id": "worktree/sync-default-branch",
+      "title": "创建任务工作树时快进本地默认分支",
+      "behavior": "start、reconstruct 和基于登记远端分支的 allocate 成功后，默认用本次取得的提交快进已有的同名本地默认分支。宿主可以在工作树配置中关闭同步。",
+      "acceptance": [
+        "远端 HEAD 声明的分支和提交都与本次抓取相符时才同步。主检出在该分支时同时快进索引和文件。",
+        "显式关闭时跳过同步。保全本地独有历史、未提交工作、其他工作树和进行中的 Git 操作；收据单独报告同步结果。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/191"
+      ]
+    },
+    {
       "id": "worktree/adopt-unregistered-checkout",
       "title": "补登其他客户端创建的工作树",
       "behavior": "维护按 Git 的工作树库存与逐地址登记比对，指出漏项、空记录、漂移附件和未知所有权。受管使用前显式导入当前保管。",

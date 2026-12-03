@@ -905,7 +905,7 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
             code,
         )
     };
-    fs::write(host.common.join("fixture-upstream"), "").unwrap();
+    fs::write(host.common.join("fixture-upstream"), &head).unwrap();
     assert_eq!(
         invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
         "succeeded"
@@ -951,6 +951,120 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     );
     assert_eq!(fs::read_to_string(first).unwrap(), head);
     assert_eq!(fs::read_to_string(second).unwrap(), head);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn allocation_syncs_only_the_remote_default_and_preserves_local_work() {
+    use allocation_fixture::{Host, run_child};
+    use serde_json::json;
+
+    if run_child() {
+        return;
+    }
+    const TEST: &str = "allocation_syncs_only_the_remote_default_and_preserves_local_work";
+    const FETCHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    for (scenario, expected_status) in [
+        ("behind", "fast-forwarded"),
+        ("current", "up-to-date"),
+        ("disabled", "disabled"),
+        ("dirty", "skipped"),
+        ("diverged", "skipped"),
+        ("rebase", "skipped"),
+        ("renamed-default", "skipped"),
+        ("remote-moved", "skipped"),
+        ("offline", "error"),
+        ("symbolic", "skipped"),
+        ("assume-unchanged", "skipped"),
+        ("ignored-collision", "error"),
+        ("unchecked", "fast-forwarded"),
+    ] {
+        let host = Host::new(TEST, json!({}));
+        let local = host.common.join("refs/heads/dev");
+        let original = fs::read_to_string(&local).unwrap();
+        let source = host.common.parent().unwrap();
+        let policy_path = source.join(".chrono-harness/worktree.json");
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        policy["remote"] = json!("upstream");
+        if scenario == "disabled" {
+            policy["sync_default_branch"] = json!(false);
+        }
+        let policy = serde_json::to_vec(&policy).unwrap();
+        fs::write(&policy_path, &policy).unwrap();
+        let commits = host.common.join("fixture-commits");
+        fs::write(
+            commits.join(original.trim_end()).join("worktree.json"),
+            &policy,
+        )
+        .unwrap();
+        let (tip, pin) = if scenario == "current" {
+            (original.trim_end(), "one")
+        } else {
+            fs::create_dir(commits.join(FETCHED)).unwrap();
+            fs::write(commits.join(FETCHED).join("pin"), "two").unwrap();
+            (FETCHED, "two")
+        };
+        fs::write(host.common.join("fixture-upstream"), tip).unwrap();
+        fs::write(host.common.join("fixture-sync-case"), scenario).unwrap();
+        if scenario == "unchecked" {
+            fs::write(host.common.join("refs/heads/other"), &original).unwrap();
+            fs::write(host.common.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+        } else if scenario == "dirty" || scenario == "assume-unchanged" {
+            fs::write(source.join("pin"), "local edits").unwrap();
+        } else if scenario == "rebase" {
+            fs::create_dir(host.common.join("rebase-merge")).unwrap();
+        }
+
+        let topic = host.base.join("topic");
+        let report = host.invoke(
+            &topic,
+            "first",
+            &[
+                "--base",
+                "upstream/dev",
+                "--selection",
+                "exact",
+                "--allow-low-disk",
+                "0",
+            ],
+            None,
+            0,
+        );
+        assert_eq!(
+            report["status"], "succeeded",
+            "{scenario}: {}",
+            report["error"]
+        );
+        assert_eq!(
+            report["default_branch_sync"]["status"], expected_status,
+            "{scenario}: {}",
+            report["default_branch_sync"]
+        );
+        assert_eq!(fs::read_to_string(topic.join("pin")).unwrap(), pin);
+        let (head, content) = match scenario {
+            "behind" => (FETCHED, "two"),
+            "unchecked" => {
+                assert_eq!(
+                    fs::read_to_string(host.common.join("refs/heads/other")).unwrap(),
+                    original
+                );
+                (FETCHED, "one")
+            }
+            "dirty" | "assume-unchanged" => (original.trim_end(), "local edits"),
+            _ => (original.trim_end(), "one"),
+        };
+        assert_eq!(
+            fs::read_to_string(&local).unwrap().trim_end(),
+            head,
+            "{scenario}"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("pin")).unwrap(),
+            content,
+            "{scenario}"
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
