@@ -236,7 +236,10 @@ mod native {
                 } else {
                     let selected_asset = format!("{asset}?download=1");
                     let url = when_selected(&selected, &selected_asset, &pinned_url);
-                    format!("{url}{{{{ vars.ci_download_request }}}}")
+                    let query = format!(
+                        r#"{{% if vars.ci_download_request %}}{{% if {selected} or {pin}["url"] is matching(pat="[?]") %}}&{{% else %}}?{{% endif %}}{{{{ vars.ci_download_request }}}}{{% endif %}}"#
+                    );
+                    format!("{url}{query}")
                 };
                 let checksum = installed_field_expression(false, command, index)
                     .replace("SELECTED", &selected)
