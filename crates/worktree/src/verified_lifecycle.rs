@@ -365,11 +365,13 @@ pub use host_service::{service_record_matches, service_update_allowed};
 mod host_cleanup;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::host_cleanup::{
-    host_notification_outcome, host_removal_allowed, host_round_outcome, host_status_stream,
+    host_name_batch_exit, host_notification_outcome, host_removal_allowed, host_round_outcome,
+    host_status_stream,
 };
 #[cfg(verus_keep_ghost)]
 pub use host_cleanup::{
-    host_notification_outcome, host_removal_allowed, host_round_outcome, host_status_stream,
+    host_name_batch_exit, host_notification_outcome, host_removal_allowed, host_round_outcome,
+    host_status_stream,
 };
 
 verus! {
