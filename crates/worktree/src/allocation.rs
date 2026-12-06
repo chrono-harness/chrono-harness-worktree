@@ -45,6 +45,12 @@ pub fn fresh_selection(exact: bool, matching_branches: usize, reserved: bool) ->
 {
     exact || matching_branches == 0 || reserved
 }
+/// A retained claim selects its physical registration. Otherwise exact selection is confined to the named path.
+pub fn candidate_path(pool: bool, named: bool, reserved: Option<bool>) -> (selected: bool)
+    ensures selected == match reserved { Some(matches) => matches, None => pool || named },
+{
+    match reserved { Some(matches) => matches, None => pool || named }
+}
 /// An existing reservation binds the retry to this destination. Otherwise both the path
 /// and the registration must be available before the selected provider may prepare the checkout.
 pub fn prepared_destination(selected: bool, coordinator: bool, available: bool, reserved: bool) -> (owned: bool)
@@ -308,6 +314,20 @@ mod native {
                     stderr: String::new(),
                 }
             }
+            Ok(ref report) if let Some(reason) = report["named_refusal"].as_str() => {
+                let mut stderr = format!("WORKTREE_FAILED {reason}\n");
+                if let Ok(routes) = std::env::var("CHRONO_WORKTREE_REFUSAL_ROUTES") {
+                    match crate::contributor::refusal_advisory(args, &routes) {
+                        Ok(advisory) => stderr.push_str(&advisory.stderr),
+                        Err(reason) => stderr.push_str(&format!("{reason}\n")),
+                    }
+                }
+                crate::CliOutput {
+                    exit_code: 73,
+                    stdout: disk_stdout(&report),
+                    stderr,
+                }
+            }
             Ok(report) if report["status"] == "succeeded" && report["prepared"].is_object() => {
                 let receipt = json!({"event":"worktree_init","status":"succeeded","path":report["path"],
                     "branch":report["branch"],"base_revision":report["requested_base"],"removed_worktrees":[],
@@ -361,13 +381,18 @@ mod native {
     }
 
     fn contributor_stdout(report: &Value, receipt: &Value) -> String {
+        let mut stdout = disk_stdout(report);
+        stdout.push_str(&format!("{receipt}\n"));
+        stdout
+    }
+
+    fn disk_stdout(report: &Value) -> String {
         let mut stdout = String::new();
         if let Some(samples) = report["disk"].as_array() {
             for sample in samples {
                 stdout.push_str(&format!("{sample}\n"));
             }
         }
-        stdout.push_str(&format!("{receipt}\n"));
         stdout
     }
 
@@ -764,7 +789,16 @@ mod native {
         };
         let matching_branches = rows.iter().filter(matches_requested).count();
         let fresh_selected = super::fresh_selection(!req.any, matching_branches, recovering);
-        let new_pool = req.any && req.fresh_prepare.is_some() && !recovering;
+        let preparing = req.fresh_prepare.is_some() && !recovering;
+        let new_pool = req.any && preparing;
+        let named_peer = !req.any
+            && preparing
+            && rows.iter().skip(1).any(|row| {
+                Path::new(&row["worktree"]) == req.target
+                    && row
+                        .get("branch")
+                        .is_some_and(|branch| branch != &branch_ref)
+            });
         let Some(initialization) = initialization else {
             if req.fresh_prepare.is_some() && fresh_selected {
                 report["fresh_conflict"] = json!(true);
@@ -788,6 +822,7 @@ mod native {
                 fresh_selected,
                 maintenance.is_some(),
                 vacant
+                    || named_peer
                     || (new_pool
                         && matching_branches == 0
                         && rows
@@ -813,7 +848,9 @@ mod native {
             None
         };
         let mut claim = match reserved {
-            Some(Reservation::Claimed(record)) if req.any => Some(record),
+            Some(Reservation::Claimed(record)) if req.any || record.path == req.target => {
+                Some(record)
+            }
             Some(Reservation::Claimed(_)) => return Err("retry the original pool selection".into()),
             _ => None,
         };
@@ -891,11 +928,12 @@ mod native {
                 .skip(1)
                 .filter(|row| {
                     let path = Path::new(&row["worktree"]);
-                    if let Some(record) = &claim {
-                        path == record.path
-                    } else {
-                        !expired.contains(path) && (search_pool || path == req.target)
-                    }
+                    !expired.contains(path)
+                        && super::candidate_path(
+                            search_pool,
+                            path == req.target,
+                            claim.as_ref().map(|record| path == record.path),
+                        )
                 })
                 .filter(|row| req.resume_check.is_none() || matches_requested(row))
                 .collect::<Vec<_>>();
@@ -930,11 +968,11 @@ mod native {
                     &expected,
                     policy,
                     now,
-                    new_pool,
+                    preparing,
                     claim.as_ref(),
                 ) {
                     Ok((identity, same, marked)) => {
-                        if new_pool && !same {
+                        if preparing && !same {
                             let reason = if marked {
                                 "stale"
                             } else {
@@ -953,6 +991,27 @@ mod native {
                         }
                         selected = Some((path.to_owned(), identity, same, candidate_lock));
                         break;
+                    }
+                    Err(reason)
+                        if named_peer
+                            && (reason == "head_recent"
+                                || reason
+                                    == format!("reuse_requires_clean_tree:{}", path.display())) =>
+                    {
+                        let existing_branch = reason != "head_recent"
+                            && r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?
+                                .exit_code
+                                == 0;
+                        let refused = if existing_branch {
+                            format!(
+                                "allocation_failed:{}:branch_already_exists:{}",
+                                path.display(),
+                                req.branch
+                            )
+                        } else {
+                            reason
+                        };
+                        return refuse_named(req, policy, report, refused);
                     }
                     Err(reason) if !search_pool || row.get("branch") == Some(&branch_ref) => {
                         return Err(reason);
@@ -1026,12 +1085,19 @@ mod native {
             report["contributor_started"] = json!(true);
         }
         if let Some(command) = &req.fresh_prepare {
-            if !recovering
-                && r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?
-                    .exit_code
-                    != 1
-            {
-                return Ok(());
+            if !recovering {
+                let branch = r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?;
+                if branch.exit_code == 0 && named_peer {
+                    let reason = format!(
+                        "allocation_failed:{}:branch_already_exists:{}",
+                        req.target.display(),
+                        req.branch
+                    );
+                    return refuse_named(req, policy, report, reason);
+                }
+                if branch.exit_code != 1 {
+                    return Ok(());
+                }
             }
             if claim.is_some() && selected.is_none() {
                 return Err("reserved pool checkout is not registered".into());
@@ -1079,17 +1145,7 @@ mod native {
             }
         }
         if report["contributor_started"] == true {
-            if req.allow_low_disk {
-                let mut events = Vec::new();
-                for path in [&req.root, &req.target] {
-                    let (_, mut sample) =
-                        sample_disk(path, policy.minimum_available_percent as u8, true)
-                            .map_err(|(_, message)| message)?;
-                    sample["event"] = json!("worktree_disk");
-                    events.push(sample);
-                }
-                report["disk"] = json!(events);
-            }
+            record_disk(req, policy, report)?;
         }
         report["event"] = json!("worktree_init");
         report["base_revision"] = json!(base);
@@ -1354,6 +1410,33 @@ mod native {
             report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
         }
         Ok(())
+    }
+
+    fn record_disk(req: &Request, policy: &Policy, report: &mut Value) -> Result<(), String> {
+        if req.allow_low_disk {
+            let mut events = Vec::new();
+            for path in [&req.root, &req.target] {
+                let (_, mut sample) =
+                    sample_disk(path, policy.minimum_available_percent as u8, true)
+                        .map_err(|(_, message)| message)?;
+                sample["event"] = json!("worktree_disk");
+                events.push(sample);
+            }
+            report["disk"] = json!(events);
+        }
+        Ok(())
+    }
+
+    fn refuse_named(
+        req: &Request,
+        policy: &Policy,
+        report: &mut Value,
+        reason: String,
+    ) -> Result<(), String> {
+        report["contributor_started"] = json!(true);
+        record_disk(req, policy, report)?;
+        report["named_refusal"] = json!(reason);
+        Err(reason)
     }
 
     fn config_value(r: &mut Runner, root: &Path, key: &str) -> Result<Option<String>, String> {
