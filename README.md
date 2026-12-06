@@ -151,6 +151,11 @@ A failed preparation leaves a pending record in the existing checkout’s Git di
 branch, HEAD and base can resume the operation with the original contributor files. Successful
 completion emits the normal reused receipt and clone-local maintenance result.
 
+Both contributor resume entries accept `--selection any` to find an existing branch anywhere in
+the clone. They require a unique attached registration and run the host check in that checkout
+under its initialization lease. The receipt identifies its actual path and lists expired peers.
+A busy or ambiguous pool returns 78 before any host preparation starts.
+
 The `resume-registered` entry accepts an exact attached destination, a compatible base and a host
 check command. An eligible checkout runs its existing resume preparation and updates its attribution
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance

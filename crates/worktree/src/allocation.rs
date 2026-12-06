@@ -26,11 +26,17 @@ pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     }
     (free as u128) * 100 < (total as u128) * (percent as u128)
 }
-/// Exact resume owns just the existing same-branch registration after both leases are acquired.
-pub fn registered_resume(exact: bool, lease: bool, requested_branch: bool, recovery: bool) -> (owned: bool)
-    ensures owned == (exact && lease && requested_branch && !recovery),
+/// Pool selection requires one physical registration for the requested branch.
+pub fn resume_selection(any: bool, exact_match: bool, branch_matches: usize) -> (eligible: bool)
+    ensures eligible == (if any { branch_matches == 1 } else { exact_match }),
 {
-    exact && lease && requested_branch && !recovery
+    if any { branch_matches == 1 } else { exact_match }
+}
+/// Resume owns the selected registration only with its lease, branch and recovery state.
+pub fn registered_resume(selected: bool, lease: bool, requested_branch: bool, recovery: bool) -> (owned: bool)
+    ensures owned == (selected && lease && requested_branch && !recovery),
+{
+    selected && lease && requested_branch && !recovery
 }
 /// An existing reservation binds the retry to this destination. Otherwise both the path
 /// and the registration must be available before the host may prepare an exact allocation.
@@ -304,7 +310,7 @@ mod native {
             Ok(report) if report["status"] == "reused" => {
                 let receipt = json!({"event":"worktree_init","status":"reused","path":report["path"],
                     "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
-                    "candidate_refusals":[],"maintenance":report["maintenance"]});
+                    "candidate_refusals":report["candidate_refusals"],"maintenance":report["maintenance"]});
                 crate::CliOutput {
                     exit_code: 0,
                     stdout: contributor_stdout(&report, &receipt),
@@ -471,7 +477,7 @@ mod native {
             relative_path(path)?;
         }
         let target = root.join(path);
-        if resume && (selection != "exact" || !target.join(".git").is_file() || target.is_symlink())
+        if resume && selection == "exact" && (!target.join(".git").is_file() || target.is_symlink())
         {
             return Ok(json!({"contributor_started":false}));
         }
@@ -715,16 +721,20 @@ mod native {
             return Err("destination initialization is busy".into());
         };
         let rows = r.inventory(main)?;
-        if req.resume_check.is_some() {
-            let candidate = rows
-                .iter()
-                .skip(1)
-                .find(|row| Path::new(&row["worktree"]) == req.target);
-            let same = candidate.and_then(|row| row.get("branch")) == Some(&branch_ref);
-            if !super::registered_resume(!req.any, maintenance.is_some(), same, false) {
+        let matches_requested = |row: &&Row| row.get("branch") == Some(&branch_ref);
+        let selected_registration = if req.resume_check.is_some() {
+            let exact = rows.iter().skip(1).any(|row| {
+                Path::new(&row["worktree"]) == req.target && row.get("branch") == Some(&branch_ref)
+            });
+            let count = rows.iter().skip(1).filter(matches_requested).count();
+            let eligible = super::resume_selection(req.any, exact, count);
+            if !eligible || maintenance.is_none() {
                 return Ok(());
             }
-        }
+            eligible
+        } else {
+            false
+        };
         // Reserve this exact request before Git can create a directory, a ref or a checkout.
         // A retained reservation routes a retry back here, even when the first checkout was partial.
         let reservation =
@@ -803,11 +813,40 @@ mod native {
         let mut requested_refusal = None;
         let mut refusals = vec![];
         if maintenance.is_some() {
+            // Contributor pool receipts include expired peers even when the requested
+            // branch is found. A busy or inconsistent inventory belongs to the fallback.
+            if req.resume_check.is_some() && req.any {
+                for row in rows.iter().skip(1).filter(|row| !matches_requested(row)) {
+                    let path = Path::new(&row["worktree"]);
+                    let _peer = if path == req.target {
+                        None
+                    } else {
+                        let Some(lease) = lock(&source_common, &per_path(path))? else {
+                            return Ok(());
+                        };
+                        Some(lease)
+                    };
+                    let identity = r.checkout_identity(path)?;
+                    if identity.top != path
+                        || identity.common.canonicalize().map_err(|e| e.to_string())?
+                            != source_common
+                        || row.get("HEAD") != Some(&identity.head)
+                        || row.contains_key("prunable")
+                    {
+                        return Ok(());
+                    }
+                    let timestamp = head_timestamp(r, path)?;
+                    if now.saturating_sub(timestamp) > policy.maximum_age_seconds {
+                        refusals.push(json!({"path":path,"reason":format!("expired_maintenance_pending:{}", path.display())}));
+                    }
+                }
+            }
             // An existing checkout of this branch takes precedence over reassignment.
             let mut candidates = rows
                 .iter()
                 .skip(1)
                 .filter(|row| req.any || Path::new(&row["worktree"]) == req.target)
+                .filter(|row| req.resume_check.is_none() || matches_requested(row))
                 .collect::<Vec<_>>();
             candidates.sort_by_key(|row| row.get("branch") != Some(&branch_ref));
             for row in candidates {
@@ -816,6 +855,9 @@ mod native {
                     match lock(&source_common, &per_path(path))? {
                         Some(lease) => Some(lease),
                         None => {
+                            if req.resume_check.is_some() {
+                                return Ok(());
+                            }
                             refusals
                                 .push(json!({"path":path,"reason":"active initialization lease"}));
                             continue;
@@ -867,7 +909,7 @@ mod native {
                     .as_bytes();
             let occupied = !matches!(metadata,Err(e) if e.kind()==std::io::ErrorKind::NotFound);
             if !super::registered_resume(
-                !req.any,
+                selected_registration,
                 maintenance.is_some(),
                 identity.branch == branch_ref,
                 occupied && !ours,
@@ -1210,6 +1252,13 @@ mod native {
         Ok(())
     }
 
+    fn head_timestamp(r: &mut Runner, path: &Path) -> Result<u64, String> {
+        r.text(path, &["show", "-s", "--format=%ct", "HEAD"])?
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| e.to_string())
+    }
+
     fn inspect(
         r: &mut Runner,
         main: &Path,
@@ -1259,11 +1308,7 @@ mod native {
                 return Err("worktree has an active Git operation".into());
             }
         }
-        let timestamp = r
-            .text(path, &["show", "-s", "--format=%ct", "HEAD"])?
-            .trim()
-            .parse::<u64>()
-            .map_err(|e| e.to_string())?;
+        let timestamp = head_timestamp(r, path)?;
         let same = id.branch == branch_ref;
         if !same
             && id
