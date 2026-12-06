@@ -45,6 +45,12 @@ pub fn incompatible_resume(selected: bool, ancestry_status: i32) -> (refused: bo
 {
     selected && ancestry_status == 1
 }
+/// Only a registered checkout without an outstanding allocation can own base preflight.
+pub fn registered_preflight(selected: bool, prepared: bool, recovering: bool) -> (owned: bool)
+    ensures owned == (selected && !prepared && !recovering),
+{
+    selected && !prepared && !recovering
+}
 /// The prepared allocator owns an implicit pool selection until a requested branch is registered.
 /// A retained reservation takes precedence over the newly attached branch on retry.
 pub fn fresh_selection(exact: bool, matching_branches: usize, reserved: bool) -> (selected: bool)
@@ -313,15 +319,6 @@ mod native {
         // Exit 78 hands an unmodified selection to the host's existing allocator.
         let result = run(args);
         match result {
-            Ok(report)
-                if report["contributor_started"] != true && report["fresh_conflict"] != true =>
-            {
-                crate::CliOutput {
-                    exit_code: 78,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }
-            }
             Ok(ref report) if let Some(reason) = report["contributor_refusal"].as_str() => {
                 let mut stderr = format!("WORKTREE_FAILED {reason}\n");
                 if let Ok(routes) = std::env::var("CHRONO_WORKTREE_REFUSAL_ROUTES") {
@@ -331,9 +328,22 @@ mod native {
                     }
                 }
                 crate::CliOutput {
-                    exit_code: 73,
+                    exit_code: if report["contributor_started"] == true {
+                        73
+                    } else {
+                        2
+                    },
                     stdout: disk_stdout(&report),
                     stderr,
+                }
+            }
+            Ok(report)
+                if report["contributor_started"] != true && report["fresh_conflict"] != true =>
+            {
+                crate::CliOutput {
+                    exit_code: 78,
+                    stdout: String::new(),
+                    stderr: String::new(),
                 }
             }
             Ok(report) if report["status"] == "succeeded" && report["prepared"].is_object() => {
@@ -742,6 +752,78 @@ mod native {
         Ok((base, reference, fetched_branch))
     }
 
+    // A selected host may supply its recovery instruction for a Git preflight refusal.
+    // Recheck an unresolved base using Git's actual fetch and revision diagnostics.
+    fn registered_base<'a>(
+        r: &mut Runner,
+        req: &Request<'a>,
+        policy: &Policy,
+        report: &mut Value,
+        recovery: &str,
+    ) -> Result<(String, String, Option<&'a str>), String> {
+        let mut command = |r: &mut Runner, argv: &[&str]| -> Result<String, String> {
+            let result = r.command(&req.root, argv)?;
+            if !result.owned_work_joined || !result.stderr_complete || !result.stdout_complete {
+                return Err("incomplete Git observation during base preflight".into());
+            }
+            if result.exit_code == 0 {
+                return Ok(result.stdout.trim().to_owned());
+            }
+            let reason = result.stderr.trim();
+            let failure = json!({
+                "event":"worktree_init", "status":"failed", "stage":"preflight",
+                "branch":req.branch, "path":req.target, "target":req.target,
+                "base_revision":req.base, "removed_worktrees":[], "reason":reason,
+                "cleanup_error":null, "recovery_result":null, "recovery_action":recovery,
+                "retained_material":{"branch":req.branch, "path":req.target}
+            });
+            let requested = req.root.join(req.requested_path);
+            record_disk_for_target(
+                req,
+                policy,
+                report,
+                &requested,
+                Path::new(req.requested_path),
+            )?;
+            report["contributor_refusal"] = json!(failure.to_string());
+            // No allocation was started. The caller still receives its pending advisory.
+            Err(reason.to_owned())
+        };
+        let mut fetched = None;
+        if let Some((remote, branch)) = req.base.split_once('/') {
+            if command(r, &["remote"])?.lines().any(|name| name == remote) {
+                command(
+                    r,
+                    &["fetch", "--prune", "--no-write-fetch-head", "--", remote],
+                )?;
+                if remote == r.config.remote {
+                    fetched = Some(branch);
+                }
+            }
+        }
+        let oid = command(
+            r,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{commit}}", req.base),
+            ],
+        )?;
+        crate::facts::full_oid(&oid)?;
+        let reference = command(
+            r,
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                "--verify",
+                "--end-of-options",
+                req.base,
+            ],
+        )?;
+        Ok((oid, reference, fetched))
+    }
+
     fn allocate(
         r: &mut Runner,
         req: &Request,
@@ -845,7 +927,22 @@ mod native {
         }
         let (base, base_ref, fetched_branch) = match early_base {
             Some(resolved) => resolved,
-            None => resolve_base(r, &req.root, req.base, true)?,
+            None => match resolve_base(r, &req.root, req.base, true) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    if !super::registered_preflight(
+                        selected_registration,
+                        req.prepared_resume,
+                        recovering,
+                    ) {
+                        return Err(error);
+                    }
+                    let Ok(recovery) = std::env::var("CHRONO_WORKTREE_BASE_RECOVERY") else {
+                        return Err(error);
+                    };
+                    registered_base(r, req, policy, report, &recovery)?
+                }
+            },
         };
         let reservation_identity = format!("{}\n{}\n", branch_ref, base);
         let reserved = if recovering {
