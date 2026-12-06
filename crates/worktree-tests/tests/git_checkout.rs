@@ -583,8 +583,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::host_removal_allowed(true,false,true,false));
     expect(!policy::host_removal_allowed(true,true,false,false));
     expect(!policy::host_removal_allowed(true,true,true,true));
-    assert(policy::retained_relation(true)@ == "equal"@);
-    assert(policy::retained_relation(false)@ == "ancestor"@);
+    let equal = policy::retained_relation(true);
+    let ancestor = policy::retained_relation(false);
+    assert(equal@ == "equal"@);
+    assert(ancestor@ == "ancestor"@);
     expect(policy::checkpoint_change(0) == Some(false));
     expect(policy::checkpoint_change(1) == Some(true));
     expect(policy::checkpoint_change(2).is_none());
