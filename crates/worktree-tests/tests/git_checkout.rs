@@ -611,6 +611,11 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
     expect(!policy::finalization_allowed(false,false));
+    expect(policy::unregistered_destination(true, true, false, true));
+    expect(!policy::unregistered_destination(false, true, false, true));
+    expect(!policy::unregistered_destination(true, false, false, true));
+    expect(!policy::unregistered_destination(true, true, true, true));
+    expect(!policy::unregistered_destination(true, true, false, false));
     expect(policy::registered_preflight(true, false, false));
     expect(!policy::registered_preflight(false, false, false));
     expect(!policy::registered_preflight(true, true, false));
