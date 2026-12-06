@@ -38,12 +38,18 @@ pub fn registered_resume(selected: bool, lease: bool, requested_branch: bool, re
 {
     selected && lease && requested_branch && !recovery
 }
-/// An existing reservation binds the retry to this destination. Otherwise both the path
-/// and the registration must be available before the host may prepare an exact allocation.
-pub fn prepared_destination(exact: bool, coordinator: bool, available: bool, reserved: bool) -> (owned: bool)
-    ensures owned == (exact && coordinator && (available || reserved)),
+/// An implicit fresh request owns the first linked checkout or its outstanding retry.
+pub fn fresh_selection(exact: bool, registrations: usize, reserved: bool) -> (selected: bool)
+    ensures selected == (exact || registrations == 1 || reserved),
 {
-    exact && coordinator && (available || reserved)
+    exact || registrations == 1 || reserved
+}
+/// An existing reservation binds the retry to this destination. Otherwise both the path
+/// and the registration must be available before the selected provider may prepare the checkout.
+pub fn prepared_destination(selected: bool, coordinator: bool, available: bool, reserved: bool) -> (owned: bool)
+    ensures owned == (selected && coordinator && (available || reserved)),
+{
+    selected && coordinator && (available || reserved)
 }
 /// Reassignment may dispatch a branch change only with both current leases, a stable
 /// attachment and a checkout observed without staged, unstaged or untracked work.
@@ -484,9 +490,6 @@ mod native {
         let parent = fs::canonicalize(target.parent().ok_or("missing destination parent")?)
             .map_err(|e| e.to_string())?;
         let target = parent.join(target.file_name().ok_or("missing destination name")?);
-        if fresh && selection != "exact" {
-            return Ok(json!({"contributor_started":false}));
-        }
         let resume_check = if resume { check.take() } else { None };
         let req = Request {
             root: root.clone(),
@@ -714,12 +717,7 @@ mod native {
                 sha256(p.as_os_str().as_bytes())
             )
         };
-        let Some(initialization) = lock(&source_common, &per_path(&req.target))? else {
-            if req.fresh_prepare.is_some() {
-                report["fresh_conflict"] = json!(true);
-            }
-            return Err("destination initialization is busy".into());
-        };
+        let initialization = lock(&source_common, &per_path(&req.target))?;
         let rows = r.inventory(main)?;
         let matches_requested = |row: &&Row| row.get("branch") == Some(&branch_ref);
         let selected_registration = if req.resume_check.is_some() {
@@ -747,6 +745,13 @@ mod native {
                 return Err("invalid outstanding fresh allocation reservation".into());
             }
         };
+        let fresh_selected = super::fresh_selection(!req.any, rows.len(), recovering);
+        let Some(initialization) = initialization else {
+            if req.fresh_prepare.is_some() && fresh_selected {
+                report["fresh_conflict"] = json!(true);
+            }
+            return Err("destination initialization is busy".into());
+        };
         if recovering {
             if req.fresh_prepare.is_none() || maintenance.is_none() {
                 report["fresh_conflict"] = json!(true);
@@ -760,7 +765,12 @@ mod native {
                     Path::new(&row["worktree"]) == req.target
                         || row.get("branch") == Some(&branch_ref)
                 });
-            if !super::prepared_destination(!req.any, maintenance.is_some(), vacant, recovering) {
+            if !super::prepared_destination(
+                fresh_selected,
+                maintenance.is_some(),
+                vacant,
+                recovering,
+            ) {
                 return Ok(());
             }
         }
@@ -842,10 +852,11 @@ mod native {
                 }
             }
             // An existing checkout of this branch takes precedence over reassignment.
+            let search_pool = req.any && req.fresh_prepare.is_none();
             let mut candidates = rows
                 .iter()
                 .skip(1)
-                .filter(|row| req.any || Path::new(&row["worktree"]) == req.target)
+                .filter(|row| search_pool || Path::new(&row["worktree"]) == req.target)
                 .filter(|row| req.resume_check.is_none() || matches_requested(row))
                 .collect::<Vec<_>>();
             candidates.sort_by_key(|row| row.get("branch") != Some(&branch_ref));
@@ -881,7 +892,7 @@ mod native {
                         selected = Some((path.to_owned(), identity, same, candidate_lock));
                         break;
                     }
-                    Err(reason) if !req.any || row.get("branch") == Some(&branch_ref) => {
+                    Err(reason) if !search_pool || row.get("branch") == Some(&branch_ref) => {
                         return Err(reason);
                     }
                     Err(reason) => {
