@@ -51,6 +51,13 @@ pub fn registered_preflight(selected: bool, prepared: bool, recovering: bool) ->
 {
     selected && !prepared && !recovering
 }
+/// A selected contributor can perform Git base preflight for a vacant new checkout
+/// or an ordinary registered resume. A retained allocation must recover its own base.
+pub fn contributor_base_preflight(registered: bool, prepared: bool, vacant_fresh: bool, recovering: bool) -> (owned: bool)
+    ensures owned == (!recovering && !prepared && (registered || vacant_fresh)),
+{
+    registered_preflight(registered, prepared, recovering) || (vacant_fresh && !prepared && !recovering)
+}
 /// An exact fresh provider may report an existing destination outside the Git inventory.
 pub fn unregistered_destination(exact: bool, preparing: bool, registered: bool, exists: bool) -> (refusal: bool)
     ensures refusal == (exact && preparing && !registered && exists),
@@ -760,7 +767,7 @@ mod native {
 
     // A selected host may supply its recovery instruction for a Git preflight refusal.
     // Recheck an unresolved base using Git's actual fetch and revision diagnostics.
-    fn registered_base<'a>(
+    fn contributor_base<'a>(
         r: &mut Runner,
         req: &Request<'a>,
         policy: &Policy,
@@ -910,7 +917,7 @@ mod native {
             report["contributor_started"] = json!(true);
         }
         let mut unregistered = false;
-        if req.fresh_prepare.is_some() {
+        let vacant_fresh = if req.fresh_prepare.is_some() {
             let registered = rows
                 .iter()
                 .any(|row| Path::new(&row["worktree"]) == req.target);
@@ -937,15 +944,19 @@ mod native {
             ) {
                 return Ok(());
             }
-        }
+            vacant
+        } else {
+            false
+        };
         let (base, base_ref, fetched_branch) = match early_base {
             Some(resolved) => resolved,
             None => match resolve_base(r, &req.root, req.base, true) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    if !super::registered_preflight(
+                    if !super::contributor_base_preflight(
                         selected_registration,
                         req.prepared_resume,
+                        vacant_fresh,
                         recovering,
                     ) {
                         return Err(error);
@@ -953,7 +964,7 @@ mod native {
                     let Ok(recovery) = std::env::var("CHRONO_WORKTREE_BASE_RECOVERY") else {
                         return Err(error);
                     };
-                    registered_base(r, req, policy, report, &recovery)?
+                    contributor_base(r, req, policy, report, &recovery)?
                 }
             },
         };
