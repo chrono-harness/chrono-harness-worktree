@@ -13,8 +13,23 @@ pub fn checkpoint_change(diff_exit: i32) -> (changed: Option<bool>)
     match diff_exit { 0 => Some(false), 1 => Some(true), _ => None }
 }
 
-/// A host finalization can checkpoint and publish only after its writers join
-/// and its requested branch matches the observed attached checkout.
+/// Classify a tip after Git confirms it retains the requested commit.
+pub fn retained_relation(equal: bool) -> (relation: &'static str)
+    ensures equal ==> relation@ == "equal"@,
+            !equal ==> relation@ == "ancestor"@,
+{
+    if equal { "equal" } else { "ancestor" }
+}
+
+/// The compatibility caller explicitly snapshots the current branch before checking
+/// the publication branch. Every local snapshot requires joined writers.
+pub fn finalize_checkpoint_allowed(joined: bool, matching_branch: bool, snapshot_before_refusal: bool) -> (allowed: bool)
+    ensures allowed == (joined && (matching_branch || snapshot_before_refusal)),
+{
+    joined && (matching_branch || snapshot_before_refusal)
+}
+
+/// A finalization can publish only after its writers join and its branch matches.
 pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bool)
     ensures allowed == (joined && matching_branch),
 {
@@ -23,7 +38,7 @@ pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{bootstrap_git, checkpoint_summary, committed_configuration, run};
+pub(crate) use native::{bootstrap_git, committed_configuration, run, summary};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -79,28 +94,51 @@ mod native {
         crate::parse_configuration(bytes)
     }
 
-    pub(crate) fn checkpoint_summary(args: &[String]) -> crate::CliOutput {
-        let failure = match run(args) {
-            Ok(report) if matches!(report["status"].as_str(), Some("committed" | "unchanged")) => {
-                let receipt = json!({
-                    "event": report["event"], "status": report["status"],
-                    "branch": report["branch"], "parent": report["parent"], "commit": report["commit"]
-                });
+    pub(crate) fn summary(args: &[String]) -> crate::CliOutput {
+        let failure = match run_with_options(args, true) {
+            Ok(report)
+                if matches!(
+                    report["status"].as_str(),
+                    Some("committed" | "unchanged" | "confirmed")
+                ) =>
+            {
+                let fields: &[&str] = if report["event"] == "worktree_checkpoint" {
+                    &["event", "status", "branch", "parent", "commit"]
+                } else {
+                    &[
+                        "event",
+                        "status",
+                        "remote",
+                        "endpoint",
+                        "branch",
+                        "required_commit",
+                        "observed_tip",
+                        "relation",
+                    ]
+                };
+                let receipt: serde_json::Map<String, Value> = fields
+                    .iter()
+                    .map(|&name| (name.to_owned(), report[name].clone()))
+                    .collect();
                 return crate::CliOutput {
                     exit_code: 0,
-                    stdout: format!("{receipt}\n"),
+                    stdout: format!("{}\n", Value::Object(receipt)),
                     stderr: String::new(),
                 };
             }
             Ok(report) => report["error"]
                 .as_str()
-                .unwrap_or("checkpoint failed")
+                .unwrap_or("worktree operation failed")
                 .to_owned(),
             Err(error) => error,
         };
         let reason = match failure.as_str() {
             "checkpoint requires an attached branch" => "checkpoint_current_branch_required",
             "unmerged index" => "unmerged_index",
+            "publication branch differs from current checkout" => "publication_branch_mismatch",
+            "publication commit is outside the current branch" => {
+                "publication_commit_outside_branch"
+            }
             other => other,
         };
         crate::CliOutput {
@@ -111,6 +149,10 @@ mod native {
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
+        run_with_options(args, false)
+    }
+
+    fn run_with_options(args: &[String], snapshot_before_refusal: bool) -> Result<Value, String> {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let (root, operation, status) = match args.as_slice() {
             ["checkpoint", "--host-root", root, "--message-file", file] => {
@@ -220,12 +262,20 @@ mod native {
                         branch: selected,
                         joined,
                     } => {
-                        if !super::finalization_allowed(joined, branch == selected) {
+                        let matching_branch = branch == selected;
+                        if !super::finalize_checkpoint_allowed(
+                            joined,
+                            matching_branch,
+                            snapshot_before_refusal,
+                        ) {
                             return Err(
                                 "finalization requires joined writers and a matching branch".into(),
                             );
                         }
                         let commit = checkpoint(r, &target, &id, "", report)?;
+                        if !super::finalization_allowed(joined, matching_branch) {
+                            return Err("publication branch differs from current checkout".into());
+                        }
                         publish(r, &target, &common, &remote, branch, &commit, report)?;
                     }
                     Operation::Stale(_) => {
@@ -471,7 +521,7 @@ mod native {
         report["branch"] = json!(branch);
         report["required_commit"] = json!(commit);
         report["observed_tip"] = json!(tip);
-        report["relation"] = json!(if tip == commit { "equal" } else { "ancestor" });
+        report["relation"] = json!(super::retained_relation(tip == commit));
         Ok(())
     }
 }
