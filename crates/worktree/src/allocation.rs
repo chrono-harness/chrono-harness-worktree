@@ -38,11 +38,12 @@ pub fn registered_resume(selected: bool, lease: bool, requested_branch: bool, re
 {
     selected && lease && requested_branch && !recovery
 }
-/// An implicit fresh request owns the first linked checkout or its outstanding retry.
-pub fn fresh_selection(exact: bool, registrations: usize, reserved: bool) -> (selected: bool)
-    ensures selected == (exact || registrations == 1 || reserved),
+/// The prepared allocator owns an implicit pool selection until a requested branch is registered.
+/// A retained reservation takes precedence over the newly attached branch on retry.
+pub fn fresh_selection(exact: bool, matching_branches: usize, reserved: bool) -> (selected: bool)
+    ensures selected == (exact || matching_branches == 0 || reserved),
 {
-    exact || registrations == 1 || reserved
+    exact || matching_branches == 0 || reserved
 }
 /// An existing reservation binds the retry to this destination. Otherwise both the path
 /// and the registration must be available before the selected provider may prepare the checkout.
@@ -63,8 +64,12 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{Policy, admission, contributor_allocation, run};
 
+#[path = "pool_claim.rs"]
+mod pool_claim;
+
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::pool_claim::{self, Claim, Reservation};
     use crate::document::{no_symlink_parents, relative_path, sha256};
     use crate::ownership::Lease;
     use crate::process::{self, CommandSpec};
@@ -307,6 +312,18 @@ mod native {
                 let receipt = json!({"event":"worktree_init","status":"succeeded","path":report["path"],
                     "branch":report["branch"],"base_revision":report["requested_base"],"removed_worktrees":[],
                     "validation":report["validation"],"preparation":report["prepared"],"maintenance":report["maintenance"]});
+                crate::CliOutput {
+                    exit_code: 0,
+                    stdout: contributor_stdout(&report, &receipt),
+                    stderr: String::new(),
+                }
+            }
+            Ok(report) if report["status"] == "claimed" && report["prepared"].is_object() => {
+                let receipt = json!({"event":"worktree_init","status":"claimed","path":report["path"],
+                    "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
+                    "previous_branch":report["previous_branch"],"previous_head":report["previous_head"],
+                    "reuse_reason":report["reuse_reason"],"candidate_refusals":report["candidate_refusals"],
+                    "maintenance":report["maintenance"],"preparation":report["prepared"]});
                 crate::CliOutput {
                     exit_code: 0,
                     stdout: contributor_stdout(&report, &receipt),
@@ -745,7 +762,9 @@ mod native {
                 return Err("invalid outstanding fresh allocation reservation".into());
             }
         };
-        let fresh_selected = super::fresh_selection(!req.any, rows.len(), recovering);
+        let matching_branches = rows.iter().filter(matches_requested).count();
+        let fresh_selected = super::fresh_selection(!req.any, matching_branches, recovering);
+        let new_pool = req.any && req.fresh_prepare.is_some() && !recovering;
         let Some(initialization) = initialization else {
             if req.fresh_prepare.is_some() && fresh_selected {
                 report["fresh_conflict"] = json!(true);
@@ -768,7 +787,13 @@ mod native {
             if !super::prepared_destination(
                 fresh_selected,
                 maintenance.is_some(),
-                vacant,
+                vacant
+                    || (new_pool
+                        && matching_branches == 0
+                        && rows
+                            .iter()
+                            .skip(1)
+                            .any(|row| Path::new(&row["worktree"]) == req.target)),
                 recovering,
             ) {
                 return Ok(());
@@ -779,13 +804,19 @@ mod native {
             None => resolve_base(r, &req.root, req.base, true)?,
         };
         let reservation_identity = format!("{}\n{}\n", branch_ref, base);
-        if recovering
-            && fs::read(&reservation).map_err(|e| e.to_string())? != reservation_identity.as_bytes()
-        {
-            return Err(
-                "outstanding fresh allocation belongs to a different branch or base".into(),
-            );
-        }
+        let reserved = if recovering {
+            Some(
+                pool_claim::read(&reservation, &branch_ref, &base)?
+                    .ok_or("outstanding allocation reservation disappeared")?,
+            )
+        } else {
+            None
+        };
+        let mut claim = match reserved {
+            Some(Reservation::Claimed(record)) if req.any => Some(record),
+            Some(Reservation::Claimed(_)) => return Err("retry the original pool selection".into()),
+            _ => None,
+        };
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
             (req.target.starts_with(other) && (req.target != other || other == main))
@@ -820,12 +851,13 @@ mod native {
             .map_err(|e| e.to_string())?
             .as_secs();
         let mut selected = None;
+        let mut expired = std::collections::BTreeSet::new();
         let mut requested_refusal = None;
         let mut refusals = vec![];
         if maintenance.is_some() {
             // Contributor pool receipts include expired peers even when the requested
             // branch is found. A busy or inconsistent inventory belongs to the fallback.
-            if req.resume_check.is_some() && req.any {
+            if req.any && (req.resume_check.is_some() || new_pool) {
                 for row in rows.iter().skip(1).filter(|row| !matches_requested(row)) {
                     let path = Path::new(&row["worktree"]);
                     let _peer = if path == req.target {
@@ -847,16 +879,24 @@ mod native {
                     }
                     let timestamp = head_timestamp(r, path)?;
                     if now.saturating_sub(timestamp) > policy.maximum_age_seconds {
+                        expired.insert(path);
                         refusals.push(json!({"path":path,"reason":format!("expired_maintenance_pending:{}", path.display())}));
                     }
                 }
             }
             // An existing checkout of this branch takes precedence over reassignment.
-            let search_pool = req.any && req.fresh_prepare.is_none();
+            let search_pool = req.any && (req.fresh_prepare.is_none() || new_pool);
             let mut candidates = rows
                 .iter()
                 .skip(1)
-                .filter(|row| search_pool || Path::new(&row["worktree"]) == req.target)
+                .filter(|row| {
+                    let path = Path::new(&row["worktree"]);
+                    if let Some(record) = &claim {
+                        path == record.path
+                    } else {
+                        !expired.contains(path) && (search_pool || path == req.target)
+                    }
+                })
                 .filter(|row| req.resume_check.is_none() || matches_requested(row))
                 .collect::<Vec<_>>();
             candidates.sort_by_key(|row| row.get("branch") != Some(&branch_ref));
@@ -866,7 +906,10 @@ mod native {
                     match lock(&source_common, &per_path(path))? {
                         Some(lease) => Some(lease),
                         None => {
-                            if req.resume_check.is_some() {
+                            if recovering {
+                                return Err("reserved checkout initialization is busy".into());
+                            }
+                            if req.resume_check.is_some() || new_pool {
                                 return Ok(());
                             }
                             refusals
@@ -887,8 +930,27 @@ mod native {
                     &expected,
                     policy,
                     now,
+                    new_pool,
+                    claim.as_ref(),
                 ) {
-                    Ok((identity, same)) => {
+                    Ok((identity, same, marked)) => {
+                        if new_pool && !same {
+                            let reason = if marked {
+                                "stale"
+                            } else {
+                                "head_older_than_4h"
+                            };
+                            claim = Some(Claim::capture(
+                                &branch_ref,
+                                &base,
+                                path,
+                                &identity.metadata,
+                                &identity.branch,
+                                &identity.head,
+                                reason,
+                                &refusals,
+                            )?);
+                        }
                         selected = Some((path.to_owned(), identity, same, candidate_lock));
                         break;
                     }
@@ -899,7 +961,12 @@ mod native {
                         if path == req.target {
                             requested_refusal = Some(reason.clone());
                         }
-                        refusals.push(json!({"path":path,"reason":reason}));
+                        let mut refusal = json!({"path":path,"reason":reason});
+                        if new_pool {
+                            refusal["branch"] =
+                                json!(row.get("branch").map(String::as_str).unwrap_or("HEAD"));
+                        }
+                        refusals.push(refusal);
                     }
                 }
             }
@@ -966,7 +1033,14 @@ mod native {
             {
                 return Ok(());
             }
+            if claim.is_some() && selected.is_none() {
+                return Err("reserved pool checkout is not registered".into());
+            }
+            if !recovering && selected.is_none() && (occupied || requested_refusal.is_some()) {
+                return Ok(());
+            }
             if recovering
+                && claim.is_none()
                 && selected
                     .as_ref()
                     .is_some_and(|(_, id, same, _)| !same || id.head != base)
@@ -978,7 +1052,11 @@ mod native {
             } else {
                 &base_ref
             };
-            match command.preparation(r, main, &req.target, "check", &base, reference)? {
+            let destination = selected
+                .as_ref()
+                .map(|(p, _, _, _)| p.as_path())
+                .unwrap_or(&req.target);
+            match command.preparation(r, main, destination, "check", &base, reference)? {
                 Some(fields) => report["validation"] = fields,
                 None if !recovering => return Ok(()),
                 None => return Err("host declined a reserved preparation".into()),
@@ -986,12 +1064,18 @@ mod native {
             report["requested_base"] = json!(req.base);
             if !recovering {
                 use std::io::Write;
-                let mut marker = fs::File::create_new(&reservation).map_err(|e| e.to_string())?;
-                report["contributor_started"] = json!(true);
-                marker
-                    .write_all(reservation_identity.as_bytes())
-                    .and_then(|_| marker.sync_all())
-                    .map_err(|e| e.to_string())?;
+                if let Some(record) = &claim {
+                    pool_claim::create(&reservation, record)?;
+                    report["contributor_started"] = json!(true);
+                } else {
+                    let mut marker =
+                        fs::File::create_new(&reservation).map_err(|e| e.to_string())?;
+                    report["contributor_started"] = json!(true);
+                    marker
+                        .write_all(reservation_identity.as_bytes())
+                        .and_then(|_| marker.sync_all())
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         if report["contributor_started"] == true {
@@ -1024,6 +1108,14 @@ mod native {
                     && current.metadata == identity.metadata
                     && current.common == identity.common
                     && current.top == identity.top;
+                if let Some(record) = &claim {
+                    record.attachment(
+                        &current.top,
+                        &current.metadata,
+                        &current.branch,
+                        &current.head,
+                    )?;
+                }
                 let path_lease = held.as_ref().unwrap_or(&initialization);
                 let clean = r
                     .git(
@@ -1150,6 +1242,19 @@ mod native {
         {
             return Err("allocated worktree identity differs".into());
         }
+        if let Some(record) = &claim {
+            record.attachment(
+                &current.top,
+                &current.metadata,
+                &current.branch,
+                &current.head,
+            )?;
+            report["previous_branch"] =
+                json!(record.previous_branch.trim_start_matches("refs/heads/"));
+            report["previous_head"] = json!(record.previous_head);
+            report["reuse_reason"] = json!(record.reuse_reason);
+            report["candidate_refusals"] = json!(record.refusals);
+        }
         check_pins(&path, &expected)?;
         // Persist pending initialization on the physical Git attachment. A failed
         // restore can then be completed by a repeated request for this same lane.
@@ -1208,7 +1313,7 @@ mod native {
         if retry {
             fs::remove_file(pending).map_err(|e| e.to_string())?;
         }
-        if let Some(lease) = held {
+        if let Some(lease) = &held {
             lease.stable()?;
         }
         let key = format!("branch.{}.{}", req.branch, policy.stale_config_key);
@@ -1233,8 +1338,15 @@ mod native {
                 .ok_or("missing coordinator lease")?
                 .stable()?;
             initialization.stable()?;
+            if let Some(record) = &claim {
+                record.attachment(&end.top, &end.metadata, &end.branch, &end.head)?;
+            }
             fs::remove_file(reservation).map_err(|e| e.to_string())?;
-            report["allocation"] = json!("succeeded");
+            report["allocation"] = json!(if claim.is_some() {
+                "claimed"
+            } else {
+                "succeeded"
+            });
         } else {
             report["allocation"] = json!(outcome);
         }
@@ -1280,12 +1392,18 @@ mod native {
         pins: &BTreeMap<String, Vec<u8>>,
         policy: &Policy,
         now: u64,
-    ) -> Result<(CheckoutIdentity, bool), String> {
+        new_pool: bool,
+        reserved: Option<&Claim>,
+    ) -> Result<(CheckoutIdentity, bool, bool), String> {
         let path = Path::new(&row["worktree"]);
         let branch = row
             .get("branch")
             .and_then(|b| b.strip_prefix("refs/heads/"))
-            .ok_or("detached candidate")?;
+            .ok_or(if new_pool {
+                "detached_head"
+            } else {
+                "detached candidate"
+            })?;
         if row.contains_key("locked")
             || row.contains_key("prunable")
             || path.canonicalize().map_err(|e| e.to_string())? != path
@@ -1319,8 +1437,16 @@ mod native {
                 return Err("worktree has an active Git operation".into());
             }
         }
-        let timestamp = head_timestamp(r, path)?;
         let same = id.branch == branch_ref;
+        if let Some(claim) = reserved {
+            if claim.attachment(path, &id.metadata, &id.branch, &id.head)?
+                == pool_claim::Attachment::Target
+            {
+                check_pins(path, pins)?;
+                return Ok((id, true, false));
+            }
+        }
+        let timestamp = head_timestamp(r, path)?;
         if !same
             && id
                 .metadata
@@ -1345,9 +1471,20 @@ mod native {
             policy.reuse_after_seconds,
             policy.maximum_age_seconds,
         ) {
-            return Err("HEAD is outside its permitted reuse window".into());
+            return Err(if new_pool && age <= policy.reuse_after_seconds {
+                "head_recent".into()
+            } else {
+                "HEAD is outside its permitted reuse window".into()
+            });
         }
-        check_pins(path, pins)?;
+        check_pins(path, pins).map_err(|reason| {
+            if new_pool {
+                if let Some(pin) = reason.strip_prefix("incompatible pin ") {
+                    return format!("incompatible_pin:{pin}");
+                }
+            }
+            reason
+        })?;
         if same {
             if r.command(path, &["merge-base", "--is-ancestor", base, "HEAD"])?
                 .exit_code
@@ -1362,9 +1499,13 @@ mod native {
             )?
             .is_empty()
         {
-            return Err("reassignment requires a clean checkout".into());
+            return Err(if new_pool {
+                format!("reuse_requires_clean_tree:{}", path.display())
+            } else {
+                "reassignment requires a clean checkout".into()
+            });
         }
-        Ok((id, same))
+        Ok((id, same, stale))
     }
 
     impl Command {

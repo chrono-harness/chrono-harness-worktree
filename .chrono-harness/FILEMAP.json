@@ -791,6 +791,27 @@
       }
     },
     {
+      "path": "crates/worktree-tests/tests/fixtures/pool_claim.rs",
+      "owner": "worktree-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/worktree-tests/tests/fixtures/allocation_git.rs",
       "owner": "worktree-tests",
       "surface": "test",
@@ -1352,6 +1373,31 @@
     },
     {
       "path": "crates/worktree/src/allocation.rs",
+      "owner": "worktree",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          },
+          {
+            "path": "crates/worktree-tests/tests/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/worktree/src/pool_claim.rs",
       "owner": "worktree",
       "surface": "product",
       "cost": "unmeasured",

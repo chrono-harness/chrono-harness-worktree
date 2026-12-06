@@ -58,6 +58,7 @@ dependencies = [
  "chrono-worktree",
  "hex",
  "rustix",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
