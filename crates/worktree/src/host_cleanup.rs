@@ -47,7 +47,7 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{notify, receipt, round_receipt, run, status};
+pub(crate) use native::{notify, queue_for_checkout, receipt, round_receipt, run, status};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -87,7 +87,7 @@ mod native {
         }
     }
 
-    fn queue_for_checkout(root: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn queue_for_checkout(root: &Path) -> Result<PathBuf, String> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
