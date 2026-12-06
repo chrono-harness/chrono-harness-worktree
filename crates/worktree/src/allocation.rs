@@ -214,6 +214,23 @@ mod native {
     }
 
     fn disk_admission(path: &Path, threshold: u8, remedy: &str) -> Result<(), (u8, String)> {
+        let (low, payload) = sample_disk(path, threshold, false)?;
+        if low {
+            return Err((
+                73,
+                format!(
+                    "WORKTREE_LOW_DISK {payload}; need at least {threshold}% available space; {remedy}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sample_disk(
+        path: &Path,
+        threshold: u8,
+        override_low: bool,
+    ) -> Result<(bool, Value), (u8, String)> {
         let parent = path.ancestors().find(|p| p.exists()).ok_or_else(|| {
             (
                 1,
@@ -236,30 +253,20 @@ mod native {
                 ),
             ));
         }
-        if super::insufficient_disk(free, total, threshold) {
-            let unit = u128::from(stat.f_frsize);
-            let total_bytes = u64::try_from(u128::from(total) * unit).map_err(|_| {
-                (
-                    1,
-                    "HOST_CLEANUP_FAILED total disk size overflow".to_string(),
-                )
-            })?;
-            let available_bytes = u64::try_from(u128::from(free) * unit).map_err(|_| {
-                (
-                    1,
-                    "HOST_CLEANUP_FAILED available disk size overflow".to_string(),
-                )
-            })?;
-            let payload = json!({"path":path,"measured_path":parent,"total_bytes":total_bytes,"available_bytes":available_bytes,
-                               "available_percent":100.0*(available_bytes as f64)/(total_bytes as f64),"overridden":false});
-            return Err((
-                73,
-                format!(
-                    "WORKTREE_LOW_DISK {payload}; need at least {threshold}% available space; {remedy}"
-                ),
-            ));
-        }
-        Ok(())
+        let unit = u128::from(stat.f_frsize);
+        let bytes = |blocks| {
+            u64::try_from(u128::from(blocks) * unit)
+                .map_err(|_| (1, "HOST_CLEANUP_FAILED disk size overflow".to_string()))
+        };
+        let total_bytes = bytes(total)?;
+        let available_bytes = bytes(free)?;
+        let low = super::insufficient_disk(free, total, threshold);
+        Ok((
+            low,
+            json!({"path":path,"measured_path":parent,"total_bytes":total_bytes,
+                        "available_bytes":available_bytes,"available_percent":100.0*(available_bytes as f64)/(total_bytes as f64),
+                        "overridden":low && override_low}),
+        ))
     }
 
     pub(crate) fn resume_registered(args: &[String]) -> crate::CliOutput {
@@ -275,9 +282,16 @@ mod native {
                 let receipt = json!({"event":"worktree_init","status":"reused","path":report["path"],
                     "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
                     "candidate_refusals":[],"maintenance":report["maintenance"]});
+                let mut stdout = String::new();
+                if let Some(events) = report["disk"].as_array() {
+                    for event in events {
+                        stdout.push_str(&format!("{event}\n"));
+                    }
+                }
+                stdout.push_str(&format!("{receipt}\n"));
                 crate::CliOutput {
                     exit_code: 0,
-                    stdout: format!("{receipt}\n"),
+                    stdout,
                     stderr: String::new(),
                 }
             }
@@ -561,6 +575,7 @@ mod native {
         r: &mut Runner,
         main: &Path,
         requested: &'a str,
+        observe_only: bool,
     ) -> Result<(String, String, Option<&'a str>), String> {
         let mut fetched_branch = None;
         // A named remote may be configured before its first fetch.
@@ -571,18 +586,36 @@ mod native {
             {
                 let remote_ref = format!("refs/heads/{branch}");
                 r.git(main, &["check-ref-format", &remote_ref])?;
-                let mapping = format!("+{remote_ref}:refs/remotes/{remote}/{branch}");
-                r.git(
-                    main,
-                    &[
-                        "fetch",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        "--",
-                        remote,
-                        &mapping,
-                    ],
-                )?;
+                if observe_only {
+                    let advertised = r.text(
+                        main,
+                        &[
+                            "ls-remote",
+                            "--refs",
+                            "--exit-code",
+                            "--",
+                            remote,
+                            &remote_ref,
+                        ],
+                    )?;
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    if advertised.trim() != format!("{}\t{}", r.oid(main, &tracking)?, remote_ref) {
+                        return Err("remote base requires refresh".into());
+                    }
+                } else {
+                    let mapping = format!("+{remote_ref}:refs/remotes/{remote}/{branch}");
+                    r.git(
+                        main,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            "--",
+                            remote,
+                            &mapping,
+                        ],
+                    )?;
+                }
                 if remote == r.config.remote {
                     fetched_branch = Some(branch);
                 }
@@ -618,7 +651,7 @@ mod native {
         // Existing allocation resolves its base before examining candidates. Exact resume first
         // establishes eligibility so falling through does not fetch or otherwise advance a ref.
         let early_base = if req.resume_check.is_none() {
-            Some(resolve_base(r, &req.root, req.base)?)
+            Some(resolve_base(r, &req.root, req.base, false)?)
         } else {
             None
         };
@@ -646,7 +679,7 @@ mod native {
         }
         let (base, base_ref, fetched_branch) = match early_base {
             Some(resolved) => resolved,
-            None => resolve_base(r, &req.root, req.base)?,
+            None => resolve_base(r, &req.root, req.base, true)?,
         };
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
@@ -750,6 +783,17 @@ mod native {
             ) || check.execute(r, path, main, &req.branch).is_err()
             {
                 return Ok(());
+            }
+            if req.allow_low_disk {
+                let mut events = Vec::new();
+                for path in [&req.root, &req.target] {
+                    let (_, mut sample) =
+                        sample_disk(path, policy.minimum_available_percent as u8, true)
+                            .map_err(|(_, message)| message)?;
+                    sample["event"] = json!("worktree_disk");
+                    events.push(sample);
+                }
+                report["disk"] = json!(events);
             }
             report["resume_started"] = json!(true);
         }
