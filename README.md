@@ -137,6 +137,12 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list worktree` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
 
 
+`allocation-admission` checks a contributor request before the host starts its allocation backend.
+It accepts the host’s threshold and remedy text. Invalid inputs preserve the individual usage codes.
+For an explicit fresh destination, low available space returns 73 and queues one maintenance request.
+Success is quiet. An override, a request for any reusable checkout, or an existing directory allows
+the backend to perform its existing allocation and recovery checks.
+
 本地完整检查遇到已安装工具升级时，Worktree 从已登记的上次本地上下文读取两端原件。
 固定提交、配置入口和配置摘要相符时，采集器复用该端登记的工具文件，核对文件长度、声明摘要和实际字节，
 再用当前采集程序分别生成基线与候选快照。缺少保留的基线时，采集器仍要求本地文件满足固定声明。

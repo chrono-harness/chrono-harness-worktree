@@ -10,6 +10,22 @@ pub fn allocatable_head(same: bool, marked: bool, age: u64, reuse: u64, limit: u
 {
     (reuse < limit) && (age <= limit) && (same || marked || (age > reuse))
 }
+/// A possible reuse defers disk admission to the checkout owner.
+pub fn immediate_disk_check(overridden: bool, reuse_any: bool, existing_directory: bool) -> (immediate: bool)
+    ensures immediate == (!overridden && !reuse_any && !existing_directory),
+{
+    !overridden && !reuse_any && !existing_directory
+}
+
+/// Both sides of the percentage comparison fit the widened integer type.
+pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
+    ensures low == ((free as int) * 100 < (total as int) * (percent as int)),
+{
+    proof {
+        vstd::arithmetic::mul::lemma_mul_upper_bound(total as int, u64::MAX as int, percent as int, u8::MAX as int);
+    }
+    (free as u128) * 100 < (total as u128) * (percent as u128)
+}
 /// Reassignment may dispatch a branch change only with both current leases, a stable
 /// attachment and a checkout observed without staged, unstaged or untracked work.
 pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachment: bool, clean: bool) -> (allowed: bool)
@@ -20,7 +36,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, run};
+pub(crate) use native::{Policy, admission, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -84,6 +100,159 @@ mod native {
         base: &'a str,
         any: bool,
         allow_low_disk: bool,
+    }
+
+    /// The existing allocator owns successful and deferred requests and emits their receipts.
+    pub(crate) fn admission(args: &[String]) -> crate::CliOutput {
+        let result = admission_result(args);
+        match result {
+            Ok(()) => crate::CliOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err((exit_code, message)) => crate::CliOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: format!("{message}\n"),
+            },
+        }
+    }
+
+    fn admission_result(args: &[String]) -> Result<(), (u8, String)> {
+        let [
+            root_flag,
+            root,
+            kind_flag,
+            kind,
+            name_flag,
+            name,
+            path_flag,
+            target,
+            base_flag,
+            base,
+            selection_flag,
+            selection,
+            override_flag,
+            override_value,
+            threshold_flag,
+            threshold,
+            remedy_flag,
+            remedy,
+        ] = args
+        else {
+            return Err((64, "invalid allocation-admission options".into()));
+        };
+        if [
+            root_flag,
+            kind_flag,
+            name_flag,
+            path_flag,
+            base_flag,
+            selection_flag,
+            override_flag,
+            threshold_flag,
+            remedy_flag,
+        ]
+        .map(String::as_str)
+            != [
+                "--host-root",
+                "--kind",
+                "--name",
+                "--path",
+                "--base",
+                "--selection",
+                "--allow-low-disk",
+                "--minimum-available-percent",
+                "--low-disk-remedy",
+            ]
+            || !matches!(selection.as_str(), "exact" | "any")
+        {
+            return Err((64, "invalid allocation-admission options".into()));
+        }
+        let percent = threshold
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 100)
+            .ok_or_else(|| (64, "invalid minimum available percentage".to_string()))?;
+        for (value, code, label) in [
+            (kind, 64, "KIND"),
+            (name, 65, "NAME"),
+            (target, 66, "TARGET"),
+            (base, 67, "BASE"),
+        ] {
+            if value.is_empty() {
+                return Err((code, format!("WORKTREE_INIT_MISSING_{label}")));
+            }
+        }
+        if !matches!(override_value.as_str(), "0" | "1") {
+            return Err((64, "WORKTREE_INIT_INVALID_ALLOW_LOW_DISK".into()));
+        }
+        let root = Path::new(root)
+            .canonicalize()
+            .map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
+        let target = root.join(target);
+        if !super::immediate_disk_check(override_value == "1", selection == "any", target.is_dir())
+        {
+            return Ok(());
+        }
+        for path in [&root, &target] {
+            let result = disk_admission(path, percent, remedy);
+            if result.is_err() {
+                let _ = crate::host_cleanup::enqueue(&root);
+                return result;
+            }
+        }
+        Ok(())
+    }
+
+    fn disk_admission(path: &Path, threshold: u8, remedy: &str) -> Result<(), (u8, String)> {
+        let parent = path.ancestors().find(|p| p.exists()).ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "HOST_CLEANUP_FAILED no existing ancestor for {}",
+                    path.display()
+                ),
+            )
+        })?;
+        let stat =
+            rustix::fs::statvfs(parent).map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
+        let total = u64::from(stat.f_blocks);
+        let free = u64::from(stat.f_bavail);
+        if total == 0 || free > total || stat.f_frsize == 0 {
+            return Err((
+                1,
+                format!(
+                    "HOST_CLEANUP_FAILED invalid disk usage for {}",
+                    parent.display()
+                ),
+            ));
+        }
+        if super::insufficient_disk(free, total, threshold) {
+            let unit = u128::from(stat.f_frsize);
+            let total_bytes = u64::try_from(u128::from(total) * unit).map_err(|_| {
+                (
+                    1,
+                    "HOST_CLEANUP_FAILED total disk size overflow".to_string(),
+                )
+            })?;
+            let available_bytes = u64::try_from(u128::from(free) * unit).map_err(|_| {
+                (
+                    1,
+                    "HOST_CLEANUP_FAILED available disk size overflow".to_string(),
+                )
+            })?;
+            let payload = json!({"path":path,"measured_path":parent,"total_bytes":total_bytes,"available_bytes":available_bytes,
+                               "available_percent":100.0*(available_bytes as f64)/(total_bytes as f64),"overridden":false});
+            return Err((
+                73,
+                format!(
+                    "WORKTREE_LOW_DISK {payload}; need at least {threshold}% available space; {remedy}"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
