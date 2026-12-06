@@ -554,6 +554,7 @@ fn produce(
                         &base,
                         &candidate,
                         registrations.config(),
+                        scope.as_ref(),
                         program,
                         token,
                         report,
