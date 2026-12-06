@@ -56,6 +56,15 @@ fn the_profile_and_birth_must_authorize_full_context() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn requested_capture_preserves_unit_and_collection_scopes() {
+    let full = input_policy::input_capture_scope(false, None);
+    let unit = input_policy::input_capture_scope(true, Some("book"));
+    let collection = input_policy::input_capture_scope(true, None);
+    if !full.is_none() || unit != Some(("--unit", "book"))
+       || collection != Some(("--scope", "collection")) { panic!(); }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn pair_binds_each_snapshot_to_its_requested_commit_and_configuration() {
     proof {
         reveal_strlit("a"); reveal_strlit("bbb");

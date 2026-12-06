@@ -2,6 +2,17 @@
 use vstd::prelude::*;
 
 verus! {
+/// A named unit and collection share the same fixed DELTA projection.
+pub fn input_capture_scope<'a>(scoped: bool, unit: Option<&'a str>) -> (args: Option<(&'a str,&'a str)>)
+    ensures args == if !scoped { None } else { match unit {
+        Some(name) => Some(("--unit", name)), None => Some(("--scope", "collection")),
+    } },
+{
+    if !scoped { None } else { match unit {
+        Some(name) => Some(("--unit", name)), None => Some(("--scope", "collection")),
+    } }
+}
+
 pub fn endpoint_matches(commit: Option<&str>, profile: Option<&str>, oid: &str, entry: &str) -> (accepted: bool)
     ensures accepted == (commit is Some && profile is Some && commit->Some_0@ == oid@ && profile->Some_0@ == entry@),
 {
@@ -29,6 +40,7 @@ pub(super) use native::capture;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::document::{decode, digest, file_identity, no_symlink_parents, sha256};
+    use crate::prepared::Scope;
     use crate::process::{CommandSpec, resolve_program, run_process_observed};
     use crate::retention::{self, Guard, Inventory};
     use crate::start::Runner;
@@ -121,7 +133,10 @@ mod native {
                 if retained.is_none() {
                     retained = prior_endpoint(root, context_path, base, profile, baseline)?;
                 }
-                if let Some(original) = &retained {
+                if let Some(original) = retained
+                    .as_ref()
+                    .filter(|end| end.snapshot["files"].get(id).is_some())
+                {
                     let receipt = &original.snapshot["files"][id];
                     let address = receipt["blob"]
                         .as_str()
@@ -225,6 +240,7 @@ mod native {
         base: &str,
         candidate: &str,
         config: &Value,
+        scope: Option<&Scope>,
         program: &str,
         token: &str,
         report: &mut Value,
@@ -322,21 +338,36 @@ mod native {
                 base,
                 profile,
             )?;
-            let cap = |oid| {
-                [
-                    "capture",
+            let selector = super::input_capture_scope(
+                scope.is_some(),
+                scope.and_then(|scope| match scope {
+                    Scope::Unit { unit } => Some(unit.as_str()),
+                    Scope::Collect { .. } => None,
+                }),
+            );
+            let args = |oid| {
+                let mut args = vec![
+                    if selector.is_some() {
+                        "capture-delta"
+                    } else {
+                        "capture"
+                    },
                     "--host-root",
                     ".",
                     "--config",
                     profile,
                     "--commit",
                     oid,
-                ]
+                ];
+                if let Some((option, value)) = selector {
+                    args.extend(["--base", base, "--candidate", candidate, option, value]);
+                }
+                args
             };
             let _candidate_guard =
-                inputs.produce(root, &cap(candidate), &snapshot, token, report)?;
+                inputs.produce(root, &args(candidate), &snapshot, token, report)?;
             let _base_guard =
-                inputs.produce(&checkout, &cap(base), BASE_SNAPSHOT, token, report)?;
+                inputs.produce(&checkout, &args(base), BASE_SNAPSHOT, token, report)?;
             let mut keys = Vec::new();
             for (cwd, file, oid) in [
                 (checkout.as_path(), BASE_SNAPSHOT, base),
