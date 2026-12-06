@@ -561,6 +561,15 @@ fn only_unavailable_contributor_providers_advance() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn named_worktree_batch_keeps_the_first_refusal() {
+    expect(policy::host_name_batch_exit(0, 0) == 0);
+    expect(policy::host_name_batch_exit(0, 65) == 65);
+    expect(policy::host_name_batch_exit(65, 0) == 65);
+    expect(policy::host_name_batch_exit(66, 67) == 66);
+    expect(policy::host_name_batch_exit(67, 66) == 67);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     use policy::{allocatable_head, allocation_can_switch};
     let read = policy::host_status_stream(Ok::<u8,u8>(17), 0);
@@ -2044,12 +2053,32 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let batch = invoke("remove-named", "--names", "disposable nonexistent", 2);
     assert_eq!(batch["items"][0]["outcome"], "batch_refused");
     assert_eq!(batch["items"][1]["outcome"], "not_found");
+    assert_eq!(
+        batch["items"][0]["reason"],
+        "another name in the batch was refused"
+    );
+    assert_eq!(
+        batch["items"][1]["reason"],
+        "no registered worktree has this directory name"
+    );
     assert!(task.is_dir());
     let coordinator = invoke("remove-named", "--names", "coordinator", 2);
     assert_eq!(
         coordinator["items"][0]["outcome"],
         "main_or_invoking_worktree"
     );
+    assert_eq!(
+        coordinator["items"][0]["reason"],
+        "the main checkout cannot be removed"
+    );
+    let ordered = invoke(
+        "remove-named",
+        "--names",
+        "nonexistent coordinator nonexistent",
+        2,
+    );
+    assert_eq!(ordered["classified_exit"], 65);
+    assert_eq!(ordered["items"].as_array().unwrap().len(), 2);
     fs::write(task.join("source"), "uncommitted").unwrap();
     let dirty = invoke("remove-named", "--names", "disposable", 2);
     assert_eq!(

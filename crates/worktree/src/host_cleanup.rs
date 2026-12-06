@@ -13,6 +13,15 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
     eligible && leased && attached && !pending_source
 }
 
+/// Named selections return the first refusal in argument order.
+pub fn host_name_batch_exit(first: u8, next: u8) -> (exit: u8)
+    ensures first != 0 ==> exit == first,
+            first == 0 ==> exit == next,
+            (exit == 0) == (first == 0 && next == 0),
+{
+    if first == 0 { next } else { first }
+}
+
 /// A failed worker takes precedence over a started round. Busy is a successful observation.
 pub fn host_round_outcome(successful: bool, started: bool) -> (out: (u8, &'static str))
     ensures !successful ==> out.0 == 1 && out.1@ == "failed"@,
@@ -529,23 +538,54 @@ mod native {
                         .is_some_and(|p| Path::new(p).file_name().is_some_and(|v| v == name))
                 })
                 .collect();
-            let (code, outcome, path) = match matches.as_slice() {
-                [] => (65, "not_found", None),
+            let (code, outcome, path, reason) = match matches.as_slice() {
+                [] => (
+                    65,
+                    "not_found",
+                    None,
+                    "no registered worktree has this directory name".into(),
+                ),
                 [row] => {
                     let path = Path::new(&row["worktree"]);
-                    if path == root || path == main {
-                        (67, "main_or_invoking_worktree", Some(path))
+                    if path == main {
+                        (
+                            67,
+                            "main_or_invoking_worktree",
+                            Some(path),
+                            "the main checkout cannot be removed".into(),
+                        )
+                    } else if path == root {
+                        (
+                            67,
+                            "main_or_invoking_worktree",
+                            Some(path),
+                            "the invoking checkout cannot be removed".into(),
+                        )
                     } else {
                         targets.push(*row);
-                        (0, "batch_refused", Some(path))
+                        (
+                            0,
+                            "batch_refused",
+                            Some(path),
+                            "another name in the batch was refused".into(),
+                        )
                     }
                 }
-                _ => (66, "ambiguous", None),
+                _ => {
+                    let paths = matches
+                        .iter()
+                        .map(|row| row["worktree"].as_str())
+                        .collect::<Vec<_>>();
+                    (
+                        66,
+                        "ambiguous",
+                        None,
+                        format!("matches multiple registered paths: {}", paths.join(", ")),
+                    )
+                }
             };
-            if first_exit == 0 {
-                first_exit = code;
-            }
-            outcomes.push(json!({"name":name,"path":path,"outcome":outcome}));
+            first_exit = super::host_name_batch_exit(first_exit, code);
+            outcomes.push(json!({"name":name,"path":path,"outcome":outcome,"reason":reason}));
         }
         if seen.is_empty() {
             first_exit = 64;
