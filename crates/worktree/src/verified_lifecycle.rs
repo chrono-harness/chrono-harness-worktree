@@ -327,13 +327,13 @@ pub use contributor::{ProviderOutcome, provider_outcome};
 mod allocation;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::allocation::{
-    allocatable_head, allocation_can_switch, immediate_disk_check, insufficient_disk,
-    prepared_destination, registered_resume, resume_selection,
+    allocatable_head, allocation_can_switch, fresh_selection, immediate_disk_check,
+    insufficient_disk, prepared_destination, registered_resume, resume_selection,
 };
 #[cfg(verus_keep_ghost)]
 pub use allocation::{
-    allocatable_head, allocation_can_switch, immediate_disk_check, insufficient_disk,
-    prepared_destination, registered_resume, resume_selection,
+    allocatable_head, allocation_can_switch, fresh_selection, immediate_disk_check,
+    insufficient_disk, prepared_destination, registered_resume, resume_selection,
 };
 
 #[cfg(verus_keep_ghost)]
