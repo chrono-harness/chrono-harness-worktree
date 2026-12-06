@@ -13,6 +13,17 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
     eligible && leased && attached && !pending_source
 }
 
+/// A failed worker takes precedence over a started round. Busy is a successful observation.
+pub fn host_round_outcome(successful: bool, started: bool) -> (out: (u8, &'static str))
+    ensures !successful ==> out.0 == 1 && out.1@ == "failed"@,
+            successful && started ==> out.0 == 0 && out.1@ == "succeeded"@,
+            successful && !started ==> out.0 == 0 && out.1@ == "busy"@,
+{
+    if !successful { (1, "failed") }
+    else if started { (0, "succeeded") }
+    else { (0, "busy") }
+}
+
 /// A queue read preserves the submitted document on the stream selected by its result.
 pub fn host_status_stream<S>(result: Result<S, S>, empty: S) -> (out: (u8, S, S))
     ensures match result {
@@ -36,7 +47,7 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{notify, receipt, run, status};
+pub(crate) use native::{notify, receipt, round_receipt, run, status};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -303,6 +314,61 @@ mod native {
                 Ok(())
             },
         )
+    }
+
+    pub(crate) fn round_receipt(args: &[String]) -> crate::CliOutput {
+        let result = (|| -> Result<Value, String> {
+            let [operation, option, root] = args else {
+                return Err("expected --host-root ROOT".into());
+            };
+            if operation != "host-maintenance" || option != "--host-root" {
+                return Err("expected --host-root ROOT".into());
+            }
+            let inventory = crate::publication::bootstrap_git(
+                Path::new(root),
+                &[
+                    "--no-replace-objects",
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                    "-z",
+                ],
+            )?;
+            let rows = crate::start::parse_inventory(
+                std::str::from_utf8(&inventory).map_err(|e| e.to_string())?,
+            )?;
+            let primary = rows
+                .first()
+                .and_then(|row| row.get("worktree"))
+                .ok_or("empty worktree inventory")?;
+            run(&[operation.clone(), option.clone(), primary.clone()])
+        })();
+        match result {
+            Ok(report) => {
+                let successful = crate::successful_report_status(report["status"].as_str());
+                let started = report["round_started"].as_bool().unwrap_or(false);
+                let (exit_code, status) = super::host_round_outcome(successful, started);
+                let receipt = json!({
+                    "event":"worktree_maintenance","status":status,
+                    "items":report.get("items").cloned().unwrap_or_else(|| json!([])),
+                    "requests_consumed":report.get("requests_consumed").cloned().unwrap_or_else(|| json!(0)),
+                    "report_path":report["report_path"],"error":report["error"]
+                });
+                crate::CliOutput {
+                    exit_code,
+                    stdout: format!("{receipt}\n"),
+                    stderr: String::new(),
+                }
+            }
+            Err(reason) => {
+                let receipt = json!({"status":"failed","reason":reason});
+                crate::CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{receipt}\n"),
+                }
+            }
+        }
     }
 
     pub(crate) fn receipt(args: &[String]) -> crate::CliOutput {

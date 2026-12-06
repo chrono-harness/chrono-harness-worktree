@@ -556,6 +556,15 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(read.0 == 0 && read.1 == 17 && read.2 == 0);
     let bad = policy::host_status_stream(Err::<u8,u8>(29), 0);
     expect(bad.0 == 1 && bad.1 == 0 && bad.2 == 29);
+    let busy = policy::host_round_outcome(true, false);
+    expect(busy.0 == 0);
+    assert(busy.1@ == "busy"@);
+    let completed = policy::host_round_outcome(true, true);
+    expect(completed.0 == 0);
+    assert(completed.1@ == "succeeded"@);
+    let failed = policy::host_round_outcome(false, true);
+    expect(failed.0 == 1);
+    assert(failed.1@ == "failed"@);
     let queued = policy::host_notification_outcome(true);
     expect(queued.0 == 0);
     assert(queued.1@ == "queued"@);
@@ -1875,6 +1884,22 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         assert_eq!(result.exit_code, expected_code, "{}", result.stdout);
         serde_json::from_str::<Value>(&result.stdout).unwrap()
     };
+    let summary = |caller: &Path| {
+        let args = [
+            "host-maintenance",
+            "--host-root",
+            caller.to_str().unwrap(),
+            "--summary",
+        ]
+        .map(str::to_owned);
+        let output = chrono_worktree::run(&args);
+        assert_eq!(output.exit_code, 0, "{} {}", output.stdout, output.stderr);
+        let report: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(report.as_object().unwrap().len(), 6);
+        assert_eq!(report["event"], "worktree_maintenance");
+        assert!(report["report_path"].is_string() && report["error"].is_null());
+        report
+    };
     let requests = main.join(".git/host/requests");
     fs::write(&requests, b"occupied").unwrap();
     assert_eq!(notify(&main, 1)["status"], "unavailable");
@@ -1897,6 +1922,10 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         .unwrap();
     lease.try_lock().unwrap();
     assert_eq!(round()["requests_consumed"], 0);
+    let busy = summary(&old);
+    assert_eq!(busy["status"], "busy");
+    assert_eq!(busy["requests_consumed"], 0);
+    assert_eq!(busy["items"], json!([]));
     fs::write(common.join("host/service.json"), b"{}").unwrap();
     std::thread::scope(|scope| {
         let from_main = scope.spawn(|| notify(&main, 0));
@@ -1923,7 +1952,8 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(status_from_linked["pending"], 4);
     assert_eq!(status_from_linked, observed(&main));
     drop(lease);
-    let sweep = round();
+    let sweep = summary(&old);
+    assert_eq!(sweep["status"], "succeeded");
     assert_eq!(sweep["requests_consumed"], 3);
     assert_eq!(sweep["items"][0]["outcome"], "removed");
     let status: Value =
