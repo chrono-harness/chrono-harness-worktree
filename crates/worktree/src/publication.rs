@@ -5,6 +5,14 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Git diff reports an unchanged index with 0 and staged changes with 1.
+pub fn checkpoint_change(diff_exit: i32) -> (changed: Option<bool>)
+    ensures changed == (if diff_exit == 0 { Some(false) }
+                        else if diff_exit == 1 { Some(true) } else { None }),
+{
+    match diff_exit { 0 => Some(false), 1 => Some(true), _ => None }
+}
+
 /// A host finalization can checkpoint and publish only after its writers join
 /// and its requested branch matches the observed attached checkout.
 pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bool)
@@ -15,7 +23,7 @@ pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{bootstrap_git, committed_configuration, run};
+pub(crate) use native::{bootstrap_git, checkpoint_summary, committed_configuration, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -69,6 +77,34 @@ mod native {
         )
         .map_err(|error| format!("could not read committed worktree policy: {error}"))?;
         crate::parse_configuration(bytes)
+    }
+
+    pub(crate) fn checkpoint_summary(args: &[String]) -> crate::CliOutput {
+        let failure = match run(args) {
+            Ok(report) if matches!(report["status"].as_str(), Some("committed" | "unchanged")) => {
+                let receipt = json!({
+                    "event": report["event"], "status": report["status"],
+                    "branch": report["branch"], "parent": report["parent"], "commit": report["commit"]
+                });
+                return crate::CliOutput {
+                    exit_code: 0,
+                    stdout: format!("{receipt}\n"),
+                    stderr: String::new(),
+                };
+            }
+            Ok(report) => report["error"].as_str().unwrap_or("checkpoint failed").to_owned(),
+            Err(error) => error,
+        };
+        let reason = match failure.as_str() {
+            "checkpoint requires an attached branch" => "checkpoint_current_branch_required",
+            "unmerged index" => "unmerged_index",
+            other => other,
+        };
+        crate::CliOutput {
+            exit_code: 73,
+            stdout: String::new(),
+            stderr: format!("WORKTREE_RETAINED {reason}\n"),
+        }
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
@@ -146,6 +182,11 @@ mod native {
                     return Err("target must be registered in the invoking repository".into());
                 }
                 let row = matching.pop().unwrap();
+                if matches!(operation, Operation::Checkpoint(_))
+                    && row.contains_key("detached") && id.branch == "HEAD"
+                {
+                    return Err("checkpoint requires an attached branch".into());
+                }
                 if row.get("branch") != Some(&id.branch)
                     || row.get("HEAD") != Some(&id.head)
                     || id.common.canonicalize().map_err(|e| e.to_string())? != common
@@ -217,23 +258,24 @@ mod native {
         let message = if file.is_empty() {
             b"Checkpoint working tree before publication\n".to_vec()
         } else {
-            fs::read(path.join(file)).map_err(|e| e.to_string())?
+            let message_path = path.join(file);
+            fs::read(&message_path).map_err(|error| format!("{}: {error}", message_path.display()))?
         };
         if !r.git(path, &["ls-files", "--unmerged", "-z"])?.is_empty() {
             return Err("unmerged index".into());
         }
         r.git(path, &["add", "-A", "--", "."])?;
         let diff = r.command(path, &["diff", "--cached", "--quiet", "--exit-code"])?;
-        let status = match diff.exit_code {
-            0 => "unchanged",
-            1 => {
+        let status = match super::checkpoint_change(diff.exit_code) {
+            Some(false) => "unchanged",
+            Some(true) => {
                 let result = r.input(path, &["commit", "-F", "-"], &message)?;
                 if result.exit_code != 0 {
                     return Err(format!("Git commit failed: {}", result.stderr));
                 }
                 "committed"
             }
-            _ => return Err(format!("Git index comparison failed: {}", diff.stderr)),
+            None => return Err(format!("Git index comparison failed: {}", diff.stderr)),
         };
         let after = r.checkout_identity(path)?;
         if after.branch != id.branch {

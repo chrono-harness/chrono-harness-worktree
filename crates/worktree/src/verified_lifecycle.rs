@@ -326,9 +326,9 @@ pub use allocation::{allocatable_head, allocation_can_switch};
 #[path = "publication.rs"]
 mod publication;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::publication::finalization_allowed;
+pub use crate::publication::{checkpoint_change, finalization_allowed};
 #[cfg(verus_keep_ghost)]
-pub use publication::finalization_allowed;
+pub use publication::{checkpoint_change, finalization_allowed};
 
 #[cfg(verus_keep_ghost)]
 #[path = "host_service.rs"]
