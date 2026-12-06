@@ -137,6 +137,14 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list worktree` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
 
 
+Use `create-prepared` to allocate an exact path with a host-specific preparation command.
+The command receives the phase (`check` or `prepare`), donor checkout, absolute destination,
+base commit and symbolic base (or commit when unnamed). Each phase returns a JSON object.
+Code 78 during the initial check hands the request back before creating the branch or path.
+The success receipt carries both objects and the maintenance result. A preparation failure
+retains the Git registration and reservation. Repeating the request for the same branch,
+base commit and path resumes preparation and preserves files already present.
+
 The `resume-registered` entry accepts an exact attached destination, a compatible base and a host
 check command. An eligible checkout runs its existing resume preparation and updates its attribution
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance
