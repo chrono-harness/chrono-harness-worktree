@@ -32,6 +32,13 @@ pub fn registered_resume(exact: bool, lease: bool, requested_branch: bool, recov
 {
     exact && lease && requested_branch && !recovery
 }
+/// An existing reservation binds the retry to this destination. Otherwise both the path
+/// and the registration must be available before the host may prepare an exact allocation.
+pub fn prepared_destination(exact: bool, coordinator: bool, available: bool, reserved: bool) -> (owned: bool)
+    ensures owned == (exact && coordinator && (available || reserved)),
+{
+    exact && coordinator && (available || reserved)
+}
 /// Reassignment may dispatch a branch change only with both current leases, a stable
 /// attachment and a checkout observed without staged, unstaged or untracked work.
 pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachment: bool, clean: bool) -> (allowed: bool)
@@ -42,7 +49,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, resume_registered, run};
+pub(crate) use native::{Policy, admission, contributor_allocation, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -107,6 +114,7 @@ mod native {
         any: bool,
         allow_low_disk: bool,
         resume_check: Option<Command>,
+        fresh_prepare: Option<Command>,
     }
 
     /// The existing allocator owns successful and deferred requests and emits their receipts.
@@ -269,36 +277,50 @@ mod native {
         ))
     }
 
-    pub(crate) fn resume_registered(args: &[String]) -> crate::CliOutput {
+    pub(crate) fn contributor_allocation(args: &[String]) -> crate::CliOutput {
         // Exit 78 hands an unmodified selection to the host's existing allocator.
-        let result = run_mode(args, true);
+        let result = run(args);
         match result {
-            Ok(report) if report["resume_started"] != true => crate::CliOutput {
-                exit_code: 78,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
+            Ok(report)
+                if report["contributor_started"] != true && report["fresh_conflict"] != true =>
+            {
+                crate::CliOutput {
+                    exit_code: 78,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }
+            Ok(report) if report["status"] == "succeeded" && report["prepared"].is_object() => {
+                let receipt = json!({"event":"worktree_init","status":"succeeded","path":report["path"],
+                    "branch":report["branch"],"base_revision":report["requested_base"],"removed_worktrees":[],
+                    "validation":report["validation"],"preparation":report["prepared"],"maintenance":report["maintenance"]});
+                crate::CliOutput {
+                    exit_code: 0,
+                    stdout: contributor_stdout(&report, &receipt),
+                    stderr: String::new(),
+                }
+            }
             Ok(report) if report["status"] == "reused" => {
                 let receipt = json!({"event":"worktree_init","status":"reused","path":report["path"],
                     "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
                     "candidate_refusals":[],"maintenance":report["maintenance"]});
-                let mut stdout = String::new();
-                if let Some(events) = report["disk"].as_array() {
-                    for event in events {
-                        stdout.push_str(&format!("{event}\n"));
-                    }
-                }
-                stdout.push_str(&format!("{receipt}\n"));
                 crate::CliOutput {
                     exit_code: 0,
-                    stdout,
+                    stdout: contributor_stdout(&report, &receipt),
                     stderr: String::new(),
                 }
             }
             Ok(report) => crate::CliOutput {
                 exit_code: 2,
                 stdout: String::new(),
-                stderr: format!("WORKTREE_FAILED {report}\n"),
+                stderr: if args.first().is_some_and(|mode| mode == "create-prepared") {
+                    format!(
+                        "WORKTREE_FAILED {} (report {})\n",
+                        report["error"], report["report_path"]
+                    )
+                } else {
+                    format!("WORKTREE_FAILED {report}\n")
+                },
             },
             Err(error) => crate::CliOutput {
                 exit_code: 2,
@@ -308,13 +330,20 @@ mod native {
         }
     }
 
-    pub(crate) fn run(args: &[String]) -> Result<Value, String> {
-        run_mode(args, false)
+    fn contributor_stdout(report: &Value, receipt: &Value) -> String {
+        let mut stdout = String::new();
+        if let Some(samples) = report["disk"].as_array() {
+            for sample in samples {
+                stdout.push_str(&format!("{sample}\n"));
+            }
+        }
+        stdout.push_str(&format!("{receipt}\n"));
+        stdout
     }
 
-    fn run_mode(args: &[String], resume: bool) -> Result<Value, String> {
+    pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         let [
-            _,
+            mode,
             root_key,
             root,
             kind_key,
@@ -369,24 +398,31 @@ mod native {
             .allocation
             .clone()
             .ok_or("host allocation policy is missing")?;
-        let (identity_options, resume_check) = if resume {
+        let resume = mode == "resume-registered";
+        let fresh = mode == "create-prepared";
+        let (identity_options, mut check) = if resume || fresh {
+            let command_flag = if fresh {
+                "--preparation"
+            } else {
+                "--resume-check"
+            };
             let split = identity_options
                 .iter()
-                .position(|s| s == "--resume-check")
-                .ok_or("missing resume check")?;
+                .position(|s| s == command_flag)
+                .ok_or("missing host preparation command")?;
             let (selectors, command) = identity_options.split_at(split);
             let [_, program, arguments @ ..] = command else {
-                return Err("missing resume check program".into());
+                return Err("missing host preparation program".into());
             };
             if program.is_empty() {
-                return Err("missing resume check program".into());
+                return Err("missing host preparation program".into());
             }
             (
                 selectors,
                 Some(Command {
                     program: program.clone(),
                     args: arguments.to_vec(),
-                    timeout_seconds: 120,
+                    timeout_seconds: if fresh { 1800 } else { 120 },
                     on_resume: false,
                     when_file: None,
                 }),
@@ -435,11 +471,15 @@ mod native {
         let target = root.join(path);
         if resume && (selection != "exact" || !target.join(".git").is_file() || target.is_symlink())
         {
-            return Ok(json!({"resume_started":false}));
+            return Ok(json!({"contributor_started":false}));
         }
         let parent = fs::canonicalize(target.parent().ok_or("missing destination parent")?)
             .map_err(|e| e.to_string())?;
         let target = parent.join(target.file_name().ok_or("missing destination name")?);
+        if fresh && selection != "exact" {
+            return Ok(json!({"contributor_started":false}));
+        }
+        let resume_check = if resume { check.take() } else { None };
         let req = Request {
             root: root.clone(),
             target,
@@ -448,6 +488,7 @@ mod native {
             any: selection == "any",
             allow_low_disk: override_disk == "1",
             resume_check,
+            fresh_prepare: check,
         };
         crate::start::with_report(
             &root,
@@ -470,8 +511,8 @@ mod native {
                         .ok_or("empty worktree inventory")?,
                 );
                 let result = allocate(r, &req, &policy, &main, &source.common, report);
-                if req.resume_check.is_some() {
-                    if report["resume_started"] == true {
+                if req.resume_check.is_some() || req.fresh_prepare.is_some() {
+                    if report["contributor_started"] == true {
                         report["maintenance"] = match crate::host_cleanup::enqueue(&main) {
                             Ok(installed) => {
                                 json!({"status":"queued","service_installed":installed})
@@ -650,7 +691,7 @@ mod native {
         r.git(main, &["check-ref-format", &branch_ref])?;
         // Existing allocation resolves its base before examining candidates. Exact resume first
         // establishes eligibility so falling through does not fetch or otherwise advance a ref.
-        let early_base = if req.resume_check.is_none() {
+        let early_base = if req.resume_check.is_none() && req.fresh_prepare.is_none() {
             Some(resolve_base(r, &req.root, req.base, false)?)
         } else {
             None
@@ -664,8 +705,12 @@ mod native {
                 sha256(p.as_os_str().as_bytes())
             )
         };
-        let initialization = lock(&source_common, &per_path(&req.target))?
-            .ok_or("destination initialization is busy")?;
+        let Some(initialization) = lock(&source_common, &per_path(&req.target))? else {
+            if req.fresh_prepare.is_some() {
+                report["fresh_conflict"] = json!(true);
+            }
+            return Err("destination initialization is busy".into());
+        };
         let rows = r.inventory(main)?;
         if req.resume_check.is_some() {
             let candidate = rows
@@ -677,10 +722,47 @@ mod native {
                 return Ok(());
             }
         }
+        // Reserve this exact request before Git can create a directory, a ref or a checkout.
+        // A retained reservation routes a retry back here, even when the first checkout was partial.
+        let reservation =
+            no_symlink_parents(&source_common, &per_path(&req.target))?.with_extension("fresh");
+        let recovering = match fs::symlink_metadata(&reservation) {
+            Ok(meta) if meta.is_file() => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => {
+                report["fresh_conflict"] = json!(true);
+                return Err("invalid outstanding fresh allocation reservation".into());
+            }
+        };
+        if recovering {
+            if req.fresh_prepare.is_none() || maintenance.is_none() {
+                report["fresh_conflict"] = json!(true);
+                return Err("retry the reserved host preparation for this destination".into());
+            }
+            report["contributor_started"] = json!(true);
+        }
+        if req.fresh_prepare.is_some() {
+            let vacant = matches!(fs::symlink_metadata(&req.target), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                && !rows.iter().any(|row| {
+                    Path::new(&row["worktree"]) == req.target
+                        || row.get("branch") == Some(&branch_ref)
+                });
+            if !super::prepared_destination(!req.any, maintenance.is_some(), vacant, recovering) {
+                return Ok(());
+            }
+        }
         let (base, base_ref, fetched_branch) = match early_base {
             Some(resolved) => resolved,
             None => resolve_base(r, &req.root, req.base, true)?,
         };
+        let reservation_identity = format!("{}\n{}\n", branch_ref, base);
+        if recovering
+            && fs::read(&reservation).map_err(|e| e.to_string())? != reservation_identity.as_bytes()
+        {
+            return Err(
+                "outstanding fresh allocation belongs to a different branch or base".into(),
+            );
+        }
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
             (req.target.starts_with(other) && (req.target != other || other == main))
@@ -784,6 +866,45 @@ mod native {
             {
                 return Ok(());
             }
+            report["contributor_started"] = json!(true);
+        }
+        if let Some(command) = &req.fresh_prepare {
+            if !recovering
+                && r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?
+                    .exit_code
+                    != 1
+            {
+                return Ok(());
+            }
+            if recovering
+                && selected
+                    .as_ref()
+                    .is_some_and(|(_, id, same, _)| !same || id.head != base)
+            {
+                return Err("reserved checkout branch or HEAD changed".into());
+            }
+            let reference = if base_ref.is_empty() {
+                &base
+            } else {
+                &base_ref
+            };
+            match command.preparation(r, main, &req.target, "check", &base, reference)? {
+                Some(fields) => report["validation"] = fields,
+                None if !recovering => return Ok(()),
+                None => return Err("host declined a reserved preparation".into()),
+            }
+            report["requested_base"] = json!(req.base);
+            if !recovering {
+                use std::io::Write;
+                let mut marker = fs::File::create_new(&reservation).map_err(|e| e.to_string())?;
+                report["contributor_started"] = json!(true);
+                marker
+                    .write_all(reservation_identity.as_bytes())
+                    .and_then(|_| marker.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if report["contributor_started"] == true {
             if req.allow_low_disk {
                 let mut events = Vec::new();
                 for path in [&req.root, &req.target] {
@@ -795,7 +916,6 @@ mod native {
                 }
                 report["disk"] = json!(events);
             }
-            report["resume_started"] = json!(true);
         }
         report["event"] = json!("worktree_init");
         report["base_revision"] = json!(base);
@@ -935,7 +1055,7 @@ mod native {
         report["path"] = json!(path);
         let current = r.checkout_identity(&path)?;
         if current.branch != branch_ref
-            || fs::canonicalize(current.common).map_err(|e| e.to_string())? != source_common
+            || fs::canonicalize(&current.common).map_err(|e| e.to_string())? != source_common
             || current.top.canonicalize().map_err(|e| e.to_string())? != path
         {
             return Err("allocated worktree identity differs".into());
@@ -965,9 +1085,22 @@ mod native {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.to_string()),
         };
-        for cmd in &policy.preparation {
-            if retry || cmd.on_resume {
-                cmd.execute(r, &path, main, &req.branch)?;
+        if let Some(command) = &req.fresh_prepare {
+            let reference = if base_ref.is_empty() {
+                &base
+            } else {
+                &base_ref
+            };
+            let prepared = command
+                .preparation(r, main, &path, "prepare", &base, reference)?
+                .ok_or("host declined an active preparation")?;
+            check_pins(&path, &expected)?;
+            report["prepared"] = prepared;
+        } else {
+            for cmd in &policy.preparation {
+                if retry || cmd.on_resume {
+                    cmd.execute(r, &path, main, &req.branch)?;
+                }
             }
         }
         if retry {
@@ -983,8 +1116,27 @@ mod native {
         if outcome == "reused" {
             policy.attribute(&path, &source_common, &branch_ref, false, report);
         }
-        report["allocation"] = json!(outcome);
-        if req.resume_check.is_none() {
+        if req.fresh_prepare.is_some() {
+            let end = r.checkout_identity(&path)?;
+            if end.branch != branch_ref
+                || end.head != base
+                || end.metadata != current.metadata
+                || end.common != current.common
+                || end.top != current.top
+            {
+                return Err("prepared checkout identity changed".into());
+            }
+            maintenance
+                .as_ref()
+                .ok_or("missing coordinator lease")?
+                .stable()?;
+            initialization.stable()?;
+            fs::remove_file(reservation).map_err(|e| e.to_string())?;
+            report["allocation"] = json!("succeeded");
+        } else {
+            report["allocation"] = json!(outcome);
+        }
+        if req.resume_check.is_none() && req.fresh_prepare.is_none() {
             report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
         }
         Ok(())
@@ -1111,6 +1263,49 @@ mod native {
     }
 
     impl Command {
+        fn preparation(
+            &self,
+            r: &Runner,
+            main: &Path,
+            path: &Path,
+            phase: &str,
+            base: &str,
+            reference: &str,
+        ) -> Result<Option<Value>, String> {
+            let mut args = self.args.clone();
+            for value in [
+                phase,
+                main.to_str().ok_or("non-UTF8 donor")?,
+                path.to_str().ok_or("non-UTF8 destination")?,
+                base,
+                reference,
+            ] {
+                args.push(value.to_owned());
+            }
+            let spec = CommandSpec {
+                program: self.program.clone(),
+                args,
+                env: r.environment.clone(),
+                timeout_seconds: self.timeout_seconds,
+                output_limit_bytes: r.config.output_limit_bytes,
+            };
+            let result = process::observed(main, &spec, &[], None, spec.output_limit_bytes, None)?;
+            if result.failure.is_none() && result.exit_code == 78 {
+                return Ok(None);
+            }
+            if result.failure.is_some() || result.exit_code != 0 || !result.stdout_complete {
+                return Err(format!(
+                    "host {phase} failed ({}): {}",
+                    result.exit_code, result.stderr
+                ));
+            }
+            let fields: Value = serde_json::from_slice(&result.stdout_bytes)
+                .map_err(|e| format!("invalid host {phase} result: {e}"))?;
+            if !fields.is_object() {
+                return Err(format!("host {phase} did not return an object"));
+            }
+            Ok(Some(fields))
+        }
         fn execute(
             &self,
             r: &Runner,
