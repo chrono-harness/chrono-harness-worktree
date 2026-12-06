@@ -76,7 +76,7 @@ mod native {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Policy {
         namespace: String,
-        kinds: Vec<String>,
+        pub(crate) kinds: Vec<String>,
         pins: Vec<String>,
         stale_config_key: String,
         reuse_after_seconds: u64,

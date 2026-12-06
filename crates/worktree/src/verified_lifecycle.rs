@@ -315,6 +315,14 @@ pub mod log_retention;
 pub use crate::log_retention;
 
 #[cfg(verus_keep_ghost)]
+#[path = "contributor.rs"]
+mod contributor;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::contributor::{ProviderOutcome, provider_outcome};
+#[cfg(verus_keep_ghost)]
+pub use contributor::{ProviderOutcome, provider_outcome};
+
+#[cfg(verus_keep_ghost)]
 #[path = "allocation.rs"]
 mod allocation;
 #[cfg(not(verus_keep_ghost))]

@@ -161,6 +161,20 @@ check command. An eligible checkout runs its existing resume preparation and upd
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance
 receipt. Code 78 lets the host continue an inapplicable request with its existing backend.
 
+`allocate-contributor` runs the providers declared by the host for an exact destination or a
+pool request. Pass the allocation arguments and `--routes` with a JSON path relative to the
+host root. The document contains `exact` and `any` arrays in precedence order. Each entry has
+a `command` argument vector and may supply a `present` argument vector that reads a successful
+command's stdout. `fallback` handles requests declined by every provider. `pending` emits
+the post-allocation advisory on stderr after a successful provider and presentation.
+`timeout_seconds` bounds each declared command. Only exit 78 from a provider advances to the
+next one. An execution error or a failed presenter terminates the request.
+
+Arguments use whole tokens `{host}`, `{kind}`, `{name}`, `{path}`, `{base}`, `{selection}`,
+and `{allow-low-disk}`. Use `{host}/relative/path` to address a host file and `{env:NAME}` for
+one exported argument. The dispatcher passes each value as a single argument, including paths
+that contain spaces.
+
 `allocation-admission` checks a contributor request before the host starts its allocation backend.
 It accepts the host’s threshold and remedy text. Invalid inputs preserve the individual usage codes.
 For an explicit fresh destination, low available space returns 73 and queues one maintenance request.
