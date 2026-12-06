@@ -115,7 +115,7 @@ fn main() -> ExitCode {
                 admin.display()
             );
         }
-        ["worktree", "list", "--porcelain", "-z"] if cwd == main => {
+        ["worktree", "list", "--porcelain", "-z"] if cwd == main || admin.is_some() => {
             print!(
                 "worktree {}\0HEAD {base}\0branch refs/heads/main\0\0",
                 main.display()
