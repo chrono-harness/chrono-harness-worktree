@@ -25,6 +25,13 @@ pub fn complete_pending_view(identified: bool, unknown: usize) -> (complete: boo
     identified && unknown == 0
 }
 
+/// Summary hints follow the completeness of the same filtered observation.
+pub fn summary_hints(complete: bool, pending: usize) -> (flags: (bool, bool))
+    ensures flags.0 == (!complete || pending > 0), flags.1 == !complete,
+{
+    (!complete || pending > 0, !complete)
+}
+
 /// Explicit selectors may supply attribution only when no policy selectors are active.
 pub fn accept_identity_options(policy_present: bool) -> (accept: bool)
     ensures accept <==> !policy_present,
@@ -101,6 +108,8 @@ mod native {
         key: &'a str,
         identity: Result<String, String>,
         hint: Option<&'a str>,
+        tree_hint: Option<&'a str>,
+        incomplete_hint: Option<&'a str>,
     }
 
     fn caller<'a>(
@@ -134,6 +143,8 @@ mod native {
             let mut key = None;
             let mut identity_vars = Vec::new();
             let mut hint = None;
+            let mut tree_hint = None;
+            let mut incomplete_hint = None;
             for pair in args.chunks(2) {
                 let [flag, value] = pair else {
                     return Err("missing agent-pending option value".into());
@@ -149,6 +160,10 @@ mod native {
                     {
                         key = Some(value.as_str())
                     }
+                    "--tree-hint" if tree_hint.is_none() => tree_hint = Some(value.as_str()),
+                    "--incomplete-hint" if incomplete_hint.is_none() => {
+                        incomplete_hint = Some(value.as_str())
+                    }
                     "--hint" if hint.is_none() => hint = Some(value.as_str()),
                     "--identity-env" => identity_vars.push(value.as_str()),
                     _ => return Err(format!("invalid agent-pending option {flag}").into()),
@@ -159,6 +174,8 @@ mod native {
                 key: key.ok_or("missing --stale-key")?,
                 identity: caller(identity_vars)?,
                 hint,
+                tree_hint,
+                incomplete_hint,
             })
         }
     }
@@ -556,6 +573,41 @@ mod native {
         Ok(())
     }
 
+    fn shell_word(value: &str) -> String {
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+        {
+            return value.to_owned();
+        }
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+
+    fn tree_hint(template: &str, path: &str) -> String {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut text = template;
+        let mut output = String::new();
+        while let Some((prefix, token)) = text.split_once('{') {
+            output.push_str(prefix);
+            if let Some(rest) = token.strip_prefix("path}") {
+                output.push_str(&shell_word(path));
+                text = rest;
+            } else if let Some(rest) = token.strip_prefix("name}") {
+                output.push_str(&shell_word(name));
+                text = rest;
+            } else {
+                output.push('{');
+                text = token;
+            }
+        }
+        output.push_str(text);
+        output
+    }
+
     pub(crate) fn run(args: &[String]) -> CliOutput {
         let req = match Request::parse(args) {
             Ok(req) => req,
@@ -574,15 +626,20 @@ mod native {
                 unknown.push(json!({"reason":e.to_string()}));
             }
         }
-        let mut result = json!({"event":"worktree_agent_pending","agent":req.identity.as_ref().ok(),"identity_reason":req.identity.as_ref().err(),"complete":super::complete_pending_view(req.identity.is_ok(),unknown.len()),"pending":pending.len(),"unknown":unknown});
+        let complete = super::complete_pending_view(req.identity.is_ok(), unknown.len());
+        let (show_hint, show_incomplete) = super::summary_hints(complete, pending.len());
+        let mut result = json!({"event":"worktree_agent_pending","agent":req.identity.as_ref().ok(),"identity_reason":req.identity.as_ref().err(),"complete":complete,"pending":pending.len(),"unknown":unknown});
         let mut stderr = format!("WORKTREE_AGENT_PENDING {result}\n");
         for row in &pending {
             writeln!(stderr, "WORKTREE_AGENT_TREE {row}").unwrap();
+            if let (Some(template), Some(path)) = (req.tree_hint, row["path"].as_str()) {
+                writeln!(stderr, "  {}", tree_hint(template, path)).unwrap();
+            }
         }
-        if let Some(hint) = req
-            .hint
-            .filter(|_| !pending.is_empty() || result["complete"] != true)
-        {
+        if let Some(hint) = req.incomplete_hint.filter(|_| show_incomplete) {
+            writeln!(stderr, "  {hint}").unwrap();
+        }
+        if let Some(hint) = req.hint.filter(|_| show_hint) {
             writeln!(stderr, "  {hint}").unwrap();
         }
         result["pending"] = json!(pending);

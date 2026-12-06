@@ -128,6 +128,10 @@ fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
     let unknown = policy::agent_pending::complete_pending_view(true,1);
     proof { reveal_strlit("refs/heads/a"); reveal_strlit("refs/heads/b"); reveal_strlit("agent:x"); reveal_strlit("a"); reveal_strlit("b"); reveal_strlit(""); }
     assert(allocation && !other && !detached && !stale && released && !changed && !unknown);
+    let done = policy::agent_pending::summary_hints(true,0);
+    let owned = policy::agent_pending::summary_hints(true,1);
+    let unknown = policy::agent_pending::summary_hints(false,0);
+    assert(!done.0 && !done.1 && owned.0 && !owned.1 && unknown.0 && unknown.1);
     let command_line = policy::agent_pending::accept_identity_options(false);
     let double_declaration = policy::agent_pending::accept_identity_options(true);
     assert(command_line && !double_declaration);
@@ -208,11 +212,16 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
             "CHRONO_TEST_PENDING_SESSION=codex",
             "--hint",
             "Maintain the selected checkout.",
+            "--tree-hint",
+            "cd {path} or select {name}.",
+            "--incomplete-hint",
+            "Inspect incomplete registrations.",
         ]
         .map(String::from);
         let report = chrono_worktree::run(&args);
         assert_eq!(report.exit_code, 0, "{}", report.stderr);
         assert_eq!(report.stderr.matches("WORKTREE_AGENT_PENDING ").count(), 1);
+        fs::write(Path::new(&root).join("advisory"), &report.stderr).unwrap();
         fs::write(
             env::var_os("CHRONO_TEST_PENDING_REPORT").unwrap(),
             report.stdout,
@@ -223,7 +232,7 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let root = base.join("main");
-    let topic = base.join("working tree");
+    let topic = base.join("working tree's {name}");
     let report = base.join("report.json");
     let common = root.join(".git");
     let admin = common.join("worktrees/topic");
@@ -337,11 +346,30 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     configure_git("", attached);
     let missing = view(None, Some("creator"));
     assert_eq!(missing["complete"], false);
+    let advisory = || fs::read_to_string(root.join("advisory")).unwrap();
+    assert!(advisory().contains("  Inspect incomplete registrations.\n"));
+    assert!(!advisory().contains("  cd "));
     assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
     assert_eq!(missing["unknown"][0]["reason"], "creator_unknown");
+    let allocated_only = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":null,"allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
+    fs::write(&record, serde_json::to_vec(&allocated_only).unwrap()).unwrap();
+    let partial = view(Some("codex:claimant"), None);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["pending"][0]["matched_by"], json!(["allocation"]));
+    let lines = advisory();
+    assert!(
+        lines.find("  cd ").unwrap() < lines.find("  Inspect incomplete registrations.").unwrap()
+    );
     fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
     let creator = view(None, Some("creator"));
     assert_eq!(creator["complete"], true);
+    let quoted = r#"'working tree'"'"'s {name}'"#;
+    let expected = format!(
+        "  cd '{}/working tree'\"'\"'s {{name}}' or select {quoted}.\n",
+        base.display()
+    );
+    assert!(advisory().contains(&expected), "{}", advisory());
+    assert!(!advisory().contains("Inspect incomplete registrations"));
     assert_eq!(creator["pending"][0]["matched_by"], json!(["creator"]));
     assert_eq!(creator["pending"][0]["reason"], "no_stale_marker");
     assert_eq!(

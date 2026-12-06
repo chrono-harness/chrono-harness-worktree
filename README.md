@@ -25,6 +25,8 @@
 
 在仓库根目录运行 `mise exec -- ./check.sh`。检查脚本通过 mise 安装并选择仓库固定版本的 Verus，再运行本次变更涉及的检查。[工具版本](.config/mise/conf.d/chrono-harness.toml) · [安装脚本](.chrono-harness/ci/install.sh)
 
+`agent-pending` accepts `--tree-hint TEMPLATE` for each listed checkout and `--incomplete-hint TEXT` for a partial observation. In the per-checkout template, `{path}` expands to the checkout path and `{name}` to its basename. Both substitutions use POSIX shell quoting. `--hint TEXT` supplies one general message when the report contains pending checkouts or is incomplete.
+
 ## 续作登记失败的工作树
 
 若 `start` 已经创建并解锁分支，但清理目录漏登导致失败，先在该分支提交登记修复。从原协调检出运行 `chrono-worktree resume-start --host-root . --config .chrono-harness/worktree.json --plan .chrono-harness/state/worktrees/resume.json`。计划使用原收据的仓库相对路径和文件 SHA-256，以及目标的绝对路径、分支短名和当前完整提交。
