@@ -41,6 +41,27 @@ fn main() -> ExitCode {
     // find the fixture state for this and all configured invocations.
     let bin = env::var_os("PATH").unwrap();
     let case = Path::new(&bin).parent().unwrap();
+    let program = env::args_os().next().unwrap();
+    let invocation = Path::new(&program).file_name().unwrap().to_str().unwrap();
+    if matches!(invocation, "launchctl" | "systemctl") {
+        let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
+        let log = case.join("service-manager.log");
+        use std::io::Write as _;
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(log)
+                .unwrap(),
+            "{invocation} {arguments}"
+        )
+        .unwrap();
+        if case.join("reject-service-control").exists() {
+            eprintln!("fixture manager refused");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
     let cwd = env::current_dir().unwrap();
     let main = case.join("coordinator");
     let common = main.join(".git");

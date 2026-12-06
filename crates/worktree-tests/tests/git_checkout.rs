@@ -565,6 +565,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     let failed = policy::host_round_outcome(false, true);
     expect(failed.0 == 1);
     assert(failed.1@ == "failed"@);
+    expect(policy::service_record_matches(true,true,true));
+    expect(!policy::service_record_matches(false,true,true));
+    expect(!policy::service_record_matches(true,false,true));
+    expect(!policy::service_record_matches(true,true,false));
     let queued = policy::host_notification_outcome(true);
     expect(queued.0 == 0);
     assert(queued.1@ == "queued"@);
@@ -1614,6 +1618,9 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&home).unwrap();
         symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join("git")).unwrap();
+        for manager in ["launchctl", "systemctl"] {
+            symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join(manager)).unwrap();
+        }
         // The committed policy lookup uses PATH before it can read git.program.
         let child = Command::new(env::current_exe().unwrap())
             .args([
@@ -1982,4 +1989,82 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(round()["requests_consumed"], 0);
     assert!(!old.exists());
     assert_eq!(git_ref("refs/heads/older"), oldest);
+    // Existing service receipts may have been written by the aggregate installer.
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let queue = common.join("host");
+    let hash = hex::encode(Sha256::digest(queue.as_os_str().as_bytes()));
+    let label = format!("org.fixture.worktree.{}", &hash[..16]);
+    let home = Path::new(&env::var_os("HOME").unwrap()).to_owned();
+    let (manager, target, files) = if cfg!(target_os = "macos") {
+        let uid = fs::metadata(&home).unwrap().uid();
+        (
+            "launchd",
+            format!("gui/{uid}/{label}"),
+            vec![
+                home.join("Library/LaunchAgents")
+                    .join(format!("{label}.plist")),
+            ],
+        )
+    } else {
+        (
+            "systemd",
+            label.clone(),
+            ["service", "path", "timer"]
+                .map(|s| {
+                    home.join(".config/systemd/user")
+                        .join(format!("{label}.{s}"))
+                })
+                .to_vec(),
+        )
+    };
+    for f in &files {
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, b"old installed configuration").unwrap();
+    }
+    let record = json!({"manager":manager,"target":target,"files":files,"provider":"legacy","scope":"historical"});
+    let remove = || {
+        let cmd = [
+            "host-maintenance-uninstall",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--label-prefix",
+            "org.fixture.worktree",
+        ]
+        .map(str::to_owned);
+        chrono_worktree::run(&cmd)
+    };
+    for field in ["manager", "target", "files"] {
+        let mut bad = record.clone();
+        bad[field] = if field == "files" {
+            json!([queue.join("requests/unrelated")])
+        } else {
+            json!("other")
+        };
+        fs::write(&service_file, bad.to_string()).unwrap();
+        let rejected = remove();
+        assert_eq!(rejected.exit_code, 1);
+        assert!(rejected.stdout.is_empty());
+        assert!(service_file.exists() && !root.join("service-manager.log").exists());
+    }
+    fs::write(&service_file, record.to_string()).unwrap();
+    fs::write(root.join("reject-service-control"), b"").unwrap();
+    let refused = remove();
+    assert_eq!(refused.exit_code, 1, "{}", refused.stdout);
+    assert!(service_file.exists() && files.iter().all(|file| file.is_file()));
+    fs::remove_file(root.join("reject-service-control")).unwrap();
+    let removed = remove();
+    assert_eq!(removed.exit_code, 0, "{}", removed.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&removed.stdout).unwrap(),
+        json!({"status":"uninstalled"})
+    );
+    assert!(!service_file.exists() && files.iter().all(|file| !file.exists()));
+    assert!(requests.join("unrelated").exists() && queue.join("status.json").exists());
+    let log = fs::read_to_string(root.join("service-manager.log")).unwrap();
+    if manager == "launchd" {
+        assert!(log.ends_with(&format!("launchctl bootout {target}\n")));
+    } else {
+        assert!(log.ends_with(&format!("systemctl --user disable --now {label}.path {label}.timer\nsystemctl --user stop {label}.service\n")));
+    }
 }

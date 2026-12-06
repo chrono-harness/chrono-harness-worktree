@@ -379,6 +379,21 @@
       ],
       "details": "明确接管 main 的历史缓存时，migrate --adopt-cache 核实物理 main、完整 HEAD、逐项 dispose 路径及消费者释放，产生不可覆盖回执。已结束使用的证据别名可按 retire-evidence 逐项核路径、长度、摘要、保留原件、所有者及真实删除结果。分支或 detached 状态、已登记但完全缺失的检出，以及有消费者的旧分页数据，在核实原身份与排除条件后才可进行相应所有者升级。",
       "requires": []
+    },
+    {
+      "id": "worktree/host-service-removal",
+      "title": "卸载克隆登记的宿主工作树服务",
+      "behavior": "从主检出或关联检出，读取主检出声明的维护目录，并向所属用户的服务管理器停用并删除该克隆的服务。",
+      "acceptance": [
+        "管理器、目标和文件列表必须同时对应克隆的服务身份。",
+        "停用失败时保留登记和配置。成功后队列和上轮状态保留。"
+      ],
+      "requires": [
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/206"
+      ]
     }
   ],
   "deliveries": []
