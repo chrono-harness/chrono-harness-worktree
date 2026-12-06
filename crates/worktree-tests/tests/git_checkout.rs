@@ -583,10 +583,19 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::host_removal_allowed(true,false,true,false));
     expect(!policy::host_removal_allowed(true,true,false,false));
     expect(!policy::host_removal_allowed(true,true,true,true));
+    let equal = policy::retained_relation(true);
+    let ancestor = policy::retained_relation(false);
+    assert(equal@ == "equal"@);
+    assert(ancestor@ == "ancestor"@);
     expect(policy::checkpoint_change(0) == Some(false));
     expect(policy::checkpoint_change(1) == Some(true));
     expect(policy::checkpoint_change(2).is_none());
     expect(policy::checkpoint_change(-1).is_none());
+    expect(policy::finalize_checkpoint_allowed(true,false,true));
+    expect(!policy::finalize_checkpoint_allowed(false,false,true));
+    expect(!policy::finalize_checkpoint_allowed(false,true,true));
+    expect(!policy::finalize_checkpoint_allowed(true,false,false));
+    expect(policy::finalize_checkpoint_allowed(true,true,false));
     expect(policy::finalization_allowed(true,true));
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
@@ -1292,7 +1301,15 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         assert_eq!(out.exit_code, code, "{op}: {} {}", out.stdout, out.stderr);
         if args.last() == Some(&"--summary") && code != 0 {
             assert!(out.stdout.is_empty());
-            assert_eq!(out.stderr, "WORKTREE_RETAINED unmerged_index\n");
+            if op == "checkpoint" {
+                assert_eq!(out.stderr, "WORKTREE_RETAINED unmerged_index\n");
+            } else {
+                assert!(
+                    out.stderr.starts_with("WORKTREE_RETAINED "),
+                    "{}",
+                    out.stderr
+                );
+            }
             return Value::Null;
         }
         serde_json::from_str::<Value>(&out.stdout).unwrap()
@@ -1467,6 +1484,30 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     assert_eq!(fs::read(&index).unwrap(), b"new\0source\0");
     assert_eq!(fs::read(topic.join("later")).unwrap(), b"pending");
 
+    let mismatched = "ffffffffffffffffffffffffffffffffffffffff";
+    in_topic(
+        "finalize",
+        &["--branch", "wrong", "--writers-joined", "0", "--summary"],
+        73,
+        &[],
+    );
+    assert_eq!(read_ref(&local_ref), head);
+    in_topic(
+        "finalize",
+        &["--branch", "wrong", "--writers-joined", "1", "--summary"],
+        73,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(1),
+            commit(DEFAULT_MESSAGE, mismatched),
+            identity(&topic, mismatched),
+        ],
+    );
+    let head = read_ref(&local_ref);
+    assert_eq!(head, mismatched);
+    assert!(!remote_ref.exists());
+
     let pub_args = ["--branch", "topic", "--commit", "HEAD"];
     assert_eq!(
         in_topic(
@@ -1485,6 +1526,37 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             ]
         )["observed_tip"],
         head
+    );
+    for (requested, expected) in [(&head[..], "equal"), (BASE, "ancestor")] {
+        let mut steps = vec![
+            verify(&format!("{requested}^{{commit}}"), requested),
+            ref_format(),
+            ancestor(requested, "HEAD", 0),
+            push_url(&remote),
+            endpoint(&remote, &remote),
+            advertise(&head),
+        ];
+        if requested != head {
+            steps.push(fetch(&head));
+            steps.push(ancestor(requested, &head, 0));
+        }
+        let receipt = in_topic(
+            "publish",
+            &["--branch", "topic", "--commit", requested, "--summary"],
+            0,
+            &steps,
+        );
+        assert_eq!(
+            receipt,
+            json!({"event":"worktree_publication","status":"confirmed","branch":"topic",
+                   "required_commit":requested,"observed_tip":head,"relation":expected,"remote":"origin","endpoint":url})
+        );
+    }
+    in_topic(
+        "publish",
+        &["--branch", "different", "--commit", "HEAD", "--summary"],
+        73,
+        &[],
     );
     assert_eq!(
         in_topic(
@@ -1530,6 +1602,27 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             ]
         )["status"],
         "confirmed"
+    );
+    let no_change = in_topic(
+        "finalize",
+        &["--branch", "topic", "--writers-joined", "1", "--summary"],
+        0,
+        &[
+            unmerged(""),
+            add("source\0"),
+            diff(0),
+            identity(&topic, LANDED),
+            ref_format(),
+            ancestor(LANDED, "HEAD", 0),
+            push_url(&remote),
+            endpoint(&remote, &remote),
+            advertise(LANDED),
+        ],
+    );
+    assert_eq!(
+        no_change,
+        json!({"event":"worktree_publication","status":"confirmed","branch":"topic",
+        "required_commit":LANDED,"observed_tip":LANDED,"relation":"equal","remote":"origin","endpoint":url})
     );
     let landed = read_ref(&remote_ref);
     assert_eq!(landed, read_ref(&local_ref));
