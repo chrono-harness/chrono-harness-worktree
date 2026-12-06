@@ -195,7 +195,8 @@
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/151",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/216"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/216",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/218"
       ]
     },
     {

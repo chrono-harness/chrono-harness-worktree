@@ -26,6 +26,12 @@ pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     }
     (free as u128) * 100 < (total as u128) * (percent as u128)
 }
+/// Exact resume owns just the existing same-branch registration after both leases are acquired.
+pub fn registered_resume(exact: bool, lease: bool, requested_branch: bool, recovery: bool) -> (owned: bool)
+    ensures owned == (exact && lease && requested_branch && !recovery),
+{
+    exact && lease && requested_branch && !recovery
+}
 /// Reassignment may dispatch a branch change only with both current leases, a stable
 /// attachment and a checkout observed without staged, unstaged or untracked work.
 pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachment: bool, clean: bool) -> (allowed: bool)
@@ -36,7 +42,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, run};
+pub(crate) use native::{Policy, admission, resume_registered, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -100,6 +106,7 @@ mod native {
         base: &'a str,
         any: bool,
         allow_low_disk: bool,
+        resume_check: Option<Command>,
     }
 
     /// The existing allocator owns successful and deferred requests and emits their receipts.
@@ -255,7 +262,43 @@ mod native {
         Ok(())
     }
 
+    pub(crate) fn resume_registered(args: &[String]) -> crate::CliOutput {
+        // Exit 78 hands an unmodified selection to the host's existing allocator.
+        let result = run_mode(args, true);
+        match result {
+            Ok(report) if report["resume_started"] != true => crate::CliOutput {
+                exit_code: 78,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Ok(report) if report["status"] == "reused" => {
+                let receipt = json!({"event":"worktree_init","status":"reused","path":report["path"],
+                    "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
+                    "candidate_refusals":[],"maintenance":report["maintenance"]});
+                crate::CliOutput {
+                    exit_code: 0,
+                    stdout: format!("{receipt}\n"),
+                    stderr: String::new(),
+                }
+            }
+            Ok(report) => crate::CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("WORKTREE_FAILED {report}\n"),
+            },
+            Err(error) => crate::CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("E_WORKTREE: {error}\n"),
+            },
+        }
+    }
+
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
+        run_mode(args, false)
+    }
+
+    fn run_mode(args: &[String], resume: bool) -> Result<Value, String> {
         let [
             _,
             root_key,
@@ -312,6 +355,31 @@ mod native {
             .allocation
             .clone()
             .ok_or("host allocation policy is missing")?;
+        let (identity_options, resume_check) = if resume {
+            let split = identity_options
+                .iter()
+                .position(|s| s == "--resume-check")
+                .ok_or("missing resume check")?;
+            let (selectors, command) = identity_options.split_at(split);
+            let [_, program, arguments @ ..] = command else {
+                return Err("missing resume check program".into());
+            };
+            if program.is_empty() {
+                return Err("missing resume check program".into());
+            }
+            (
+                selectors,
+                Some(Command {
+                    program: program.clone(),
+                    args: arguments.to_vec(),
+                    timeout_seconds: 120,
+                    on_resume: false,
+                    when_file: None,
+                }),
+            )
+        } else {
+            (identity_options, None)
+        };
         if !identity_options.is_empty() {
             use crate::verified_attention::agent_pending;
             if !agent_pending::accept_identity_options(!policy.attribution_identity_env.is_empty())
@@ -351,6 +419,10 @@ mod native {
             relative_path(path)?;
         }
         let target = root.join(path);
+        if resume && (selection != "exact" || !target.join(".git").is_file() || target.is_symlink())
+        {
+            return Ok(json!({"resume_started":false}));
+        }
         let parent = fs::canonicalize(target.parent().ok_or("missing destination parent")?)
             .map_err(|e| e.to_string())?;
         let target = parent.join(target.file_name().ok_or("missing destination name")?);
@@ -361,6 +433,7 @@ mod native {
             base,
             any: selection == "any",
             allow_low_disk: override_disk == "1",
+            resume_check,
         };
         crate::start::with_report(
             &root,
@@ -383,7 +456,16 @@ mod native {
                         .ok_or("empty worktree inventory")?,
                 );
                 let result = allocate(r, &req, &policy, &main, &source.common, report);
-                if let Some(command) = &policy.notification {
+                if req.resume_check.is_some() {
+                    if report["resume_started"] == true {
+                        report["maintenance"] = match crate::host_cleanup::enqueue(&main) {
+                            Ok(installed) => {
+                                json!({"status":"queued","service_installed":installed})
+                            }
+                            Err(reason) => json!({"status":"unavailable","reason":reason}),
+                        };
+                    }
+                } else if let Some(command) = &policy.notification {
                     report["maintenance"] = match command.execute(r, &main, &main, &req.branch) {
                         Ok(()) => json!({"status":"queued"}),
                         Err(reason) => json!({"status":"unavailable","reason":reason}),
@@ -533,7 +615,13 @@ mod native {
     ) -> Result<(), String> {
         let branch_ref = format!("refs/heads/{}", req.branch);
         r.git(main, &["check-ref-format", &branch_ref])?;
-        let (base, base_ref, fetched_branch) = resolve_base(r, &req.root, req.base)?;
+        // Existing allocation resolves its base before examining candidates. Exact resume first
+        // establishes eligibility so falling through does not fetch or otherwise advance a ref.
+        let early_base = if req.resume_check.is_none() {
+            Some(resolve_base(r, &req.root, req.base)?)
+        } else {
+            None
+        };
         let source_common = common.canonicalize().map_err(|e| e.to_string())?;
         let maintenance = lock(&source_common, &policy.maintenance_lock)?;
         let per_path = |p: &Path| {
@@ -546,6 +634,20 @@ mod native {
         let initialization = lock(&source_common, &per_path(&req.target))?
             .ok_or("destination initialization is busy")?;
         let rows = r.inventory(main)?;
+        if req.resume_check.is_some() {
+            let candidate = rows
+                .iter()
+                .skip(1)
+                .find(|row| Path::new(&row["worktree"]) == req.target);
+            let same = candidate.and_then(|row| row.get("branch")) == Some(&branch_ref);
+            if !super::registered_resume(!req.any, maintenance.is_some(), same, false) {
+                return Ok(());
+            }
+        }
+        let (base, base_ref, fetched_branch) = match early_base {
+            Some(resolved) => resolved,
+            None => resolve_base(r, &req.root, req.base)?,
+        };
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
             (req.target.starts_with(other) && (req.target != other || other == main))
@@ -630,6 +732,26 @@ mod native {
                     }
                 }
             }
+        }
+        if let Some(check) = &req.resume_check {
+            let Some((path, identity, true, _)) = selected.as_ref() else {
+                return Ok(());
+            };
+            let pending = identity.metadata.join("chrono-worktree-allocation-pending");
+            let recovering = match fs::symlink_metadata(&pending) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => true,
+            };
+            if !super::registered_resume(
+                !req.any,
+                maintenance.is_some(),
+                identity.branch == branch_ref,
+                recovering,
+            ) || check.execute(r, path, main, &req.branch).is_err()
+            {
+                return Ok(());
+            }
+            report["resume_started"] = json!(true);
         }
         report["event"] = json!("worktree_init");
         report["base_revision"] = json!(base);
@@ -818,7 +940,9 @@ mod native {
             policy.attribute(&path, &source_common, &branch_ref, false, report);
         }
         report["allocation"] = json!(outcome);
-        report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
+        if req.resume_check.is_none() {
+            report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
+        }
         Ok(())
     }
 

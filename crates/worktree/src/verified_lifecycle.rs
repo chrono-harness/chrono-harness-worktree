@@ -320,10 +320,12 @@ mod allocation;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::allocation::{
     allocatable_head, allocation_can_switch, immediate_disk_check, insufficient_disk,
+    registered_resume,
 };
 #[cfg(verus_keep_ghost)]
 pub use allocation::{
     allocatable_head, allocation_can_switch, immediate_disk_check, insufficient_disk,
+    registered_resume,
 };
 
 #[cfg(verus_keep_ghost)]

@@ -137,6 +137,11 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list worktree` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
 
 
+The `resume-registered` entry accepts an exact attached destination, a compatible base and a host
+check command. An eligible checkout runs its existing resume preparation and updates its attribution
+under the allocation leases. It returns the original branch, resolved base and clone-local maintenance
+receipt. Code 78 lets the host continue an inapplicable request with its existing backend.
+
 `allocation-admission` checks a contributor request before the host starts its allocation backend.
 It accepts the host’s threshold and remedy text. Invalid inputs preserve the individual usage codes.
 For an explicit fresh destination, low available space returns 73 and queues one maintenance request.
