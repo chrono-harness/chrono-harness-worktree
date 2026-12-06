@@ -20,7 +20,7 @@ pub fn provider_outcome(code: u8) -> (outcome: ProviderOutcome)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::dispatch;
+pub(crate) use native::{dispatch, refusal_advisory};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -92,7 +92,18 @@ mod native {
         Ok(token.to_owned())
     }
 
+    /// An owned refusal uses the same host-declared pending command as a completed allocation.
+    pub(crate) fn refusal_advisory(args: &[String], routes: &str) -> Result<CliOutput, String> {
+        let allocation = args.get(1..15).ok_or("missing allocation arguments")?;
+        let mut request = allocation.to_vec();
+        request.splice(2..2, ["--routes".to_owned(), routes.to_owned()]);
+        routed(&request, true)
+    }
+
     pub(crate) fn dispatch(args: &[String]) -> Result<CliOutput, String> {
+        routed(args, false)
+    }
+    fn routed(args: &[String], advisory_only: bool) -> Result<CliOutput, String> {
         let [
             root_key,
             root,
@@ -175,6 +186,9 @@ mod native {
             validate_command(&command)?;
             Ok(command)
         };
+        if advisory_only {
+            return execute(&root, &spec(&routes.pending)?, &[]);
+        }
         let fallback = spec(&routes.fallback)?;
         if !policy.kinds.contains(kind)
             || name.is_empty()

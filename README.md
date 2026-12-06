@@ -150,6 +150,10 @@ provider. Otherwise the allocator inspects the pool under the maintenance and ch
 It prepares an eligible clean peer in place, or creates the requested sibling. A claim receipt
 includes the previous branch and HEAD, the reuse reason and the ordered candidate refusals.
 An interrupted claim can resume on the same physical checkout and Git registration.
+With `--selection exact`, an eligible checkout at the explicitly supplied destination can also
+be claimed and prepared. Its initialization lease covers the named checkout through preparation.
+A dirty or recent target and an already occupied branch produce a refusal and enqueue maintenance once.
+Hosts can set `CHRONO_WORKTREE_REFUSAL_ROUTES` to their contributor routes file to print its registered pending advisory after refusal.
 
 Use `resume-prepared` for an exact registration that requires an independently selected host
 preparation. It calls the same two host phases as `create-prepared` under the allocation leases.
