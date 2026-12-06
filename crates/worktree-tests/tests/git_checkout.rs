@@ -552,6 +552,10 @@ fn expect(value: bool) requires value { if !value { panic!(); } }
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     use policy::{allocatable_head, allocation_can_switch};
+    let read = policy::host_status_stream(Ok::<u8,u8>(17), 0);
+    expect(read.0 == 0 && read.1 == 17 && read.2 == 0);
+    let bad = policy::host_status_stream(Err::<u8,u8>(29), 0);
+    expect(bad.0 == 1 && bad.1 == 0 && bad.2 == 29);
     let queued = policy::host_notification_outcome(true);
     expect(queued.0 == 0);
     assert(queued.1@ == "queued"@);
@@ -1842,6 +1846,24 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         git_ref(&format!("refs/chrono-worktree/retained-head/{head}")),
         head
     );
+    let read_status = |path: &Path| {
+        let args = [
+            "host-maintenance-status",
+            "--host-root",
+            path.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        chrono_worktree::run(&args)
+    };
+    let observed = |path: &Path| {
+        let output = read_status(path);
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        serde_json::from_str::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        observed(&main),
+        json!({"service":null,"last_run":null,"pending":0})
+    );
     let notify = |path: &Path, expected_code| {
         let args = [
             "host-maintenance-notify",
@@ -1897,6 +1919,9 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         marker_count += 1;
     }
     assert_eq!(marker_count, 3);
+    let status_from_linked = observed(&old);
+    assert_eq!(status_from_linked["pending"], 4);
+    assert_eq!(status_from_linked, observed(&main));
     drop(lease);
     let sweep = round();
     assert_eq!(sweep["requests_consumed"], 3);
@@ -1904,6 +1929,24 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let status: Value =
         serde_json::from_slice(&fs::read(main.join(".git/host/status.json")).unwrap()).unwrap();
     assert_eq!(status["requests_consumed"], 3);
+    let snapshot = observed(&main);
+    assert_eq!(snapshot["last_run"], status);
+    assert_eq!(snapshot["pending"], 1);
+    let service_file = main.join(".git/host/service.json");
+    let service_bytes = fs::read(&service_file).unwrap();
+    assert_eq!(
+        snapshot["service"],
+        serde_json::from_slice::<Value>(&service_bytes).unwrap()
+    );
+    fs::write(&service_file, b"[").unwrap();
+    let failed = read_status(&main);
+    assert_eq!(failed.exit_code, 1);
+    assert!(failed.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_str::<Value>(&failed.stderr).unwrap()["status"],
+        "failed"
+    );
+    fs::write(&service_file, service_bytes).unwrap();
     assert_eq!(fs::read_dir(&requests).unwrap().count(), 1);
     assert!(requests.join("unrelated").is_file());
     assert_eq!(round()["requests_consumed"], 0);
