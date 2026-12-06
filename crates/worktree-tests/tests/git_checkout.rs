@@ -583,6 +583,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::host_removal_allowed(true,false,true,false));
     expect(!policy::host_removal_allowed(true,true,false,false));
     expect(!policy::host_removal_allowed(true,true,true,true));
+    expect(policy::checkpoint_change(0) == Some(false));
+    expect(policy::checkpoint_change(1) == Some(true));
+    expect(policy::checkpoint_change(2).is_none());
+    expect(policy::checkpoint_change(-1).is_none());
     expect(policy::finalization_allowed(true,true));
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
@@ -1286,6 +1290,11 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             .collect();
         assert_eq!(actual, expected, "{op} {args:?}: {}", out.stderr);
         assert_eq!(out.exit_code, code, "{op}: {} {}", out.stdout, out.stderr);
+        if args.last() == Some(&"--summary") && code != 0 {
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.stderr, "WORKTREE_RETAINED unmerged_index\n");
+            return Value::Null;
+        }
         serde_json::from_str::<Value>(&out.stdout).unwrap()
     };
     let in_topic =
@@ -1402,6 +1411,43 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         "unchanged"
     );
     assert_eq!(read_ref(&local_ref), head);
+    let compact = ["--message-file", msg.to_str().unwrap(), "--summary"];
+    let unchanged = in_topic(
+        "checkpoint",
+        &compact,
+        0,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(0),
+            identity(&topic, &head),
+        ],
+    );
+    assert_eq!(
+        unchanged,
+        json!({"event":"worktree_checkpoint", "status":"unchanged",
+                                  "branch":REF, "parent":head, "commit":head})
+    );
+    let next = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let changed = in_topic(
+        "checkpoint",
+        &compact,
+        0,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(1),
+            commit(MESSAGE, next),
+            identity(&topic, next),
+        ],
+    );
+    assert_eq!(
+        changed,
+        json!({"event":"worktree_checkpoint", "status":"committed",
+                                "branch":REF, "parent":head, "commit":next})
+    );
+    let head = read_ref(&local_ref);
+    assert_eq!(head, next);
 
     fs::write(topic.join("later"), "pending").unwrap();
     for (branch, joined) in [("topic", "0"), ("wrong", "1")] {
@@ -1598,6 +1644,14 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     read_conflict["stdout_file"] = json!(index);
     let conflict = in_topic("checkpoint", &["--message-file", ""], 2, &[read_conflict]);
     assert_eq!(conflict["error"], "unmerged index");
+    let mut read_conflict = unmerged("");
+    read_conflict["stdout_file"] = json!(index);
+    in_topic(
+        "checkpoint",
+        &["--message-file", "", "--summary"],
+        73,
+        &[read_conflict],
+    );
     assert_eq!(fs::read(&index).unwrap(), stages.as_bytes());
     assert_eq!(read_ref(&local_ref), landed);
     assert_eq!(fs::read(&message).unwrap(), DEFAULT_MESSAGE.as_bytes());
