@@ -145,6 +145,12 @@ The success receipt carries both objects and the maintenance result. A preparati
 retains the Git registration and reservation. Repeating the request for the same branch,
 base commit and path resumes preparation and preserves files already present.
 
+Use `resume-prepared` for an exact registration that requires an independently selected host
+preparation. It calls the same two host phases as `create-prepared` under the allocation leases.
+A failed preparation leaves a pending record in the existing checkout’s Git directory. The same
+branch, HEAD and base can resume the operation with the original contributor files. Successful
+completion emits the normal reused receipt and clone-local maintenance result.
+
 The `resume-registered` entry accepts an exact attached destination, a compatible base and a host
 check command. An eligible checkout runs its existing resume preparation and updates its attribution
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance
