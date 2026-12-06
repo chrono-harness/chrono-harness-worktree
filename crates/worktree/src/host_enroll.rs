@@ -80,7 +80,7 @@ fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, Stri
             "tools",
         ],
         &[
-            ("MISE_CEILING_PATHS", dir),
+            ("MISE_CEILING_PATHS", path_text(&runtime)?),
             ("MISE_TRUSTED_CONFIG_PATHS", dir),
         ],
     )?;

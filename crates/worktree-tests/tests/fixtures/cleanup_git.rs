@@ -44,7 +44,12 @@ fn main() -> ExitCode {
     let program = env::args_os().next().unwrap();
     let invocation = Path::new(&program).file_name().unwrap().to_str().unwrap();
     if invocation == "chrono-distribution" {
-        let snapshot = env::current_dir().unwrap().join("mise.toml");
+        let current = env::current_dir().unwrap();
+        assert_eq!(
+            Path::new(&env::var_os("MISE_CEILING_PATHS").unwrap()),
+            current.parent().unwrap()
+        );
+        let snapshot = current.join("mise.toml");
         assert_eq!(fs::read(&snapshot).unwrap(), b"committed fixture release");
         let source = case.join("fixture-worker");
         let bytes = fs::read(&source).unwrap();
