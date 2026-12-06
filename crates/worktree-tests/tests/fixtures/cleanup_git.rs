@@ -85,7 +85,9 @@ fn main() -> ExitCode {
     }
 
     match args {
-        ["cat-file", "blob", "HEAD:.chrono-harness/worktree.json"] if cwd == main => {
+        ["cat-file", "blob", "HEAD:.chrono-harness/worktree.json"]
+            if cwd == main || cwd == common =>
+        {
             io::stdout()
                 .write_all(&fs::read(common.join("committed-worktree.json")).unwrap())
                 .unwrap();
@@ -187,7 +189,7 @@ fn main() -> ExitCode {
             println!("{base}");
         }
         ["rev-parse", "--path-format=absolute", "--git-common-dir"]
-            if cwd == registrations.join("interrupted") =>
+            if cwd == main || checkout.is_some() || cwd == registrations.join("interrupted") =>
         {
             println!("{}", common.display());
         }

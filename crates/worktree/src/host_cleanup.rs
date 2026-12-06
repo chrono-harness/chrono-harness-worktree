@@ -12,10 +12,18 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
 {
     eligible && leased && attached && !pending_source
 }
+
+/// A lease or an absent service never suppresses a successfully published request.
+pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str))
+    ensures published ==> result.0 == 0 && result.1@ == "queued"@,
+            !published ==> result.0 == 1 && result.1@ == "unavailable"@,
+{
+    if published { (0, "queued") } else { (1, "unavailable") }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{receipt, run};
+pub(crate) use native::{notify, receipt, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -36,6 +44,75 @@ mod native {
     enum Outcome {
         Retained(String),
         Removed,
+    }
+
+    pub(crate) fn notify(args: &[String]) -> crate::CliOutput {
+        let published = match args {
+            [option, root] if option == "--host-root" => enqueue(Path::new(root)),
+            _ => Err("expected --host-root ROOT".into()),
+        };
+        let (exit_code, status) = super::host_notification_outcome(published.is_ok());
+        let receipt = match published {
+            Ok(installed) => json!({"status":status,"service_installed":installed}),
+            Err(reason) => json!({"status":status,"reason":reason}),
+        };
+        crate::CliOutput {
+            exit_code,
+            stdout: format!("{receipt}\n"),
+            stderr: String::new(),
+        }
+    }
+
+    fn enqueue(root: &Path) -> Result<bool, String> {
+        use std::ffi::OsStr;
+        use std::io::Read;
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, OpenOptionsExt},
+        };
+
+        let common = crate::publication::bootstrap_git(
+            root,
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+        )?;
+        let path = common
+            .strip_suffix(b"\n")
+            .ok_or("invalid Git common directory")?;
+        let common = Path::new(OsStr::from_bytes(path))
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        // The primary checkout owns the worker even when the caller is on another branch.
+        let (config, _) = committed_configuration(&common)?;
+        if config.automatic_cleanup.is_some() {
+            return Err("cleanup is assigned to the enrolled worktree owner".into());
+        }
+        let policy = config
+            .allocation
+            .ok_or("host allocation policy is missing")?;
+        let state = policy.queue_directory(&common)?;
+        let requests = crate::document::no_symlink_parents(&state, "requests")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&requests)
+            .map_err(|e| e.to_string())?;
+        let installed = state.join("service.json").is_file();
+        let mut id = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut id))
+            .map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(requests.join(hex::encode(id)))
+            .map_err(|e| e.to_string())?;
+        Ok(installed)
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
