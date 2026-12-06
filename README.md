@@ -152,6 +152,9 @@ includes the previous branch and HEAD, the reuse reason and the ordered candidat
 An interrupted claim can resume on the same physical checkout and Git registration.
 With `--selection exact`, an eligible checkout at the explicitly supplied destination can also
 be claimed and prepared. Its initialization lease covers the named checkout through preparation.
+A registered branch with incompatible history yields `WORKTREE_FAILED incompatible_base`
+when the resume provider holds the selected checkout lease and Git confirms the ancestry mismatch.
+The provider retains the checkout, queues maintenance and emits the configured pending advisory.
 A dirty or recent target and an already occupied branch produce a refusal and enqueue maintenance once.
 Hosts can set `CHRONO_WORKTREE_REFUSAL_ROUTES` to their contributor routes file to print its registered pending advisory after refusal.
 

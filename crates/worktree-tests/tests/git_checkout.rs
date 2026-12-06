@@ -611,6 +611,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
     expect(!policy::finalization_allowed(false,false));
+    expect(policy::incompatible_resume(true, 1));
+    expect(!policy::incompatible_resume(false, 1));
+    expect(!policy::incompatible_resume(true, 0));
+    expect(!policy::incompatible_resume(true, 128));
     expect(policy::candidate_path(true,false,None));
     expect(policy::candidate_path(false,true,None));
     expect(!policy::candidate_path(false,false,None));

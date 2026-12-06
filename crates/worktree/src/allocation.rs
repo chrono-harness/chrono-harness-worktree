@@ -38,6 +38,13 @@ pub fn registered_resume(selected: bool, lease: bool, requested_branch: bool, re
 {
     selected && lease && requested_branch && !recovery
 }
+/// A resume provider owns an ancestry refusal only when its registered checkout is selected
+/// and Git has positively reported that the requested base is not an ancestor.
+pub fn incompatible_resume(selected: bool, ancestry_status: i32) -> (refused: bool)
+    ensures refused == (selected && ancestry_status == 1),
+{
+    selected && ancestry_status == 1
+}
 /// The prepared allocator owns an implicit pool selection until a requested branch is registered.
 /// A retained reservation takes precedence over the newly attached branch on retry.
 pub fn fresh_selection(exact: bool, matching_branches: usize, reserved: bool) -> (selected: bool)
@@ -134,6 +141,7 @@ mod native {
         target: PathBuf,
         branch: String,
         base: &'a str,
+        requested_path: &'a str,
         any: bool,
         allow_low_disk: bool,
         resume_check: Option<Command>,
@@ -314,7 +322,7 @@ mod native {
                     stderr: String::new(),
                 }
             }
-            Ok(ref report) if let Some(reason) = report["named_refusal"].as_str() => {
+            Ok(ref report) if let Some(reason) = report["contributor_refusal"].as_str() => {
                 let mut stderr = format!("WORKTREE_FAILED {reason}\n");
                 if let Ok(routes) = std::env::var("CHRONO_WORKTREE_REFUSAL_ROUTES") {
                     match crate::contributor::refusal_advisory(args, &routes) {
@@ -538,6 +546,7 @@ mod native {
             target,
             branch: format!("{}/{kind}/{name}", policy.namespace),
             base,
+            requested_path: path,
             any: selection == "any",
             allow_low_disk: override_disk == "1",
             resume_check,
@@ -970,8 +979,12 @@ mod native {
                     now,
                     preparing,
                     claim.as_ref(),
+                    selected_registration,
                 ) {
-                    Ok((identity, same, marked)) => {
+                    Ok(Inspection::IncompatibleBase) => {
+                        return refuse_contributor(req, policy, report, "incompatible_base".into());
+                    }
+                    Ok(Inspection::Eligible(identity, same, marked)) => {
                         if preparing && !same {
                             let reason = if marked {
                                 "stale"
@@ -1011,7 +1024,7 @@ mod native {
                         } else {
                             reason
                         };
-                        return refuse_named(req, policy, report, refused);
+                        return refuse_contributor(req, policy, report, refused);
                     }
                     Err(reason) if !search_pool || row.get("branch") == Some(&branch_ref) => {
                         return Err(reason);
@@ -1093,7 +1106,7 @@ mod native {
                         req.target.display(),
                         req.branch
                     );
-                    return refuse_named(req, policy, report, reason);
+                    return refuse_contributor(req, policy, report, reason);
                 }
                 if branch.exit_code != 1 {
                     return Ok(());
@@ -1413,13 +1426,27 @@ mod native {
     }
 
     fn record_disk(req: &Request, policy: &Policy, report: &mut Value) -> Result<(), String> {
+        record_disk_for_target(req, policy, report, &req.target, &req.target)
+    }
+
+    fn record_disk_for_target(
+        req: &Request,
+        policy: &Policy,
+        report: &mut Value,
+        target: &Path,
+        displayed: &Path,
+    ) -> Result<(), String> {
         if req.allow_low_disk {
             let mut events = Vec::new();
-            for path in [&req.root, &req.target] {
+            for (path, label) in [
+                (req.root.as_path(), req.root.as_path()),
+                (target, displayed),
+            ] {
                 let (_, mut sample) =
                     sample_disk(path, policy.minimum_available_percent as u8, true)
                         .map_err(|(_, message)| message)?;
                 sample["event"] = json!("worktree_disk");
+                sample["path"] = json!(label);
                 events.push(sample);
             }
             report["disk"] = json!(events);
@@ -1427,15 +1454,22 @@ mod native {
         Ok(())
     }
 
-    fn refuse_named(
+    fn refuse_contributor(
         req: &Request,
         policy: &Policy,
         report: &mut Value,
         reason: String,
     ) -> Result<(), String> {
         report["contributor_started"] = json!(true);
-        record_disk(req, policy, report)?;
-        report["named_refusal"] = json!(reason);
+        let requested = req.root.join(req.requested_path);
+        record_disk_for_target(
+            req,
+            policy,
+            report,
+            &requested,
+            Path::new(req.requested_path),
+        )?;
+        report["contributor_refusal"] = json!(reason);
         Err(reason)
     }
 
@@ -1465,6 +1499,11 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    enum Inspection {
+        Eligible(CheckoutIdentity, bool, bool),
+        IncompatibleBase,
+    }
+
     fn inspect(
         r: &mut Runner,
         main: &Path,
@@ -1477,7 +1516,8 @@ mod native {
         now: u64,
         new_pool: bool,
         reserved: Option<&Claim>,
-    ) -> Result<(CheckoutIdentity, bool, bool), String> {
+        selected_registration: bool,
+    ) -> Result<Inspection, String> {
         let path = Path::new(&row["worktree"]);
         let branch = row
             .get("branch")
@@ -1526,7 +1566,7 @@ mod native {
                 == pool_claim::Attachment::Target
             {
                 check_pins(path, pins)?;
-                return Ok((id, true, false));
+                return Ok(Inspection::Eligible(id, true, false));
             }
         }
         let timestamp = head_timestamp(r, path)?;
@@ -1569,11 +1609,19 @@ mod native {
             reason
         })?;
         if same {
-            if r.command(path, &["merge-base", "--is-ancestor", base, "HEAD"])?
-                .exit_code
-                != 0
-            {
-                return Err("existing lane has an incompatible base".into());
+            let ancestry = r.command(path, &["merge-base", "--is-ancestor", base, "HEAD"])?;
+            if super::incompatible_resume(selected_registration, ancestry.exit_code) {
+                return Ok(Inspection::IncompatibleBase);
+            }
+            match ancestry.exit_code {
+                0 => {}
+                1 => return Err("existing lane has an incompatible base".into()),
+                _ => {
+                    return Err(format!(
+                        "cannot determine registered checkout ancestry: {}",
+                        ancestry.stderr
+                    ));
+                }
             }
         } else if !r
             .git(
@@ -1588,7 +1636,7 @@ mod native {
                 "reassignment requires a clean checkout".into()
             });
         }
-        Ok((id, same, stale))
+        Ok(Inspection::Eligible(id, same, stale))
     }
 
     impl Command {
