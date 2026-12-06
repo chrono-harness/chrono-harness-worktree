@@ -114,6 +114,7 @@ mod native {
         any: bool,
         allow_low_disk: bool,
         resume_check: Option<Command>,
+        prepared_resume: bool,
         fresh_prepare: Option<Command>,
     }
 
@@ -398,10 +399,11 @@ mod native {
             .allocation
             .clone()
             .ok_or("host allocation policy is missing")?;
-        let resume = mode == "resume-registered";
+        let prepared_resume = mode == "resume-prepared";
+        let resume = mode == "resume-registered" || prepared_resume;
         let fresh = mode == "create-prepared";
         let (identity_options, mut check) = if resume || fresh {
-            let command_flag = if fresh {
+            let command_flag = if fresh || prepared_resume {
                 "--preparation"
             } else {
                 "--resume-check"
@@ -422,7 +424,7 @@ mod native {
                 Some(Command {
                     program: program.clone(),
                     args: arguments.to_vec(),
-                    timeout_seconds: if fresh { 1800 } else { 120 },
+                    timeout_seconds: if fresh || prepared_resume { 1800 } else { 120 },
                     on_resume: false,
                     when_file: None,
                 }),
@@ -488,6 +490,7 @@ mod native {
             any: selection == "any",
             allow_low_disk: override_disk == "1",
             resume_check,
+            prepared_resume,
             fresh_prepare: check,
         };
         crate::start::with_report(
@@ -853,17 +856,51 @@ mod native {
                 return Ok(());
             };
             let pending = identity.metadata.join("chrono-worktree-allocation-pending");
-            let recovering = match fs::symlink_metadata(&pending) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                _ => true,
-            };
+            let metadata = fs::symlink_metadata(&pending);
+            let ours = req.prepared_resume
+                && metadata.as_ref().is_ok_and(|m| m.is_file())
+                && fs::read(&pending).map_err(|e| e.to_string())?
+                    == format!(
+                        "resume-prepared\n{}\n{}\n{}\n",
+                        identity.branch, identity.head, base
+                    )
+                    .as_bytes();
+            let occupied = !matches!(metadata,Err(e) if e.kind()==std::io::ErrorKind::NotFound);
             if !super::registered_resume(
                 !req.any,
                 maintenance.is_some(),
                 identity.branch == branch_ref,
-                recovering,
-            ) || check.execute(r, path, main, &req.branch).is_err()
-            {
+                occupied && !ours,
+            ) {
+                return Ok(());
+            }
+            if ours {
+                report["contributor_started"] = json!(true);
+            }
+            if req.prepared_resume {
+                let reference = if base_ref.is_empty() {
+                    &base
+                } else {
+                    &base_ref
+                };
+                match check.preparation(r, main, path, "check", &base, reference)? {
+                    Some(fields) => report["validation"] = fields,
+                    None if !ours => return Ok(()),
+                    None => return Err("host declined its unfinished resume preparation".into()),
+                }
+                if !ours {
+                    use std::io::Write;
+                    let mut marker = fs::File::create_new(&pending).map_err(|e| e.to_string())?;
+                    report["contributor_started"] = json!(true);
+                    writeln!(
+                        marker,
+                        "resume-prepared\n{}\n{}\n{}",
+                        identity.branch, identity.head, base
+                    )
+                    .and_then(|()| marker.sync_all())
+                    .map_err(|e| e.to_string())?;
+                }
+            } else if check.execute(r, path, main, &req.branch).is_err() {
                 return Ok(());
             }
             report["contributor_started"] = json!(true);
@@ -1064,7 +1101,14 @@ mod native {
         // Persist pending initialization on the physical Git attachment. A failed
         // restore can then be completed by a repeated request for this same lane.
         let pending = current.metadata.join("chrono-worktree-allocation-pending");
-        let identity = format!("{}\n{}\n", current.branch, current.head);
+        let identity = if req.prepared_resume {
+            format!(
+                "resume-prepared\n{}\n{}\n{}\n",
+                current.branch, current.head, base
+            )
+        } else {
+            format!("{}\n{}\n", current.branch, current.head)
+        };
         if outcome != "reused" {
             use std::io::Write;
             let mut marker = fs::File::create_new(&pending).map_err(|e| e.to_string())?;
@@ -1085,7 +1129,12 @@ mod native {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.to_string()),
         };
-        if let Some(command) = &req.fresh_prepare {
+        let preparation = if req.prepared_resume {
+            req.resume_check.as_ref()
+        } else {
+            req.fresh_prepare.as_ref()
+        };
+        if let Some(command) = preparation {
             let reference = if base_ref.is_empty() {
                 &base
             } else {
