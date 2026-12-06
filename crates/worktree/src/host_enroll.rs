@@ -282,10 +282,12 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     }
     let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":"chrono-worktree",
         "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
+    let mut activation_attempted = false;
     let update = (|| {
         for (path, data) in layout.files.iter().zip(&configs) {
             publish(path, data)?;
         }
+        activation_attempted = true;
         activate(&layout)?;
         lock.stable()?;
         publish(
@@ -295,6 +297,28 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     })();
     if let Err(reason) = update {
         let mut errors = vec![reason];
+        if activation_attempted {
+            // A failed manager operation can have activated one of the units.
+            // Stop this installation before restoring configuration on disk.
+            let stopped = if layout.manager == "launchd" {
+                stop(&layout.state, "launchctl", &["bootout", &layout.target])
+            } else {
+                stop(
+                    &layout.state,
+                    "systemctl",
+                    &[
+                        "--user",
+                        "disable",
+                        "--now",
+                        &format!("{}.path", layout.label),
+                        &format!("{}.timer", layout.label),
+                    ],
+                )
+            };
+            if let Err(error) = stopped {
+                errors.push(error);
+            }
+        }
         for (path, previous) in layout.files.iter().zip(&old) {
             let restored = match previous {
                 Some(data) => publish(path, data),
