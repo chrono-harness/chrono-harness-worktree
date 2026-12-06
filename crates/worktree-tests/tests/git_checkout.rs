@@ -550,6 +550,15 @@ verus! {
 fn expect(value: bool) requires value { if !value { panic!(); } }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn only_unavailable_contributor_providers_advance() {
+    use policy::{provider_outcome, ProviderOutcome};
+    expect(matches!(provider_outcome(0), ProviderOutcome::Accepted));
+    expect(matches!(provider_outcome(78), ProviderOutcome::Unavailable));
+    expect(matches!(provider_outcome(2), ProviderOutcome::Failed));
+    expect(matches!(provider_outcome(124), ProviderOutcome::Failed));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     use policy::{allocatable_head, allocation_can_switch};
     let read = policy::host_status_stream(Ok::<u8,u8>(17), 0);
@@ -926,6 +935,93 @@ fn digest_stream_size_counts_the_last_bytes_without_wrapping() {
 #[cfg(not(verus_keep_ghost))]
 #[path = "fixtures/allocation.rs"]
 mod allocation_fixture;
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn contributor_dispatch_runs_the_selected_providers_and_preserves_terminal_outcomes() {
+    use allocation_fixture::Host;
+    use serde_json::json;
+    let host = Host::new("contributor_dispatch", json!({}));
+    let root = host.base.join("source");
+    let trace = root.join("calls");
+    let command = |label: &str, exit: u8| {
+        json!([
+            "/bin/sh",
+            "-c",
+            "echo \"$0\" >> calls; echo \"$1\"; echo \"$0\" >&2; exit \"$2\"",
+            label,
+            "{name}",
+            exit.to_string()
+        ])
+    };
+    let presenter = json!(["/bin/sh", "-c", "echo present >> calls; /bin/cat"]);
+    let mut routes = json!({
+        "exact": [{"command":command("declined",78)}, {"command":command("accepted",0),"present":presenter}],
+        "any": [{"command":command("busy",73)}],
+        "pending": command("advisory",1), "fallback":command("fallback",5), "timeout_seconds":10
+    });
+    let call = |routes: &serde_json::Value, selection, name, code, labels, stdout| {
+        fs::write(
+            root.join("routes.json"),
+            serde_json::to_vec(routes).unwrap(),
+        )
+        .unwrap();
+        fs::write(&trace, "").unwrap();
+        let args = [
+            "allocate-contributor",
+            "--host-root",
+            root.to_str().unwrap(),
+            "--routes",
+            "routes.json",
+            "--kind",
+            "math",
+            "--name",
+            name,
+            "--path",
+            "../elsewhere",
+            "--base",
+            "HEAD",
+            "--selection",
+            selection,
+            "--allow-low-disk",
+            "0",
+        ]
+        .map(str::to_owned);
+        let outcome = chrono_worktree::run(&args);
+        assert_eq!(outcome.exit_code, code, "{outcome:?}");
+        assert_eq!(outcome.stdout, stdout);
+        assert_eq!(fs::read_to_string(&trace).unwrap(), labels);
+        outcome.stderr
+    };
+    assert_eq!(
+        call(
+            &routes,
+            "exact",
+            "two words",
+            0,
+            "declined\naccepted\npresent\nadvisory\n",
+            "two words\n"
+        ),
+        "declined\naccepted\nadvisory\n"
+    );
+    call(&routes, "any", "one", 73, "busy\n", "one\n");
+    call(&routes, "any", "bad/name", 5, "fallback\n", "bad/name\n");
+    routes["any"][0]["command"] = command("absent", 78);
+    call(&routes, "any", "one", 5, "absent\nfallback\n", "one\n");
+    routes["exact"][1]["present"] = command("broken", 78);
+    call(
+        &routes,
+        "exact",
+        "one",
+        78,
+        "declined\naccepted\nbroken\n",
+        "one\n",
+    );
+    routes["exact"][1]["present"] = json!([]);
+    assert!(call(&routes, "exact", "one", 2, "", "").contains("empty contributor command"));
+    routes["any"][0]["command"] = json!(["{host}/missing-executable"]);
+    assert!(call(&routes, "any", "one", 2, "", "").contains("executable not found"));
+}
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
