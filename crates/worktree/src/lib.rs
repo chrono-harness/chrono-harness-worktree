@@ -401,8 +401,10 @@ pub fn run(args: &[String]) -> CliOutput {
         return host_cleanup::receipt(&args[..args.len() - 1]);
     }
     if let [cmd, host_flag, _, message_flag, _, summary] = args {
-        if cmd == "checkpoint" && host_flag == "--host-root"
-            && message_flag == "--message-file" && summary == "--summary"
+        if cmd == "checkpoint"
+            && host_flag == "--host-root"
+            && message_flag == "--message-file"
+            && summary == "--summary"
         {
             return publication::checkpoint_summary(&args[..5]);
         }

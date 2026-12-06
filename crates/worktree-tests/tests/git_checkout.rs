@@ -1412,17 +1412,40 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     );
     assert_eq!(read_ref(&local_ref), head);
     let compact = ["--message-file", msg.to_str().unwrap(), "--summary"];
-    let unchanged = in_topic("checkpoint", &compact, 0, &[
-        unmerged(""), add("new\0source\0"), diff(0), identity(&topic, &head),
-    ]);
-    assert_eq!(unchanged, json!({"event":"worktree_checkpoint", "status":"unchanged",
-                                  "branch":REF, "parent":head, "commit":head}));
+    let unchanged = in_topic(
+        "checkpoint",
+        &compact,
+        0,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(0),
+            identity(&topic, &head),
+        ],
+    );
+    assert_eq!(
+        unchanged,
+        json!({"event":"worktree_checkpoint", "status":"unchanged",
+                                  "branch":REF, "parent":head, "commit":head})
+    );
     let next = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    let changed = in_topic("checkpoint", &compact, 0, &[
-        unmerged(""), add("new\0source\0"), diff(1), commit(MESSAGE, next), identity(&topic, next),
-    ]);
-    assert_eq!(changed, json!({"event":"worktree_checkpoint", "status":"committed",
-                                "branch":REF, "parent":head, "commit":next}));
+    let changed = in_topic(
+        "checkpoint",
+        &compact,
+        0,
+        &[
+            unmerged(""),
+            add("new\0source\0"),
+            diff(1),
+            commit(MESSAGE, next),
+            identity(&topic, next),
+        ],
+    );
+    assert_eq!(
+        changed,
+        json!({"event":"worktree_checkpoint", "status":"committed",
+                                "branch":REF, "parent":head, "commit":next})
+    );
     let head = read_ref(&local_ref);
     assert_eq!(head, next);
 
@@ -1623,7 +1646,12 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     assert_eq!(conflict["error"], "unmerged index");
     let mut read_conflict = unmerged("");
     read_conflict["stdout_file"] = json!(index);
-    in_topic("checkpoint", &["--message-file", "", "--summary"], 73, &[read_conflict]);
+    in_topic(
+        "checkpoint",
+        &["--message-file", "", "--summary"],
+        73,
+        &[read_conflict],
+    );
     assert_eq!(fs::read(&index).unwrap(), stages.as_bytes());
     assert_eq!(read_ref(&local_ref), landed);
     assert_eq!(fs::read(&message).unwrap(), DEFAULT_MESSAGE.as_bytes());

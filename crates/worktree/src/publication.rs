@@ -92,7 +92,10 @@ mod native {
                     stderr: String::new(),
                 };
             }
-            Ok(report) => report["error"].as_str().unwrap_or("checkpoint failed").to_owned(),
+            Ok(report) => report["error"]
+                .as_str()
+                .unwrap_or("checkpoint failed")
+                .to_owned(),
             Err(error) => error,
         };
         let reason = match failure.as_str() {
@@ -183,7 +186,8 @@ mod native {
                 }
                 let row = matching.pop().unwrap();
                 if matches!(operation, Operation::Checkpoint(_))
-                    && row.contains_key("detached") && id.branch == "HEAD"
+                    && row.contains_key("detached")
+                    && id.branch == "HEAD"
                 {
                     return Err("checkpoint requires an attached branch".into());
                 }
@@ -259,7 +263,8 @@ mod native {
             b"Checkpoint working tree before publication\n".to_vec()
         } else {
             let message_path = path.join(file);
-            fs::read(&message_path).map_err(|error| format!("{}: {error}", message_path.display()))?
+            fs::read(&message_path)
+                .map_err(|error| format!("{}: {error}", message_path.display()))?
         };
         if !r.git(path, &["ls-files", "--unmerged", "-z"])?.is_empty() {
             return Err("unmerged index".into());
