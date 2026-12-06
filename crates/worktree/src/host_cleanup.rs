@@ -47,7 +47,9 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{notify, queue_for_checkout, receipt, round_receipt, run, status};
+pub(crate) use native::{
+    enqueue, notify, primary_checkout, queue_for_checkout, receipt, round_receipt, run, status,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -117,7 +119,7 @@ mod native {
         policy.queue_directory(&common)
     }
 
-    fn enqueue(root: &Path) -> Result<bool, String> {
+    pub(crate) fn enqueue(root: &Path) -> Result<bool, String> {
         use std::io::Read;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
@@ -316,6 +318,27 @@ mod native {
         )
     }
 
+    pub(crate) fn primary_checkout(root: &Path) -> Result<String, String> {
+        let inventory = crate::publication::bootstrap_git(
+            root,
+            &[
+                "--no-replace-objects",
+                "worktree",
+                "list",
+                "--porcelain",
+                "-z",
+            ],
+        )?;
+        let rows = crate::start::parse_inventory(
+            std::str::from_utf8(&inventory).map_err(|e| e.to_string())?,
+        )?;
+        let primary = rows
+            .first()
+            .and_then(|row| row.get("worktree"))
+            .ok_or("empty worktree inventory")?;
+        Ok(primary.clone())
+    }
+
     pub(crate) fn round_receipt(args: &[String]) -> crate::CliOutput {
         let result = (|| -> Result<Value, String> {
             let [operation, option, root] = args else {
@@ -324,24 +347,8 @@ mod native {
             if operation != "host-maintenance" || option != "--host-root" {
                 return Err("expected --host-root ROOT".into());
             }
-            let inventory = crate::publication::bootstrap_git(
-                Path::new(root),
-                &[
-                    "--no-replace-objects",
-                    "worktree",
-                    "list",
-                    "--porcelain",
-                    "-z",
-                ],
-            )?;
-            let rows = crate::start::parse_inventory(
-                std::str::from_utf8(&inventory).map_err(|e| e.to_string())?,
-            )?;
-            let primary = rows
-                .first()
-                .and_then(|row| row.get("worktree"))
-                .ok_or("empty worktree inventory")?;
-            run(&[operation.clone(), option.clone(), primary.clone()])
+            let primary = primary_checkout(Path::new(root))?;
+            run(&[operation.clone(), option.clone(), primary])
         })();
         match result {
             Ok(report) => {

@@ -334,9 +334,9 @@ pub use publication::finalization_allowed;
 #[path = "host_service.rs"]
 mod host_service;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::host_service::service_record_matches;
+pub use crate::host_service::{service_record_matches, service_update_allowed};
 #[cfg(verus_keep_ghost)]
-pub use host_service::service_record_matches;
+pub use host_service::{service_record_matches, service_update_allowed};
 
 #[cfg(verus_keep_ghost)]
 #[path = "host_cleanup.rs"]

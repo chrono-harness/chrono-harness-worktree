@@ -394,6 +394,22 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/206"
       ]
+    },
+    {
+      "id": "worktree/host-service-installation",
+      "title": "登记宿主自动维护服务",
+      "behavior": "安装或刷新克隆的固定维护程序，使用主检出提交登记的发行，在当前用户的服务管理器中启用队列和定时维护。",
+      "acceptance": [
+        "程序字节通过发行摘要校验后复制到共享运行目录。",
+        "服务管理器激活成功后登记服务并排入一个请求。",
+        "拒绝不一致的登记和此前无关的配置。管理器拒绝后可重试。"
+      ],
+      "requires": [
+        "worktree/host-allocation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/208"
+      ]
     }
   ],
   "deliveries": []
