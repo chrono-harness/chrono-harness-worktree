@@ -11,7 +11,7 @@
 
 `chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。
 
-`chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。具名删除及到龄清理可加 `--summary` 输出逐项收据。
+`chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。具名删除及到龄清理可加 `--summary` 输出逐项收据。
 
 宿主可用 `allocation.removal_timeout_seconds` 单独指定原生 Git 删除的时限。其余 Git 调用沿用 `timeout_seconds`。若原生删除在指针移除后中断，具名重试核对操作前记录的目录与登记身份，将所有剩余文件和登记元数据保存到收据的 `recovery_directory` 后再注销登记。没有匹配记录的异常检出保留现场，自动维护也会保留它们。失败收据包含已经保全的本地引用。
 

@@ -13,6 +13,19 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
     eligible && leased && attached && !pending_source
 }
 
+/// A queue read preserves the submitted document on the stream selected by its result.
+pub fn host_status_stream<S>(result: Result<S, S>, empty: S) -> (out: (u8, S, S))
+    ensures match result {
+        Ok(document) => out == (0u8, document, empty),
+        Err(reason) => out == (1u8, empty, reason),
+    },
+{
+    match result {
+        Ok(document) => (0, document, empty),
+        Err(reason) => (1, empty, reason),
+    }
+}
+
 /// A lease or an absent service never suppresses a successfully published request.
 pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str))
     ensures published ==> result.0 == 0 && result.1@ == "queued"@,
@@ -23,7 +36,7 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{notify, receipt, run};
+pub(crate) use native::{notify, receipt, run, status};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -63,13 +76,9 @@ mod native {
         }
     }
 
-    fn enqueue(root: &Path) -> Result<bool, String> {
+    fn queue_for_checkout(root: &Path) -> Result<PathBuf, String> {
         use std::ffi::OsStr;
-        use std::io::Read;
-        use std::os::unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, OpenOptionsExt},
-        };
+        use std::os::unix::ffi::OsStrExt;
 
         let common = crate::publication::bootstrap_git(
             root,
@@ -94,7 +103,14 @@ mod native {
         let policy = config
             .allocation
             .ok_or("host allocation policy is missing")?;
-        let state = policy.queue_directory(&common)?;
+        policy.queue_directory(&common)
+    }
+
+    fn enqueue(root: &Path) -> Result<bool, String> {
+        use std::io::Read;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let state = queue_for_checkout(root)?;
         let requests = crate::document::no_symlink_parents(&state, "requests")?;
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -116,6 +132,58 @@ mod native {
             .open(requests.join(hex::encode(id)))
             .map_err(|e| e.to_string())?;
         Ok(installed)
+    }
+
+    fn optional_record(state: &Path, name: &str) -> Result<Value, String> {
+        let path = crate::document::no_symlink_parents(state, name)?;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn read_status(root: &Path) -> Result<Value, String> {
+        let state = queue_for_checkout(root)?;
+        let service = optional_record(&state, "service.json")?;
+        let last_run = optional_record(&state, "status.json")?;
+        let requests = crate::document::no_symlink_parents(&state, "requests")?;
+        let pending = match std::fs::read_dir(&requests) {
+            Ok(mut entries) => entries
+                .try_fold(0usize, |n, entry| entry.map(|_| n + 1))
+                .map_err(|e| e.to_string())?,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                0
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(json!({"service":service,"last_run":last_run,"pending":pending}))
+    }
+
+    pub(crate) fn status(args: &[String]) -> crate::CliOutput {
+        let result = match args {
+            [option, root] if option == "--host-root" => read_status(Path::new(root)),
+            _ => Err("expected --host-root ROOT".into()),
+        };
+        let document = result
+            .map(|receipt| format!("{receipt}\n"))
+            .map_err(|reason| {
+                let receipt = json!({"status":"failed","reason":reason});
+                format!("{receipt}\n")
+            });
+        let (exit_code, stdout, stderr) = super::host_status_stream(document, String::new());
+        crate::CliOutput {
+            exit_code,
+            stdout,
+            stderr,
+        }
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
