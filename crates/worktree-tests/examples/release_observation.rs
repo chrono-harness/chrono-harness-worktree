@@ -41,7 +41,12 @@ fn main() -> Result<(), String> {
     let core = tag.strip_prefix('v').unwrap_or(tag);
     let core = core.split_once('-').map_or(core, |(version, _)| version);
     let version_matches = version == &format!("{} {core}", program());
-    let help_matches = grep("-F", help_fragment(), help_file)?;
+    let help_matches = grep("-F", help_fragment(), help_file)?
+        && grep(
+            "-Fx",
+            "chrono-worktree host-maintenance-notify --host-root ROOT",
+            help_file,
+        )?;
     let admitted = accepts(version_matches, help_matches);
     if admitted {
         Ok(())
