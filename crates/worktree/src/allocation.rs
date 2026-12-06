@@ -21,6 +21,9 @@ pub fn immediate_disk_check(overridden: bool, reuse_any: bool, existing_director
 pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     ensures low == ((free as int) * 100 < (total as int) * (percent as int)),
 {
+    proof {
+        vstd::arithmetic::mul::lemma_mul_upper_bound(total as int, u64::MAX as int, percent as int, u8::MAX as int);
+    }
     (free as u128) * 100 < (total as u128) * (percent as u128)
 }
 /// Reassignment may dispatch a branch change only with both current leases, a stable
