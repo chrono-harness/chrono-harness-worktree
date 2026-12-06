@@ -1884,7 +1884,19 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         assert_eq!(from_linked.join().unwrap(), installed);
     });
     assert!(old.exists());
-    assert_eq!(fs::read_dir(&requests).unwrap().count(), 4);
+    let mut marker_count = 0;
+    for item in fs::read_dir(&requests).unwrap() {
+        let name = item.unwrap().file_name();
+        if name == "unrelated" {
+            continue;
+        }
+        let bytes = hex::decode(name.to_str().unwrap()).unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[6] >> 4, 4);
+        assert_eq!(bytes[8] >> 6, 2);
+        marker_count += 1;
+    }
+    assert_eq!(marker_count, 3);
     drop(lease);
     let sweep = round();
     assert_eq!(sweep["requests_consumed"], 3);

@@ -106,6 +106,9 @@ mod native {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut random| random.read_exact(&mut id))
             .map_err(|e| e.to_string())?;
+        // The queue protocol uses the simple hexadecimal form of a version 4 UUID.
+        id[6] = (id[6] & 0x0f) | 0x40;
+        id[8] = (id[8] & 0x3f) | 0x80;
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
