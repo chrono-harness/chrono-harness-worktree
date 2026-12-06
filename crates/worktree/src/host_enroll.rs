@@ -1,0 +1,337 @@
+// Included by host_service's native backend, which also owns removal and locking.
+fn checked_process(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut environment = [
+        "PATH",
+        "HOME",
+        "MISE_DATA_DIR",
+        "MISE_INSTALLS_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+    ]
+    .into_iter()
+    .filter_map(|key| env::var(key).ok().map(|v| (key.to_owned(), v)))
+    .collect::<std::collections::BTreeMap<_, _>>();
+    for &(key, value) in extra {
+        environment.insert(key.to_owned(), value.to_owned());
+    }
+    let command = CommandSpec {
+        program: program.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        env: environment,
+        timeout_seconds: 180,
+        output_limit_bytes: 1024 * 1024,
+    };
+    let result = run_process(cwd, &command, &[])?;
+    if result.exit_code != 0 {
+        return Err(format!(
+            "{program} exited {}: {}",
+            result.exit_code,
+            result.stderr.trim()
+        ));
+    }
+    Ok(result.stdout)
+}
+
+fn path_text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or_else(|| format!("unsupported service path {}", path.display()))
+}
+
+fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    crate::document::relative_path(pin)?;
+    let config = crate::publication::bootstrap_git(
+        primary,
+        &[
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            &format!("HEAD:{pin}"),
+        ],
+    )?;
+    let runtime = no_symlink_parents(state, "runtime")?;
+    fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+    let snapshot = tempfile::tempdir_in(&runtime).map_err(|e| e.to_string())?;
+    fs::write(snapshot.path().join("mise.toml"), config).map_err(|e| e.to_string())?;
+    let dir = path_text(snapshot.path())?;
+    // Resolve through the distribution owner against immutable Git bytes, even
+    // if the linked caller selects a different release in its own checkout.
+    let receipt = checked_process(
+        snapshot.path(),
+        "chrono-distribution",
+        &[
+            "install-http",
+            "--host-root",
+            dir,
+            "--pin",
+            "mise.toml",
+            "--repository",
+            "chrono-harness/chrono-harness-worktree",
+            "--program",
+            "chrono-worktree",
+            "--reserved",
+            "tools",
+        ],
+        &[
+            ("MISE_CEILING_PATHS", dir),
+            ("MISE_TRUSTED_CONFIG_PATHS", dir),
+        ],
+    )?;
+    let bound: serde_json::Value = serde_json::from_str(&receipt).map_err(|e| e.to_string())?;
+    if bound["installed"] != true || bound["program"] != "chrono-worktree" {
+        return Err("no release for this worker platform".into());
+    }
+    let digest = bound["sha256"]
+        .as_str()
+        .filter(|v| crate::document::valid_digest(v))
+        .ok_or("invalid worker digest")?;
+    let source = bound["path"].as_str().ok_or("missing worker path")?;
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+        .map_err(|e| e.to_string())?;
+    if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("worker must be a regular executable".into());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(&runtime).map_err(|e| e.to_string())?;
+    let (observed, bytes) = crate::document::copy_hashed(input, temporary.as_file_mut())?;
+    if !crate::process::executable_matches(Some(digest), &observed)
+        || bound["size"].as_u64() != Some(bytes)
+    {
+        return Err("copied worker differs from its release".into());
+    }
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let destination = no_symlink_parents(&runtime, &format!("chrono-worktree-{digest}"))?;
+    temporary.persist(&destination).map_err(|e| e.to_string())?;
+    Ok(destination)
+}
+
+fn unit_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "%%")
+}
+fn unit_arg(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        unit_escape(value).replace('"', "\\\"").replace('$', "$$")
+    )
+}
+
+fn config_bytes(
+    layout: &ServiceLayout,
+    primary: &Path,
+    worker: &Path,
+    requests: &Path,
+) -> Result<Vec<Vec<u8>>, String> {
+    let worker = path_text(worker)?;
+    let primary = path_text(primary)?;
+    let queue = path_text(requests)?;
+    let label = &layout.label;
+    if layout.manager == "launchd" {
+        let value = json!({"Label":label,"ProgramArguments":[worker,"host-maintenance","--host-root",primary],
+                        "RunAtLoad":true,"StartInterval":900,"WatchPaths":[queue],"WorkingDirectory":primary,
+                        "ProcessType":"Background","StandardOutPath":layout.state.join("worker.log"),"StandardErrorPath":layout.state.join("worker.log")});
+        let tmp = tempfile::NamedTempFile::new_in(&layout.state).map_err(|e| e.to_string())?;
+        fs::write(
+            tmp.path(),
+            serde_json::to_vec(&value).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        checked_process(
+            &layout.state,
+            "/usr/bin/plutil",
+            &["-convert", "xml1", path_text(tmp.path())?],
+            &[],
+        )?;
+        return Ok(vec![fs::read(tmp.path()).map_err(|e| e.to_string())?]);
+    }
+    Ok(vec![
+        format!("[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} host-maintenance --host-root {}\n",unit_arg(worker),unit_arg(primary)).into_bytes(),
+        format!("[Path]\nPathChanged={}\n[Install]\nWantedBy=default.target\n",unit_escape(queue)).into_bytes(),
+        b"[Timer]\nOnStartupSec=60\nOnUnitActiveSec=900\n[Install]\nWantedBy=timers.target\n".to_vec(),
+    ])
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("missing parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn activate(layout: &ServiceLayout) -> Result<(), String> {
+    if layout.manager == "launchd" {
+        let (domain, _) = layout
+            .target
+            .rsplit_once('/')
+            .ok_or("invalid launchd target")?;
+        stop(
+            &layout.state,
+            "launchctl",
+            &["bootstrap", domain, path_text(&layout.files[0])?],
+        )
+    } else {
+        stop(&layout.state, "systemctl", &["--user", "daemon-reload"])?;
+        stop(
+            &layout.state,
+            "systemctl",
+            &[
+                "--user",
+                "enable",
+                "--now",
+                &format!("{}.path", layout.label),
+                &format!("{}.timer", layout.label),
+            ],
+        )
+    }
+}
+
+fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let [host, root, namespace, prefix, selector, pin] = args else {
+        return Err("expected --host-root ROOT --label-prefix PREFIX --worker-pin PATH".into());
+    };
+    if selector != "--worker-pin" {
+        return Err("expected --worker-pin PATH".into());
+    }
+    let layout = layout(&[
+        host.clone(),
+        root.clone(),
+        namespace.clone(),
+        prefix.clone(),
+    ])?;
+    let primary = PathBuf::from(crate::host_cleanup::primary_checkout(Path::new(root))?);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&layout.state)
+        .map_err(|e| e.to_string())?;
+    let lock =
+        Lease::exclusive_blocking(&no_symlink_parents(&layout.state, "service-control.lock")?)?;
+    let record = no_symlink_parents(&layout.state, "service.json")?;
+    let registered = record.try_exists().map_err(|e| e.to_string())?;
+    if registered {
+        let prior: ServiceRecord =
+            crate::document::decode(&fs::read(&record).map_err(|e| e.to_string())?)?;
+        if !super::service_record_matches(
+            prior.manager == layout.manager,
+            prior.target == layout.target,
+            prior.files == layout.files,
+        ) {
+            return Err("inconsistent existing service registration".into());
+        }
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("missing user home")?;
+    let requests = no_symlink_parents(&layout.state, "requests")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&requests)
+        .map_err(|e| e.to_string())?;
+    let worker = stage_worker(&primary, &layout.state, pin)?;
+    let configs = config_bytes(&layout, &primary, &worker, &requests)?;
+    let mut old = Vec::new();
+    for path in &layout.files {
+        let relative = path.strip_prefix(&home).map_err(|e| e.to_string())?;
+        no_symlink_parents(&home, path_text(relative)?)?;
+        let prior = match fs::read(path) {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        old.push(prior);
+    }
+    let occupied_by_other = old
+        .iter()
+        .zip(&configs)
+        .any(|(previous, next)| previous.as_ref().is_some_and(|value| value != next));
+    if !super::service_update_allowed(registered, occupied_by_other) {
+        return Err("existing unit does not belong to this installation".into());
+    }
+    let reloading = layout.manager == "launchd" && old[0].is_some();
+    if reloading {
+        let (code, reason) =
+            manager_call(&layout.state, "launchctl", &["bootout", &layout.target])?;
+        if code != 0 {
+            let (printed, stderr) =
+                manager_call(&layout.state, "launchctl", &["print", &layout.target])?;
+            if printed == 0
+                || !stderr.contains(&format!(
+                    "Could not find service \"{}\" in domain",
+                    layout.label
+                ))
+            {
+                return Err(reason);
+            }
+        }
+    }
+    let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":"chrono-worktree",
+        "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
+    let update = (|| {
+        for (path, data) in layout.files.iter().zip(&configs) {
+            publish(path, data)?;
+        }
+        activate(&layout)?;
+        lock.stable()?;
+        publish(
+            &record,
+            &serde_json::to_vec(&service).map_err(|e| e.to_string())?,
+        )
+    })();
+    if let Err(reason) = update {
+        let mut errors = vec![reason];
+        for (path, previous) in layout.files.iter().zip(&old) {
+            let restored = match previous {
+                Some(data) => publish(path, data),
+                None => remove_file(path),
+            };
+            if let Err(err) = restored {
+                errors.push(err);
+            }
+        }
+        if registered {
+            if let Err(err) = activate(&layout) {
+                errors.push(err);
+            }
+        } else if layout.manager == "systemd" {
+            if let Err(err) = stop(&layout.state, "systemctl", &["--user", "daemon-reload"]) {
+                errors.push(err);
+            }
+        }
+        return Err(errors.join("; "));
+    }
+    let installed = crate::host_cleanup::enqueue(&primary)?;
+    service["status"] = json!("installed");
+    service["notification"] = json!({"status":"queued","service_installed":installed});
+    Ok(service)
+}
+
+pub(crate) fn install(args: &[String]) -> crate::CliOutput {
+    match install_service(args) {
+        Ok(receipt) => crate::CliOutput {
+            exit_code: 0,
+            stdout: format!("{receipt}\n"),
+            stderr: String::new(),
+        },
+        Err(reason) => crate::CliOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{}\n", json!({"status":"failed","reason":reason})),
+        },
+    }
+}

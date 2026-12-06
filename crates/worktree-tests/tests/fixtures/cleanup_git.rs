@@ -43,6 +43,22 @@ fn main() -> ExitCode {
     let case = Path::new(&bin).parent().unwrap();
     let program = env::args_os().next().unwrap();
     let invocation = Path::new(&program).file_name().unwrap().to_str().unwrap();
+    if invocation == "chrono-distribution" {
+        let snapshot = env::current_dir().unwrap().join("mise.toml");
+        assert_eq!(fs::read(&snapshot).unwrap(), b"committed fixture release");
+        let source = case.join("fixture-worker");
+        let bytes = fs::read(&source).unwrap();
+        let digest = if case.join("wrong-worker-hash").exists() {
+            "0".repeat(64)
+        } else {
+            hex::encode(Sha256::digest(&bytes))
+        };
+        println!(
+            "{}",
+            serde_json::json!({"installed":true,"program":"chrono-worktree","path":source,"sha256":digest,"size":bytes.len()})
+        );
+        return ExitCode::SUCCESS;
+    }
     if matches!(invocation, "launchctl" | "systemctl") {
         let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
         let log = case.join("service-manager.log");
@@ -106,6 +122,9 @@ fn main() -> ExitCode {
     }
 
     match args {
+        ["cat-file", "blob", "HEAD:pins/worker.toml"] if cwd == main => {
+            print!("committed fixture release")
+        }
         ["cat-file", "blob", "HEAD:.chrono-harness/worktree.json"]
             if cwd == main || cwd == common =>
         {

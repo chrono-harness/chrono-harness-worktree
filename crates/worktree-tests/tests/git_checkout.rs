@@ -565,6 +565,9 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     let failed = policy::host_round_outcome(false, true);
     expect(failed.0 == 1);
     assert(failed.1@ == "failed"@);
+    expect(policy::service_update_allowed(true, true));
+    expect(policy::service_update_allowed(false, false));
+    expect(!policy::service_update_allowed(false, true));
     expect(policy::service_record_matches(true,true,true));
     expect(!policy::service_record_matches(false,true,true));
     expect(!policy::service_record_matches(true,false,true));
@@ -1618,7 +1621,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&home).unwrap();
         symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join("git")).unwrap();
-        for manager in ["launchctl", "systemctl"] {
+        for manager in ["launchctl", "systemctl", "chrono-distribution"] {
             symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join(manager)).unwrap();
         }
         // The committed policy lookup uses PATH before it can read git.program.
@@ -2061,6 +2064,69 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     );
     assert!(!service_file.exists() && files.iter().all(|file| !file.exists()));
     assert!(requests.join("unrelated").exists() && queue.join("status.json").exists());
+    let removal_log = fs::read_to_string(root.join("service-manager.log")).unwrap();
+    let worker = root.join("fixture-worker");
+    fs::write(&worker, b"first fixture worker").unwrap();
+    let install = || {
+        chrono_worktree::run(
+            &[
+                "host-maintenance-install",
+                "--host-root",
+                main.to_str().unwrap(),
+                "--label-prefix",
+                "org.fixture.worktree",
+                "--worker-pin",
+                "pins/worker.toml",
+            ]
+            .map(str::to_owned),
+        )
+    };
+    fs::write(root.join("wrong-worker-hash"), b"").unwrap();
+    let mismatched = install();
+    assert_eq!(mismatched.exit_code, 1, "{}", mismatched.stderr);
+    assert!(mismatched.stderr.contains("differs from its release"));
+    assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
+    assert_eq!(
+        fs::read_to_string(root.join("service-manager.log")).unwrap(),
+        removal_log
+    );
+    fs::remove_file(root.join("wrong-worker-hash")).unwrap();
+    fs::write(root.join("reject-service-control"), b"").unwrap();
+    let refused = install();
+    assert_eq!(refused.exit_code, 1, "{}", refused.stderr);
+    assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
+    fs::remove_file(root.join("reject-service-control")).unwrap();
+    let request_count = || fs::read_dir(&requests).unwrap().count();
+    let initial = request_count();
+    for (i, bytes) in [
+        b"first fixture worker".as_slice(),
+        b"second fixture worker".as_slice(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(&worker, bytes).unwrap();
+        let result = install();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let installed: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(
+            installed["notification"],
+            json!({"service_installed":true,"status":"queued"})
+        );
+        assert_eq!(installed["manager"], manager);
+        assert_eq!(installed["target"], target);
+        assert_eq!(installed["provider"], "chrono-worktree");
+        let digest = hex::encode(Sha256::digest(bytes));
+        let stable = queue
+            .join("runtime")
+            .join(format!("chrono-worktree-{digest}"));
+        assert_eq!(fs::read(&stable).unwrap(), *bytes);
+        assert!(fs::read_to_string(&files[0]).unwrap().contains(&digest));
+        assert_eq!(request_count(), initial + i + 1);
+    }
+    assert_eq!(remove().exit_code, 0);
+    assert_eq!(request_count(), initial + 2);
+
     let log = fs::read_to_string(root.join("service-manager.log")).unwrap();
     if manager == "launchd" {
         assert!(log.ends_with(&format!("launchctl bootout {target}\n")));

@@ -1,10 +1,18 @@
-//! Retire the OS worker that the host registered for this clone.
+//! Install and remove the user service for the clone’s host worker.
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
+/// A retained service registration permits refreshing its configuration. An initial
+/// install also accepts matching files left by a previously interrupted install.
+pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (accepted: bool)
+    ensures accepted == (registered || !occupied_by_other),
+{
+    registered || !occupied_by_other
+}
+
 /// Existing receipts authorize only this manager and this clone's exact label and unit paths.
 pub fn service_record_matches(manager: bool, target: bool, paths: bool) -> (accepted: bool)
     ensures accepted == (manager && target && paths),
@@ -70,7 +78,15 @@ mod native {
         }
     }
 
-    fn remove(args: &[String]) -> Result<(), String> {
+    struct ServiceLayout {
+        state: PathBuf,
+        label: String,
+        manager: &'static str,
+        target: String,
+        files: Vec<PathBuf>,
+    }
+
+    fn layout(args: &[String]) -> Result<ServiceLayout, String> {
         let [host, root, namespace, prefix] = args else {
             return Err("expected --host-root ROOT --label-prefix PREFIX".into());
         };
@@ -86,12 +102,6 @@ mod native {
             return Err("invalid host service arguments".into());
         }
         let state = crate::host_cleanup::queue_for_checkout(Path::new(root))?;
-        let record_path = no_symlink_parents(&state, "service.json")?;
-        let lock = Lease::exclusive_blocking(&no_symlink_parents(&state, "service-control.lock")?)?;
-        let original =
-            fs::read(&record_path).map_err(|e| format!("{}: {e}", record_path.display()))?;
-        let recorded: ServiceRecord =
-            serde_json::from_slice(&original).map_err(|e| e.to_string())?;
         let label = format!("{prefix}.{}", &sha256(state.as_os_str().as_bytes())[..16]);
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -120,6 +130,29 @@ mod native {
         } else {
             return Err("host maintenance requires launchd or systemd --user".into());
         };
+        Ok(ServiceLayout {
+            state,
+            label,
+            manager,
+            target,
+            files,
+        })
+    }
+
+    fn remove(args: &[String]) -> Result<(), String> {
+        let ServiceLayout {
+            state,
+            label,
+            manager,
+            target,
+            files,
+        } = layout(args)?;
+        let record_path = no_symlink_parents(&state, "service.json")?;
+        let lock = Lease::exclusive_blocking(&no_symlink_parents(&state, "service-control.lock")?)?;
+        let original =
+            fs::read(&record_path).map_err(|e| format!("{}: {e}", record_path.display()))?;
+        let recorded: ServiceRecord =
+            serde_json::from_slice(&original).map_err(|e| e.to_string())?;
         if !super::service_record_matches(
             recorded.manager == manager,
             recorded.target == target,
@@ -170,6 +203,8 @@ mod native {
         remove_file(&record_path)
     }
 
+    include!("host_enroll.rs");
+
     pub(crate) fn uninstall(args: &[String]) -> crate::CliOutput {
         match remove(args) {
             Ok(()) => crate::CliOutput {
@@ -186,4 +221,4 @@ mod native {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::uninstall;
+pub(crate) use native::{install, uninstall};
