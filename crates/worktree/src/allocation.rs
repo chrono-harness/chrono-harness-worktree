@@ -51,6 +51,12 @@ pub fn registered_preflight(selected: bool, prepared: bool, recovering: bool) ->
 {
     selected && !prepared && !recovering
 }
+/// An exact fresh provider may report an existing destination outside the Git inventory.
+pub fn unregistered_destination(exact: bool, preparing: bool, registered: bool, exists: bool) -> (refusal: bool)
+    ensures refusal == (exact && preparing && !registered && exists),
+{
+    exact && preparing && !registered && exists
+}
 /// The prepared allocator owns an implicit pool selection until a requested branch is registered.
 /// A retained reservation takes precedence over the newly attached branch on retry.
 pub fn fresh_selection(exact: bool, matching_branches: usize, reserved: bool) -> (selected: bool)
@@ -903,16 +909,23 @@ mod native {
             }
             report["contributor_started"] = json!(true);
         }
+        let mut unregistered = false;
         if req.fresh_prepare.is_some() {
-            let vacant = matches!(fs::symlink_metadata(&req.target), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                && !rows.iter().any(|row| {
-                    Path::new(&row["worktree"]) == req.target
-                        || row.get("branch") == Some(&branch_ref)
-                });
+            let registered = rows
+                .iter()
+                .any(|row| Path::new(&row["worktree"]) == req.target);
+            let exists = match fs::symlink_metadata(&req.target) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.to_string()),
+            };
+            unregistered = super::unregistered_destination(!req.any, preparing, registered, exists);
+            let vacant = !exists && !registered && matching_branches == 0;
             if !super::prepared_destination(
                 fresh_selected,
                 maintenance.is_some(),
                 vacant
+                    || unregistered
                     || named_peer
                     || (new_pool
                         && matching_branches == 0
@@ -960,6 +973,17 @@ mod native {
             Some(Reservation::Claimed(_)) => return Err("retry the original pool selection".into()),
             _ => None,
         };
+        if unregistered {
+            // Read the current leaf under the coordinator and destination leases. A link must
+            // never be opened as a contributor checkout, even when its target is a directory.
+            let meta = fs::symlink_metadata(&req.target).map_err(|e| e.to_string())?;
+            let reason = if meta.is_dir() {
+                "repository_identity"
+            } else {
+                "missing_or_linked_tree"
+            };
+            return refuse_contributor(req, policy, report, reason.into());
+        }
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
             (req.target.starts_with(other) && (req.target != other || other == main))

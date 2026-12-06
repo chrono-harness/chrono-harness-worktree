@@ -329,13 +329,13 @@ mod allocation;
 pub use crate::allocation::{
     allocatable_head, allocation_can_switch, candidate_path, fresh_selection, immediate_disk_check,
     incompatible_resume, insufficient_disk, prepared_destination, registered_preflight,
-    registered_resume, resume_selection,
+    registered_resume, resume_selection, unregistered_destination,
 };
 #[cfg(verus_keep_ghost)]
 pub use allocation::{
     allocatable_head, allocation_can_switch, candidate_path, fresh_selection, immediate_disk_check,
     incompatible_resume, insufficient_disk, prepared_destination, registered_preflight,
-    registered_resume, resume_selection,
+    registered_resume, resume_selection, unregistered_destination,
 };
 
 #[cfg(verus_keep_ghost)]
