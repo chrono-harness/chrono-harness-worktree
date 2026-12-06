@@ -552,6 +552,12 @@ fn expect(value: bool) requires value { if !value { panic!(); } }
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     use policy::{allocatable_head, allocation_can_switch};
+    let queued = policy::host_notification_outcome(true);
+    expect(queued.0 == 0);
+    assert(queued.1@ == "queued"@);
+    let unavailable = policy::host_notification_outcome(false);
+    expect(unavailable.0 == 1);
+    assert(unavailable.1@ == "unavailable"@);
     expect(policy::host_removal_allowed(true,true,true,false));
     expect(!policy::host_removal_allowed(false,true,true,false));
     expect(!policy::host_removal_allowed(true,false,true,false));
@@ -1836,10 +1842,25 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         git_ref(&format!("refs/chrono-worktree/retained-head/{head}")),
         head
     );
+    let notify = |path: &Path, expected_code| {
+        let args = [
+            "host-maintenance-notify",
+            "--host-root",
+            path.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let result = chrono_worktree::run(&args);
+        assert_eq!(result.exit_code, expected_code, "{}", result.stdout);
+        serde_json::from_str::<Value>(&result.stdout).unwrap()
+    };
     let requests = main.join(".git/host/requests");
-    fs::create_dir_all(&requests).unwrap();
-    let signal = requests.join("0".repeat(32));
-    fs::write(&signal, b"").unwrap();
+    fs::write(&requests, b"occupied").unwrap();
+    assert_eq!(notify(&main, 1)["status"], "unavailable");
+    fs::remove_file(&requests).unwrap();
+    assert_eq!(
+        notify(&main, 0),
+        json!({"status":"queued","service_installed":false})
+    );
     fs::write(requests.join("unrelated"), b"keep").unwrap();
     let round = || {
         let args = ["host-maintenance", "--host-root", main.to_str().unwrap()].map(str::to_owned);
@@ -1854,15 +1875,25 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         .unwrap();
     lease.try_lock().unwrap();
     assert_eq!(round()["requests_consumed"], 0);
-    assert!(old.exists() && signal.is_file());
+    fs::write(common.join("host/service.json"), b"{}").unwrap();
+    std::thread::scope(|scope| {
+        let from_main = scope.spawn(|| notify(&main, 0));
+        let from_linked = scope.spawn(|| notify(&old, 0));
+        let installed = json!({"status":"queued","service_installed":true});
+        assert_eq!(from_main.join().unwrap(), installed);
+        assert_eq!(from_linked.join().unwrap(), installed);
+    });
+    assert!(old.exists());
+    assert_eq!(fs::read_dir(&requests).unwrap().count(), 4);
     drop(lease);
     let sweep = round();
-    assert_eq!(sweep["requests_consumed"], 1);
+    assert_eq!(sweep["requests_consumed"], 3);
     assert_eq!(sweep["items"][0]["outcome"], "removed");
     let status: Value =
         serde_json::from_slice(&fs::read(main.join(".git/host/status.json")).unwrap()).unwrap();
-    assert_eq!(status["requests_consumed"], 1);
-    assert!(!signal.exists() && requests.join("unrelated").is_file());
+    assert_eq!(status["requests_consumed"], 3);
+    assert_eq!(fs::read_dir(&requests).unwrap().count(), 1);
+    assert!(requests.join("unrelated").is_file());
     assert_eq!(round()["requests_consumed"], 0);
     assert!(!old.exists());
     assert_eq!(git_ref("refs/heads/older"), oldest);

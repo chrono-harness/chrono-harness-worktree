@@ -334,9 +334,9 @@ pub use publication::finalization_allowed;
 #[path = "host_cleanup.rs"]
 mod host_cleanup;
 #[cfg(not(verus_keep_ghost))]
-pub use crate::host_cleanup::host_removal_allowed;
+pub use crate::host_cleanup::{host_notification_outcome, host_removal_allowed};
 #[cfg(verus_keep_ghost)]
-pub use host_cleanup::host_removal_allowed;
+pub use host_cleanup::{host_notification_outcome, host_removal_allowed};
 
 verus! {
 /// Classify one Git index row against the commit whose checkout is being cleaned.
