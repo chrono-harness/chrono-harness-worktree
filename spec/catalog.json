@@ -203,13 +203,14 @@
       "acceptance": [
         "按优先级选取首个已设置的身份。附着分支只在 stale 标记等于当前 HEAD 时归还。分离 HEAD 的创建者仍能看到工作树。",
         "切换分支后在登记目录锁内清除旧分配，返回原分支须重新认领。主检出不进入待办。",
-        "记录缺失、损坏、锁竞争和四秒扫描预算耗尽均返回不完整观察。以标准输出返回 JSON，以标准错误输出摘要和宿主提供的维护提示。"
+        "记录缺失、损坏、锁竞争和四秒扫描预算耗尽均返回不完整观察。以标准输出返回 JSON，以标准错误输出摘要和宿主提供的维护提示。逐检查出的提示可插入经过 shell 引号处理的路径与目录名；不完整观察使用独立提示。"
       ],
       "requires": [
         "worktree/host-allocation"
       ],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/158"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/158",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/210"
       ]
     },
     {
