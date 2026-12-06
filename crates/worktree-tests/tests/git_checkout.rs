@@ -600,6 +600,11 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
     expect(!policy::finalization_allowed(false,false));
+    expect(policy::registered_resume(true,true,true,false));
+    expect(!policy::registered_resume(false,true,true,false));
+    expect(!policy::registered_resume(true,false,true,false));
+    expect(!policy::registered_resume(true,true,false,false));
+    expect(!policy::registered_resume(true,true,true,true));
     expect(policy::immediate_disk_check(false,false,false));
     expect(!policy::immediate_disk_check(true,false,false));
     expect(!policy::immediate_disk_check(false,true,false));
