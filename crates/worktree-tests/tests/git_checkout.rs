@@ -600,6 +600,14 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::finalization_allowed(false,true));
     expect(!policy::finalization_allowed(true,false));
     expect(!policy::finalization_allowed(false,false));
+    expect(policy::immediate_disk_check(false,false,false));
+    expect(!policy::immediate_disk_check(true,false,false));
+    expect(!policy::immediate_disk_check(false,true,false));
+    expect(!policy::immediate_disk_check(false,false,true));
+    expect(policy::insufficient_disk(4,100,5));
+    expect(!policy::insufficient_disk(5,100,5));
+    expect(!policy::insufficient_disk(6,100,5));
+    expect(!policy::insufficient_disk(u64::MAX,u64::MAX,100));
     expect(allocation_can_switch(true, true, true, true));
     expect(!allocation_can_switch(false, true, true, true));
     expect(!allocation_can_switch(true, false, true, true));
