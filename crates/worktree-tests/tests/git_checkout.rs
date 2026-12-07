@@ -2018,6 +2018,28 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         fs::write(admin.join("HEAD"), checkout_head).unwrap();
         admin
     };
+    fs::create_dir_all(common.join("worktrees")).unwrap();
+    let sweep = |anchor, label| {
+        let args = [
+            "sweep-expired",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--base",
+            anchor,
+            "--report-base",
+            label,
+            "--summary",
+        ]
+        .map(str::to_owned);
+        let result = chrono_worktree::run(&args);
+        let summary: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(summary["base_revision"], label);
+        assert_eq!(summary["item_count"], 0);
+        (result.exit_code, summary["status"].clone())
+    };
+    assert_eq!(sweep("HEAD", "unresolved-label"), (0, json!("succeeded")));
+    assert_ne!(sweep("missing-anchor", "HEAD").0, 0);
+    assert_ne!(sweep("HEAD", "").0, 0);
     let task_admin = linked(&task, Some("task"), &head);
     let retained_bytes = |repo: &Value, reference: &str, path: &str| {
         assert_eq!(
