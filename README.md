@@ -11,6 +11,8 @@
 
 `chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。
 
+`sweep-expired --host-root . --base refs/remotes/origin/dev --report-base LABEL --summary` 在枚举清理目标前解析指定的 Git 基准，摘要的 `base_revision` 记录调用方给出的非空标签。省略 `--report-base` 时，摘要记录 `--base` 的值。
+
 `chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。维护命令加 `--summary` 可从关联工作树请求主检出运行一轮，并返回锁忙、完成或失败及本轮消费数。使用 PATH 中的固定 chrono-distribution 和 mise，从任一检出运行 `chrono-worktree host-maintenance-install --host-root . --label-prefix PREFIX --worker-pin PATH` 可安装或刷新当前用户的维护服务。PATH 是主检出提交中的 worker 发行 pin。安装器校验复制到克隆共享目录的程序，向 launchd 或 systemd 用户会话登记队列事件和 900 秒的定时维护，成功后排入一个请求。
 
 从同一宿主的任一检出运行 `chrono-worktree host-maintenance-uninstall --host-root . --label-prefix PREFIX` 可卸载登记的用户服务。前缀取自宿主原安装约定。它先核对该克隆的服务名和单元文件，再调用原服务管理器停用。队列中的请求和此前的维护结果继续可读。具名删除及到龄清理可加 `--summary` 输出逐项收据。

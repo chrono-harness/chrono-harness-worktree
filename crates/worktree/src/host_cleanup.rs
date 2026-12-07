@@ -5,6 +5,23 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// The report label is metadata. Git receives the original sweep command and base.
+pub fn host_sweep_summary_command(args: &[String]) -> (command: &[String])
+    ensures command@ == if args.len() == 7 && args@[0]@ == "sweep-expired"@
+        && args@[1]@ == "--host-root"@ && args@[3]@ == "--base"@
+        && args@[5]@ == "--report-base"@ && args@[6]@.len() > 0 {
+        args@.subrange(0, 5)
+    } else { args@ },
+{
+    if args.len() == 7 && args[0].as_str() == "sweep-expired"
+        && args[1].as_str() == "--host-root" && args[3].as_str() == "--base"
+        && args[5].as_str() == "--report-base" && !args[6].is_empty() {
+        args.split_at(5).0
+    } else {
+        args
+    }
+}
+
 /// Each observation is required before dispatching native removal. The leases
 /// are retained by the caller across the Git operation.
 pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pending_source: bool) -> (allowed: bool)
@@ -389,7 +406,7 @@ mod native {
 
     pub(crate) fn receipt(args: &[String]) -> crate::CliOutput {
         let named = args.first().is_some_and(|op| op == "remove-named");
-        let result = run(args);
+        let result = run(super::host_sweep_summary_command(args));
         let report = match result {
             Ok(report) => report,
             Err(error) => json!({"status":"failed","error":error,"classified_exit":69}),
