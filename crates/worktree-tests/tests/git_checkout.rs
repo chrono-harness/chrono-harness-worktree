@@ -2152,6 +2152,72 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     );
     assert_eq!(git_ref("refs/heads/task"), head);
     linked(&old, Some("older"), &oldest);
+    let preview_args = [
+        "preview-expired",
+        "--host-root",
+        main.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--report-base",
+        "display only",
+        "--summary",
+    ]
+    .map(str::to_owned);
+    let preview = || {
+        let out = chrono_worktree::run(&preview_args);
+        assert_eq!(out.exit_code, 0, "{} {}", out.stdout, out.stderr);
+        let rows: Vec<Value> = out
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["mode"], "dry_run");
+        assert_eq!(rows[1]["base_revision"], "display only");
+        rows[0].clone()
+    };
+    let old_admin = common.join("worktrees/older");
+    fs::write(old.join("source"), "pending").unwrap();
+    assert_eq!(preview()["action"], "retained");
+    assert_eq!(fs::read_to_string(old.join("source")).unwrap(), "pending");
+    fs::copy(main.join("source"), old.join("source")).unwrap();
+    fs::write(old_admin.join("index.lock"), "").unwrap();
+    assert_eq!(preview()["action"], "retained");
+    fs::remove_file(old_admin.join("index.lock")).unwrap();
+    fs::write(old.join("unclaimed"), "old unique ignored source").unwrap();
+    let rejected = preview();
+    assert_eq!(rejected["action"], "retained");
+    assert_eq!(
+        fs::read_to_string(old.join("unclaimed")).unwrap(),
+        "old unique ignored source"
+    );
+    fs::remove_file(old.join("unclaimed")).unwrap();
+    fs::create_dir_all(old.join("generated/data")).unwrap();
+    fs::write(old.join("generated/data/bytes"), "only previewed").unwrap();
+    let refs_dir =
+        common.join("chrono-worktree-retained-files.git/refs/chrono-worktree/retained-ignored");
+    let custody_refs = || {
+        fs::read_dir(&refs_dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before_preview = custody_refs();
+    assert!(!before_preview.is_empty());
+    assert_eq!(preview()["action"], "would_remove");
+    assert_eq!(custody_refs(), before_preview);
+    assert_eq!(
+        fs::read_to_string(old.join("generated/data/bytes")).unwrap(),
+        "only previewed"
+    );
+    fs::remove_file(old.join("generated/data/bytes")).unwrap();
+    assert!(old.join(".git").is_file());
+    assert!(old_admin.is_dir());
+    assert!(!old_admin.join("chrono-worktree-host-removal.json").exists());
+    assert_eq!(git_ref("refs/heads/older"), oldest);
     let interrupted = root.join("interrupted");
     let admin = linked(&interrupted, Some("interrupted"), &head);
     fs::write(interrupted.join(".test-interrupt"), "").unwrap();
