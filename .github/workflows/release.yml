@@ -41,6 +41,8 @@ jobs:
             platform: macos-aarch64
           - runner: ubuntu-24.04
             platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -85,10 +87,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum chrono-worktree-macos-aarch64 chrono-worktree-linux-x86_64 > SHA256SUMS
+          sha256sum chrono-worktree-macos-aarch64 chrono-worktree-linux-x86_64 chrono-worktree-linux-aarch64 > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE" \
-            chrono-worktree-macos-aarch64 chrono-worktree-linux-x86_64 SHA256SUMS
+            chrono-worktree-macos-aarch64 chrono-worktree-linux-x86_64 chrono-worktree-linux-aarch64 SHA256SUMS
   publish-install-action:
     needs: [source, publish]
     if: >-
