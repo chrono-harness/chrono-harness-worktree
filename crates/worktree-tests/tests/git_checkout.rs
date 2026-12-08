@@ -602,6 +602,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::clean_lanes_expired(21_600, 0, 21_600));
     expect(policy::clean_lanes_expired(21_601, 0, 21_600));
     expect(!policy::clean_lanes_expired(0, 1, 21_600));
+    expect(!policy::preview_lanes_expired(21_599, true, 0, 21_600));
+    expect(!policy::preview_lanes_expired(21_600, false, 0, 21_600));
+    expect(policy::preview_lanes_expired(21_600, true, 0, 21_600));
+    expect(!policy::preview_lanes_expired(0, true, 1, 0));
     expect(policy::host_removal_allowed(true,true,true,false));
     expect(!policy::host_removal_allowed(false,true,true,false));
     expect(!policy::host_removal_allowed(true,false,true,false));
