@@ -12,6 +12,16 @@ pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
     now.saturating_sub(head) > cutoff
 }
 
+/// Git records commits in whole seconds, but the preview's clock can be
+/// between two seconds. At the cutoff, any elapsed fraction is significant.
+pub fn preview_lanes_expired(now: u64, between_seconds: bool, head: u64, cutoff: u64) -> (expired: bool)
+    ensures expired == (now as int - head as int > cutoff as int
+        || (between_seconds && now as int - head as int == cutoff as int)),
+{
+    clean_lanes_expired(now, head, cutoff)
+        || (between_seconds && now >= head && now - head == cutoff)
+}
+
 /// The report label is metadata. Git receives the original sweep command and base.
 pub fn host_sweep_summary_command(args: &[String]) -> (command: &[String])
     ensures command@ == if args.len() == 7 && (args@[0]@ == "sweep-expired"@ || args@[0]@ == "preview-expired"@)
@@ -511,7 +521,9 @@ mod native {
             )?
             .trim(),
         )?;
-        let now = now_seconds()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
         let mut items = Vec::new();
         let mut failed = false;
         for row in rows.iter().skip(1) {
@@ -526,11 +538,18 @@ mod native {
                     .trim()
                     .parse::<u64>()
                     .map_err(|error| error.to_string())?;
-                Ok(if super::clean_lanes_expired(now, timestamp, SIX_HOURS) {
-                    ("would_remove", "head_older_than_6h")
-                } else {
-                    ("retained", AGE_RETAINED)
-                })
+                Ok(
+                    if super::preview_lanes_expired(
+                        now.as_secs(),
+                        now.subsec_nanos() != 0,
+                        timestamp,
+                        SIX_HOURS,
+                    ) {
+                        ("would_remove", "head_older_than_6h")
+                    } else {
+                        ("retained", AGE_RETAINED)
+                    },
+                )
             })();
             let item = match observation {
                 Ok((outcome, reason)) => json!({"path":path,"outcome":outcome,"reason":reason}),
