@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
+      "id": "worktree/initial-remote-default",
+      "title": "从新仓默认分支创建首次配置 PR 的工作树",
+      "behavior": "宿主在 worktree.json 启用 initial_remote_default 后，start 对无父提交读取登记远端的 HEAD 与完整提交，抓取该分支，复核 HEAD 并从同一提交建立工作树。",
+      "acceptance": [
+        "本地源提交、远端声明和实际抓取必须对应同一无父提交。远端改名、提交前移或缺少符号 HEAD 时报告失败。",
+        "未选择此项或本地源提交有父提交时，按工作流登记的固定目标分支创建。两端仍须登记相同的工作树配置和工作流目标。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/253"]
+    },
+    {
       "id": "worktree/sync-default-branch",
       "title": "创建任务工作树时快进本地默认分支",
       "behavior": "start、reconstruct 和基于登记远端分支的 allocate 成功后，默认用本次取得的提交快进已有的同名本地默认分支。宿主可以在工作树配置中关闭同步。",

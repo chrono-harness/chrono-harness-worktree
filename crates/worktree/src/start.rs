@@ -772,7 +772,21 @@ pub(crate) fn execute(
         .as_str()
         .ok_or("missing registered target branch")?
         .to_string();
-    let target_ref = format!("refs/heads/{target_branch}");
+    let remote = r.config.remote.clone();
+    // Inspect the commit object itself. A shallow clone can hide a real parent from rev-list.
+    let initial = r.config.initial_remote_default
+        && crate::facts::commit_parents(&r.git(source, &["cat-file", "commit", &source_head])?)?
+            .is_empty();
+    let target_ref = if initial {
+        let (reference, advertised) = crate::default_branch::advertised_head(r, source, &remote)?
+            .ok_or("initial worktree requires a symbolic remote HEAD")?;
+        if !reference.starts_with("refs/heads/") || advertised != source_head {
+            return Err("initial worktree requires the remote default branch at the source commit".into());
+        }
+        reference
+    } else {
+        format!("refs/heads/{target_branch}")
+    };
     r.git(source, &["check-ref-format", &target_ref])?;
     let target = destination(&o.destination)?;
     for row in r.inventory(source)? {
@@ -782,7 +796,6 @@ pub(crate) fn execute(
         }
     }
     let fetch_ref = format!("refs/chrono-harness/fetch/{token}");
-    let remote = r.config.remote.clone();
     let spec = format!("{target_ref}:{fetch_ref}");
     report["fetch_ref"] = value!(fetch_ref);
     report["remote"] = value!(remote);
@@ -819,6 +832,13 @@ pub(crate) fn execute(
         Ok(())
     })?;
     report["fetch_ref_removed"] = value!(true);
+    if initial {
+        let (reference, oid) = crate::default_branch::advertised_head(r, source, &remote)?
+            .ok_or("initial worktree lost the symbolic remote HEAD")?;
+        if !crate::default_branch::initial_root_matches(&target_ref, &source_head, &base, &reference, &oid) {
+            return Err("remote default branch changed during initial worktree creation".into());
+        }
+    }
     if r.blob(source, &base, &o.config_path)? != bytes {
         return Err(
             "fetched target changed worktree configuration; adopt it before starting".into(),

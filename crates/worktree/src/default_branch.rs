@@ -13,10 +13,18 @@ pub(crate) fn matches_advertised_head(reference: &str, fetched: &str, advertised
     reference == advertised_ref && fetched == advertised_oid
 }
 
+/// The remote default must still identify the same root after fetching the named ref.
+pub(crate) fn initial_root_matches(reference: &str, source: &str, fetched: &str,
+    advertised_ref: &str, advertised_oid: &str) -> (matches: bool)
+    ensures matches == (source@ == fetched@ && reference@ == advertised_ref@ && fetched@ == advertised_oid@),
+{
+    source == fetched && matches_advertised_head(reference, fetched, advertised_ref, advertised_oid)
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::sync;
+pub(crate) use native::{advertised_head, sync};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -43,6 +51,28 @@ mod native {
         receipt
     }
 
+    pub(crate) fn advertised_head(
+        r: &mut Runner,
+        root: &Path,
+        remote: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let advertisement = r.text(root, &["ls-remote", "--symref", "--", remote, "HEAD"])?;
+        // The HEAD pattern can also match refs/remotes/origin/HEAD. Only the
+        // exact HEAD record describes this remote's default.
+        let mut lines = advertisement
+            .lines()
+            .filter_map(|s| s.strip_suffix("\tHEAD"));
+        let Some(advertised_ref) = lines.next().and_then(|s| s.strip_prefix("ref: ")) else {
+            return Ok(None);
+        };
+        let advertised_oid = lines.next().ok_or("missing advertised HEAD commit")?;
+        full_oid(advertised_oid)?;
+        if lines.next().is_some() {
+            return Err("ambiguous remote HEAD advertisement".into());
+        }
+        Ok(Some((advertised_ref.to_owned(), advertised_oid.to_owned())))
+    }
+
     fn fast_forward(
         r: &mut Runner,
         root: &Path,
@@ -51,24 +81,13 @@ mod native {
         base: &str,
         receipt: &mut Value,
     ) -> Result<(&'static str, String), String> {
-        let advertisement = r.text(root, &["ls-remote", "--symref", "--", remote, "HEAD"])?;
-        // The HEAD pattern can also match refs/remotes/origin/HEAD. Only the
-        // exact HEAD record describes this remote's default.
-        let mut lines = advertisement
-            .lines()
-            .filter_map(|s| s.strip_suffix("\tHEAD"));
-        let Some(advertised_ref) = lines.next().and_then(|s| s.strip_prefix("ref: ")) else {
+        let Some((advertised_ref, advertised_oid)) = advertised_head(r, root, remote)? else {
             return Ok((
                 "skipped",
                 "remote HEAD has no advertised default branch".into(),
             ));
         };
-        let advertised_oid = lines.next().ok_or("missing advertised HEAD commit")?;
-        full_oid(advertised_oid)?;
-        if lines.next().is_some() {
-            return Err("ambiguous remote HEAD advertisement".into());
-        }
-        if !matches_advertised_head(reference, base, advertised_ref, advertised_oid) {
+        if !matches_advertised_head(reference, base, &advertised_ref, &advertised_oid) {
             return Ok((
                 "skipped",
                 "fetched branch or commit differs from advertised default".into(),
