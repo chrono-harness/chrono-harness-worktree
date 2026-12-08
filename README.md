@@ -3,6 +3,8 @@
 
 宿主已有工作树维护服务时，可以通过 `chrono-worktree allocate --host-root . --kind KIND --name NAME --path DEST --base REV --selection exact --allow-low-disk 0` 取得贡献工作树。调用方从结果的 `path` 读取实际位置。把 `exact` 改为 `any` 后，程序先找已登记的同分支，再按宿主配置的 HEAD 年龄、stale 标记及兼容文件选择干净的工作树。新建、续作及改派的状态分别为 `succeeded`、`reused` 和 `claimed`。准备失败时保留分支及工作目录，可以用原请求重新进入准备阶段。[分配协议](spec/catalog.json)
 
+新仓可以在模板的 `.chrono-harness/worktree.json` 里登记 `"initial_remote_default": true`。首次安装后，从初始提交运行 `chrono-worktree start` 创建集成工作树，在新工作树运行 setup 并提交生成的绑定。工作树检查远端默认分支名和无父提交的完整 OID。后续提交使用工作流登记的目标分支。
+
 成功执行 `start`、`reconstruct`，或用 `allocate --base origin/trunk` 这样的远端分支分配工作树后，程序会核对登记远端的默认分支。抓取的分支名和提交均与远端 HEAD 一致时，程序快进已有的同名本地分支。主检出在该分支且干净时，索引和文件一起更新。如果默认分支由另一个任务工作树检出，程序会保留它。收据中的 `default_branch_sync` 给出结果及原因，包括本地领先、历史分叉、工作区有改动和远端已前移。使用固定提交或本地基线分配工作树时跳过同步。
 
 要关闭自动同步，在宿主的 `.chrono-harness/worktree.json` 顶层设置并提交 `"sync_default_branch": false`。省略该字段时启用。

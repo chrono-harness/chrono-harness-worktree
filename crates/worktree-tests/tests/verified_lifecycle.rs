@@ -391,6 +391,20 @@ fn default_branch_requires_the_advertised_ref_and_commit(branch: &str, other: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn initial_worktree_binds_source_fetch_and_both_default_branch_observations(
+    branch: &str, renamed: &str, root: &str, advanced: &str,
+)
+    requires branch@ != renamed@, root@ != advanced@,
+{
+    use policy::default_branch::initial_root_matches;
+    let same = initial_root_matches(branch, root, root, branch, root);
+    let stale = initial_root_matches(branch, root, advanced, branch, advanced);
+    let moved = initial_root_matches(branch, root, root, branch, advanced);
+    let renamed = initial_root_matches(branch, root, root, renamed, root);
+    assert(same && !stale && !moved && !renamed);
+}
+
+#[cfg(verus_keep_ghost)]
 fn fetched_commit_and_deletion_result(base: &str, other: &str, original: String)
     requires base@ != other@,
 {

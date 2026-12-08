@@ -219,6 +219,8 @@ pub struct Config {
     pub remote: String,
     #[serde(default = "sync_default_branch_by_default")]
     pub sync_default_branch: bool,
+    #[serde(default)]
+    pub initial_remote_default: bool,
     pub git: Git,
     pub environment: Environment,
     pub timeout_seconds: u64,
