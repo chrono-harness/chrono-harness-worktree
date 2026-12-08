@@ -5,6 +5,13 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Age is measured in elapsed whole seconds from the registered commit.
+pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
+    ensures expired == (now as int - head as int > cutoff as int),
+{
+    now.saturating_sub(head) > cutoff
+}
+
 /// The report label is metadata. Git receives the original sweep command and base.
 pub fn host_sweep_summary_command(args: &[String]) -> (command: &[String])
     ensures command@ == if args.len() == 7 && (args@[0]@ == "sweep-expired"@ || args@[0]@ == "preview-expired"@)
@@ -74,7 +81,8 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    enqueue, notify, primary_checkout, queue_for_checkout, receipt, round_receipt, run, status,
+    clean_lanes, enqueue, notify, primary_checkout, queue_for_checkout, receipt, round_receipt,
+    run, status,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -82,7 +90,7 @@ mod native {
     use crate::allocation::Policy;
     use crate::ownership::Lease;
     use crate::publication::committed_configuration;
-    use crate::start::Runner;
+    use crate::start::{CheckoutIdentity, Runner};
     use serde_json::{Value, json};
     use std::os::unix::fs::MetadataExt;
     use std::{
@@ -92,6 +100,9 @@ mod native {
     };
     type Row = BTreeMap<String, String>;
     const CONFIG: &str = ".chrono-harness/worktree.json";
+    const SIX_HOURS: u64 = 6 * 60 * 60;
+    const AGE_RETAINED: &str = "HEAD age below removal threshold";
+    const HOST_AGE_RETAINED: &str = "HEAD age below configured host removal threshold";
 
     enum Outcome {
         Retained(String),
@@ -242,7 +253,17 @@ mod native {
             [cmd @ "host-maintenance", "--host-root", root] => (*cmd, *root, None, Some("HEAD")),
             _ => return Err("invalid host cleanup arguments".into()),
         };
-        let root = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+        run_cleanup(operation, Path::new(root), names, base)
+    }
+
+    fn run_cleanup(
+        operation: &str,
+        root: &Path,
+        names: Option<&str>,
+        base: Option<&str>,
+    ) -> Result<Value, String> {
+        let full = operation == "clean-lanes";
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
         let (config, bytes) = committed_configuration(&root)?;
         if config.automatic_cleanup.is_some() {
             return Err("cleanup is assigned to the enrolled worktree owner".into());
@@ -284,7 +305,7 @@ mod native {
                 let Some(coordinator) = policy.coordinator_lease(&common)? else {
                     report["round_started"] = json!(false);
                     report["requests_consumed"] = json!(0);
-                    if names.is_some() {
+                    if names.is_some() || full {
                         report["classified_exit"] = json!(73);
                         report["items"]=json!(selected.iter().map(|row|json!({"path":row.get("worktree"),"outcome":"retained","reason":"host maintenance is busy"})).collect::<Vec<_>>());
                         return Err("host maintenance is busy".into());
@@ -312,6 +333,7 @@ mod native {
                         &policy,
                         names.is_some(),
                         operation == "preview-expired",
+                        if full { SIX_HOURS } else { 0 },
                         &coordinator,
                         &mut item,
                     ) {
@@ -351,7 +373,7 @@ mod native {
         )
     }
 
-    pub(crate) fn primary_checkout(root: &Path) -> Result<String, String> {
+    fn read_inventory(root: &Path) -> Result<Vec<Row>, String> {
         let inventory = crate::publication::bootstrap_git(
             root,
             &[
@@ -362,14 +384,238 @@ mod native {
                 "-z",
             ],
         )?;
-        let rows = crate::start::parse_inventory(
-            std::str::from_utf8(&inventory).map_err(|e| e.to_string())?,
-        )?;
+        crate::start::parse_inventory(std::str::from_utf8(&inventory).map_err(|e| e.to_string())?)
+    }
+
+    pub(crate) fn primary_checkout(root: &Path) -> Result<String, String> {
+        let rows = read_inventory(root)?;
         let primary = rows
             .first()
             .and_then(|row| row.get("worktree"))
             .ok_or("empty worktree inventory")?;
         Ok(primary.clone())
+    }
+
+    fn read_git(root: &Path, args: &[&str]) -> Result<String, String> {
+        let mut command = vec!["--no-replace-objects"];
+        command.extend_from_slice(args);
+        let bytes = crate::publication::bootstrap_git(root, &command)?;
+        String::from_utf8(bytes).map_err(|_| "Git output is not UTF-8".into())
+    }
+
+    // Resolve a missing checkout pointer from the independent Git backlink.
+    fn linked_admin(common: &Path, pointer: &Path) -> Result<Option<PathBuf>, String> {
+        let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
+        let mut matches = Vec::new();
+        for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let metadata = entry.path();
+            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
+            if std::fs::read_to_string(backlink)
+                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
+            {
+                matches.push(metadata);
+            }
+        }
+        Ok(if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        })
+    }
+
+    fn preview_head<'a>(common: &Path, path: &Path, row: &'a Row) -> Result<&'a str, String> {
+        let head = row.get("HEAD").ok_or("registration_changed")?;
+        crate::facts::full_oid(head)?;
+        let pointer = path.join(".git");
+        match pointer.symlink_metadata() {
+            Ok(_) => {
+                attached_identity(common, path, row, |path| {
+                    crate::start::checkout_identity(path, |args| read_git(path, args))
+                })
+                .map_err(|_| "repository_identity")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(metadata) = path.symlink_metadata() {
+                    let parent = path.parent().ok_or("repository_identity")?;
+                    if !metadata.is_dir()
+                        || metadata.dev() != parent.metadata().map_err(|e| e.to_string())?.dev()
+                    {
+                        return Err("repository_identity".into());
+                    }
+                }
+                if ["HEAD", "objects", "refs"]
+                    .iter()
+                    .all(|name| path.join(name).symlink_metadata().is_ok())
+                {
+                    return Err("foreign_repository".into());
+                }
+                let metadata = linked_admin(common, &pointer)?.ok_or("git_backlink")?;
+                for name in ["HEAD", "commondir"] {
+                    let file = crate::document::no_symlink_parents(&metadata, name)?;
+                    if !file.is_file() {
+                        return Err("repository_identity".into());
+                    }
+                }
+                let observed = read_git(
+                    &metadata,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )?;
+                if Path::new(observed.trim_end()) != common {
+                    return Err("repository_identity".into());
+                }
+                if read_git(
+                    &metadata,
+                    &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+                )?
+                .trim_end()
+                    != head
+                {
+                    return Err("registration_changed".into());
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        Ok(head)
+    }
+
+    fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let caller = crate::start::checkout_identity(&root, |args| read_git(&root, args))?;
+        if caller
+            .top
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            != root
+        {
+            return Err("host root must be a checkout root".into());
+        }
+        let common = caller
+            .common
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let rows = read_inventory(&root)?;
+        let main = Path::new(&rows.first().ok_or("empty worktree inventory")?["worktree"]);
+        crate::facts::full_oid(
+            read_git(
+                main,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{base}^{{commit}}"),
+                ],
+            )?
+            .trim(),
+        )?;
+        let now = now_seconds()?;
+        let mut items = Vec::new();
+        let mut failed = false;
+        for row in rows.iter().skip(1) {
+            let path = Path::new(&row["worktree"]);
+            let observation = (|| -> Result<(&str, &str), String> {
+                if nested_checkout(&rows, path) {
+                    return Err("nested_worktree".into());
+                }
+                let registered = preview_head(&common, path, row)?;
+                let head = read_git(main, &["show", "-s", "--format=%ct", registered])?;
+                let timestamp = head
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|error| error.to_string())?;
+                Ok(if super::clean_lanes_expired(now, timestamp, SIX_HOURS) {
+                    ("would_remove", "head_older_than_6h")
+                } else {
+                    ("retained", AGE_RETAINED)
+                })
+            })();
+            let item = match observation {
+                Ok((outcome, reason)) => json!({"path":path,"outcome":outcome,"reason":reason}),
+                Err(reason) => {
+                    failed = true;
+                    json!({"path":path,"outcome":"failed","reason":reason})
+                }
+            };
+            items.push(item);
+        }
+        Ok(if failed {
+            json!({"status":"failed","items":items,"classified_exit":74})
+        } else {
+            json!({"status":"cleaned","items":items})
+        })
+    }
+
+    pub(crate) fn clean_lanes(args: &[String]) -> crate::CliOutput {
+        let (force, args) = match args.split_last() {
+            Some((last, rest)) if last == "--force" => (true, rest),
+            _ => (false, args),
+        };
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (root, base, label) = match args.as_slice() {
+            ["--host-root", root, "--base", base] if !base.is_empty() => (*root, *base, *base),
+            ["--host-root", root, "--base", base, "--report-base", label]
+                if !base.is_empty() && !label.is_empty() => (*root, *base, *label),
+            _ => return crate::CliOutput {
+                exit_code: 64,
+                stdout: String::new(),
+                stderr: "usage: chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\n".into(),
+            },
+        };
+        let result = if force {
+            run_cleanup("clean-lanes", Path::new(root), None, Some(base))
+        } else {
+            preview_lanes(Path::new(root), base)
+        };
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                return crate::CliOutput {
+                    exit_code: 74,
+                    stdout: String::new(),
+                    stderr: format!("CLEAN_LANES_FAILED {}\n", error.trim_end()),
+                };
+            }
+        };
+        let success = report["status"] == "cleaned";
+        let exit_code = report["classified_exit"]
+            .as_u64()
+            .unwrap_or(if success { 0 } else { 74 }) as u8;
+        let mut stdout = String::new();
+        let mut count = 0;
+        for item in report["items"].as_array().into_iter().flatten() {
+            let (action, reason) = match (item["outcome"].as_str(), item["reason"].as_str()) {
+                (Some("removed" | "would_remove"), _) => (
+                    item["outcome"].as_str().unwrap(),
+                    Some("head_older_than_6h"),
+                ),
+                (Some("retained"), Some(AGE_RETAINED)) => {
+                    ("skipped", Some("head_not_older_than_6h"))
+                }
+                (Some("retained"), reason) => ("skipped", reason),
+                (_, reason) => ("failed", reason),
+            };
+            let line = json!({"event":"clean_lanes_item","kind":"stale_worktree","path":item["path"],
+                "branch":null,"head":null,"action":action,"reason":reason});
+            stdout.push_str(&format!("{line}\n"));
+            count += 1;
+        }
+        let mut summary = json!({"event":"clean_lanes_summary","status":if success {"succeeded"} else {"failed"},
+            "mode":if force {"force"} else {"dry_run"},"scope":"full","item_count":count,"base_revision":label});
+        if let Some(path) = report["report_path"].as_str() {
+            summary["report_path"] = json!(path);
+        }
+        stdout.push_str(&format!("{summary}\n"));
+        crate::CliOutput {
+            exit_code,
+            stdout,
+            stderr: report["error"]
+                .as_str()
+                .map(|error| format!("{}\n", error.trim_end()))
+                .unwrap_or_default(),
+        }
     }
 
     pub(crate) fn round_receipt(args: &[String]) -> crate::CliOutput {
@@ -539,6 +785,29 @@ mod native {
         }
     }
 
+    fn now_seconds() -> Result<u64, String> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .map_err(|e| e.to_string())
+    }
+
+    fn nested_checkout(rows: &[Row], path: &Path) -> bool {
+        rows.iter().any(|row| {
+            let other = Path::new(&row["worktree"]);
+            other != path && other.starts_with(path)
+        })
+    }
+
+    fn linked_checkouts<'a>(rows: &'a [Row], root: &Path, main: &Path) -> Vec<&'a Row> {
+        rows.iter()
+            .filter(|row| {
+                let path = Path::new(&row["worktree"]);
+                path != root && path != main
+            })
+            .collect()
+    }
+
     fn select<'a>(
         rows: &'a [Row],
         root: &Path,
@@ -546,14 +815,8 @@ mod native {
         names: Option<&str>,
         report: &mut Value,
     ) -> Result<Vec<&'a Row>, String> {
-        let candidates = || {
-            rows.iter().filter(|r| {
-                r.get("worktree")
-                    .is_some_and(|p| Path::new(p) != root && Path::new(p) != main)
-            })
-        };
         let Some(names) = names else {
-            return Ok(candidates().collect());
+            return Ok(linked_checkouts(rows, root, main));
         };
         let mut seen = BTreeSet::new();
         let mut targets = Vec::new();
@@ -627,6 +890,42 @@ mod native {
         Ok(targets)
     }
 
+    fn attached_identity(
+        common: &Path,
+        path: &Path,
+        row: &Row,
+        observe: impl FnOnce(&Path) -> Result<CheckoutIdentity, String>,
+    ) -> Result<(CheckoutIdentity, bool), String> {
+        if path.canonicalize().map_err(|e| e.to_string())? != path {
+            return Err("checkout path changed".into());
+        }
+        let id = observe(path)?;
+        let pointer = path.join(".git");
+        if !pointer
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            return Err("linked checkout needs its physical registration pointer".into());
+        }
+        let backlink =
+            std::fs::read_to_string(id.metadata.join("gitdir")).map_err(|e| e.to_string())?;
+        if Path::new(backlink.trim_end_matches('\n')) != pointer {
+            return Err("checkout registration backlink changed".into());
+        }
+        let detached =
+            id.branch == "HEAD" && row.contains_key("detached") && !row.contains_key("branch");
+        if id.top.canonicalize().map_err(|e| e.to_string())? != path
+            || id.common.canonicalize().map_err(|e| e.to_string())? != common
+            || row.get("HEAD") != Some(&id.head)
+            || (!detached
+                && (!id.branch.starts_with("refs/heads/") || row.get("branch") != Some(&id.branch)))
+        {
+            return Err("worktree identity differs from registration".into());
+        }
+        Ok((id, detached))
+    }
+
     fn remove(
         r: &mut Runner,
         root: &Path,
@@ -636,6 +935,7 @@ mod native {
         policy: &Policy,
         named: bool,
         preview: bool,
+        age_floor: u64,
         coordinator: &Lease,
         item: &mut Value,
     ) -> Result<Outcome, String> {
@@ -643,15 +943,7 @@ mod native {
             return Ok(Outcome::Retained("checkout initialization is busy".into()));
         };
         let inventory = r.inventory(root)?;
-        if !inventory.contains(row)
-            || inventory
-                .iter()
-                .filter_map(|row| row.get("worktree"))
-                .any(|other| {
-                    let other = Path::new(other);
-                    other != path && other.starts_with(path)
-                })
-        {
+        if !inventory.contains(row) || nested_checkout(&inventory, path) {
             return Err("registration changed or contains a nested checkout".into());
         }
         if row.contains_key("locked") {
@@ -674,33 +966,9 @@ mod native {
                 "prunable registration requires named recovery".into(),
             ));
         }
-        if path.canonicalize().map_err(|e| e.to_string())? != path {
-            return Err("checkout path changed".into());
-        }
-        let id = r.checkout_identity(path)?;
+        let (id, detached) =
+            attached_identity(common, path, row, |path| r.checkout_identity(path))?;
         let pointer = path.join(".git");
-        if !pointer
-            .symlink_metadata()
-            .map_err(|e| e.to_string())?
-            .is_file()
-        {
-            return Err("linked checkout needs its physical registration pointer".into());
-        }
-        let backlink =
-            std::fs::read_to_string(id.metadata.join("gitdir")).map_err(|e| e.to_string())?;
-        if Path::new(backlink.trim_end_matches('\n')) != pointer {
-            return Err("checkout registration backlink changed".into());
-        }
-        let detached =
-            id.branch == "HEAD" && row.contains_key("detached") && !row.contains_key("branch");
-        let branch = id.branch.strip_prefix("refs/heads/");
-        if id.top.canonicalize().map_err(|e| e.to_string())? != path
-            || id.common.canonicalize().map_err(|e| e.to_string())? != common
-            || row.get("HEAD") != Some(&id.head)
-            || (!detached && (branch.is_none() || row.get("branch") != Some(&id.branch)))
-        {
-            return Err("worktree identity differs from registration".into());
-        }
         for marker in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -724,19 +992,22 @@ mod native {
         let eligible = if named {
             true
         } else {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
+            let now = now_seconds()?;
             let timestamp = r
                 .text(path, &["show", "-s", "--format=%ct", &id.head])?
                 .trim()
                 .parse::<u64>()
                 .map_err(|e| e.to_string())?;
-            now.saturating_sub(timestamp) > policy.maximum_age_seconds
+            if age_floor != 0
+                && super::clean_lanes_expired(now, timestamp, age_floor)
+                && !super::clean_lanes_expired(now, timestamp, policy.maximum_age_seconds)
+            {
+                return Ok(Outcome::Retained(HOST_AGE_RETAINED.into()));
+            }
+            super::clean_lanes_expired(now, timestamp, policy.maximum_age_seconds.max(age_floor))
         };
         if !eligible {
-            return Ok(Outcome::Retained("HEAD age below removal threshold".into()));
+            return Ok(Outcome::Retained(AGE_RETAINED.into()));
         }
         // Git can suppress modified files marked assume-unchanged or skip-worktree.
         let limit = policy
@@ -949,25 +1220,10 @@ mod native {
             Ok(_) => return refused("checkout contains a Git pointer or replacement repository"),
             Err(e) => return Err(e.to_string()),
         }
-        // The admin-side backlink is independent of the missing checkout pointer.
-        let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
-        let mut matches = Vec::new();
-        for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
-            let metadata = entry.path();
-            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
-            if std::fs::read_to_string(backlink)
-                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
-            {
-                matches.push(metadata);
-            }
-        }
-        let [metadata] = matches.as_slice() else {
+        let Some(metadata) = linked_admin(common, &pointer)? else {
             return refused("registration backlink must uniquely identify this checkout");
         };
+        let metadata = metadata.as_path();
         let intent_path = crate::document::no_symlink_parents(metadata, INTENT)?;
         let bytes = match std::fs::read(&intent_path) {
             Ok(bytes) => bytes,

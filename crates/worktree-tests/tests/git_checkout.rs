@@ -598,6 +598,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     let unavailable = policy::host_notification_outcome(false);
     expect(unavailable.0 == 1);
     assert(unavailable.1@ == "unavailable"@);
+    expect(!policy::clean_lanes_expired(21_599, 0, 21_600));
+    expect(!policy::clean_lanes_expired(21_600, 0, 21_600));
+    expect(policy::clean_lanes_expired(21_601, 0, 21_600));
+    expect(!policy::clean_lanes_expired(0, 1, 21_600));
     expect(policy::host_removal_allowed(true,true,true,false));
     expect(!policy::host_removal_allowed(false,true,true,false));
     expect(!policy::host_removal_allowed(true,false,true,false));
@@ -2218,6 +2222,52 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert!(old_admin.is_dir());
     assert!(!old_admin.join("chrono-worktree-host-removal.json").exists());
     assert_eq!(git_ref("refs/heads/older"), oldest);
+    let clean_lanes = |force: bool| {
+        let mut args = [
+            "clean-lanes",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--base",
+            "HEAD",
+            "--report-base",
+            "display only",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if force {
+            args.push("--force".into());
+        }
+        let out = chrono_worktree::run(&args);
+        let rows: Vec<Value> = out
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[1]["scope"], "full");
+        assert_eq!(rows[1]["base_revision"], "display only");
+        (out, rows)
+    };
+    fs::write(old.join("source"), "pending").unwrap();
+    fs::write(old_admin.join("locked"), b"").unwrap();
+    let (out, rows) = clean_lanes(false);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(rows[0]["action"], "would_remove");
+    assert_eq!(rows[0]["head"], Value::Null);
+    assert_eq!(rows[1]["mode"], "dry_run");
+    assert!(rows[1].get("report_path").is_none());
+    let (out, rows) = clean_lanes(true);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(rows[0]["action"], "skipped");
+    assert_eq!(rows[0]["reason"], "locked registration");
+    assert_eq!(rows[1]["mode"], "force");
+    assert!(rows[1]["report_path"].is_string());
+    fs::remove_file(old_admin.join("locked")).unwrap();
+    assert_eq!(
+        clean_lanes(true).1[0]["reason"],
+        "pending tracked or untracked source"
+    );
+    assert_eq!(fs::read_to_string(old.join("source")).unwrap(), "pending");
+    fs::copy(main.join("source"), old.join("source")).unwrap();
     let interrupted = root.join("interrupted");
     let admin = linked(&interrupted, Some("interrupted"), &head);
     fs::write(interrupted.join(".test-interrupt"), "").unwrap();
