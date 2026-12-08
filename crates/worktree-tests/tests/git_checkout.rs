@@ -2534,22 +2534,23 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let removal_log = fs::read_to_string(root.join("service-manager.log")).unwrap();
     let worker = root.join("fixture-worker");
     fs::write(&worker, b"first fixture worker").unwrap();
-    let install = || {
-        chrono_worktree::run(
-            &[
-                "host-maintenance-install",
-                "--host-root",
-                main.to_str().unwrap(),
-                "--label-prefix",
-                "org.fixture.worktree",
-                "--worker-pin",
-                "pins/worker.toml",
-            ]
-            .map(str::to_owned),
-        )
+    let install = |legacy: bool| {
+        let mut args = vec![
+            "host-maintenance-install",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--label-prefix",
+            "org.fixture.worktree",
+            "--worker-pin",
+            "pins/worker.toml",
+        ];
+        if legacy {
+            args.push("--legacy");
+        }
+        chrono_worktree::run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
     };
     fs::write(root.join("wrong-worker-hash"), b"").unwrap();
-    let mismatched = install();
+    let mismatched = install(false);
     assert_eq!(mismatched.exit_code, 1, "{}", mismatched.stderr);
     assert!(mismatched.stderr.contains("differs from its release"));
     assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
@@ -2559,21 +2560,22 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     );
     fs::remove_file(root.join("wrong-worker-hash")).unwrap();
     fs::write(root.join("reject-service-control"), b"").unwrap();
-    let refused = install();
+    let refused = install(false);
     assert_eq!(refused.exit_code, 1, "{}", refused.stderr);
     assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
     fs::remove_file(root.join("reject-service-control")).unwrap();
     let request_count = || fs::read_dir(&requests).unwrap().count();
     let initial = request_count();
-    for (i, bytes) in [
-        b"first fixture worker".as_slice(),
-        b"second fixture worker".as_slice(),
+    for (i, (bytes, legacy)) in [
+        (b"first fixture worker".as_slice(), false),
+        (b"second fixture worker".as_slice(), true),
+        (b"second fixture worker".as_slice(), false),
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
         fs::write(&worker, bytes).unwrap();
-        let result = install();
+        let result = install(legacy);
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         let installed: Value = serde_json::from_str(&result.stdout).unwrap();
         assert_eq!(
@@ -2582,17 +2584,47 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         );
         assert_eq!(installed["manager"], manager);
         assert_eq!(installed["target"], target);
-        assert_eq!(installed["provider"], "chrono-worktree");
+        let provider = if legacy { "legacy" } else { "chrono-worktree" };
+        assert_eq!(installed["provider"], provider);
+        assert_eq!(observed(&main)["service"]["provider"], provider);
         let digest = hex::encode(Sha256::digest(bytes));
         let stable = queue
             .join("runtime")
             .join(format!("chrono-worktree-{digest}"));
-        assert_eq!(fs::read(&stable).unwrap(), *bytes);
-        assert!(fs::read_to_string(&files[0]).unwrap().contains(&digest));
+        assert_eq!(fs::read(&stable).unwrap(), bytes);
+        let service = fs::read_to_string(&files[0]).unwrap();
+        assert!(service.contains(&digest));
+        assert_eq!(service.contains("--legacy"), legacy);
         assert_eq!(request_count(), initial + i + 1);
     }
     assert_eq!(remove().exit_code, 0);
-    assert_eq!(request_count(), initial + 2);
+    assert_eq!(request_count(), initial + 3);
+
+    let explicit_round = || {
+        let args = [
+            "host-maintenance",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--legacy",
+        ]
+        .map(str::to_owned);
+        let output = chrono_worktree::run(&args);
+        assert_eq!(output.exit_code, 0, "{} {}", output.stdout, output.stderr);
+        serde_json::from_str::<Value>(&output.stdout).unwrap()
+    };
+    let lock = fs::File::options()
+        .write(true)
+        .open(queue.join("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(explicit_round()["status"], "busy");
+    assert_eq!(request_count(), initial + 3);
+    drop(lock);
+    let completed = explicit_round();
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["requests_consumed"], initial + 3);
+    assert_eq!(observed(&main)["last_run"], completed);
+    assert_eq!(request_count(), 0);
 
     let log = fs::read_to_string(root.join("service-manager.log")).unwrap();
     if manager == "launchd" {
