@@ -7,13 +7,13 @@ use vstd::prelude::*;
 verus! {
 /// The report label is metadata. Git receives the original sweep command and base.
 pub fn host_sweep_summary_command(args: &[String]) -> (command: &[String])
-    ensures command@ == if args.len() == 7 && args@[0]@ == "sweep-expired"@
+    ensures command@ == if args.len() == 7 && (args@[0]@ == "sweep-expired"@ || args@[0]@ == "preview-expired"@)
         && args@[1]@ == "--host-root"@ && args@[3]@ == "--base"@
         && args@[5]@ == "--report-base"@ && args@[6]@.len() > 0 {
         args@.subrange(0, 5)
     } else { args@ },
 {
-    if args.len() == 7 && args[0].as_str() == "sweep-expired"
+    if args.len() == 7 && (args[0].as_str() == "sweep-expired" || args[0].as_str() == "preview-expired")
         && args[1].as_str() == "--host-root" && args[3].as_str() == "--base"
         && args[5].as_str() == "--report-base" && !args[6].is_empty() {
         args.split_at(5).0
@@ -96,6 +96,7 @@ mod native {
     enum Outcome {
         Retained(String),
         Removed,
+        WouldRemove,
     }
 
     pub(crate) fn notify(args: &[String]) -> crate::CliOutput {
@@ -231,9 +232,13 @@ mod native {
             [cmd @ "remove-named", "--host-root", root, "--names", names] => {
                 (*cmd, *root, Some(*names), None)
             }
-            [cmd @ "sweep-expired", "--host-root", root, "--base", base] => {
-                (*cmd, *root, None, Some(*base))
-            }
+            [
+                cmd @ ("sweep-expired" | "preview-expired"),
+                "--host-root",
+                root,
+                "--base",
+                base,
+            ] => (*cmd, *root, None, Some(*base)),
             [cmd @ "host-maintenance", "--host-root", root] => (*cmd, *root, None, Some("HEAD")),
             _ => return Err("invalid host cleanup arguments".into()),
         };
@@ -306,9 +311,11 @@ mod native {
                         row,
                         &policy,
                         names.is_some(),
+                        operation == "preview-expired",
                         &coordinator,
                         &mut item,
                     ) {
+                        Ok(Outcome::WouldRemove) => item["outcome"] = json!("would_remove"),
                         Ok(Outcome::Removed) => item["outcome"] = json!("removed"),
                         Ok(Outcome::Retained(reason)) => {
                             if names.is_some() {
@@ -452,7 +459,12 @@ mod native {
                 counts[0], counts[1], counts[2]
             ));
         } else {
-            let summary = json!({"event":"clean_lanes_summary","status":if success{"succeeded"}else{"failed"},"mode":"force","scope":"lanes_only","item_count":counts.iter().sum::<u64>(),"base_revision":args.last(),"report_path":report["report_path"]});
+            let mode = if args.first().is_some_and(|cmd| cmd == "preview-expired") {
+                "dry_run"
+            } else {
+                "force"
+            };
+            let summary = json!({"event":"clean_lanes_summary","status":if success{"succeeded"}else{"failed"},"mode":mode,"scope":"lanes_only","item_count":counts.iter().sum::<u64>(),"base_revision":args.last(),"report_path":report["report_path"]});
             lines.push_str(&format!("{summary}\n"));
         }
         crate::CliOutput {
@@ -623,6 +635,7 @@ mod native {
         row: &Row,
         policy: &Policy,
         named: bool,
+        preview: bool,
         coordinator: &Lease,
         item: &mut Value,
     ) -> Result<Outcome, String> {
@@ -760,7 +773,7 @@ mod native {
         }
         let custody =
             crate::document::no_symlink_parents(common, "chrono-worktree-retained-files.git")?;
-        let original = match ignored_tree(r, path, &custody, &policy.retained_ignored_directories) {
+        let files = match ignored_files(r, path, &policy.retained_ignored_directories) {
             Ok(observation) => observation,
             Err(reason)
                 if reason.starts_with("ignored file requires preservation")
@@ -770,6 +783,14 @@ mod native {
             }
             Err(error) => return Err(error),
         };
+        // Preview checks the same declared ignored paths without creating a custody
+        // repository, retaining refs, journaling intent or calling Git removal.
+        if preview {
+            coordinator.stable()?;
+            checkout.stable()?;
+            return Ok(Outcome::WouldRemove);
+        }
+        let original = store_ignored(r, path, &custody, files)?;
         if let Some(tree) = &original {
             let reference = format!("refs/chrono-worktree/retained-ignored/{tree}");
             retain_ref(r, &custody, &reference, tree)?;
@@ -807,8 +828,10 @@ mod native {
         let stable = r.checkout_identity(path)?;
         let attached =
             id.head == stable.head && id.branch == stable.branch && id.metadata == stable.metadata;
-        let pending =
-            original != ignored_tree(r, path, &custody, &policy.retained_ignored_directories)?;
+        let pending = {
+            let files = ignored_files(r, path, &policy.retained_ignored_directories)?;
+            original != store_ignored(r, path, &custody, files)?
+        };
         let leased = coordinator.stable().is_ok() && checkout.stable().is_ok();
         if !super::host_removal_allowed(eligible, leased, attached, pending) {
             return Err("pending source, changed lease or changed attachment".into());
@@ -1156,12 +1179,11 @@ mod native {
         }
     }
 
-    fn ignored_tree(
+    fn ignored_files(
         r: &mut Runner,
         path: &Path,
-        custody: &Path,
         roots: &[String],
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Vec<(String, &'static str)>, String> {
         use std::os::unix::fs::PermissionsExt;
         for root in roots {
             crate::document::relative_path(root)?;
@@ -1194,7 +1216,7 @@ mod native {
                 return Err(format!("ignored path needs its original checkout: {name}"));
             }
             files.push((
-                name,
+                name.to_owned(),
                 if metadata.permissions().mode() & 0o111 != 0 {
                     "100755"
                 } else {
@@ -1202,6 +1224,15 @@ mod native {
                 },
             ));
         }
+        Ok(files)
+    }
+
+    fn store_ignored(
+        r: &mut Runner,
+        path: &Path,
+        custody: &Path,
+        files: Vec<(String, &'static str)>,
+    ) -> Result<Option<String>, String> {
         if files.is_empty() {
             return Ok(None);
         }

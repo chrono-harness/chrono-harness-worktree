@@ -1020,7 +1020,7 @@ pub(crate) fn with_report_for_consumer<T>(
     let (inherited, mut environment) = environment(&config)?;
     if matches!(
         operation,
-        "allocate" | "remove-named" | "sweep-expired" | "host-maintenance"
+        "allocate" | "remove-named" | "preview-expired" | "sweep-expired" | "host-maintenance"
     ) {
         // Git children keep transaction leases while they work. A detached fsmonitor
         // outlives the checkout, including when Git runs inside a preparation command.
@@ -1182,8 +1182,10 @@ pub(crate) fn with_report_for_consumer<T>(
                 report["checkpoint"].clone()
             } else if operation == "allocate" {
                 report["allocation"].clone()
-            } else if matches!(operation, "maintain" | "host-maintenance" | "sweep-expired")
-                && report["round_started"] == false
+            } else if matches!(
+                operation,
+                "maintain" | "host-maintenance" | "preview-expired" | "sweep-expired"
+            ) && report["round_started"] == false
             {
                 value!("maintenance-requested")
             } else {
