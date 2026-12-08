@@ -403,6 +403,85 @@ mod native {
         String::from_utf8(bytes).map_err(|_| "Git output is not UTF-8".into())
     }
 
+    // Resolve a missing checkout pointer from the independent Git backlink.
+    fn linked_admin(common: &Path, pointer: &Path) -> Result<Option<PathBuf>, String> {
+        let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
+        let mut matches = Vec::new();
+        for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let metadata = entry.path();
+            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
+            if std::fs::read_to_string(backlink)
+                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
+            {
+                matches.push(metadata);
+            }
+        }
+        Ok(if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        })
+    }
+
+    fn preview_head<'a>(common: &Path, path: &Path, row: &'a Row) -> Result<&'a str, String> {
+        let head = row.get("HEAD").ok_or("registration_changed")?;
+        crate::facts::full_oid(head)?;
+        let pointer = path.join(".git");
+        match pointer.symlink_metadata() {
+            Ok(_) => {
+                attached_identity(common, path, row, |path| {
+                    crate::start::checkout_identity(path, |args| read_git(path, args))
+                })
+                .map_err(|_| "repository_identity")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(metadata) = path.symlink_metadata() {
+                    let parent = path.parent().ok_or("repository_identity")?;
+                    if !metadata.is_dir()
+                        || metadata.dev() != parent.metadata().map_err(|e| e.to_string())?.dev()
+                    {
+                        return Err("repository_identity".into());
+                    }
+                }
+                if ["HEAD", "objects", "refs"]
+                    .iter()
+                    .all(|name| path.join(name).symlink_metadata().is_ok())
+                {
+                    return Err("foreign_repository".into());
+                }
+                let metadata = linked_admin(common, &pointer)?.ok_or("git_backlink")?;
+                for name in ["HEAD", "commondir"] {
+                    let file = crate::document::no_symlink_parents(&metadata, name)?;
+                    if !file.is_file() {
+                        return Err("repository_identity".into());
+                    }
+                }
+                let observed = read_git(
+                    &metadata,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )?;
+                if Path::new(observed.trim_end()) != common {
+                    return Err("repository_identity".into());
+                }
+                if read_git(
+                    &metadata,
+                    &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+                )?
+                .trim_end()
+                    != head
+                {
+                    return Err("registration_changed".into());
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        Ok(head)
+    }
+
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;
         let caller = crate::start::checkout_identity(&root, |args| read_git(&root, args))?;
@@ -433,22 +512,16 @@ mod native {
             .trim(),
         )?;
         let now = now_seconds()?;
-        let selected = linked_checkouts(&rows, &root, main);
         let mut items = Vec::new();
         let mut failed = false;
-        for row in selected {
+        for row in rows.iter().skip(1) {
             let path = Path::new(&row["worktree"]);
             let observation = (|| -> Result<(&str, &str), String> {
                 if nested_checkout(&rows, path) {
-                    return Err("registration contains a nested checkout".into());
+                    return Err("nested_worktree".into());
                 }
-                if row.contains_key("prunable") {
-                    return Ok(("retained", "prunable registration requires named recovery"));
-                }
-                let (id, _) = attached_identity(&common, path, row, |path| {
-                    crate::start::checkout_identity(path, |args| read_git(path, args))
-                })?;
-                let head = read_git(main, &["show", "-s", "--format=%ct", &id.head])?;
+                let registered = preview_head(&common, path, row)?;
+                let head = read_git(main, &["show", "-s", "--format=%ct", registered])?;
                 let timestamp = head
                     .trim()
                     .parse::<u64>()
@@ -469,7 +542,7 @@ mod native {
             items.push(item);
         }
         Ok(if failed {
-            json!({"status":"failed","items":items,"classified_exit":74,"error":"one or more worktree observations failed"})
+            json!({"status":"failed","items":items,"classified_exit":74})
         } else {
             json!({"status":"cleaned","items":items})
         })
@@ -496,7 +569,16 @@ mod native {
         } else {
             preview_lanes(Path::new(root), base)
         };
-        let report = result.unwrap_or_else(|error| json!({"status":"failed","error":error}));
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                return crate::CliOutput {
+                    exit_code: 74,
+                    stdout: String::new(),
+                    stderr: format!("CLEAN_LANES_FAILED {}\n", error.trim_end()),
+                };
+            }
+        };
         let success = report["status"] == "cleaned";
         let exit_code = report["classified_exit"]
             .as_u64()
@@ -1138,25 +1220,10 @@ mod native {
             Ok(_) => return refused("checkout contains a Git pointer or replacement repository"),
             Err(e) => return Err(e.to_string()),
         }
-        // The admin-side backlink is independent of the missing checkout pointer.
-        let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
-        let mut matches = Vec::new();
-        for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
-            let metadata = entry.path();
-            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
-            if std::fs::read_to_string(backlink)
-                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
-            {
-                matches.push(metadata);
-            }
-        }
-        let [metadata] = matches.as_slice() else {
+        let Some(metadata) = linked_admin(common, &pointer)? else {
             return refused("registration backlink must uniquely identify this checkout");
         };
+        let metadata = metadata.as_path();
         let intent_path = crate::document::no_symlink_parents(metadata, INTENT)?;
         let bytes = match std::fs::read(&intent_path) {
             Ok(bytes) => bytes,
