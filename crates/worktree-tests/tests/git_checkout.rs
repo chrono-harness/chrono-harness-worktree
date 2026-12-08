@@ -2184,7 +2184,35 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     fs::write(old_admin.join("index.lock"), "").unwrap();
     assert_eq!(preview()["action"], "retained");
     fs::remove_file(old_admin.join("index.lock")).unwrap();
+    fs::write(old.join("unclaimed"), "old unique ignored source").unwrap();
+    let rejected = preview();
+    assert_eq!(rejected["action"], "retained");
+    assert_eq!(
+        fs::read_to_string(old.join("unclaimed")).unwrap(),
+        "old unique ignored source"
+    );
+    fs::remove_file(old.join("unclaimed")).unwrap();
+    fs::create_dir_all(old.join("generated/data")).unwrap();
+    fs::write(old.join("generated/data/bytes"), "only previewed").unwrap();
+    let custody = common.join("chrono-worktree-retained-files.git");
+    let custody_refs = || {
+        Command::new("git")
+            .current_dir(&custody)
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .output()
+            .unwrap()
+    };
+    let before_preview = custody_refs();
+    assert!(before_preview.status.success());
     assert_eq!(preview()["action"], "would_remove");
+    let after_preview = custody_refs();
+    assert!(after_preview.status.success());
+    assert_eq!(before_preview.stdout, after_preview.stdout);
+    assert_eq!(
+        fs::read_to_string(old.join("generated/data/bytes")).unwrap(),
+        "only previewed"
+    );
+    fs::remove_file(old.join("generated/data/bytes")).unwrap();
     assert!(old.join(".git").is_file());
     assert!(old_admin.is_dir());
     assert!(!old_admin.join("chrono-worktree-host-removal.json").exists());
