@@ -2194,20 +2194,21 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     fs::remove_file(old.join("unclaimed")).unwrap();
     fs::create_dir_all(old.join("generated/data")).unwrap();
     fs::write(old.join("generated/data/bytes"), "only previewed").unwrap();
-    let custody = common.join("chrono-worktree-retained-files.git");
+    let refs_dir =
+        common.join("chrono-worktree-retained-files.git/refs/chrono-worktree/retained-ignored");
     let custody_refs = || {
-        Command::new("git")
-            .current_dir(&custody)
-            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-            .output()
+        fs::read_dir(&refs_dir)
             .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
     };
     let before_preview = custody_refs();
-    assert!(before_preview.status.success());
+    assert!(!before_preview.is_empty());
     assert_eq!(preview()["action"], "would_remove");
-    let after_preview = custody_refs();
-    assert!(after_preview.status.success());
-    assert_eq!(before_preview.stdout, after_preview.stdout);
+    assert_eq!(custody_refs(), before_preview);
     assert_eq!(
         fs::read_to_string(old.join("generated/data/bytes")).unwrap(),
         "only previewed"
