@@ -222,8 +222,8 @@ fn main() -> ExitCode {
                 println!("{base}");
             }
         }
-        ["show", "-s", "--format=%ct", oid] if checkout == Some("older") => {
-            assert_eq!(*oid, head(admin.as_deref().unwrap()).0);
+        ["show", "-s", "--format=%ct", oid] if cwd == main || checkout == Some("older") => {
+            assert_eq!(*oid, head(&registrations.join("older")).0);
             println!("946684800");
         }
         ["merge-base", "--is-ancestor", ancestor, oid] if cwd == main => {
