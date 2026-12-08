@@ -781,7 +781,9 @@ pub(crate) fn execute(
         let (reference, advertised) = crate::default_branch::advertised_head(r, source, &remote)?
             .ok_or("initial worktree requires a symbolic remote HEAD")?;
         if !reference.starts_with("refs/heads/") || advertised != source_head {
-            return Err("initial worktree requires the remote default branch at the source commit".into());
+            return Err(
+                "initial worktree requires the remote default branch at the source commit".into(),
+            );
         }
         reference
     } else {
@@ -835,7 +837,13 @@ pub(crate) fn execute(
     if initial {
         let (reference, oid) = crate::default_branch::advertised_head(r, source, &remote)?
             .ok_or("initial worktree lost the symbolic remote HEAD")?;
-        if !crate::default_branch::initial_root_matches(&target_ref, &source_head, &base, &reference, &oid) {
+        if !crate::default_branch::initial_root_matches(
+            &target_ref,
+            &source_head,
+            &base,
+            &reference,
+            &oid,
+        ) {
             return Err("remote default branch changed during initial worktree creation".into());
         }
     }
