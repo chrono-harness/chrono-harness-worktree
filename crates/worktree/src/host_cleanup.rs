@@ -91,8 +91,8 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    clean_lanes, enqueue, notify, primary_checkout, queue_for_checkout, receipt, round_receipt,
-    run, status,
+    clean_lanes, enqueue, legacy_round, notify, primary_checkout, queue_for_checkout, receipt,
+    round_receipt, run, status,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -491,6 +491,8 @@ mod native {
         }
         Ok(head)
     }
+
+    include!("host_legacy_round.rs");
 
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;

@@ -132,13 +132,18 @@ fn config_bytes(
     primary: &Path,
     worker: &Path,
     requests: &Path,
+    legacy: bool,
 ) -> Result<Vec<Vec<u8>>, String> {
     let worker = path_text(worker)?;
     let primary = path_text(primary)?;
     let queue = path_text(requests)?;
     let label = &layout.label;
+    let mut argv = vec![worker, "host-maintenance", "--host-root", primary];
+    if legacy {
+        argv.push("--legacy");
+    }
     if layout.manager == "launchd" {
-        let value = json!({"Label":label,"ProgramArguments":[worker,"host-maintenance","--host-root",primary],
+        let value = json!({"Label":label,"ProgramArguments":argv,
                         "RunAtLoad":true,"StartInterval":900,"WatchPaths":[queue],"WorkingDirectory":primary,
                         "ProcessType":"Background","StandardOutPath":layout.state.join("worker.log"),"StandardErrorPath":layout.state.join("worker.log")});
         let tmp = tempfile::NamedTempFile::new_in(&layout.state).map_err(|e| e.to_string())?;
@@ -156,7 +161,7 @@ fn config_bytes(
         return Ok(vec![fs::read(tmp.path()).map_err(|e| e.to_string())?]);
     }
     Ok(vec![
-        format!("[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} host-maintenance --host-root {}\n",unit_arg(worker),unit_arg(primary)).into_bytes(),
+        format!("[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} host-maintenance --host-root {}{}\n",unit_arg(worker),unit_arg(primary),if legacy { " --legacy" } else { "" }).into_bytes(),
         format!("[Path]\nPathChanged={}\n[Install]\nWantedBy=default.target\n",unit_escape(queue)).into_bytes(),
         b"[Timer]\nOnStartupSec=60\nOnUnitActiveSec=900\n[Install]\nWantedBy=timers.target\n".to_vec(),
     ])
@@ -201,7 +206,9 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
 
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
-    let [host, root, namespace, prefix, selector, pin] = args else {
+    let legacy = args.last().is_some_and(|option| option == "--legacy");
+    let options = if legacy { &args[..args.len() - 1] } else { args };
+    let [host, root, namespace, prefix, selector, pin] = options else {
         return Err("expected --host-root ROOT --label-prefix PREFIX --worker-pin PATH".into());
     };
     if selector != "--worker-pin" {
@@ -244,7 +251,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         .create(&requests)
         .map_err(|e| e.to_string())?;
     let worker = stage_worker(&primary, &layout.state, pin)?;
-    let configs = config_bytes(&layout, &primary, &worker, &requests)?;
+    let configs = config_bytes(&layout, &primary, &worker, &requests, legacy)?;
     let mut old = Vec::new();
     for path in &layout.files {
         let relative = path.strip_prefix(&home).map_err(|e| e.to_string())?;
@@ -280,7 +287,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
             }
         }
     }
-    let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":"chrono-worktree",
+    let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":if legacy {"legacy"} else {"chrono-worktree"},
         "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
     let mut activation_attempted = false;
     let update = (|| {
