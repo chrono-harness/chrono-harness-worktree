@@ -316,30 +316,7 @@ impl Runner {
     /// Read the current checkout identity in one Git invocation. This is a live
     /// observation, never an immutable-object cache or a cross-effect snapshot.
     pub(crate) fn checkout_identity(&mut self, root: &Path) -> Result<CheckoutIdentity, String> {
-        let observed = self.text(
-            root,
-            &[
-                "rev-parse",
-                "--show-toplevel",
-                "--git-common-dir",
-                "--absolute-git-dir",
-                "HEAD",
-                "--symbolic-full-name",
-                "HEAD",
-            ],
-        )?;
-        let fields: Vec<_> = observed.trim_end_matches('\n').split('\n').collect();
-        if fields.len() != 5 || fields.iter().any(|field| field.is_empty()) {
-            return Err("invalid Git checkout identity observation".into());
-        }
-        facts::full_oid(fields[3])?;
-        Ok(CheckoutIdentity {
-            top: root.join(fields[0]),
-            common: root.join(fields[1]),
-            metadata: root.join(fields[2]),
-            head: fields[3].into(),
-            branch: fields[4].into(),
-        })
+        checkout_identity(root, |args| self.text(root, args))
     }
     pub(crate) fn tree(&mut self, root: &Path, oid: &str) -> Result<Arc<facts::Tree>, String> {
         facts::full_oid(oid)?;
@@ -443,6 +420,33 @@ impl Runner {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn checkout_identity(
+    root: &Path,
+    git: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<CheckoutIdentity, String> {
+    let observed = git(&[
+        "rev-parse",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--absolute-git-dir",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+    ])?;
+    let fields: Vec<_> = observed.trim_end_matches('\n').split('\n').collect();
+    if fields.len() != 5 || fields.iter().any(|field| field.is_empty()) {
+        return Err("invalid Git checkout identity observation".into());
+    }
+    facts::full_oid(fields[3])?;
+    Ok(CheckoutIdentity {
+        top: root.join(fields[0]),
+        common: root.join(fields[1]),
+        metadata: root.join(fields[2]),
+        head: fields[3].into(),
+        branch: fields[4].into(),
+    })
+}
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
     let mut rows = vec![];
@@ -1020,7 +1024,12 @@ pub(crate) fn with_report_for_consumer<T>(
     let (inherited, mut environment) = environment(&config)?;
     if matches!(
         operation,
-        "allocate" | "remove-named" | "preview-expired" | "sweep-expired" | "host-maintenance"
+        "allocate"
+            | "remove-named"
+            | "preview-expired"
+            | "sweep-expired"
+            | "host-maintenance"
+            | "clean-lanes"
     ) {
         // Git children keep transaction leases while they work. A detached fsmonitor
         // outlives the checkout, including when Git runs inside a preparation command.
