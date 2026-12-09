@@ -617,14 +617,22 @@ mod native {
         )
     }
 
-    fn lock(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
+    fn lock_path(common: &Path, relative: &str) -> Result<PathBuf, String> {
         let path = no_symlink_parents(common, relative)?;
         fs::create_dir_all(path.parent().ok_or("invalid lock parent")?)
             .map_err(|e| e.to_string())?;
-        Lease::acquire(&path, None, true, true, None)
+        Ok(path)
+    }
+
+    fn lock(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
+        Lease::acquire(&lock_path(common, relative)?, None, true, true, None)
     }
 
     impl Policy {
+        pub(crate) fn wait_for_coordinator(&self, common: &Path) -> Result<Lease, String> {
+            Lease::exclusive_blocking(&lock_path(common, &self.maintenance_lock)?)
+        }
+
         pub(crate) fn coordinator_lease(&self, common: &Path) -> Result<Option<Lease>, String> {
             lock(common, &self.maintenance_lock)
         }

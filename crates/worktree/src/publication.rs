@@ -38,7 +38,9 @@ pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{bootstrap_git, committed_configuration, run, summary};
+pub(crate) use native::{
+    bootstrap_git, bootstrap_git_with_timeout, committed_configuration, run, summary,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -62,6 +64,14 @@ mod native {
     }
 
     pub(crate) fn bootstrap_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        bootstrap_git_with_timeout(root, args, 30)
+    }
+
+    pub(crate) fn bootstrap_git_with_timeout(
+        root: &Path,
+        args: &[&str],
+        timeout_seconds: u64,
+    ) -> Result<Vec<u8>, String> {
         let bootstrap = CommandSpec {
             program: "git".into(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -69,7 +79,7 @@ mod native {
                 "PATH".into(),
                 std::env::var("PATH").map_err(|e| e.to_string())?,
             )]),
-            timeout_seconds: 30,
+            timeout_seconds,
             output_limit_bytes: 1024 * 1024,
         };
         let result = run_process(root, &bootstrap, &[])?;

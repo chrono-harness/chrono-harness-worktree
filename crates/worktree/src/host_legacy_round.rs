@@ -1,26 +1,32 @@
-// The explicitly selected maintenance provider uses the contributor's age-only
-// disposition and shared queue. The default owner has its own custody policy.
+#[derive(Clone, Copy)]
+enum LegacySelection {
+    Expired(std::time::Duration),
+    Named { force: bool },
+}
+
+// Explicit cleanup and the queue worker share identity checks and physical disposal.
+// Only the worker owns requests and writes the maintenance status.
 fn legacy_disposition(
     main: &Path,
     common: &Path,
     policy: &Policy,
     coordinator: &Lease,
     row: &Row,
-    now: std::time::Duration,
+    selection: LegacySelection,
 ) -> Result<(&'static str, &'static str), String> {
     use std::io::Write;
     let path = Path::new(&row["worktree"]);
     let Some(checkout) = policy.initialization_lease(common, path)? else {
         return Ok(("retained", "initialization_in_progress"));
     };
-    let check = || -> Result<&str, String> {
+    let check = |expected: &Row| -> Result<&str, String> {
         let inventory = read_inventory(main)?;
         if inventory
             .first()
             .and_then(|entry| entry.get("worktree"))
             .is_none_or(|p| Path::new(p) != main)
             || path == main
-            || !inventory.iter().skip(1).any(|entry| entry == row)
+            || !inventory.iter().skip(1).any(|entry| entry == expected)
         {
             return Err("repository_identity".into());
         }
@@ -29,17 +35,24 @@ fn legacy_disposition(
         }
         preview_head(common, path, row)
     };
-    let head = check()?;
-    let timestamp = read_git(main, &["show", "-s", "--format=%ct", head])?
-        .trim()
-        .parse::<u64>()
-        .map_err(|e| e.to_string())?;
-    if !super::preview_lanes_expired(now.as_secs(), now.subsec_nanos() != 0, timestamp, SIX_HOURS) {
-        return Ok(("retained", "head_not_older_than_6h"));
+    let head = check(row)?;
+    if let LegacySelection::Expired(now) = selection {
+        let timestamp = read_git(main, &["show", "-s", "--format=%ct", head])?
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?;
+        if !super::preview_lanes_expired(
+            now.as_secs(),
+            now.subsec_nanos() != 0,
+            timestamp,
+            SIX_HOURS,
+        ) {
+            return Ok(("retained", "head_not_older_than_6h"));
+        }
     }
     coordinator.stable()?;
     checkout.stable()?;
-    check()?;
+    check(row)?;
     let pointer = path.join(".git");
     if path.is_dir() && !pointer.try_exists().map_err(|e| e.to_string())? {
         let admin = linked_admin(common, &pointer)?.ok_or("git_backlink")?;
@@ -49,29 +62,36 @@ fn legacy_disposition(
             .open(&pointer)
             .map_err(|e| e.to_string())?;
         writeln!(rebuilt, "gitdir: {}", admin.display()).map_err(|e| e.to_string())?;
-        check()?;
+        // Repair removes Git's "prunable" observation. Recheck every other
+        // field, including HEAD, branch, lock and worktree path.
+        let mut repaired = row.clone();
+        repaired.remove("prunable");
+        check(&repaired)?;
     }
-    // Git owns both the physical removal and registration. Blocking this call
-    // preserves the explicit worker's unbounded disposal of large checkouts.
-    let removed = std::process::Command::new("git")
-        .current_dir(main)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
-        .args([
-            "--no-replace-objects",
-            "worktree",
-            "remove",
-            "--force",
-            "--force",
-            "--",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !removed.status.success() {
-        return Err(String::from_utf8_lossy(&removed.stderr)
-            .trim_end()
-            .to_owned());
+    let args = [
+        "--no-replace-objects",
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        "--",
+        &row["worktree"],
+    ];
+    if matches!(selection, LegacySelection::Named { force: false }) {
+        crate::publication::bootstrap_git_with_timeout(main, &args, 1800)?;
+    } else {
+        let removed = std::process::Command::new("git")
+            .current_dir(main)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !removed.status.success() {
+            return Err(String::from_utf8_lossy(&removed.stderr)
+                .trim_end()
+                .to_owned());
+        }
     }
     if path.try_exists().map_err(|e| e.to_string())?
         || read_inventory(main)?
@@ -80,7 +100,114 @@ fn legacy_disposition(
     {
         return Err("registration_changed".into());
     }
-    Ok(("removed", "head_older_than_6h"))
+    let reason = match selection {
+        LegacySelection::Expired(_) => "head_older_than_6h",
+        LegacySelection::Named { .. } => "requested_by_name",
+    };
+    Ok(("removed", reason))
+}
+
+// Resolve the calling checkout before removing any registration. A linked
+// checkout may itself have been selected. The coordinator survives the batch.
+fn legacy_explicit(
+    root: &Path,
+    names: Option<&str>,
+    base: Option<&str>,
+    force: bool,
+) -> Result<Value, String> {
+    if names.is_some_and(|names| names.split_whitespace().next().is_none()) {
+        return Ok(json!({"status":"failed","classified_exit":64,"items":[]}));
+    }
+    let rows = match read_inventory(root).and_then(|rows| {
+        if rows.is_empty() {
+            Err("empty worktree inventory".into())
+        } else {
+            Ok(rows)
+        }
+    }) {
+        Ok(rows) => rows,
+        Err(reason) => {
+            let Some(names) = names else {
+                return Err(reason);
+            };
+            let mut seen = BTreeSet::new();
+            let items = names.split_whitespace()
+                .filter(|name| seen.insert(*name))
+                .map(|name| json!({"name":name,"path":null,"outcome":"inventory_unavailable","reason":reason}))
+                .collect::<Vec<_>>();
+            return Ok(json!({"status":"failed","classified_exit":69,"items":items}));
+        }
+    };
+    let main = Path::new(&rows[0]["worktree"]);
+    let mut report = json!({"status":"failed"});
+    let selected = match select(&rows, main, main, names, &mut report) {
+        Ok(targets) => targets,
+        Err(_) => return Ok(report),
+    };
+    let selection = if let Some(base) = base {
+        let anchor = read_git(
+            main,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{base}^{{commit}}"),
+            ],
+        )?;
+        crate::facts::full_oid(anchor.trim_end())?;
+        LegacySelection::Expired(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        LegacySelection::Named { force }
+    };
+    let common = PathBuf::from(
+        read_git(
+            main,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?
+        .trim_end_matches('\n'),
+    );
+    let (configuration, _) = committed_configuration(main)?;
+    if configuration.automatic_cleanup.is_some() {
+        return Err("cleanup is assigned to the enrolled worktree owner".into());
+    }
+    let policy = configuration
+        .allocation
+        .ok_or("host allocation policy is missing")?;
+    let coordinator = policy.wait_for_coordinator(&common)?;
+    let mut items = Vec::new();
+    let mut code = 0;
+    for row in selected {
+        let outcome = legacy_disposition(main, &common, &policy, &coordinator, row, selection);
+        let (state, reason, status) = match outcome {
+            Ok(("removed", reason)) => ("removed", reason.to_owned(), 0),
+            Ok((_, reason)) if names.is_some() => ("identity_refused", reason.to_owned(), 73),
+            Ok((_, reason)) => ("skipped", reason.to_owned(), 0),
+            Err(reason)
+                if names.is_some()
+                    && matches!(
+                        reason.as_str(),
+                        "repository_identity"
+                            | "nested_worktree"
+                            | "foreign_repository"
+                            | "git_backlink"
+                            | "registration_changed"
+                    ) =>
+            {
+                ("identity_refused", reason, 73)
+            }
+            Err(reason) => ("failed", reason, 74),
+        };
+        code = code.max(status);
+        items.push(json!({"path":row["worktree"],"outcome":state,"reason":reason}));
+    }
+    coordinator.stable()?;
+    Ok(
+        json!({"status":if code == 0 {"cleaned"} else {"failed"},"items":items,"classified_exit":code}),
+    )
 }
 
 fn legacy_maintenance(root: &Path) -> Result<Value, String> {
@@ -127,7 +254,14 @@ fn legacy_maintenance(root: &Path) -> Result<Value, String> {
     let mut items = Vec::new();
     let mut success = true;
     for row in rows.iter().skip(1) {
-        let item = match legacy_disposition(&main, &common, &policy, &coordinator, row, now) {
+        let item = match legacy_disposition(
+            &main,
+            &common,
+            &policy,
+            &coordinator,
+            row,
+            LegacySelection::Expired(now),
+        ) {
             Ok((outcome, reason)) => {
                 json!({"path":row["worktree"],"outcome":outcome,"reason":reason})
             }

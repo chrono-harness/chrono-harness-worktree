@@ -13,6 +13,8 @@
 
 `chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。
 
+宿主原先约定强制移除时，可显式调用 `remove-named --legacy --host-root ROOT --names NAMES [--force] --summary`。它先解析整批名称，按名称移除已登记的关联检出，包括脏树及 Git 锁定树，并保留分支。省略 `--force` 时单个 Git 删除限时 1,800 秒，指定时等待删除完成。`sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary` 校验基准并按登记 HEAD 的提交时间移除严格超过六小时的检出。这两个入口均从主检出执行，通过身份校验的关联调用检出也可被选中。移位检出的旧登记可被注销，移动后的工作目录仍在原处。
+
 `sweep-expired --host-root . --base refs/remotes/origin/dev --report-base LABEL --summary` 在枚举清理目标前解析指定的 Git 基准，摘要的 `base_revision` 记录调用方给出的非空标签。省略 `--report-base` 时，摘要记录 `--base` 的值。
 
 公开的工作树预览使用 `chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL]`。它按 Git 登记顺序检查关联检出，排除主检出并列出其余关联检出，并按登记 HEAD 的提交时间报告严格超过六小时的候选。脏树及 Git 锁定树也可以是到龄候选。预览只读 Git 和检出身份，通过标准输出返回逐项 JSON 和 `scope: "full"` 摘要。BASE 标签只用于回显。宿主以 `refs/remotes/origin/dev` 为 Git 基准，以 Make 的 BASE 值为标签。
