@@ -233,6 +233,11 @@ fn main() -> ExitCode {
         ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"] if cwd == main => {
             println!("{base}");
         }
+        ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
+            if cwd == registrations.join("interrupted") =>
+        {
+            println!("{}", head(&cwd).0);
+        }
         ["rev-parse", "--path-format=absolute", "--git-common-dir"]
             if cwd == main || checkout.is_some() || cwd == registrations.join("interrupted") =>
         {
@@ -253,6 +258,13 @@ fn main() -> ExitCode {
             branch @ ("refs/heads/task" | "refs/heads/interrupted" | "refs/heads/older"),
         ] if cwd == main => {
             print!("{}", fs::read_to_string(common.join(branch)).unwrap());
+        }
+        ["worktree", "remove", "--force", "--force", "--", target] if cwd == main => {
+            let name = removable(case, target);
+            let path = case.join(name);
+            assert!(path.join(".git").is_file());
+            fs::remove_dir_all(&path).unwrap();
+            fs::remove_dir_all(registrations.join(name)).unwrap();
         }
         ["worktree", "remove", "--", target] if cwd == main => {
             assert_eq!(

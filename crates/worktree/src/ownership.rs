@@ -152,7 +152,7 @@ impl Lease {
         Ok(file)
     }
 
-    /// Only an activated worker may block on this physical coordinator's lock.
+    /// Wait for the kernel to release this coordinator's exclusive lock.
     pub(crate) fn exclusive_blocking(path: &Path) -> Result<Self, String> {
         let file = Self::open_lease_file(path, None, true)?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;

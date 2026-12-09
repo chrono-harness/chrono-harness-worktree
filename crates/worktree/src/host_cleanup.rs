@@ -680,9 +680,61 @@ mod native {
 
     pub(crate) fn receipt(args: &[String]) -> crate::CliOutput {
         let named = args.first().is_some_and(|op| op == "remove-named");
-        let result = run(super::host_sweep_summary_command(args));
+        let legacy = args.get(1).is_some_and(|arg| arg == "--legacy");
+        let result = if legacy {
+            let words: Vec<_> = args.iter().map(String::as_str).collect();
+            match words.as_slice() {
+                [
+                    "remove-named",
+                    "--legacy",
+                    "--host-root",
+                    root,
+                    "--names",
+                    names,
+                ] => legacy_explicit(Path::new(root), Some(names), None, false),
+                [
+                    "remove-named",
+                    "--legacy",
+                    "--host-root",
+                    root,
+                    "--names",
+                    names,
+                    "--force",
+                ] => legacy_explicit(Path::new(root), Some(names), None, true),
+                [
+                    "sweep-expired",
+                    "--legacy",
+                    "--host-root",
+                    root,
+                    "--base",
+                    base,
+                ] if !base.is_empty() => legacy_explicit(Path::new(root), None, Some(base), false),
+                [
+                    "sweep-expired",
+                    "--legacy",
+                    "--host-root",
+                    root,
+                    "--base",
+                    base,
+                    "--report-base",
+                    report_base,
+                ] if !base.is_empty() && !report_base.is_empty() => {
+                    legacy_explicit(Path::new(root), None, Some(base), false)
+                }
+                _ => Err("invalid explicit cleanup arguments".into()),
+            }
+        } else {
+            run(super::host_sweep_summary_command(args))
+        };
         let report = match result {
             Ok(report) => report,
+            Err(error) if legacy && !named => {
+                return crate::CliOutput {
+                    exit_code: 74,
+                    stdout: String::new(),
+                    stderr: format!("CLEAN_LANES_FAILED {}\n", error.trim_end()),
+                };
+            }
             Err(error) => json!({"status":"failed","error":error,"classified_exit":69}),
         };
         let success = report["status"] == "cleaned";
@@ -704,6 +756,11 @@ mod native {
                     );
                 }
                 entry["error"] = item["reason"].clone();
+                if legacy {
+                    entry = json!({"name":entry["name"],"path":item["path"],
+                        "outcome":if outcome == "main_or_invoking_worktree" { "main_worktree" } else { outcome },
+                        "error":if outcome == "removed" { Value::Null } else { item["reason"].clone() }});
+                }
                 if !entry["retained_ignored_ref"].is_null() {
                     entry["retained_ignored_repository"] =
                         report["retained_ignored_repository"].clone();
@@ -712,6 +769,11 @@ mod native {
                 entry["event"] = json!("clean_lanes_item");
                 entry["kind"] = json!("stale_worktree");
                 entry["action"] = json!(outcome);
+                if legacy {
+                    entry.as_object_mut().unwrap().remove("outcome");
+                    entry["branch"] = Value::Null;
+                    entry["head"] = Value::Null;
+                }
             }
             counts[match outcome {
                 "removed" => 0,
@@ -731,7 +793,10 @@ mod native {
             } else {
                 "force"
             };
-            let summary = json!({"event":"clean_lanes_summary","status":if success{"succeeded"}else{"failed"},"mode":mode,"scope":"lanes_only","item_count":counts.iter().sum::<u64>(),"base_revision":args.last(),"report_path":report["report_path"]});
+            let mut summary = json!({"event":"clean_lanes_summary","status":if success{"succeeded"}else{"failed"},"mode":mode,"scope":"lanes_only","item_count":counts.iter().sum::<u64>(),"base_revision":args.last()});
+            if !legacy {
+                summary["report_path"] = report["report_path"].clone();
+            }
             lines.push_str(&format!("{summary}\n"));
         }
         crate::CliOutput {

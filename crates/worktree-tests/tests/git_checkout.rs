@@ -2048,6 +2048,55 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(sweep("HEAD", "unresolved-label"), (0, json!("succeeded")));
     assert_ne!(sweep("missing-anchor", "HEAD").0, 0);
     assert_ne!(sweep("HEAD", "").0, 0);
+    // A legacy caller can name its own registered checkout, including after an
+    // interrupted physical removal. The primary checkout owns the operation.
+    let interrupted = root.join("interrupted");
+    let admin = linked(&interrupted, Some("interrupted"), &head);
+    fs::write(interrupted.join("source"), "uncommitted").unwrap();
+    fs::remove_file(interrupted.join(".git")).unwrap();
+    let run_named = |caller: &Path, names: &str, force: bool| {
+        let mut args = [
+            "remove-named",
+            "--legacy",
+            "--host-root",
+            caller.to_str().unwrap(),
+            "--names",
+            names,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if force {
+            args.push("--force".into());
+        }
+        args.push("--summary".into());
+        chrono_worktree::run(&args)
+    };
+    let mixed = run_named(&main, "interrupted missing", false);
+    assert_eq!(mixed.exit_code, 65);
+    assert!(admin.is_dir() && interrupted.is_dir());
+    let retried = run_named(&main, "interrupted interrupted", false);
+    assert_eq!(
+        retried.exit_code, 0,
+        "{} {}",
+        retried.stdout, retried.stderr
+    );
+    assert!(
+        retried
+            .stdout
+            .contains("exit=0 removed=1 failed=0 refused=0")
+    );
+    assert!(!admin.exists() && !interrupted.exists());
+    let admin = linked(&interrupted, Some("interrupted"), &head);
+    fs::write(admin.join("locked"), "fixture").unwrap();
+    let from_linked = run_named(&interrupted, "interrupted", true);
+    assert_eq!(
+        from_linked.exit_code, 0,
+        "{} {}",
+        from_linked.stdout, from_linked.stderr
+    );
+    assert_eq!(git_ref("refs/heads/interrupted"), head);
+    assert!(!admin.exists() && !interrupted.exists());
+
     let task_admin = linked(&task, Some("task"), &head);
     let retained_bytes = |repo: &Value, reference: &str, path: &str| {
         assert_eq!(
