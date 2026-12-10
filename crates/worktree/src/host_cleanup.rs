@@ -138,24 +138,7 @@ mod native {
     }
 
     pub(crate) fn queue_for_checkout(root: &Path) -> Result<PathBuf, String> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
-        let common = crate::publication::bootstrap_git(
-            root,
-            &[
-                "--no-replace-objects",
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ],
-        )?;
-        let path = common
-            .strip_suffix(b"\n")
-            .ok_or("invalid Git common directory")?;
-        let common = Path::new(OsStr::from_bytes(path))
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
+        let common = crate::publication::git_common_dir(root, None)?;
         // The primary checkout owns the worker even when the caller is on another branch.
         let (config, _) = committed_configuration(&common)?;
         if config.automatic_cleanup.is_some() {

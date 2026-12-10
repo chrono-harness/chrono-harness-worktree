@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
+      "id": "worktree/require-common-dir",
+      "title": "从独立的宿主锚点核对 Git 公共目录",
+      "behavior": "调用方给出锚点检出或预期公共目录。比较规范化后的物理路径，工作树可以尚未登记。",
+      "acceptance": [
+        "主检出、其关联工作树与符号别名返回 0。独立 clone 返回 1 并报告双方的公共目录。",
+        "锚点或目标不可用时返回 2 并报告原因。核验不写维护状态。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/263"]
+    },
+    {
       "id": "worktree/initial-remote-default",
       "title": "从新仓默认分支创建首次配置 PR 的工作树",
       "behavior": "宿主在 worktree.json 启用 initial_remote_default 后，start 对无父提交读取登记远端的 HEAD 与完整提交，抓取该分支，复核 HEAD 并从同一提交建立工作树。",

@@ -19,6 +19,13 @@ pub(crate) fn equal_bytes(left: &[u8], right: &[u8]) -> (equal: bool)
     true
 }
 
+/// Exit status for two successfully observed physical Git common directories.
+pub fn common_dir_exit(actual: &[u8], expected: &[u8]) -> (status: u8)
+    ensures status == if actual@ == expected@ { 0u8 } else { 1u8 },
+{
+    if equal_bytes(actual, expected) { 0 } else { 1 }
+}
+
 pub(crate) open spec fn names(value: Option<&str>, wanted: Seq<char>) -> bool {
     match value { Some(value) => value@ == wanted, None => false }
 }

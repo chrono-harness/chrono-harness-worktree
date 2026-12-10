@@ -30,6 +30,123 @@ const CONTENT: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor() {
+    use std::{path::Path, process::Command};
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let anchor = root.join("primary checkout");
+    let linked = root.join("linked checkout");
+    let foreign = root.join("other clone");
+    let alias = root.join("physical alias");
+    let missing = root.join("missing");
+    let plain = root.join("plain directory");
+    fs::create_dir(&plain).unwrap();
+    // The registered test runner can place its temporary directory inside a checkout.
+    fs::write(plain.join(".git"), "gitdir: missing-metadata\n").unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&root, &["init", "--quiet", anchor.to_str().unwrap()]);
+    git(
+        &anchor,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+            "--allow-empty",
+        ],
+    );
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            anchor.to_str().unwrap(),
+            foreign.to_str().unwrap(),
+        ],
+    );
+    symlink(&anchor, &alias).unwrap();
+    let common = anchor.join(".git");
+    let call = |mode: &str, source: &Path, target: &Path| {
+        chrono_worktree::run(
+            &[
+                "require-common-dir",
+                mode,
+                source.to_str().unwrap(),
+                "--path",
+                target.to_str().unwrap(),
+            ]
+            .map(str::to_owned),
+        )
+    };
+    for (mode, source, target, status, actual) in [
+        ("--anchor", &anchor, &anchor, 0, common.clone()),
+        ("--anchor", &linked, &alias, 0, common.clone()),
+        (
+            "--common-dir",
+            &alias.join(".git"),
+            &linked,
+            0,
+            common.clone(),
+        ),
+        ("--anchor", &linked, &foreign, 1, foreign.join(".git")),
+        ("--common-dir", &common, &foreign, 1, foreign.join(".git")),
+    ] {
+        let observed = call(mode, source, target);
+        assert_eq!(observed.exit_code, status, "{observed:?}");
+        assert!(observed.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&observed.stdout).unwrap(),
+            serde_json::json!({"common_dir":actual,"expected_common_dir":common})
+        );
+    }
+    for (mode, source, target, reason) in [
+        ("--anchor", &anchor, &missing, "path"),
+        ("--anchor", &anchor, &plain, "repository"),
+        ("--anchor", &plain, &missing, "anchor"),
+        ("--common-dir", &missing, &linked, "anchor"),
+        ("--unspecified", &anchor, &anchor, "usage"),
+    ] {
+        let observed = call(mode, source, target);
+        assert_eq!(observed.exit_code, 2, "{observed:?}");
+        assert!(observed.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&observed.stderr).unwrap()["reason"],
+            reason
+        );
+    }
+    for checkout in [anchor, linked, foreign] {
+        assert!(!checkout.join(".chrono-harness").exists());
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
     use chrono_worktree::verify_completed_checkout;
     use serde_json::json;
