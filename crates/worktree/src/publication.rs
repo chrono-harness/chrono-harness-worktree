@@ -39,7 +39,8 @@ pub fn finalization_allowed(joined: bool, matching_branch: bool) -> (allowed: bo
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    bootstrap_git, bootstrap_git_with_timeout, committed_configuration, run, summary,
+    bootstrap_git, bootstrap_git_with_timeout, committed_configuration, git_common_dir,
+    require_common_dir, run, summary,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -87,6 +88,99 @@ mod native {
             return Err(result.stderr);
         }
         Ok(result.stdout_bytes)
+    }
+
+    pub(crate) fn git_common_dir(root: &Path, target: Option<&str>) -> Result<PathBuf, String> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut args = vec!["--no-replace-objects"];
+        if let Some(target) = target {
+            args.extend(["-C", target]);
+        }
+        args.extend(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let common = bootstrap_git(root, &args)?;
+        let path = common
+            .strip_suffix(b"\n")
+            .ok_or("invalid Git common directory")?;
+        Path::new(OsStr::from_bytes(path))
+            .canonicalize()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn require_common_dir(args: &[String]) -> crate::CliOutput {
+        let invalid = |reason: &str, detail: &str| crate::CliOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: format!("{}\n", json!({"reason":reason, "detail":detail})),
+        };
+        let [source, anchor, path, target] = args else {
+            return invalid(
+                "usage",
+                "expected --anchor CHECKOUT or --common-dir DIR followed by --path TARGET",
+            );
+        };
+        if path != "--path" || !matches!(source.as_str(), "--anchor" | "--common-dir") {
+            return invalid(
+                "usage",
+                "expected --anchor CHECKOUT or --common-dir DIR followed by --path TARGET",
+            );
+        }
+        // Both Git observations must describe the supplied directories.
+        for name in [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            if std::env::var_os(name).is_some() {
+                return invalid("environment", name);
+            }
+        }
+        let anchor = Path::new(anchor);
+        let expected = if source == "--anchor" {
+            git_common_dir(anchor, None)
+        } else if anchor.is_dir() {
+            anchor.canonicalize().map_err(|e| e.to_string())
+        } else {
+            Err("expected a directory".into())
+        };
+        let expected = match expected {
+            Ok(expected) => expected,
+            Err(e) => return invalid("anchor", &e),
+        };
+        let target = Path::new(target);
+        if !target.is_dir() {
+            return invalid("path", "target directory is unavailable");
+        }
+        let target = match std::path::absolute(target) {
+            Ok(target) => target,
+            Err(e) => return invalid("path", &e.to_string()),
+        };
+        let Some(target) = target.to_str() else {
+            return invalid("encoding", "target path must be UTF-8");
+        };
+        // Resolve Git in the independent anchor for both invocations. A relative PATH
+        // entry in an unchecked target must never select the observation program.
+        let actual = match git_common_dir(anchor, Some(target)) {
+            Ok(actual) => actual,
+            Err(e) => return invalid("repository", &e),
+        };
+        let code = crate::facts::common_dir_exit(
+            actual.as_os_str().as_encoded_bytes(),
+            expected.as_os_str().as_encoded_bytes(),
+        );
+        let (Some(actual), Some(expected)) = (actual.to_str(), expected.to_str()) else {
+            return invalid("encoding", "common directory paths must be UTF-8");
+        };
+        crate::CliOutput {
+            exit_code: code,
+            stdout: format!(
+                "{}\n",
+                json!({"common_dir":actual, "expected_common_dir":expected})
+            ),
+            stderr: String::new(),
+        }
     }
 
     pub(crate) fn committed_configuration(root: &Path) -> Result<(crate::Config, Vec<u8>), String> {

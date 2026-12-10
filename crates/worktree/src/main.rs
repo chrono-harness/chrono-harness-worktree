@@ -147,7 +147,12 @@ fn run(args: Vec<OsString>) -> io::Result<u8> {
         .map(|(_, value)| Ok(PathBuf::from(value)))
         .unwrap_or_else(std::env::current_dir)?;
     let operation = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
-    let mut session = Diagnostics::open(&root, operation)?;
+    // Identity checks run before a caller can trust a checkout or start its logger.
+    let mut session = if operation == "require-common-dir" {
+        None
+    } else {
+        Diagnostics::open(&root, operation)?
+    };
     let mut decoded = Vec::new();
     for (index, arg) in args.iter().enumerate() {
         let Some(text) = arg.to_str() else {

@@ -1,5 +1,7 @@
 # chrono-harness-worktree
 
+分派工作前可以调用 `chrono-worktree require-common-dir --anchor CHECKOUT --path TARGET`，以持有调用入口的检出为锚点。已知物理公共目录时使用 `--common-dir DIR`。检查只读 Git 和文件系统，适用于尚未登记的工作树。退出码 0 表示同一克隆，1 表示不同克隆，两者均在标准输出的 JSON 中给出 `common_dir` 和 `expected_common_dir`。参数或路径无法核实时退出 2，标准错误 JSON 给出 `reason` 和 `detail`。[公共目录协议](spec/catalog.json)
+
 
 宿主已有工作树维护服务时，可以通过 `chrono-worktree allocate --host-root . --kind KIND --name NAME --path DEST --base REV --selection exact --allow-low-disk 0` 取得贡献工作树。调用方从结果的 `path` 读取实际位置。把 `exact` 改为 `any` 后，程序先找已登记的同分支，再按宿主配置的 HEAD 年龄、stale 标记及兼容文件选择干净的工作树。新建、续作及改派的状态分别为 `succeeded`、`reused` 和 `claimed`。准备失败时保留分支及工作目录，可以用原请求重新进入准备阶段。[分配协议](spec/catalog.json)
 
