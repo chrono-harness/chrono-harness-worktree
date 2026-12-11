@@ -21,13 +21,19 @@ pub fn endpoint_matches(commit: Option<&str>, profile: Option<&str>, oid: &str, 
         _ => false,
     }
 }
+pub fn pinned_file_matches(declared: &str, observed: &str, opened_length: u64, read_length: u64) -> (accepted: bool)
+    ensures accepted == (declared@ == observed@ && opened_length == read_length),
+{
+    declared == observed && opened_length == read_length
+}
+
 pub fn retained_tool_matches(declared: &str, recorded: Option<&str>, observed: &str,
     recorded_length: Option<u64>, length: u64) -> (accepted: bool)
     ensures accepted == (recorded is Some && recorded->Some_0@ == declared@
         && observed@ == declared@ && recorded_length == Some(length)),
 {
     match (recorded,recorded_length) {
-        (Some(hash), Some(size)) => hash == declared && observed == declared && size == length,
+        (Some(hash), Some(size)) => hash == declared && pinned_file_matches(declared, observed, size, length),
         _ => false,
     }
 }
@@ -45,7 +51,12 @@ mod native {
     use crate::retention::{self, Guard, Inventory};
     use crate::start::Runner;
     use serde_json::{Value, json};
-    use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
+    use std::{
+        collections::BTreeMap,
+        fs, io,
+        os::unix::fs::symlink,
+        path::{Path, PathBuf},
+    };
 
     const BASE_SNAPSHOT: &str = ".chrono-harness/state/local-base.json";
 
@@ -101,10 +112,38 @@ mod native {
             .find(|input| input["location"] == program && input["sha256"].is_string())
     }
 
+    // A checkout created for an upgrade may have no previous pair. The creation receipt
+    // identifies the source checkout. Its installation is eligible only as fixed file data.
+    fn source_installation(
+        source: &Path,
+        name: &str,
+        declared: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let link = no_symlink_parents(source, ".chrono-harness/bin")?.join(name);
+        let file = match fs::canonicalize(&link) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "read baseline installation {}: {e}",
+                    link.display()
+                ));
+            }
+        };
+        let metadata = fs::metadata(&file).map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let (observed, length) = file_identity(&file)?;
+        Ok(super::pinned_file_matches(declared, &observed, metadata.len(), length).then_some(file))
+    }
+
     /// A retained file is baseline data; capture still invokes the current producers.
     fn link_installed_tools(
+        runner: &mut Runner,
         root: &Path,
         checkout: &Path,
+        source_root: Option<&Path>,
         baseline: &Value,
         candidate: &Value,
         context_path: &str,
@@ -112,6 +151,7 @@ mod native {
         profile: &str,
     ) -> Result<Option<RetainedEndpoint>, String> {
         let mut retained = None;
+        let mut source_registered = false;
         for tool in baseline["tools"]
             .as_array()
             .ok_or("missing baseline tools")?
@@ -155,6 +195,19 @@ mod native {
                         return Err(format!(
                             "E_INPUT_IDENTITY: {id}: retained baseline blob differs"
                         ));
+                    }
+                } else if let Some(source) = source_root {
+                    if !source_registered {
+                        let worktrees = runner.inventory(root)?;
+                        source_registered = worktrees
+                            .iter()
+                            .any(|row| row.get("worktree").map(Path::new) == Some(source));
+                        if !source_registered {
+                            return Err("E_INPUT_IDENTITY: original source checkout is no longer registered".into());
+                        }
+                    }
+                    if let Some(original) = source_installation(source, name, expected)? {
+                        target = original;
                     }
                 }
             }
@@ -235,6 +288,7 @@ mod native {
     pub(crate) fn capture(
         r: &mut Runner,
         root: &Path,
+        source_root: Option<&Path>,
         profile: &str,
         context_path: &str,
         base: &str,
@@ -330,8 +384,10 @@ mod native {
                 ],
             )?;
             let _retained = link_installed_tools(
+                r,
                 root,
                 &checkout,
+                source_root,
                 baseline,
                 config,
                 context_path,
