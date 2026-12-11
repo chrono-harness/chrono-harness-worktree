@@ -43,6 +43,38 @@ fn main() -> ExitCode {
     let case = Path::new(&bin).parent().unwrap();
     let program = env::args_os().next().unwrap();
     let invocation = Path::new(&program).file_name().unwrap().to_str().unwrap();
+    if invocation == "cargo" {
+        let arguments: Vec<String> = env::args().skip(1).collect();
+        let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let [
+            "install",
+            "--locked",
+            "--git",
+            "https://github.com/chrono-harness/chrono-harness-worktree",
+            "--rev",
+            "1234567890abcdef1234567890abcdef12345678",
+            "--bin",
+            "chrono-worktree",
+            "--root",
+            prefix,
+            "chrono-worktree",
+        ] = args.as_slice()
+        else {
+            panic!("unexpected Cargo invocation: {args:?}")
+        };
+        if case.join("reject-source-build").exists() {
+            eprintln!("source worker build failed");
+            return ExitCode::from(1);
+        }
+        let directory = Path::new(prefix).join("bin");
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("chrono-worktree"),
+            b"worker from pinned source",
+        )
+        .unwrap();
+        return ExitCode::SUCCESS;
+    }
     if invocation == "chrono-distribution" {
         let current = env::current_dir().unwrap();
         assert_eq!(
@@ -127,6 +159,11 @@ fn main() -> ExitCode {
     }
 
     match args {
+        ["cat-file", "blob", "HEAD:pins/source.toml"] if cwd == main => {
+            io::stdout()
+                .write_all(&fs::read(case.join("committed-source-pin")).unwrap())
+                .unwrap();
+        }
         ["cat-file", "blob", "HEAD:pins/worker.toml"] if cwd == main => {
             print!("committed fixture release")
         }
