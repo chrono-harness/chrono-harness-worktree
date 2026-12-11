@@ -1,4 +1,20 @@
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// A retained service registration permits refreshing its configuration. An initial
+/// install also accepts matching files left by a previously interrupted install.
+pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (accepted: bool)
+    ensures accepted == (registered || !occupied_by_other),
+{
+    registered || !occupied_by_other
+}
+}
+
 // Included by host_service's native backend, which also owns removal and locking.
+#[cfg(not(verus_keep_ghost))]
 fn checked_process(
     cwd: &Path,
     program: &str,
@@ -39,6 +55,7 @@ fn checked_process(
     Ok(result.stdout)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn path_text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .filter(|s| !s.chars().any(char::is_control))
@@ -46,6 +63,7 @@ fn path_text(path: &Path) -> Result<&str, String> {
 }
 
 // The service reads the primary checkout's committed profile, including when installed from a linked checkout.
+#[cfg(not(verus_keep_ghost))]
 fn released_worker(
     snapshot: &Path,
     runtime: &Path,
@@ -88,6 +106,7 @@ fn released_worker(
     Ok((PathBuf::from(source), (digest.to_owned(), bytes)))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn build_source_worker(config: &[u8], output: &Path) -> Result<PathBuf, String> {
     let config: toml::Table =
         toml::from_str(std::str::from_utf8(config).map_err(|e| e.to_string())?)
@@ -141,6 +160,7 @@ fn build_source_worker(config: &[u8], output: &Path) -> Result<PathBuf, String> 
     Ok(output.join("bin/chrono-worktree"))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn stage_worker(
     primary: &Path,
     state: &Path,
@@ -191,9 +211,11 @@ fn stage_worker(
     Ok(destination)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn unit_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('%', "%%")
 }
+#[cfg(not(verus_keep_ghost))]
 fn unit_arg(value: &str) -> String {
     format!(
         "\"{}\"",
@@ -201,6 +223,7 @@ fn unit_arg(value: &str) -> String {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn config_bytes(
     layout: &ServiceLayout,
     primary: &Path,
@@ -242,6 +265,7 @@ fn config_bytes(
     ])
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("missing parent")?;
@@ -252,6 +276,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn activate(layout: &ServiceLayout) -> Result<(), String> {
     if layout.manager == "launchd" {
         let (domain, _) = layout
@@ -279,6 +304,7 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
     let legacy = args.last().is_some_and(|option| option == "--legacy");
@@ -433,6 +459,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     Ok(service)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn install(args: &[String]) -> crate::CliOutput {
     match install_service(args) {
         Ok(receipt) => crate::CliOutput {
