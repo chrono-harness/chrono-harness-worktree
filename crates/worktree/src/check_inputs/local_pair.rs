@@ -151,7 +151,7 @@ mod native {
         profile: &str,
     ) -> Result<Option<RetainedEndpoint>, String> {
         let mut retained = None;
-        let mut source_registered = false;
+        let mut source_registered = None;
         for tool in baseline["tools"]
             .as_array()
             .ok_or("missing baseline tools")?
@@ -197,16 +197,20 @@ mod native {
                         ));
                     }
                 } else if let Some(source) = source_root {
-                    if !source_registered {
-                        let worktrees = runner.inventory(root)?;
-                        source_registered = worktrees
-                            .iter()
-                            .any(|row| row.get("worktree").map(Path::new) == Some(source));
-                        if !source_registered {
-                            return Err("E_INPUT_IDENTITY: original source checkout is no longer registered".into());
+                    let registered = match source_registered {
+                        Some(known) => known,
+                        None => {
+                            let known = runner
+                                .inventory(root)?
+                                .iter()
+                                .any(|row| row.get("worktree").map(Path::new) == Some(source));
+                            source_registered = Some(known);
+                            known
                         }
-                    }
-                    if let Some(original) = source_installation(source, name, expected)? {
+                    };
+                    if registered
+                        && let Some(original) = source_installation(source, name, expected)?
+                    {
                         target = original;
                     }
                 }
