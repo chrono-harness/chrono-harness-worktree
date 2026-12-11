@@ -208,10 +208,10 @@ mod native {
                             known
                         }
                     };
-                    if registered
-                        && let Some(original) = source_installation(source, name, expected)?
-                    {
-                        target = original;
+                    if registered {
+                        if let Some(original) = source_installation(source, name, expected)? {
+                            target = original;
+                        }
                     }
                 }
             }
