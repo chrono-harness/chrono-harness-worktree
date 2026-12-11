@@ -121,7 +121,7 @@ mod recovery;
 mod registration;
 #[cfg(not(verus_keep_ghost))]
 #[doc(hidden)]
-pub use registration::registered_nonartifact_paths;
+pub use registration::{registered_nonartifact_paths, registered_snapshot_request};
 #[cfg(not(verus_keep_ghost))]
 mod remote;
 #[cfg(not(verus_keep_ghost))]

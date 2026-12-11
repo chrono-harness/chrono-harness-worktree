@@ -1308,8 +1308,13 @@ pub(crate) fn registrations(
         values.insert(path, crate::document::json(&raw)?);
     }
     let digest = crate::document::digest(&values)?;
-    let registrations =
-        Registrations::load(r.registration()?, values, config_path, &resolved.selected)?;
+    let registrations = Registrations::load(
+        r.registration()?,
+        values,
+        config_path,
+        &resolved.selected,
+        || r.tree(root, head),
+    )?;
     Ok((registrations, digest))
 }
 

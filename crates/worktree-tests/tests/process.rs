@@ -382,3 +382,62 @@ fn registered_path_reply_belongs_to_the_exact_query() {
         Err("query failed".into()),
     );
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registration_snapshot_uses_fixed_modes_only_for_the_selected_reservations() {
+    use chrono_worktree::{facts::parse_tree, registered_snapshot_request};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let mut documents = BTreeMap::from([
+        ("cfg".into(), json!({"registries": {"filemap": "selected"}})),
+        ("selected".into(), json!({"files": []})),
+        ("other".into(), json!({"files": [], "reserved_files": []})),
+    ]);
+    let plain = registered_snapshot_request("entry", "cfg", &documents, || {
+        panic!("plain FILEMAP requested a Git tree")
+    })
+    .unwrap();
+    assert_eq!(
+        plain,
+        json!({"operation":"snapshot", "entry":"entry", "documents":documents})
+    );
+
+    documents.get_mut("selected").unwrap()["reserved_files"] = json!([{
+        "selector":{"directory":"proof","suffix":".lean"}, "owner":"verification",
+        "surface":"product", "verification":{"role":"data","roots":[]},
+        "cost":"unmeasured","edges":[]
+    }]);
+    let oid = "1".repeat(40);
+    let tree = [
+        format!("100644 blob {oid}\tproof/a.lean\0"),
+        format!("100755 blob {oid}\tproof/script\0"),
+        format!("120000 blob {oid}\tproof/link\0"),
+        format!("160000 commit {oid}\tmodule\0"),
+    ]
+    .concat();
+    for (raw, expected) in [
+        (
+            tree.as_bytes(),
+            json!({"proof/a.lean":"100644","proof/script":"100755","proof/link":"120000","module":"160000"}),
+        ),
+        (&b""[..], json!({})),
+    ] {
+        let snapshot = registered_snapshot_request("entry", "cfg", &documents, || {
+            Ok(Arc::new(parse_tree(raw)?))
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot,
+            json!({"operation":"snapshot", "entry":"entry", "documents":documents, "tree":expected})
+        );
+    }
+    assert_eq!(
+        registered_snapshot_request("entry", "cfg", &documents, || Err(
+            "fixed tree unavailable".into()
+        )),
+        Err("fixed tree unavailable".into())
+    );
+}
