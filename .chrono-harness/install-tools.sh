@@ -228,10 +228,10 @@ while read -r command repository default_selector; do
     printf '%s %s\n' "$command" "$expected" >> "$work/checksums"
 done <<'TOOLS'
 chrono-cache chrono-harness/chrono-harness-cache pinned
-chrono-ci chrono-harness/chrono-harness-ci v0.1.13-alpha.4
+chrono-ci chrono-harness/chrono-harness-ci v0.1.24
 chrono-diagnostics chrono-harness/chrono-harness-diagnostics pinned
 chrono-distribution chrono-harness/chrono-harness-distribution pinned
-chrono-harness chrono-harness/chrono-harness-runner pinned
+chrono-harness chrono-harness/chrono-harness-runner v0.1.34
 chrono-host-bootstrap chrono-harness/chrono-harness-host-bootstrap pinned
 chrono-host-release chrono-harness/chrono-harness-host-release pinned
 chrono-inputs chrono-harness/chrono-harness-inputs pinned
@@ -242,12 +242,12 @@ chrono-judge-filemap chrono-harness/chrono-harness-judge-filemap pinned
 chrono-judge-mixed chrono-harness/chrono-harness-judge-mixed pinned
 chrono-judge-projects chrono-harness/chrono-harness-judge-projects pinned
 chrono-judge-registration chrono-harness/chrono-harness-judge-registration pinned
-chrono-judge-routes chrono-harness/chrono-harness-judge-routes pinned
+chrono-judge-routes chrono-harness/chrono-harness-judge-routes v0.1.14
 chrono-judge-workflow chrono-harness/chrono-harness-judge-workflow pinned
-chrono-pr chrono-harness/chrono-harness-pr pinned
+chrono-pr chrono-harness/chrono-harness-pr v0.1.28
 chrono-test-git chrono-harness/chrono-harness-test-git pinned
 chrono-test-git-profile chrono-harness/chrono-harness-test-git pinned
-chrono-worktree chrono-harness/chrono-harness-worktree v0.1.25
+chrono-worktree chrono-harness/chrono-harness-worktree v0.1.28-alpha.4
 TOOLS
 # An explicit mise argument installs the requested release even when a matching prerelease is cached.
 if [ "$#" -gt 0 ]; then mise -C "$work" install "$@"; fi

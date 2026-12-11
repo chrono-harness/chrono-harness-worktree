@@ -149,7 +149,7 @@
         "id": "chrono-worktree",
         "location": ".chrono-harness/bin/chrono-worktree",
         "presence": "present",
-        "sha256": "c1ffaf9b8dc45a594209bc5920a4d06b39728a9a0bbb919c4b6763e456bdc0ac"
+        "sha256": "8e3a5857e698209b49e2bb0b0d934bfc122cd10dbe84002be868606452fbe2fe"
       },
       {
         "id": "chrono-inputs",
@@ -167,7 +167,7 @@
         "id": "chrono-ci",
         "location": ".chrono-harness/bin/chrono-ci",
         "presence": "present",
-        "sha256": "f7252e6d2b29bc86944a203795d56f5c4859af31b149501f6a2db0228e534b61"
+        "sha256": "dcfdda2321bf6302b123475ad2d94477f1acb53705a37ccc5ad71b88f4a890df"
       },
       {
         "id": "chrono-judge-ci",
@@ -1305,7 +1305,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-worktree 0.1.25"
+      "expected_version": "chrono-worktree 0.1.28"
     },
     {
       "id": "chrono-inputs",
@@ -1332,7 +1332,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-ci 0.1.13"
+      "expected_version": "chrono-ci 0.1.24"
     },
     {
       "id": "chrono-judge-ci",
@@ -1467,6 +1467,30 @@
       "path": ".chrono-harness/state/native-check/",
       "owner": "host",
       "kind": "build",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-journal",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-wal",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-shm",
+      "owner": "host",
+      "kind": "pr-reminder-state",
       "tracked": false
     }
   ],
