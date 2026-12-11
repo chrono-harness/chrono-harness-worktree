@@ -107,4 +107,4 @@ tool_versions:
     chrono-harness: v0.1.34
     chrono-judge-routes: v0.1.14
     chrono-pr: v0.1.28
-    chrono-worktree: v0.1.25
+    chrono-worktree: v0.1.28-alpha.4
