@@ -83,7 +83,10 @@ fn baseline_tool_bytes_and_receipt_match_the_fixed_declaration() {
         reveal_strlit("a"); reveal_strlit("bb");
         assert("a"@.len() != "bb"@.len());
     }
-    if !input_policy::retained_tool_matches("a",Some("a"),"a",Some(7),7)
+    if !input_policy::pinned_file_matches("a","a",7,7)
+        || input_policy::pinned_file_matches("a","bb",7,7)
+        || input_policy::pinned_file_matches("a","a",7,8)
+        || !input_policy::retained_tool_matches("a",Some("a"),"a",Some(7),7)
         || input_policy::retained_tool_matches("a",None,"a",Some(7),7)
         || input_policy::retained_tool_matches("a",Some("bb"),"a",Some(7),7)
         || input_policy::retained_tool_matches("a",Some("a"),"bb",Some(7),7)
