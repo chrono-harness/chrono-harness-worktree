@@ -46,6 +46,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "time",
+ "toml",
  "tracing",
  "tracing-tunnel",
  "vstd",
