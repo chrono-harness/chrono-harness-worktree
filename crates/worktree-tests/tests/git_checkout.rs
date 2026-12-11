@@ -2041,6 +2041,153 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn host_maintenance_drains_requests_from_a_bare_primary() {
+    use serde_json::{Value, json};
+    use std::{path::Path, process::Command};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let primary = root.join("primary");
+    let common = primary.join(".git");
+    let stage = root.join("stage");
+    let shared = root.join("shared");
+    let expired = root.join("expired");
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@invalid")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(
+        &root,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            common.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(stage.join(".chrono-harness")).unwrap();
+    let config = json!({
+        "schema":"chrono-worktree-config/v3", "host_config":".chrono-harness/config.json",
+        "remote":"origin", "git":{"program":"git"}, "environment":{"inherit":["PATH"],"values":{}},
+        "timeout_seconds":30, "output_limit_bytes":1048576, "report_directory":".chrono-harness/state/worktrees/",
+        "allocation":{
+            "namespace":"lane", "kinds":["math"], "pins":[], "stale_config_key":"worktreeStaleHead",
+            "reuse_after_seconds":14400, "maximum_age_seconds":21600, "minimum_available_percent":0,
+            "maintenance_lock":"host/lock", "initialization_locks":"host/init"
+        }
+    });
+    let config_path = ".chrono-harness/worktree.json";
+    fs::write(
+        stage.join(config_path),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let stage_arg = format!("--work-tree={}", stage.display());
+    git(
+        &primary,
+        &[&stage_arg, "commit", "-qm", "old", "--allow-empty"],
+    );
+    git(&primary, &[&stage_arg, "add", "--", config_path]);
+    git(
+        &primary,
+        &[&stage_arg, "commit", "-qm", "maintenance policy"],
+    );
+    for path in [&shared, &expired] {
+        git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD^",
+            ],
+        );
+    }
+    git(&primary, &["worktree", "lock", shared.to_str().unwrap()]);
+    let inventory = || git(&shared, &["worktree", "list", "--porcelain"]);
+    assert!(inventory().starts_with(&format!("worktree {}\nbare\n", primary.display())));
+    assert_eq!(
+        git(&primary, &["rev-parse", "--absolute-git-dir"]).trim(),
+        common.to_str().unwrap()
+    );
+    assert!(!shared.join(config_path).exists());
+
+    let invoke = |operation: &str, from: &Path, extra: &[&str]| {
+        let args: Vec<_> = [operation, "--host-root", from.to_str().unwrap()]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        let result = chrono_worktree::run(&args);
+        assert_eq!(result.exit_code, 0, "{} {}", result.stdout, result.stderr);
+        serde_json::from_str::<Value>(&result.stdout).unwrap()
+    };
+    for (from, args) in [(&shared, &["--summary"][..]), (&primary, &[][..])] {
+        assert_eq!(
+            invoke("host-maintenance-notify", from, &[])["status"],
+            "queued"
+        );
+        let receipt = invoke("host-maintenance", from, args);
+        assert_eq!(
+            receipt["status"],
+            if args.is_empty() {
+                "cleaned"
+            } else {
+                "succeeded"
+            }
+        );
+        assert_eq!(receipt["requests_consumed"], 1);
+        let items = receipt["items"].as_array().unwrap();
+        let shared_item = items
+            .iter()
+            .find(|item| item["path"] == json!(shared))
+            .unwrap();
+        assert_eq!(shared_item["outcome"], "retained");
+        assert_eq!(shared_item["reason"], "locked registration");
+        if !args.is_empty() {
+            let expired_item = items
+                .iter()
+                .find(|item| item["path"] == json!(expired))
+                .unwrap();
+            assert_eq!(expired_item["outcome"], "removed");
+        }
+        assert!(shared.is_dir());
+        assert!(!expired.exists());
+        assert_eq!(
+            invoke("host-maintenance-status", &shared, &[])["pending"],
+            0
+        );
+    }
+    let inventory = inventory();
+    assert!(inventory.contains(&format!("worktree {}\n", shared.display())));
+    assert!(!inventory.contains(&format!("worktree {}\n", expired.display())));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     use serde_json::{Value, json};
     use std::{env, path::Path, process::Command};
