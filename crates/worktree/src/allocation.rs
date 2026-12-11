@@ -26,11 +26,12 @@ pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     }
     (free as u128) * 100 < (total as u128) * (percent as u128)
 }
-/// Pool selection requires one physical registration for the requested branch.
-pub fn resume_selection(any: bool, exact_match: bool, branch_matches: usize) -> (eligible: bool)
-    ensures eligible == (if any { branch_matches == 1 } else { exact_match }),
+/// Exact requests use their named path. A pool can require a unique branch registration
+/// or explicitly select the first eligible match in Git's inventory order.
+pub fn resume_selection(any: bool, exact_match: bool, branch_matches: usize, first_registered: bool) -> (eligible: bool)
+    ensures eligible == (if !any { exact_match } else if first_registered { branch_matches > 0 } else { branch_matches == 1 }),
 {
-    if any { branch_matches == 1 } else { exact_match }
+    if !any { exact_match } else if first_registered { branch_matches > 0 } else { branch_matches == 1 }
 }
 /// Resume owns the selected registration only with its lease, branch and recovery state.
 pub fn registered_resume(selected: bool, lease: bool, requested_branch: bool, recovery: bool) -> (owned: bool)
@@ -162,6 +163,7 @@ mod native {
         base: &'a str,
         requested_path: &'a str,
         any: bool,
+        first_registered: bool,
         allow_low_disk: bool,
         resume_check: Option<Command>,
         prepared_resume: bool,
@@ -449,6 +451,7 @@ mod native {
         else {
             return Err("expected allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1".into());
         };
+        let first_registered = mode == "resume-registered" && selection == "first-registered";
         if [
             root_key,
             kind_key,
@@ -468,7 +471,7 @@ mod native {
                 "--selection",
                 "--allow-low-disk",
             ]
-            || !matches!(selection.as_str(), "any" | "exact")
+            || !(matches!(selection.as_str(), "any" | "exact") || first_registered)
             || !matches!(override_disk.as_str(), "0" | "1")
             || name.is_empty()
             || name.contains('/')
@@ -570,7 +573,8 @@ mod native {
             branch: format!("{}/{kind}/{name}", policy.namespace),
             base,
             requested_path: path,
-            any: selection == "any",
+            any: selection == "any" || first_registered,
+            first_registered,
             allow_low_disk: override_disk == "1",
             resume_check,
             prepared_resume,
@@ -879,7 +883,7 @@ mod native {
                 Path::new(&row["worktree"]) == req.target && row.get("branch") == Some(&branch_ref)
             });
             let count = rows.iter().skip(1).filter(matches_requested).count();
-            let eligible = super::resume_selection(req.any, exact, count);
+            let eligible = super::resume_selection(req.any, exact, count, req.first_registered);
             if !eligible || maintenance.is_none() {
                 return Ok(());
             }
