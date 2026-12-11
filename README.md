@@ -90,7 +90,7 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文相同且仍有效时，worktree 保留原观察时间。过期时生成本轮上下文。无效时间、无效阈值或命令失败时，准备操作报告原始原因。
 
-工作树读取宿主登记时，通过已安装的 `chrono-judge-registration worktree-inputs-v1` 校验固定 Git 输入。默认从 PATH 解析判官；宿主可以在工作树配置中用 `registration_program` 绑定自己的安装路径。调用方管理 Git 读取和工作树状态，判官从 stdin 接收登记数据并返回选定的配置、FILEMAP 或路径。使用 mise 的宿主分别固定两个命令的发行。
+工作树读取宿主登记时，通过已安装的 `chrono-judge-registration worktree-inputs-v1` 校验固定 Git 输入。默认从 PATH 解析判官；宿主可以在工作树配置中用 `registration_program` 绑定自己的安装路径。调用方管理 Git 读取和工作树状态，判官从 stdin 接收登记数据并返回选定的配置、FILEMAP 或路径。当选定的 FILEMAP 含有 `reserved_files` 时，Worktree 将同一提交的路径和 Git 文件模式一并交给 Registration，以便展开命中的登记。使用 mise 的宿主分别固定两个命令的发行。
 
 单独选装工作树可以使用 `chrono-worktree-config/v3`，省略 `registration_program`，由工作树读取固定 Git 提交中登记的业务目录、文件路径和分支。配置了判官路径的宿主使用同一工作树操作并交给已安装的判官校验完整登记。v1/v2 的安装选择仍按已有配置解析。原件保管和文件日志分别由宿主的 retention.json 和 logging.json 启用。
 
