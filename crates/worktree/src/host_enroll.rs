@@ -4,6 +4,7 @@ fn checked_process(
     program: &str,
     args: &[&str],
     extra: &[(&str, &str)],
+    timeout_seconds: u64,
 ) -> Result<String, String> {
     let mut environment = [
         "PATH",
@@ -24,7 +25,7 @@ fn checked_process(
         program: program.to_string(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env: environment,
-        timeout_seconds: 180,
+        timeout_seconds,
         output_limit_bytes: 1024 * 1024,
     };
     let result = run_process(cwd, &command, &[])?;
@@ -44,27 +45,16 @@ fn path_text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("unsupported service path {}", path.display()))
 }
 
-fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    crate::document::relative_path(pin)?;
-    let config = crate::publication::bootstrap_git(
-        primary,
-        &[
-            "--no-replace-objects",
-            "cat-file",
-            "blob",
-            &format!("HEAD:{pin}"),
-        ],
-    )?;
-    let runtime = no_symlink_parents(state, "runtime")?;
-    fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-    let snapshot = tempfile::tempdir_in(&runtime).map_err(|e| e.to_string())?;
-    fs::write(snapshot.path().join("mise.toml"), config).map_err(|e| e.to_string())?;
-    let dir = path_text(snapshot.path())?;
-    // Resolve through the distribution owner against immutable Git bytes, even
-    // if the linked caller selects a different release in its own checkout.
+// The service reads the primary checkout's committed profile, including when installed from a linked checkout.
+fn released_worker(
+    snapshot: &Path,
+    runtime: &Path,
+    config: &[u8],
+) -> Result<(PathBuf, (String, u64)), String> {
+    fs::write(snapshot.join("mise.toml"), config).map_err(|e| e.to_string())?;
+    let dir = path_text(snapshot)?;
     let receipt = checked_process(
-        snapshot.path(),
+        snapshot,
         "chrono-distribution",
         &[
             "install-http",
@@ -80,9 +70,10 @@ fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, Stri
             "tools",
         ],
         &[
-            ("MISE_CEILING_PATHS", path_text(&runtime)?),
+            ("MISE_CEILING_PATHS", path_text(runtime)?),
             ("MISE_TRUSTED_CONFIG_PATHS", dir),
         ],
+        180,
     )?;
     let bound: serde_json::Value = serde_json::from_str(&receipt).map_err(|e| e.to_string())?;
     if bound["installed"] != true || bound["program"] != "chrono-worktree" {
@@ -93,6 +84,89 @@ fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, Stri
         .filter(|v| crate::document::valid_digest(v))
         .ok_or("invalid worker digest")?;
     let source = bound["path"].as_str().ok_or("missing worker path")?;
+    let bytes = bound["size"].as_u64().ok_or("missing worker size")?;
+    Ok((PathBuf::from(source), (digest.to_owned(), bytes)))
+}
+
+fn build_source_worker(config: &[u8], output: &Path) -> Result<PathBuf, String> {
+    let config: toml::Table =
+        toml::from_str(std::str::from_utf8(config).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let tool = config
+        .get("tools")
+        .and_then(|tools| tools.get("cargo:chrono-harness/chrono-harness-worktree"))
+        .ok_or("missing Worktree Cargo pin")?;
+    let revision = tool
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .and_then(|v| v.strip_prefix("rev:"))
+        .filter(|v| crate::facts::valid_git_oid(v.as_bytes()))
+        .ok_or("expected a full Worktree source revision")?;
+    if tool.get("crate").and_then(toml::Value::as_str) != Some("chrono-worktree")
+        || tool.get("bin").and_then(toml::Value::as_str) != Some("chrono-worktree")
+        || tool.get("locked").and_then(toml::Value::as_str) != Some("true")
+    {
+        return Err("expected a locked chrono-worktree package and binary".into());
+    }
+
+    // Build into a fresh prefix. The service must never inherit the linked caller's executable.
+    let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cargo_environment: Vec<_> = ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
+        .into_iter()
+        .filter_map(|k| env::var(k).ok().map(|v| (k, v)))
+        .collect();
+    let extra: Vec<_> = cargo_environment
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    checked_process(
+        cwd.path(),
+        "cargo",
+        &[
+            "install",
+            "--locked",
+            "--git",
+            "https://github.com/chrono-harness/chrono-harness-worktree",
+            "--rev",
+            revision,
+            "--bin",
+            "chrono-worktree",
+            "--root",
+            path_text(output)?,
+            "chrono-worktree",
+        ],
+        &extra,
+        3600,
+    )?;
+    Ok(output.join("bin/chrono-worktree"))
+}
+
+fn stage_worker(
+    primary: &Path,
+    state: &Path,
+    pin: &str,
+    from_source: bool,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    crate::document::relative_path(pin)?;
+    let config = crate::publication::bootstrap_git(
+        primary,
+        &[
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            &format!("HEAD:{pin}"),
+        ],
+    )?;
+    let runtime = no_symlink_parents(state, "runtime")?;
+    fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+    let snapshot = tempfile::tempdir_in(&runtime).map_err(|e| e.to_string())?;
+    let (source, expected) = if from_source {
+        (build_source_worker(&config, snapshot.path())?, None)
+    } else {
+        let (source, expected) = released_worker(snapshot.path(), &runtime, &config)?;
+        (source, Some(expected))
+    };
     let input = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -103,16 +177,16 @@ fn stage_worker(primary: &Path, state: &Path, pin: &str) -> Result<PathBuf, Stri
     }
     let mut temporary = tempfile::NamedTempFile::new_in(&runtime).map_err(|e| e.to_string())?;
     let (observed, bytes) = crate::document::copy_hashed(input, temporary.as_file_mut())?;
-    if !crate::process::executable_matches(Some(digest), &observed)
-        || bound["size"].as_u64() != Some(bytes)
-    {
+    if expected.is_some_and(|(digest, size)| {
+        !crate::process::executable_matches(Some(&digest), &observed) || size != bytes
+    }) {
         return Err("copied worker differs from its release".into());
     }
     temporary
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|e| e.to_string())?;
-    let destination = no_symlink_parents(&runtime, &format!("chrono-worktree-{digest}"))?;
+    let destination = no_symlink_parents(&runtime, &format!("chrono-worktree-{observed}"))?;
     temporary.persist(&destination).map_err(|e| e.to_string())?;
     Ok(destination)
 }
@@ -157,6 +231,7 @@ fn config_bytes(
             "/usr/bin/plutil",
             &["-convert", "xml1", path_text(tmp.path())?],
             &[],
+            180,
         )?;
         return Ok(vec![fs::read(tmp.path()).map_err(|e| e.to_string())?]);
     }
@@ -207,13 +282,19 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
     let legacy = args.last().is_some_and(|option| option == "--legacy");
-    let options = if legacy { &args[..args.len() - 1] } else { args };
+    let options = if legacy {
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
     let [host, root, namespace, prefix, selector, pin] = options else {
         return Err("expected --host-root ROOT --label-prefix PREFIX --worker-pin PATH".into());
     };
-    if selector != "--worker-pin" {
-        return Err("expected --worker-pin PATH".into());
-    }
+    let from_source = match selector.as_str() {
+        "--worker-pin" => false,
+        "--worker-source-pin" => true,
+        _ => return Err("expected --worker-pin PATH or --worker-source-pin PATH".into()),
+    };
     let layout = layout(&[
         host.clone(),
         root.clone(),
@@ -250,7 +331,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         .mode(0o700)
         .create(&requests)
         .map_err(|e| e.to_string())?;
-    let worker = stage_worker(&primary, &layout.state, pin)?;
+    let worker = stage_worker(&primary, &layout.state, pin, from_source)?;
     let configs = config_bytes(&layout, &primary, &worker, &requests, legacy)?;
     let mut old = Vec::new();
     for path in &layout.files {

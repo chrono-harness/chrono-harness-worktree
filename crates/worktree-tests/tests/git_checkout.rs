@@ -2054,7 +2054,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&home).unwrap();
         symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join("git")).unwrap();
-        for manager in ["launchctl", "systemctl", "chrono-distribution"] {
+        for manager in ["launchctl", "systemctl", "chrono-distribution", "cargo"] {
             symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join(manager)).unwrap();
         }
         // The committed policy lookup uses PATH before it can read git.program.
@@ -2794,6 +2794,58 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(completed["requests_consumed"], initial + 3);
     assert_eq!(observed(&main)["last_run"], completed);
     assert_eq!(request_count(), 0);
+
+    let source_install = || {
+        let args = [
+            "host-maintenance-install",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--label-prefix",
+            "org.fixture.worktree",
+            "--worker-source-pin",
+            "pins/source.toml",
+            "--legacy",
+        ];
+        chrono_worktree::run(&args.map(str::to_owned))
+    };
+    let source_pin = r#"[tools."cargo:chrono-harness/chrono-harness-worktree"]
+version = "rev:1234567890abcdef1234567890abcdef12345678"
+crate = "chrono-worktree"
+bin = "chrono-worktree"
+locked = "true"
+"#;
+    let committed = root.join("committed-source-pin");
+    fs::write(
+        &committed,
+        source_pin.replace("rev:1234567890abcdef1234567890abcdef12345678", "branch:dev"),
+    )
+    .unwrap();
+    let invalid = source_install();
+    assert_ne!(invalid.exit_code, 0);
+    assert!(invalid.stderr.contains("full Worktree source revision"));
+    fs::write(&committed, source_pin).unwrap();
+    fs::write(root.join("reject-source-build"), b"").unwrap();
+    let failed = source_install();
+    assert_ne!(failed.exit_code, 0);
+    assert!(failed.stderr.contains("source worker build failed"));
+    assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
+    assert_eq!(request_count(), 0);
+    fs::remove_file(root.join("reject-source-build")).unwrap();
+    let installed = source_install();
+    assert_eq!(installed.exit_code, 0, "{}", installed.stderr);
+    let digest = hex::encode(Sha256::digest(b"worker from pinned source"));
+    assert_eq!(
+        fs::read(
+            queue
+                .join("runtime")
+                .join(format!("chrono-worktree-{digest}"))
+        )
+        .unwrap(),
+        b"worker from pinned source"
+    );
+    let unit = fs::read_to_string(&files[0]).unwrap();
+    assert!(unit.contains(&digest) && unit.contains("--legacy"));
+    assert_eq!(remove().exit_code, 0);
 
     let log = fs::read_to_string(root.join("service-manager.log")).unwrap();
     if manager == "launchd" {
