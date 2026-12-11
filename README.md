@@ -186,6 +186,11 @@ check command. An eligible checkout runs its existing resume preparation and upd
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance
 receipt. Code 78 lets the host continue an inapplicable request with its existing backend.
 
+Hosts whose public allocator follows Git inventory order may pass `--selection first-registered`
+to `resume-registered`. This accepts multiple checkouts of the requested branch and uses
+the existing checkout leases, identity and compatibility checks. A busy first matching checkout
+returns code 78 to the dispatcher. `--selection any` requires a unique match.
+
 `allocate-contributor` runs the providers declared by the host for an exact destination or a
 pool request. Pass the allocation arguments and `--routes` with a JSON path relative to the
 host root. The document contains `exact` and `any` arrays in precedence order. Each entry has
