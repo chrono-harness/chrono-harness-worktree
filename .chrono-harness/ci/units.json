@@ -89,7 +89,10 @@
       "worktree": ".chrono-harness/state/worktree/full-context.json"
     },
     "worktree_origin": {
-      "retained_inputs": ".chrono-harness/state/inputs/retained.json"
+      "retained_inputs": ".chrono-harness/state/inputs/retained.json",
+      "promotions": {
+        "main": "dev"
+      }
     }
   }
 }
