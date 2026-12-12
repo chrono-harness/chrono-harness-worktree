@@ -368,12 +368,12 @@ mod host_cleanup;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::host_cleanup::{
     clean_lanes_expired, host_name_batch_exit, host_notification_outcome, host_removal_allowed,
-    host_round_outcome, host_status_stream, preview_lanes_expired,
+    host_round_outcome, host_status_stream, manifest_eligible, preview_lanes_expired,
 };
 #[cfg(verus_keep_ghost)]
 pub use host_cleanup::{
     clean_lanes_expired, host_name_batch_exit, host_notification_outcome, host_removal_allowed,
-    host_round_outcome, host_status_stream, preview_lanes_expired,
+    host_round_outcome, host_status_stream, manifest_eligible, preview_lanes_expired,
 };
 
 verus! {

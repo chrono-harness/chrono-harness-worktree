@@ -12,6 +12,14 @@ pub use host_legacy_round::preview_lanes_expired;
 #[cfg(not(verus_keep_ghost))]
 pub use native::preview_lanes_expired;
 
+#[cfg(verus_keep_ghost)]
+#[path = "host_manifest.rs"]
+mod manifest;
+#[cfg(verus_keep_ghost)]
+pub use manifest::manifest_eligible;
+#[cfg(not(verus_keep_ghost))]
+pub use native::manifest_eligible;
+
 verus! {
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
@@ -90,8 +98,8 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    clean_lanes, enqueue, legacy_round, notify, primary_checkout, queue_for_checkout, receipt,
-    round_receipt, run, status,
+    clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
+    queue_for_checkout, receipt, round_receipt, run, status,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -475,6 +483,11 @@ mod native {
     }
 
     include!("host_legacy_round.rs");
+    mod manifest {
+        include!("host_manifest.rs");
+    }
+    pub(crate) use manifest::clean_manifest;
+    pub use manifest::manifest_eligible;
 
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;

@@ -678,6 +678,15 @@ fn only_unavailable_contributor_providers_advance() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn manifest_protection_precedes_registration_and_age() {
+    expect(!policy::manifest_eligible(true, true, true));
+    expect(!policy::manifest_eligible(true, false, true));
+    expect(policy::manifest_eligible(false, true, false));
+    expect(policy::manifest_eligible(false, false, true));
+    expect(!policy::manifest_eligible(false, false, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn named_worktree_batch_keeps_the_first_refusal() {
     expect(policy::host_name_batch_exit(0, 0) == 0);
     expect(policy::host_name_batch_exit(0, 65) == 65);
@@ -2047,7 +2056,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
 
     const CHILD_ROOT: &str = "CHRONO_TEST_HOST_CLEANUP_ROOT";
     let Some(root) = env::var_os(CHILD_ROOT) else {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let bin = root.join("bin");
         let home = root.join("home");
@@ -2147,6 +2156,92 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         admin
     };
     fs::create_dir_all(common.join("worktrees")).unwrap();
+    // The manifest uses the same registered Git boundary as explicit cleanup.
+    let listed = root.join("historical");
+    linked(&listed, None, &head);
+    let old_dir = root.join("manifest-old");
+    fs::create_dir(&old_dir).unwrap();
+    let recent = old_dir.join("new-child");
+    fs::write(&recent, "new").unwrap();
+    fs::File::open(&old_dir)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let link = root.join("manifest-link");
+    symlink(&old_dir, &link).unwrap();
+    let missing = root.join("missing-entry");
+    let nested_link = old_dir.join("original-link");
+    symlink("missing", &nested_link).unwrap();
+    fs::File::open(&old_dir)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let not_directory = recent.join("child");
+    let manifest = root.join("manifest.json");
+    fs::write(
+        &manifest,
+        json!({"paths":[main, root, "/outside", missing, link, recent, old_dir, listed, listed, nested_link, not_directory]})
+            .to_string(),
+    )
+    .unwrap();
+    let run_manifest = |delete: bool, host: &Path| {
+        let mut args = [
+            "clean-manifest",
+            "--source",
+            host.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--base",
+            "unused",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if delete {
+            args.push("--delete".into());
+        }
+        chrono_worktree::run(&args)
+    };
+    let preview = run_manifest(false, &main);
+    assert_eq!(preview.exit_code, 0, "{}", preview.stdout);
+    let view: Value = serde_json::from_str(&preview.stdout).unwrap();
+    assert_eq!(view["would_remove"], json!([old_dir, listed, listed]));
+    let entries = view["entries"].as_array().unwrap();
+    let reasons: Vec<_> = entries[..6]
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "main_worktree",
+            "is_root",
+            "outside_root",
+            "missing",
+            "symlink",
+            "too_recent"
+        ]
+    );
+    assert!(old_dir.is_dir() && listed.is_dir() && recent.is_file());
+    let failed = run_manifest(false, &missing);
+    assert_eq!(failed.exit_code, 74);
+    let applied = run_manifest(true, &main);
+    assert_eq!(applied.exit_code, 0, "{}", applied.stdout);
+    let view: Value = serde_json::from_str(&applied.stdout).unwrap();
+    assert_eq!(view["removed"], json!([old_dir, listed]));
+    assert_eq!(view["entries"][8]["reason"], "missing");
+    assert_eq!(view["entries"][9]["reason"], "symlink");
+    assert_eq!(entries[10]["reason"], "missing");
+    assert!(!listed.exists() && !common.join("worktrees/historical").exists() && link.is_symlink());
+    let repeated = run_manifest(true, &main);
+    assert_eq!(repeated.exit_code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&repeated.stdout).unwrap()["removed"],
+        json!([])
+    );
+    let usage = chrono_worktree::run(&["clean-manifest".to_string(), "--delete".to_string()]);
+    assert_eq!(usage.exit_code, 64);
     let sweep = |anchor, label| {
         let args = [
             "sweep-expired",

@@ -95,7 +95,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, contributor_allocation, run};
+pub(crate) use native::{Policy, admission, contributor_allocation, lock_path, run};
 
 #[path = "pool_claim.rs"]
 mod pool_claim;
@@ -621,7 +621,7 @@ mod native {
         )
     }
 
-    fn lock_path(common: &Path, relative: &str) -> Result<PathBuf, String> {
+    pub(crate) fn lock_path(common: &Path, relative: &str) -> Result<PathBuf, String> {
         let path = no_symlink_parents(common, relative)?;
         fs::create_dir_all(path.parent().ok_or("invalid lock parent")?)
             .map_err(|e| e.to_string())?;
