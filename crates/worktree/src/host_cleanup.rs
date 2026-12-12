@@ -46,6 +46,14 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
     eligible && leased && attached && !pending_source
 }
 
+/// A manifest selects a registered checkout independently of its filesystem age.
+/// Unregistered entries qualify only when their own mtime passes the threshold.
+pub fn manifest_eligible(protected: bool, registered: bool, old_enough: bool) -> (eligible: bool)
+    ensures eligible == (!protected && (registered || old_enough)),
+{
+    !protected && (registered || old_enough)
+}
+
 /// Named selections return the first refusal in argument order.
 pub fn host_name_batch_exit(first: u8, next: u8) -> (exit: u8)
     ensures first != 0 ==> exit == first,
@@ -90,8 +98,8 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    clean_lanes, enqueue, legacy_round, notify, primary_checkout, queue_for_checkout, receipt,
-    round_receipt, run, status,
+    clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
+    queue_for_checkout, receipt, round_receipt, run, status,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -475,6 +483,11 @@ mod native {
     }
 
     include!("host_legacy_round.rs");
+    mod manifest {
+        use super::*;
+        include!("host_manifest.rs");
+    }
+    pub(crate) use manifest::clean_manifest;
 
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;
