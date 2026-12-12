@@ -341,10 +341,6 @@
         {
           "kind": "test-execution",
           "to": "test:worktree-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:check.sh"
         }
       ],
       "verification": {
@@ -361,10 +357,6 @@
         {
           "kind": "test-execution",
           "to": "test:worktree-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:check.sh"
         }
       ],
       "verification": {
@@ -871,10 +863,6 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:check.sh"
-        },
         {
           "kind": "test-execution",
           "to": "test:worktree-tests"
