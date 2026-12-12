@@ -1325,6 +1325,34 @@ fn initialization_child_shares_the_physical_checkout_lease() {
             .output()
             .unwrap()
     };
+    let refusal = caller.join("guard-refusal");
+    let run_with_report = |command: &str, arguments: &[&str]| {
+        let mut args = vec![
+            "with-initialization-lease".to_owned(),
+            "--host-root".into(),
+            host.base.join("source").display().to_string(),
+            "--path".into(),
+            host.base.join("planned").display().to_string(),
+            "--refusal-file".into(),
+            refusal.display().to_string(),
+            "--".into(),
+            command.into(),
+        ];
+        args.extend(arguments.iter().map(|arg| (*arg).to_owned()));
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(&caller)
+            .env_clear()
+            .env("CHRONO_LEASE_TEST_ARGS", json!(args).to_string())
+            .env("PATH", host.base.join("bin"))
+            .output()
+            .unwrap()
+    };
+    let refused = run_with_report("/bin/sh", &["-c", "exit 0"]);
+    assert_eq!(refused.status.code(), Some(73));
+    assert!(refused.stderr.is_empty());
+    assert!(fs::read_to_string(&refusal).unwrap().contains("busy"));
+    fs::remove_file(&refusal).unwrap();
     let busy = invoke("alias", &first);
     assert_eq!(busy.status.code(), Some(73), "{busy:?}");
     assert!(
@@ -1346,6 +1374,29 @@ fn initialization_child_shares_the_physical_checkout_lease() {
         fs::remove_file(&marker).unwrap();
         fs::File::open(lock).unwrap().try_lock().unwrap();
     }
+    let child = run_with_report(
+        "/bin/sh",
+        &["-c", "echo 'checkout initialization is busy' >&2; exit 73"],
+    );
+    assert_eq!(child.status.code(), Some(73));
+    assert_eq!(child.stderr, b"checkout initialization is busy\n");
+    assert!(!refusal.exists());
+    let missing = run_with_report("absent-in-fixture", &[]);
+    assert_eq!(missing.status.code(), Some(73));
+    assert!(missing.stderr.is_empty());
+    assert!(
+        fs::read_to_string(&refusal)
+            .unwrap()
+            .contains("absent-in-fixture")
+    );
+    let existing = run_with_report("also-absent", &[]);
+    assert_eq!(existing.status.code(), Some(73));
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("could not record refusal"));
+    assert!(
+        !fs::read_to_string(&refusal)
+            .unwrap()
+            .contains("also-absent")
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]

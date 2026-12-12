@@ -253,23 +253,22 @@ mod native {
     }
 
     pub(crate) fn initialization_command(args: &[String]) -> crate::CliOutput {
-        let usage =
-            "expected with-initialization-lease --host-root ROOT --path PATH -- PROGRAM [ARG...]";
+        let usage = "expected with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]";
         let failure = |exit_code, message: &str| crate::CliOutput {
             exit_code,
             stdout: String::new(),
             stderr: format!("{message}\n"),
         };
-        let [
-            host_key,
-            root,
-            path_key,
-            path,
-            separator,
-            program,
-            child_args @ ..,
-        ] = args
-        else {
+        let [host_key, root, path_key, path, rest @ ..] = args else {
+            return failure(64, usage);
+        };
+        let (refusal_file, child) = match rest {
+            [key, file, rest @ ..] if key == "--refusal-file" && !file.is_empty() => {
+                (Some(file), rest)
+            }
+            _ => (None, rest),
+        };
+        let [separator, program, child_args @ ..] = child else {
             return failure(64, usage);
         };
         if host_key != "--host-root"
@@ -287,7 +286,26 @@ mod native {
                 stdout: String::new(),
                 stderr: String::new(),
             },
-            Err(reason) => failure(73, &reason),
+            Err(reason) => {
+                let Some(file) = refusal_file else {
+                    return failure(73, &reason);
+                };
+                // Only the lease owner can distinguish a refusal from a child that exits 73.
+                // A new file inside the caller's private directory belongs to this invocation.
+                use std::io::Write;
+                match std::fs::File::create_new(file)
+                    .and_then(|mut output| output.write_all(reason.as_bytes()))
+                {
+                    Ok(()) => crate::CliOutput {
+                        exit_code: 73,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    },
+                    Err(error) => {
+                        failure(73, &format!("{reason}\ncould not record refusal: {error}"))
+                    }
+                }
+            }
         }
     }
 
