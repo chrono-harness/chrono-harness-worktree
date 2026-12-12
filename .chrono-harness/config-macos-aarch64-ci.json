@@ -4,8 +4,8 @@
   "enforcement": "enabled",
   "runner": {
     "path": ".chrono-harness/bin/chrono-harness",
-    "version": "0.1.41",
-    "sha256": "5110fb06bb17dd91c4334e02052e7fa76a3afa231d534cffc39cd34ef8856502"
+    "version": "0.1.42",
+    "sha256": "3e4ba3a7531816c205488ff73dc96a7cf1fe6eeb3170faed054dbe5a22d270d6"
   },
   "registries": {
     "judges": ".chrono-harness/judges-macos-aarch64.json",
@@ -1217,7 +1217,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-judge-registration 0.1.43"
+      "expected_version": "chrono-judge-registration 0.1.44"
     },
     {
       "id": "chrono-judge-filemap",
@@ -1244,7 +1244,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-judge-routes 0.1.14"
+      "expected_version": "chrono-judge-routes 0.1.15"
     },
     {
       "id": "chrono-judge-cost",
@@ -1280,7 +1280,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-harness 0.1.41"
+      "expected_version": "chrono-harness 0.1.42"
     },
     {
       "id": "git",
@@ -1298,7 +1298,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-worktree 0.1.25"
+      "expected_version": "chrono-worktree 0.1.29"
     },
     {
       "id": "chrono-inputs",
@@ -1316,7 +1316,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-diagnostics 0.1.8"
+      "expected_version": "chrono-diagnostics 0.1.9"
     },
     {
       "id": "chrono-ci",
@@ -1361,7 +1361,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-host-bootstrap 0.1.14"
+      "expected_version": "chrono-host-bootstrap 0.1.24"
     },
     {
       "id": "cargo",
