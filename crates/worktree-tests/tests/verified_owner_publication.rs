@@ -800,8 +800,7 @@ fn migration_retains_the_original_records_when_resumed_after_archiving() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn release_exercises_the_binary_it_uploads() {
-    let workflow: serde_yaml::Value =
-        serde_yaml::from_str(deployed_release_workflow()).unwrap();
+    let workflow: serde_yaml::Value = serde_yaml::from_str(deployed_release_workflow()).unwrap();
     let steps = workflow["jobs"]["build"]["steps"].as_sequence().unwrap();
     let build = steps.iter().position(|s| s["run"].is_string()).unwrap();
     let observer = &steps[build];
