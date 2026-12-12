@@ -129,7 +129,7 @@ impl Lease {
         Self::lock(file, path, expected, false, exclusive, wait)
     }
 
-    pub(crate) fn initialization(path: &Path) -> Result<Option<Self>, String> {
+    pub(crate) fn private_file(path: &Path) -> Result<Option<Self>, String> {
         let file = Self::open_lease_file(path, None, true, 0o600)?;
         Self::lock(file, path, None, false, true, None)
     }

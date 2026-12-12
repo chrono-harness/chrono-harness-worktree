@@ -176,6 +176,8 @@ The provider retains the checkout, queues maintenance and emits the configured p
 A dirty or recent target and an already occupied branch produce a refusal and enqueue maintenance once.
 Hosts can set `CHRONO_WORKTREE_REFUSAL_ROUTES` to their contributor routes file to print its registered pending advisory after refusal.
 
+An external pool selector runs `chrono-worktree acquire-maintenance-lease --host-root ROOT` with a connected Unix socket as standard output. The Worktree component sends the byte `L` and one locked file descriptor through `SCM_RIGHTS`. The selector owns the lease until it closes the received descriptor or exits. A busy coordinator returns 75 and an invalid lock returns 73. The selector uses `host-maintenance-notify` after its operation.
+
 Use `resume-prepared` for an exact registration that requires an independently selected host
 preparation. It calls the same two host phases as `create-prepared` under the allocation leases.
 A failed preparation leaves a pending record in the existing checkout’s Git directory. The same
@@ -212,12 +214,13 @@ one exported argument. The dispatcher passes each value as a single argument, in
 that contain spaces.
 
 A host that supplies its own allocation command can run it under the checkout lease with
-`chrono-worktree with-initialization-lease --host-root ROOT --path DEST -- PROGRAM [ARG...]`.
+`chrono-worktree with-initialization-lease --host-root ROOT --path DEST [--refusal-file FILE] -- PROGRAM [ARG...]`.
 The committed allocation policy in ROOT names the lock directory. DEST resolves from the
 invoking directory, including links to a checkout that has yet to be created. The parent holds
 the lease until PROGRAM exits. PROGRAM inherits the caller's directory, arguments, standard
 streams and environment. A busy checkout or a failure to start PROGRAM returns 73. A child
 exit passes through, including the legacy allocator's low-byte encoding of a negative signal.
+The optional refusal file is created exclusively when the component cannot acquire the checkout lease or start the command. A started child retains its streams and exit status, including exit 73, and leaves the refusal file absent.
 
 `allocation-admission` checks a contributor request before the host starts its allocation backend.
 It accepts the host’s threshold and remedy text. Invalid inputs preserve the individual usage codes.

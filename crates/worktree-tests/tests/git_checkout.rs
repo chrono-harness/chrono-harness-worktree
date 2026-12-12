@@ -1201,6 +1201,87 @@ fn contributor_dispatch_runs_the_selected_providers_and_preserves_terminal_outco
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use std::{io::IoSliceMut, mem::MaybeUninit};
+    use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Command};
+
+    let name = "external_selector_owns_the_maintenance_lease_after_the_component_exits";
+    if let Ok(root) = std::env::var("CHRONO_MAINTENANCE_LEASE_TEST") {
+        let result = chrono_worktree::run(&[
+            "acquire-maintenance-lease".into(),
+            "--host-root".into(),
+            root,
+        ]);
+        std::process::exit(i32::from(result.exit_code));
+    }
+    if std::env::var_os("CHRONO_MAINTENANCE_SELECTOR").is_none() {
+        // Isolate this selector from unrelated concurrent test processes at fork time.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("CHRONO_MAINTENANCE_SELECTOR", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
+    let host = allocation_fixture::Host::new(name, serde_json::json!({}));
+    let invoke = || {
+        let (receiver, sender) = UnixStream::pair().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("CHRONO_MAINTENANCE_LEASE_TEST", host.base.join("source"))
+            .env("PATH", host.base.join("bin"))
+            .stdout(OwnedFd::from(sender))
+            .status()
+            .unwrap();
+        (status.code().unwrap(), receiver)
+    };
+    let (code, socket) = invoke();
+    assert_eq!(code, 0);
+    // The Rust test harness can write its test name before the separate descriptor message.
+    let lease = loop {
+        let mut bytes = [0u8; 512];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let part = recvmsg(
+            &socket,
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut control,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert_ne!(part.bytes, 0);
+        if let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() {
+            assert_eq!(bytes[part.bytes - 1], b'L');
+            let fd = fds.next().unwrap();
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).unwrap();
+            break fd;
+        }
+    };
+    let lock = host.common.join("worktree-maintenance/lock");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        lock.parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(fs::File::open(&lock).unwrap().try_lock().is_err());
+    assert_eq!(invoke().0, 75);
+    drop(lease);
+    fs::File::open(&lock).unwrap().try_lock().unwrap();
+    fs::hard_link(&lock, host.base.join("linked lock")).unwrap();
+    assert_eq!(invoke().0, 73);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn initialization_child_shares_the_physical_checkout_lease() {
     use allocation_fixture::Host;
     use serde_json::json;
@@ -1263,6 +1344,34 @@ fn initialization_child_shares_the_physical_checkout_lease() {
     fs::set_permissions(&second, fs::Permissions::from_mode(0o640)).unwrap();
     let held = fs::File::create_new(&first).unwrap();
     held.try_lock().unwrap();
+    let refusal = caller.join("guard-refusal");
+    let run_with_report = |command: &str, arguments: &[&str]| {
+        let mut args = vec![
+            "with-initialization-lease".to_owned(),
+            "--host-root".into(),
+            host.base.join("source").display().to_string(),
+            "--path".into(),
+            host.base.join("planned").display().to_string(),
+            "--refusal-file".into(),
+            refusal.display().to_string(),
+            "--".into(),
+            command.into(),
+        ];
+        args.extend(arguments.iter().map(|arg| (*arg).to_owned()));
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(&caller)
+            .env_clear()
+            .env("CHRONO_LEASE_TEST_ARGS", json!(args).to_string())
+            .env("PATH", host.base.join("bin"))
+            .output()
+            .unwrap()
+    };
+    let refused = run_with_report("/bin/sh", &["-c", "exit 0"]);
+    assert_eq!(refused.status.code(), Some(73));
+    assert!(refused.stderr.is_empty());
+    assert!(fs::read_to_string(&refusal).unwrap().contains("busy"));
+    fs::remove_file(&refusal).unwrap();
     let busy = invoke("alias", &first);
     assert_eq!(busy.status.code(), Some(73), "{busy:?}");
     assert!(
@@ -1284,6 +1393,29 @@ fn initialization_child_shares_the_physical_checkout_lease() {
         fs::remove_file(&marker).unwrap();
         fs::File::open(lock).unwrap().try_lock().unwrap();
     }
+    let child = run_with_report(
+        "/bin/sh",
+        &["-c", "echo 'checkout initialization is busy' >&2; exit 73"],
+    );
+    assert_eq!(child.status.code(), Some(73));
+    assert_eq!(child.stderr, b"checkout initialization is busy\n");
+    assert!(!refusal.exists());
+    let missing = run_with_report("absent-in-fixture", &[]);
+    assert_eq!(missing.status.code(), Some(73));
+    assert!(missing.stderr.is_empty());
+    assert!(
+        fs::read_to_string(&refusal)
+            .unwrap()
+            .contains("absent-in-fixture")
+    );
+    let existing = run_with_report("also-absent", &[]);
+    assert_eq!(existing.status.code(), Some(73));
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("could not record refusal"));
+    assert!(
+        !fs::read_to_string(&refusal)
+            .unwrap()
+            .contains("also-absent")
+    );
     assert_eq!(mode(&locks), 0o751);
     assert_eq!(mode(&second), 0o640);
 }
