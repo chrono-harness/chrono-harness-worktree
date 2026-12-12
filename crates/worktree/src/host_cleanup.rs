@@ -256,6 +256,39 @@ mod native {
         run_cleanup(operation, Path::new(root), names, base)
     }
 
+    fn bare_primary_identity(
+        r: &mut Runner,
+        root: &Path,
+        primary: &Path,
+    ) -> Result<(PathBuf, String), String> {
+        if primary.canonicalize().map_err(|e| e.to_string())? != root {
+            return Err("maintenance worker must run from the bare primary".into());
+        }
+        let observed = r.text(
+            root,
+            &[
+                "rev-parse",
+                "--is-bare-repository",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--absolute-git-dir",
+            ],
+        )?;
+        let fields: Vec<_> = observed.lines().collect();
+        let ["true", common, metadata] = fields.as_slice() else {
+            return Err("invalid bare primary Git identity".into());
+        };
+        let (common, metadata) = (Path::new(common), Path::new(metadata));
+        if !common.is_absolute() || !metadata.is_absolute() {
+            return Err("bare primary Git directories must be absolute".into());
+        }
+        let common = common.canonicalize().map_err(|e| e.to_string())?;
+        if metadata.canonicalize().map_err(|e| e.to_string())? != common {
+            return Err("bare primary Git directory differs from its common directory".into());
+        }
+        Ok((common, r.oid(root, "HEAD^{commit}")?))
+    }
+
     fn run_cleanup(
         operation: &str,
         root: &Path,
@@ -280,28 +313,36 @@ mod native {
             operation,
             "cleaned",
             |r, _, report| {
-                let source = r.checkout_identity(&root)?;
-                if source.top.canonicalize().map_err(|e| e.to_string())? != root
-                    || r.blob(&root, &source.head, CONFIG)? != bytes
-                {
+                let inventory = r.inventory(&root)?;
+                let primary = inventory.first().ok_or("empty worktree inventory")?;
+                let main = Path::new(
+                    primary
+                        .get("worktree")
+                        .ok_or("primary worktree path missing")?,
+                );
+                let worker = operation == "host-maintenance";
+                let (common, head) = if worker && primary.contains_key("bare") {
+                    bare_primary_identity(r, &root, main)?
+                } else {
+                    let source = r.checkout_identity(&root)?;
+                    if source.top.canonicalize().map_err(|e| e.to_string())? != root {
+                        return Err("cleanup checkout or committed policy changed".into());
+                    }
+                    if worker && root != main {
+                        return Err("maintenance worker must run from the main checkout".into());
+                    }
+                    (
+                        source.common.canonicalize().map_err(|e| e.to_string())?,
+                        source.head,
+                    )
+                };
+                if r.blob(&root, &head, CONFIG)? != bytes {
                     return Err("cleanup checkout or committed policy changed".into());
                 }
-                let common = source.common.canonicalize().map_err(|e| e.to_string())?;
-                let inventory = r.inventory(&root)?;
-                let main = Path::new(
-                    inventory
-                        .first()
-                        .and_then(|row| row.get("worktree"))
-                        .ok_or("empty worktree inventory")?,
-                );
                 if let Some(base) = base {
                     r.oid(&root, &format!("{base}^{{commit}}"))?;
                 }
                 let selected = select(&inventory, &root, main, names, report)?;
-                let worker = operation == "host-maintenance";
-                if worker && root != main {
-                    return Err("maintenance worker must run from the main checkout".into());
-                }
                 let Some(coordinator) = policy.coordinator_lease(&common)? else {
                     report["round_started"] = json!(false);
                     report["requests_consumed"] = json!(0);

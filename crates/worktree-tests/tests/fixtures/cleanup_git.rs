@@ -118,6 +118,7 @@ fn main() -> ExitCode {
     let cwd = env::current_dir().unwrap();
     let main = case.join("coordinator");
     let common = main.join(".git");
+    let bare_primary = case.join("bare-primary").is_file();
     let registrations = common.join("worktrees");
     let custody = common.join("chrono-worktree-retained-files.git");
 
@@ -187,7 +188,7 @@ fn main() -> ExitCode {
             "HEAD",
             "--symbolic-full-name",
             "HEAD",
-        ] if cwd == main || admin.is_some() => {
+        ] if (cwd == main && !bare_primary) || admin.is_some() => {
             let admin = admin.as_deref().unwrap_or(&common);
             let (oid, branch) = head(admin);
             println!(
@@ -197,11 +198,29 @@ fn main() -> ExitCode {
                 admin.display()
             );
         }
+        [
+            "rev-parse",
+            "--is-bare-repository",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+        ] if cwd == main && bare_primary => {
+            let metadata = if case.join("mismatched-primary").exists() {
+                &main
+            } else {
+                &common
+            };
+            println!("true\n{}\n{}", common.display(), metadata.display());
+        }
         ["worktree", "list", "--porcelain", "-z"] if cwd == main || admin.is_some() => {
-            print!(
-                "worktree {}\0HEAD {base}\0branch refs/heads/main\0\0",
-                main.display()
-            );
+            if bare_primary {
+                print!("worktree {}\0bare\0\0", main.display());
+            } else {
+                print!(
+                    "worktree {}\0HEAD {base}\0branch refs/heads/main\0\0",
+                    main.display()
+                );
+            }
             for name in CHECKOUTS {
                 let admin = registrations.join(name);
                 if !admin.is_dir() {
