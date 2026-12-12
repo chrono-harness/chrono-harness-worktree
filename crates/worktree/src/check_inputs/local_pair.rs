@@ -21,6 +21,16 @@ pub fn endpoint_matches(commit: Option<&str>, profile: Option<&str>, oid: &str, 
         _ => false,
     }
 }
+/// A complete local report binds its successful verdict to the prior acquisition.
+pub fn full_local_baseline(context_matches: bool, commit_matches: bool, status: Option<&str>,
+    configured_judges: bool, local: bool, full_scope: bool) -> (accepted: bool)
+    ensures accepted == (context_matches && commit_matches && configured_judges && local && full_scope
+        && status is Some && (status->Some_0@ == "pass"@ || status->Some_0@ == "warn"@)),
+{
+    context_matches && commit_matches && configured_judges && local && full_scope &&
+        match status { Some(s) => s == "pass" || s == "warn", None => false }
+}
+
 pub fn pinned_file_matches(declared: &str, observed: &str, opened_length: u64, read_length: u64) -> (accepted: bool)
     ensures accepted == (declared@ == observed@ && opened_length == read_length),
 {
@@ -62,6 +72,8 @@ mod native {
 
     struct RetainedEndpoint {
         snapshot: Value,
+        side: &'static str,
+        context_digest: String,
         _pair_guard: Option<Guard>,
     }
 
@@ -87,7 +99,7 @@ mod native {
         let pair: Value =
             decode(&fs::read(no_symlink_parents(root, pair_path)?).map_err(|e| e.to_string())?)?;
         let configured = digest(config)?;
-        for side in ["base", "candidate"] {
+        for side in ["candidate", "base"] {
             let end = &pair[side];
             if super::endpoint_matches(
                 end["commit"].as_str(),
@@ -98,11 +110,51 @@ mod native {
             {
                 return Ok(Some(RetainedEndpoint {
                     snapshot: end.clone(),
+                    side,
+                    context_digest: digest(&context)?,
                     _pair_guard: guard,
                 }));
             }
         }
         Ok(None)
+    }
+
+    // Runner publishes the latest complete local report at this path. Its request
+    // contains the exact pair read by the judges and the preparation's scope.
+    fn full_baseline(
+        root: &Path,
+        retained: &RetainedEndpoint,
+        captured: &Value,
+        selected_config: &str,
+    ) -> Result<bool, String> {
+        let path = ".chrono-harness/state/report.json";
+        let bytes = match fs::read(no_symlink_parents(root, path)?) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        let report: Value = decode(&bytes)?;
+        let prior = &retained.snapshot;
+        let preparation = &report["preparation"]["result"];
+        if !super::full_local_baseline(
+            report["context_digest"] == retained.context_digest,
+            report[retained.side] == prior["commit"],
+            report["status"].as_str(),
+            report["scope"] == "configured-judges",
+            preparation["source"] == "local",
+            preparation.get("scope") == Some(&Value::Null),
+        ) {
+            return Ok(false);
+        }
+        if report["request"]["config_path"] != prior["config_path"]
+            || report["request"]["observations"]["retained"][retained.side] != *prior
+            || prior["selection"]["platform"] != captured["selection"]["platform"]
+            || (prior.get("selection").is_some()
+                && prior["effective_config_path"] != selected_config)
+        {
+            return Err("E_INPUT_IDENTITY: retained baseline differs from the successful local report or current platform".into());
+        }
+        Ok(true)
     }
 
     fn tool_input<'a>(config: &'a Value, program: &str) -> Option<&'a Value> {
@@ -363,41 +415,6 @@ mod native {
         // It checks out data only. Every command executed during capture comes from the candidate installation.
         let root_arg = root.to_str().ok_or("non-UTF-8 input root")?;
         let result = (|| {
-            r.git(
-                root,
-                &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "clone",
-                    "--shared",
-                    "--no-checkout",
-                    "--template=",
-                    "--",
-                    root_arg,
-                    checkout_arg,
-                ],
-            )?;
-            r.git(
-                &checkout,
-                &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "checkout",
-                    "--detach",
-                    base,
-                ],
-            )?;
-            let _retained = link_installed_tools(
-                r,
-                root,
-                &checkout,
-                source_root,
-                baseline,
-                config,
-                context_path,
-                base,
-                profile,
-            )?;
             let selector = super::input_capture_scope(
                 scope.is_some(),
                 scope.and_then(|scope| match scope {
@@ -426,11 +443,89 @@ mod native {
             };
             let _candidate_guard =
                 inputs.produce(root, &args(candidate), &snapshot, token, report)?;
-            let _base_guard =
-                inputs.produce(&checkout, &args(base), BASE_SNAPSHOT, token, report)?;
+            let candidate_snapshot: Value = decode(
+                &fs::read(no_symlink_parents(root, &snapshot)?).map_err(|e| e.to_string())?,
+            )?;
+            let old_inputs = baseline["environment"]["inputs"].as_array();
+            let new_inputs = config["environment"]["inputs"].as_array();
+            let package_changed = old_inputs.zip(new_inputs).is_some_and(|(old, new)| {
+                old.iter()
+                    .any(|input| input.get("relative_to_tool").is_some() && !new.contains(input))
+            });
+            let retained = if scope.is_none() && package_changed {
+                prior_endpoint(root, context_path, base, profile, baseline)?
+            } else {
+                None
+            };
+            let reusable = match retained.as_ref() {
+                Some(original)
+                    if full_baseline(
+                        root,
+                        original,
+                        &candidate_snapshot,
+                        &base_config.selected,
+                    )? =>
+                {
+                    Some(original)
+                }
+                _ => None,
+            };
+            let base_file;
+            let base_root;
+            let _base_guard;
+            if let Some(original) = reusable {
+                base_file = format!("{relative}/baseline.json");
+                base_root = root;
+                fs::write(
+                    no_symlink_parents(root, &base_file)?,
+                    serde_json::to_vec(&original.snapshot).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                _base_guard = None;
+                report["retained_base_context_digest"] = json!(original.context_digest);
+            } else {
+                r.git(
+                    root,
+                    &[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "clone",
+                        "--shared",
+                        "--no-checkout",
+                        "--template=",
+                        "--",
+                        root_arg,
+                        checkout_arg,
+                    ],
+                )?;
+                r.git(
+                    &checkout,
+                    &[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "checkout",
+                        "--detach",
+                        base,
+                    ],
+                )?;
+                let _retained = link_installed_tools(
+                    r,
+                    root,
+                    &checkout,
+                    source_root,
+                    baseline,
+                    config,
+                    context_path,
+                    base,
+                    profile,
+                )?;
+                base_file = BASE_SNAPSHOT.to_owned();
+                base_root = checkout.as_path();
+                _base_guard = inputs.produce(base_root, &args(base), &base_file, token, report)?;
+            }
             let mut keys = Vec::new();
             for (cwd, file, oid) in [
-                (checkout.as_path(), BASE_SNAPSHOT, base),
+                (base_root, base_file.as_str(), base),
                 (root, snapshot.as_str(), candidate),
             ] {
                 let raw = fs::read(no_symlink_parents(cwd, file)?).map_err(|e| e.to_string())?;
@@ -463,9 +558,9 @@ mod native {
                     "--host-root",
                     ".",
                     "--base-root",
-                    checkout_arg,
+                    base_root.to_str().ok_or("non-UTF-8 baseline root")?,
                     "--base-snapshot",
-                    BASE_SNAPSHOT,
+                    &base_file,
                     "--candidate-snapshot",
                     &snapshot,
                 ],

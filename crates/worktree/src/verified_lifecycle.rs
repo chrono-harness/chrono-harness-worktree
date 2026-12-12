@@ -12,11 +12,13 @@ pub(crate) mod host_config;
 pub(crate) mod local_pair;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::check_inputs::local_pair::{
-    endpoint_matches, input_capture_scope, pinned_file_matches, retained_tool_matches,
+    endpoint_matches, full_local_baseline, input_capture_scope, pinned_file_matches,
+    retained_tool_matches,
 };
 #[cfg(verus_keep_ghost)]
 pub use local_pair::{
-    endpoint_matches, input_capture_scope, pinned_file_matches, retained_tool_matches,
+    endpoint_matches, full_local_baseline, input_capture_scope, pinned_file_matches,
+    retained_tool_matches,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "check_inputs/observation_age.rs"]
