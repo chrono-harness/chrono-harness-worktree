@@ -35,6 +35,8 @@
 
 在 `allocation.retained_ignored_directories` 中可显式选择需要随清理保全的已忽略目录。程序按原始字节和 Git 可执行位保存常规文件，删除前再次核对整棵树。结果中的 `retained_ignored_repository` 是 Git common directory 内的独立保管库；在该目录执行恢复命令。结果项中的 `retained_ignored_ref` 指向其中的 `refs/chrono-worktree/retained-ignored/`。可用 `git ls-tree -r <ref>` 查看内容，`git show <ref>:<path>` 取回文件；拥有者确认已完成恢复，且没有其他消费者后，可用 `git update-ref -d <ref> <tree-oid>` 解除保留。相同内容共享同一个树引用。未声明的忽略文件、符号链接及嵌套仓库留在原位置。大仓可按实际 `git ls-files -v -z` 字节数配置 `allocation.index_observation_limit_bytes`。[清理协议](spec/catalog.json)
 
+旧的分配准备失败后，如果贡献者已把源码提交到原分支，并用 `mark-stale` 归还当前 HEAD，可用 `remove-named` 处置该检出。Worktree 在协调租约和初始化租约内核对分配标记、原分支、祖先提交与当前归还标记，再按已登记的源码和忽略文件保全规则清理。
+
 
 
 创建、管理与清理任务工作树。

@@ -282,6 +282,23 @@ fn main() -> ExitCode {
             assert_eq!(*oid, head(&registrations.join("older")).0);
             println!("946684800");
         }
+        [
+            "config",
+            "--local",
+            "--get",
+            "branch.task.worktreeStaleHead",
+        ] if cwd == main => match fs::read_to_string(case.join("explicit-stale")) {
+            Ok(oid) => println!("{oid}"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return ExitCode::from(1),
+            Err(e) => panic!("{e}"),
+        },
+        ["merge-base", "--is-ancestor", ancestor, oid]
+            if cwd == main && *oid == base && *ancestor != base =>
+        {
+            if *ancestor != "b".repeat(64) {
+                return ExitCode::from(1);
+            }
+        }
         ["merge-base", "--is-ancestor", ancestor, oid] if cwd == main => {
             assert_eq!(*ancestor, base);
             assert_eq!(*oid, head(&registrations.join("older")).0);
