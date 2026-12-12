@@ -24,6 +24,20 @@ fn main() {
         return;
     }
     match args.next().as_deref() {
+        Some("initialization") => {
+            let lock = std::fs::File::open(args.next().unwrap()).unwrap();
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let marker = args.next().unwrap();
+            let receipt = serde_json::json!({
+                "cwd": env::current_dir().unwrap(), "args": args.collect::<Vec<_>>(),
+                "value": env::var("CHRONO_TEST_CHILD_VALUE").unwrap()
+            });
+            std::fs::write(marker, receipt.to_string()).unwrap();
+            std::process::exit(37);
+        }
         Some("streams") => {
             let mut bytes = vec![];
             std::io::stdin().read_to_end(&mut bytes).unwrap();

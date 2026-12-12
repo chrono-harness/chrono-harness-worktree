@@ -1201,6 +1201,86 @@ fn contributor_dispatch_runs_the_selected_providers_and_preserves_terminal_outco
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn initialization_child_shares_the_physical_checkout_lease() {
+    use allocation_fixture::Host;
+    use serde_json::json;
+    use std::{env, os::unix::ffi::OsStrExt, path::Path, process::Command};
+
+    if let Ok(request) = env::var("CHRONO_LEASE_TEST_ARGS") {
+        let args: Vec<String> = serde_json::from_str(&request).unwrap();
+        let result = chrono_worktree::run(&args);
+        eprint!("{}", result.stderr);
+        std::process::exit(result.exit_code.into());
+    }
+    let test = "initialization_child_shares_the_physical_checkout_lease";
+    let host = Host::new(test, json!({}));
+    let caller = host.base.join("caller");
+    fs::create_dir(&caller).unwrap();
+    symlink("../planned", caller.join("alias")).unwrap();
+    let locks = host.common.join("worktree-initialization");
+    fs::create_dir(&locks).unwrap();
+    let lock_for = |path: &Path| {
+        locks.join(format!(
+            "{}.lock",
+            hex::encode(Sha256::digest(path.as_os_str().as_bytes()))
+        ))
+    };
+    let first = lock_for(&host.base.join("planned"));
+    let second = lock_for(&caller.join("different"));
+    let held = fs::File::create_new(&first).unwrap();
+    held.try_lock().unwrap();
+    let marker = host.base.join("child.json");
+    let invoke = |target: &str, lock: &Path| {
+        let args = json!([
+            "with-initialization-lease",
+            "--host-root",
+            host.base.join("source"),
+            "--path",
+            target,
+            "--",
+            env!("CARGO_BIN_EXE_mock-worktree-child"),
+            "initialization",
+            lock,
+            marker,
+            "",
+            "one two",
+            "--host-root"
+        ]);
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(&caller)
+            .env_clear()
+            .env("CHRONO_LEASE_TEST_ARGS", args.to_string())
+            .env("PATH", host.base.join("bin"))
+            .env("CHRONO_TEST_CHILD_VALUE", "preserved value")
+            .output()
+            .unwrap()
+    };
+    let busy = invoke("alias", &first);
+    assert_eq!(busy.status.code(), Some(73), "{busy:?}");
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("busy"),
+        "{busy:?}"
+    );
+    assert!(!marker.exists());
+    let expected =
+        json!({"cwd":caller, "args":["","one two","--host-root"], "value":"preserved value"});
+    for (target, lock) in [("different", &second), ("alias", &first)] {
+        if target == "alias" {
+            held.unlock().unwrap();
+        }
+        let result = invoke(target, lock);
+        assert_eq!(result.status.code(), Some(37), "{result:?}");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(receipt, expected);
+        fs::remove_file(&marker).unwrap();
+        fs::File::open(lock).unwrap().try_lock().unwrap();
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     use allocation_fixture::{Host, run_child};
     use serde_json::json;

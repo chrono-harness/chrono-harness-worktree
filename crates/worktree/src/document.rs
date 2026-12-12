@@ -94,6 +94,53 @@ pub(crate) fn relative_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// realpath semantics also apply to an absent leaf after a previous removal.
+pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
+    resolve_from(std::env::current_dir()?, path, 0)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<PathBuf> {
+    if let Ok(physical) = current.join(path).canonicalize() {
+        return Ok(physical);
+    }
+    for item in path.components() {
+        use std::path::Component::*;
+        match item {
+            RootDir => current = PathBuf::from("/"),
+            CurDir => (),
+            ParentDir => {
+                current.pop();
+            }
+            Normal(part) => {
+                current.push(part);
+                match current.canonicalize() {
+                    Ok(physical) => current = physical,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        if current.is_symlink() {
+                            if depth >= 40 {
+                                return Err(io::Error::other("too many symbolic links"));
+                            }
+                            let target = fs::read_link(&current)?;
+                            current.pop();
+                            current = resolve_from(current, &target, depth + 1)?;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Prefix(_) => return Err(io::Error::other("unsupported path prefix")),
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut current = root.to_owned();
