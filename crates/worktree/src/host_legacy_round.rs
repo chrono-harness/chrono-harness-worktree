@@ -33,11 +33,24 @@ fn legacy_disposition(
     row: &Row,
     selection: LegacySelection,
 ) -> Result<(&'static str, &'static str), String> {
-    use std::io::Write;
     let path = Path::new(&row["worktree"]);
     let Some(checkout) = policy.initialization_lease(common, path)? else {
         return Ok(("retained", "initialization_in_progress"));
     };
+    dispose_registered(main, common, coordinator, &checkout, row, selection)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn dispose_registered(
+    main: &Path,
+    common: &Path,
+    coordinator: &Lease,
+    checkout: &Lease,
+    row: &Row,
+    selection: LegacySelection,
+) -> Result<(&'static str, &'static str), String> {
+    use std::io::Write;
+    let path = Path::new(&row["worktree"]);
     let check = |expected: &Row| -> Result<&str, String> {
         let inventory = read_inventory(main)?;
         if inventory
