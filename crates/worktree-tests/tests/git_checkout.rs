@@ -2693,6 +2693,19 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(status_from_linked["pending"], 4);
     assert_eq!(status_from_linked, observed(&main));
     drop(lease);
+    let bare = root.join("bare-primary");
+    fs::write(&bare, []).unwrap();
+    let mismatch = root.join("mismatched-primary");
+    fs::write(&mismatch, []).unwrap();
+    let command = ["host-maintenance", "--host-root", main.to_str().unwrap()].map(str::to_owned);
+    let refused = chrono_worktree::run(&command);
+    assert_ne!(refused.exit_code, 0);
+    assert!(
+        format!("{}{}", refused.stdout, refused.stderr)
+            .contains("differs from its common directory")
+    );
+    assert_eq!(observed(&old)["pending"], 4);
+    fs::remove_file(mismatch).unwrap();
     let sweep = summary(&old);
     assert_eq!(sweep["status"], "succeeded");
     assert_eq!(sweep["requests_consumed"], 3);
@@ -2720,6 +2733,9 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     fs::write(&service_file, service_bytes).unwrap();
     assert_eq!(fs::read_dir(&requests).unwrap().count(), 1);
     assert!(requests.join("unrelated").is_file());
+    notify(&main, 0);
+    assert_eq!(round()["requests_consumed"], 1);
+    fs::remove_file(bare).unwrap();
     assert_eq!(round()["requests_consumed"], 0);
     assert!(!old.exists());
     assert_eq!(git_ref("refs/heads/older"), oldest);
