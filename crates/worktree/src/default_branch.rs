@@ -194,7 +194,8 @@ mod native {
         local: &str,
         base: &str,
     ) -> Result<Option<String>, String> {
-        let flags = r.index_flags(root, r.config.output_limit_bytes)?;
+        let flags =
+            r.index_observation(root, &["ls-files", "-v", "-z"], r.config.output_limit_bytes)?;
         if flags
             .split(|b| *b == 0)
             .any(|entry| entry.first().is_some_and(|tag| *tag != b'H'))
