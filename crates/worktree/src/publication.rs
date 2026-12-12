@@ -58,7 +58,7 @@ mod native {
     const CONFIG: &str = ".chrono-harness/worktree.json";
 
     enum Operation<'a> {
-        Checkpoint(&'a str),
+        Checkpoint { file: &'a str, wait: bool },
         Publish { branch: &'a str, revision: &'a str },
         Finalize { branch: &'a str, joined: bool },
         Stale(&'a str),
@@ -259,9 +259,21 @@ mod native {
     fn run_with_options(args: &[String], snapshot_before_refusal: bool) -> Result<Value, String> {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let (root, operation, status) = match args.as_slice() {
-            ["checkpoint", "--host-root", root, "--message-file", file] => {
-                (root, Operation::Checkpoint(file), "committed")
-            }
+            [
+                "checkpoint",
+                "--host-root",
+                root,
+                "--message-file",
+                file,
+                options @ ..,
+            ] if options.is_empty() || options == ["--wait-for-maintenance"] => (
+                root,
+                Operation::Checkpoint {
+                    file,
+                    wait: !options.is_empty(),
+                },
+                "committed",
+            ),
             [
                 "publish",
                 "--host-root",
@@ -320,7 +332,8 @@ mod native {
                     return Err("invoking checkout or committed policy changed".into());
                 }
                 let common = invoking.common.canonicalize().map_err(|e| e.to_string())?;
-                let _leases = policy.checkout_leases(&common, &target)?;
+                let wait = matches!(operation, Operation::Checkpoint { wait: true, .. });
+                let _leases = policy.checkout_leases(&common, &target, wait)?;
                 let rows = r.inventory(&root)?;
                 let id = r.checkout_identity(&target)?;
                 let matching = rows
@@ -331,7 +344,7 @@ mod native {
                     return Err("target must be registered in the invoking repository".into());
                 }
                 let row = matching.pop().unwrap();
-                if matches!(operation, Operation::Checkpoint(_))
+                if matches!(operation, Operation::Checkpoint { .. })
                     && row.contains_key("detached")
                     && id.branch == "HEAD"
                 {
@@ -349,7 +362,12 @@ mod native {
                     .strip_prefix("refs/heads/")
                     .ok_or("attached branch required")?;
                 match operation {
-                    Operation::Checkpoint(file) => {
+                    Operation::Checkpoint { file, .. } => {
+                        if id.head != invoking.head && r.blob(&target, &id.head, CONFIG)? != bytes {
+                            return Err(
+                                "committed checkpoint policy changed during acquisition".into()
+                            );
+                        }
                         checkpoint(r, &target, &id, file, report)?;
                     }
                     Operation::Publish {

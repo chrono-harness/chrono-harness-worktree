@@ -656,10 +656,14 @@ mod native {
             &self,
             common: &Path,
             path: &Path,
+            wait_for_maintenance: bool,
         ) -> Result<(Lease, Lease), String> {
-            let coordinator = self
-                .coordinator_lease(common)?
-                .ok_or("host maintenance is busy")?;
+            let coordinator = if wait_for_maintenance {
+                self.wait_for_coordinator(common)?
+            } else {
+                self.coordinator_lease(common)?
+                    .ok_or("host maintenance is busy")?
+            };
             let checkout = self
                 .initialization_lease(common, path)?
                 .ok_or("checkout initialization is busy")?;

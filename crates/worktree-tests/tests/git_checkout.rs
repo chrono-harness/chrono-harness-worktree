@@ -1693,7 +1693,11 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     };
     let checkpoint = in_topic(
         "checkpoint",
-        &["--message-file", msg.to_str().unwrap()],
+        &[
+            "--message-file",
+            msg.to_str().unwrap(),
+            "--wait-for-maintenance",
+        ],
         0,
         &[
             unmerged(""),
