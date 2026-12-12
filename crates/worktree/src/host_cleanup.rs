@@ -1048,6 +1048,56 @@ mod native {
         Ok((id, detached))
     }
 
+    const ALLOCATION_PENDING: &str = "chrono-worktree-allocation-pending";
+
+    // Ownership leases exclude a running initializer. A stale marker for this
+    // exact saved commit is the owner's explicit release of the attached branch.
+    fn allocation_released(
+        r: &mut Runner,
+        root: &Path,
+        metadata: &Path,
+        branch: Option<&str>,
+        head: &str,
+        policy: &Policy,
+        named: bool,
+    ) -> Result<bool, String> {
+        let path = metadata.join(ALLOCATION_PENDING);
+        let file = match path.symlink_metadata() {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e.to_string()),
+        };
+        let Some(branch) = branch.filter(|name| name.starts_with("refs/heads/")) else {
+            return Ok(false);
+        };
+        if !named || !file.is_file() || file.len() != (branch.len() + head.len() + 2) as u64 {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let base = std::str::from_utf8(&bytes).ok().and_then(|text| {
+            text.strip_prefix(branch)?
+                .strip_prefix('\n')?
+                .strip_suffix('\n')
+        });
+        let Some(base) = base.filter(|oid| *oid != head && crate::facts::full_oid(oid).is_ok())
+        else {
+            return Ok(false);
+        };
+        let key = policy.stale_key(branch.trim_start_matches("refs/heads/"))?;
+        if crate::allocation::config_value(r, root, &key)?.as_deref() != Some(head) {
+            return Ok(false);
+        }
+        let ancestry = r.command(root, &["merge-base", "--is-ancestor", base, head])?;
+        match ancestry.exit_code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(format!(
+                "cannot verify saved allocation ancestry: {}",
+                ancestry.stderr
+            )),
+        }
+    }
+
     fn remove(
         r: &mut Runner,
         root: &Path,
@@ -1079,6 +1129,7 @@ mod native {
                     common,
                     path,
                     row,
+                    policy,
                     coordinator,
                     &checkout,
                     item,
@@ -1100,7 +1151,6 @@ mod native {
             "BISECT_START",
             "sequencer",
             "index.lock",
-            "chrono-worktree-allocation-pending",
         ] {
             if id
                 .metadata
@@ -1110,6 +1160,19 @@ mod native {
             {
                 return Ok(Outcome::Retained(format!("unfinished operation: {marker}")));
             }
+        }
+        if !allocation_released(
+            r,
+            root,
+            &id.metadata,
+            Some(&id.branch),
+            &id.head,
+            policy,
+            named,
+        )? {
+            return Ok(Outcome::Retained(format!(
+                "unfinished operation: {ALLOCATION_PENDING}"
+            )));
         }
         let eligible = if named {
             true
@@ -1229,6 +1292,19 @@ mod native {
         if !super::host_removal_allowed(eligible, leased, attached, pending) {
             return Err("pending source, changed lease or changed attachment".into());
         }
+        if !allocation_released(
+            r,
+            root,
+            &stable.metadata,
+            Some(&stable.branch),
+            &stable.head,
+            policy,
+            named,
+        )? {
+            return Ok(Outcome::Retained(format!(
+                "unfinished operation: {ALLOCATION_PENDING}"
+            )));
+        }
         let relative = path.to_str().ok_or("non-UTF8 checkout")?;
         let stamp = RemovalIntent::new(
             path,
@@ -1321,6 +1397,7 @@ mod native {
         common: &Path,
         path: &Path,
         row: &Row,
+        policy: &Policy,
         coordinator: &Lease,
         checkout: &Lease,
         item: &mut Value,
@@ -1412,7 +1489,6 @@ mod native {
             "rebase-apply",
             "BISECT_START",
             "sequencer",
-            "chrono-worktree-allocation-pending",
         ] {
             if metadata
                 .join(name)
@@ -1421,6 +1497,17 @@ mod native {
             {
                 return refused("checkout metadata contains an unfinished operation");
             }
+        }
+        if !allocation_released(
+            r,
+            root,
+            metadata,
+            branch.map(String::as_str),
+            head,
+            policy,
+            true,
+        )? {
+            return refused("checkout metadata contains an unfinished allocation");
         }
         // Preserve the entire administration directory as well: the index and
         // HEAD reflog can contain work that a branch reference does not cover.

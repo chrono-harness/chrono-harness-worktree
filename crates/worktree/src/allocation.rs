@@ -95,7 +95,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, contributor_allocation, lock_path, run};
+pub(crate) use native::{Policy, admission, config_value, contributor_allocation, lock_path, run};
 
 #[path = "pool_claim.rs"]
 mod pool_claim;
@@ -1621,7 +1621,11 @@ mod native {
         Err(reason)
     }
 
-    fn config_value(r: &mut Runner, root: &Path, key: &str) -> Result<Option<String>, String> {
+    pub(crate) fn config_value(
+        r: &mut Runner,
+        root: &Path,
+        key: &str,
+    ) -> Result<Option<String>, String> {
         let cmd = r.command(root, &["config", "--local", "--get", key])?;
         match cmd.exit_code {
             0 => Ok(Some(cmd.stdout.trim().into())),

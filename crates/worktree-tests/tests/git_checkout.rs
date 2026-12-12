@@ -2415,6 +2415,24 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     fs::remove_file(task_admin.join("locked")).unwrap();
     fs::create_dir_all(task.join("generated/data")).unwrap();
     fs::write(task.join("generated/data/bytes"), b"\0content\r\n").unwrap();
+    let marker = task_admin.join("chrono-worktree-allocation-pending");
+    fs::write(&marker, format!("refs/heads/task\n{oldest}\n")).unwrap();
+    let retained = || {
+        assert!(
+            invoke("remove-named", "--names", "disposable", 2)["items"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unfinished operation")
+        );
+        assert!(task.is_dir() && marker.is_file());
+    };
+    retained();
+    fs::write(root.join("explicit-stale"), &head).unwrap();
+    fs::write(&marker, format!("refs/heads/other\n{oldest}\n")).unwrap();
+    retained();
+    fs::write(&marker, format!("refs/heads/task\n{}\n", "c".repeat(64))).unwrap();
+    retained();
+    fs::write(&marker, format!("refs/heads/task\n{oldest}\n")).unwrap();
     let result = invoke("remove-named", "--names", "disposable", 0);
     assert!(!task.exists() && !task_admin.exists());
     let reference = result["items"][0]["retained_ignored_ref"].as_str().unwrap();
