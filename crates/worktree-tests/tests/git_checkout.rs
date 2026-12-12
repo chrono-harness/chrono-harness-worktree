@@ -2120,7 +2120,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
     fs::write(common.join("refs/heads/main"), format!("{head}\n")).unwrap();
     fs::create_dir_all(main.join(".chrono-harness")).unwrap();
-    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":shim},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated", ".test-interrupt"],"removal_timeout_seconds":90}});
+    let config = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json","remote":"origin","git":{"program":shim},"environment":{"inherit":["PATH","HOME"],"values":{}},"timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/","allocation":{"namespace":"lane","kinds":["math"],"pins":[],"stale_config_key":"worktreeStaleHead","reuse_after_seconds":14400,"maximum_age_seconds":21600,"minimum_available_percent":0,"maintenance_lock":"host/lock","initialization_locks":"host/init","retained_ignored_directories":["generated", ".test-interrupt"],"removal_timeout_seconds":90,"index_observation_limit_bytes":16777216}});
     fs::write(
         main.join(".chrono-harness/worktree.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -2434,6 +2434,23 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     retained();
     fs::write(&marker, format!("refs/heads/task\n{oldest}\n")).unwrap();
     let result = invoke("remove-named", "--names", "disposable", 0);
+    let ignored_observations: Vec<_> = result["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["argv"]
+                .as_array()
+                .is_some_and(|argv| argv.contains(&json!("--ignored")))
+        })
+        .collect();
+    assert_eq!(ignored_observations.len(), 2);
+    for observation in ignored_observations {
+        assert_eq!(
+            observation["index_observation_transport"]["stdout_limit_bytes"],
+            16777216
+        );
+    }
     assert!(!task.exists() && !task_admin.exists());
     let reference = result["items"][0]["retained_ignored_ref"].as_str().unwrap();
     assert_eq!(

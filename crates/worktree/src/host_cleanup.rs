@@ -1201,7 +1201,7 @@ mod native {
         if limit == 0 || limit > 64 * 1024 * 1024 {
             return Err("invalid Git index observation limit".into());
         }
-        let flags = r.index_flags(path, limit)?;
+        let flags = r.index_observation(path, &["ls-files", "-v", "-z"], limit)?;
         if flags
             .split(|b| *b == 0)
             .any(|record| record.first().is_some_and(|c| *c != b'H'))
@@ -1229,7 +1229,7 @@ mod native {
         }
         let custody =
             crate::document::no_symlink_parents(common, "chrono-worktree-retained-files.git")?;
-        let files = match ignored_files(r, path, &policy.retained_ignored_directories) {
+        let files = match ignored_files(r, path, &policy.retained_ignored_directories, limit) {
             Ok(observation) => observation,
             Err(reason)
                 if reason.starts_with("ignored file requires preservation")
@@ -1285,7 +1285,7 @@ mod native {
         let attached =
             id.head == stable.head && id.branch == stable.branch && id.metadata == stable.metadata;
         let pending = {
-            let files = ignored_files(r, path, &policy.retained_ignored_directories)?;
+            let files = ignored_files(r, path, &policy.retained_ignored_directories, limit)?;
             original != store_ignored(r, path, &custody, files)?
         };
         let leased = coordinator.stable().is_ok() && checkout.stable().is_ok();
@@ -1648,12 +1648,13 @@ mod native {
         r: &mut Runner,
         path: &Path,
         roots: &[String],
+        limit: usize,
     ) -> Result<Vec<(String, &'static str)>, String> {
         use std::os::unix::fs::PermissionsExt;
         for root in roots {
             crate::document::relative_path(root)?;
         }
-        let data = r.git(
+        let data = r.index_observation(
             path,
             &[
                 "ls-files",
@@ -1662,6 +1663,7 @@ mod native {
                 "--exclude-standard",
                 "-z",
             ],
+            limit,
         )?;
         let text = std::str::from_utf8(&data)
             .map_err(|_| "ignored path is not UTF-8; checkout retained")?;

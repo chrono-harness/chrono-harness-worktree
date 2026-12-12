@@ -265,11 +265,15 @@ impl Runner {
         let result = self.observe(root, &args, &[], false, None, seconds)?;
         Self::output(result, &args).map(|_| ())
     }
-    pub(crate) fn index_flags(&mut self, root: &Path, limit: usize) -> Result<Vec<u8>, String> {
-        let args = ["ls-files", "-v", "-z"];
+    pub(crate) fn index_observation(
+        &mut self,
+        root: &Path,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
         let result = self.observe(
             root,
-            &args,
+            args,
             &[],
             false,
             Some(limit),
@@ -280,7 +284,7 @@ impl Runner {
                 record.insert("index_observation_transport".into(), transport);
             }
         }
-        Self::output(result, &args)
+        Self::output(result, args)
     }
     pub(crate) fn literal_inventory(
         &mut self,
