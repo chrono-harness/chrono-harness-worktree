@@ -125,13 +125,24 @@ impl Lease {
         exclusive: bool,
         wait: Option<Duration>,
     ) -> Result<Option<Self>, String> {
-        let file = Self::open_lease_file(path, expected, create)?;
+        let file = Self::open_lease_file(path, expected, create, 0o666)?;
         Self::lock(file, path, expected, false, exclusive, wait)
     }
 
-    fn open_lease_file(path: &Path, expected: Option<&str>, create: bool) -> Result<File, String> {
+    pub(crate) fn initialization(path: &Path) -> Result<Option<Self>, String> {
+        let file = Self::open_lease_file(path, None, true, 0o600)?;
+        Self::lock(file, path, None, false, true, None)
+    }
+
+    fn open_lease_file(
+        path: &Path,
+        expected: Option<&str>,
+        create: bool,
+        mode: u32,
+    ) -> Result<File, String> {
         let mut options = OpenOptions::new();
         options
+            .mode(mode)
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -154,7 +165,7 @@ impl Lease {
 
     /// Wait for the kernel to release this coordinator's exclusive lock.
     pub(crate) fn exclusive_blocking(path: &Path) -> Result<Self, String> {
-        let file = Self::open_lease_file(path, None, true)?;
+        let file = Self::open_lease_file(path, None, true, 0o666)?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !lease_kind(false, metadata.is_file(), metadata.is_dir()) {
             return Err("unexpected ownership lease type".into());

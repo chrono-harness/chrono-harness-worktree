@@ -96,7 +96,8 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    Policy, admission, config_value, contributor_allocation, initialization_command, lock_path, run,
+    Policy, admission, config_value, contributor_allocation, initialization_command,
+    initialization_lock, lock_path, run,
 };
 
 #[path = "pool_claim.rs"]
@@ -705,6 +706,25 @@ mod native {
         Lease::acquire(&lock_path(common, relative)?, None, true, true, None)
     }
 
+    fn initialization_relative(directory: &str, path: &Path) -> String {
+        format!("{}/{}.lock", directory, sha256(path.as_os_str().as_bytes()))
+    }
+
+    pub(crate) fn initialization_lock(
+        common: &Path,
+        directory: &str,
+        path: &Path,
+    ) -> Result<Option<Lease>, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let lock = no_symlink_parents(common, &initialization_relative(directory, path))?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(lock.parent().ok_or("invalid initialization lock parent")?)
+            .map_err(|e| e.to_string())?;
+        Lease::initialization(&lock)
+    }
+
     impl Policy {
         pub(crate) fn wait_for_coordinator(&self, common: &Path) -> Result<Lease, String> {
             Lease::exclusive_blocking(&lock_path(common, &self.maintenance_lock)?)
@@ -718,12 +738,7 @@ mod native {
             common: &Path,
             path: &Path,
         ) -> Result<Option<Lease>, String> {
-            let relative = format!(
-                "{}/{}.lock",
-                self.initialization_locks,
-                sha256(path.as_os_str().as_bytes())
-            );
-            lock(common, &relative)
+            initialization_lock(common, &self.initialization_locks, path)
         }
         pub(crate) fn checkout_leases(
             &self,
@@ -945,14 +960,7 @@ mod native {
         };
         let source_common = common.canonicalize().map_err(|e| e.to_string())?;
         let maintenance = lock(&source_common, &policy.maintenance_lock)?;
-        let per_path = |p: &Path| {
-            format!(
-                "{}/{}.lock",
-                policy.initialization_locks,
-                sha256(p.as_os_str().as_bytes())
-            )
-        };
-        let initialization = lock(&source_common, &per_path(&req.target))?;
+        let initialization = policy.initialization_lease(&source_common, &req.target)?;
         let rows = r.inventory(main)?;
         let matches_requested = |row: &&Row| row.get("branch") == Some(&branch_ref);
         let selected_registration = if req.resume_check.is_some() {
@@ -970,8 +978,11 @@ mod native {
         };
         // Reserve this exact request before Git can create a directory, a ref or a checkout.
         // A retained reservation routes a retry back here, even when the first checkout was partial.
-        let reservation =
-            no_symlink_parents(&source_common, &per_path(&req.target))?.with_extension("fresh");
+        let reservation = no_symlink_parents(
+            &source_common,
+            &initialization_relative(&policy.initialization_locks, &req.target),
+        )?
+        .with_extension("fresh");
         let recovering = match fs::symlink_metadata(&reservation) {
             Ok(meta) if meta.is_file() => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -1130,7 +1141,7 @@ mod native {
                     let _peer = if path == req.target {
                         None
                     } else {
-                        let Some(lease) = lock(&source_common, &per_path(path))? else {
+                        let Some(lease) = policy.initialization_lease(&source_common, path)? else {
                             return Ok(());
                         };
                         Some(lease)
@@ -1171,7 +1182,7 @@ mod native {
             for row in candidates {
                 let path = Path::new(&row["worktree"]);
                 let candidate_lock = if path != req.target {
-                    match lock(&source_common, &per_path(path))? {
+                    match policy.initialization_lease(&source_common, path)? {
                         Some(lease) => Some(lease),
                         None => {
                             if recovering {

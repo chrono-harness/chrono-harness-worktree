@@ -1218,7 +1218,6 @@ fn initialization_child_shares_the_physical_checkout_lease() {
     fs::create_dir(&caller).unwrap();
     symlink("../planned", caller.join("alias")).unwrap();
     let locks = host.common.join("worktree-initialization");
-    fs::create_dir(&locks).unwrap();
     let lock_for = |path: &Path| {
         locks.join(format!(
             "{}.lock",
@@ -1227,8 +1226,6 @@ fn initialization_child_shares_the_physical_checkout_lease() {
     };
     let first = lock_for(&host.base.join("planned"));
     let second = lock_for(&caller.join("different"));
-    let held = fs::File::create_new(&first).unwrap();
-    held.try_lock().unwrap();
     let marker = host.base.join("child.json");
     let invoke = |target: &str, lock: &Path| {
         let args = json!([
@@ -1256,6 +1253,16 @@ fn initialization_child_shares_the_physical_checkout_lease() {
             .output()
             .unwrap()
     };
+    let fresh = invoke("different", &second);
+    assert_eq!(fresh.status.code(), Some(37), "{fresh:?}");
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&locks), 0o700);
+    assert_eq!(mode(&second), 0o600);
+    fs::remove_file(&marker).unwrap();
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o751)).unwrap();
+    fs::set_permissions(&second, fs::Permissions::from_mode(0o640)).unwrap();
+    let held = fs::File::create_new(&first).unwrap();
+    held.try_lock().unwrap();
     let busy = invoke("alias", &first);
     assert_eq!(busy.status.code(), Some(73), "{busy:?}");
     assert!(
@@ -1277,6 +1284,8 @@ fn initialization_child_shares_the_physical_checkout_lease() {
         fs::remove_file(&marker).unwrap();
         fs::File::open(lock).unwrap().try_lock().unwrap();
     }
+    assert_eq!(mode(&locks), 0o751);
+    assert_eq!(mode(&second), 0o640);
 }
 
 #[cfg(not(verus_keep_ghost))]
