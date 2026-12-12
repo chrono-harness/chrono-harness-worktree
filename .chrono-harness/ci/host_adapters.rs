@@ -83,13 +83,17 @@ pub fn installed_config() -> (s: &'static str) {
 
 /// Bind the CI bootstrap to the existing host adapter operation.
 pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("install.sh")
+    concat!(
+        include_str!("install.sh"),
+        "\0",
+        include_str!("component.json")
+    )
 }
 
 pub fn ci_installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "4e060af6f727b52c48d8d58e1b9b0732d0dc2470c64fc36aadba1b9bd0995b95"@),
+    ensures accepted == (digest@ == "aa77f05720d2c16ce3a4beb2bb44839b607f09d8332fa2f7901dc221dc16b9b1"@),
 {
-    *digest == "4e060af6f727b52c48d8d58e1b9b0732d0dc2470c64fc36aadba1b9bd0995b95".to_string()
+    *digest == "aa77f05720d2c16ce3a4beb2bb44839b607f09d8332fa2f7901dc221dc16b9b1".to_string()
 }
 
 pub fn deployed_tool_installer() -> (source: &'static str) {
