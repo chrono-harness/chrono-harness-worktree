@@ -229,6 +229,33 @@ pub fn registered_nonartifact_paths(
     }
     Ok(reply)
 }
+/// Build the registration command's snapshot from the selected commit's documents and modes.
+#[cfg(not(verus_keep_ghost))]
+pub fn registered_snapshot_request(
+    entry: &str,
+    selected: &str,
+    documents: &BTreeMap<String, Value>,
+    read_tree: impl FnOnce() -> Result<Arc<crate::facts::Tree>, String>,
+) -> Result<Value, String> {
+    let mut request = json!({"operation": "snapshot", "entry": entry, "documents": documents});
+    let filemap = documents
+        .get(selected)
+        .and_then(|config| config["registries"]["filemap"].as_str())
+        .and_then(|path| documents.get(path));
+    if filemap
+        .and_then(|document| document.get("reserved_files"))
+        .is_some()
+    {
+        let tree = read_tree()?;
+        request["tree"] = tree
+            .iter()
+            .map(|(path, entry)| (path.clone(), Value::String(entry.mode.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    Ok(request)
+}
+
 #[cfg(not(verus_keep_ghost))]
 impl Registered {
     pub(crate) fn query<T: serde::de::DeserializeOwned>(
@@ -236,12 +263,17 @@ impl Registered {
         request: &Value,
     ) -> Result<T, String> {
         let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-        // Selected documents and path lists are subsets of this input. Diagnostic
-        // stderr keeps the host's process limit independently of the data reply.
+        // A resolved reservation can repeat its declaration for many tracked files.
+        // The host response budget covers expansion beyond the original request.
         let bound = bytes
             .len()
             .checked_add(256)
             .ok_or("registration response bound overflow")?;
+        let bound = if request.get("tree").is_some() {
+            bound.max(self.command.output_limit_bytes)
+        } else {
+            bound
+        };
         let _custody = crate::retention::forward_scope()?;
         let r = run_process_observed_data(&self.root, &self.command, &bytes, &self.digest, bound)?;
         if let Some(failure) = r.failure {
@@ -275,6 +307,7 @@ impl Registrations {
         mut documents: BTreeMap<String, Value>,
         entry: &str,
         selected: &str,
+        read_tree: impl FnOnce() -> Result<Arc<crate::facts::Tree>, String>,
     ) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Snapshot {
@@ -282,8 +315,9 @@ impl Registrations {
             filemap: Value,
         }
         let view = match client.as_ref() {
-            Client::Registered(registered) => registered
-                .query(&json!({"operation":"snapshot","entry":entry,"documents":documents}))?,
+            Client::Registered(registered) => registered.query(&registered_snapshot_request(
+                entry, selected, &documents, read_tree,
+            )?)?,
             Client::Standalone => {
                 let config = documents
                     .get(selected)

@@ -89,10 +89,23 @@ fn timeout_and_output_limit_leave_partial_results_and_reap_the_child() {
     let (p, _) = run(dir.path(), vec!["burst".into()], b"", 8, 8, 4, false).unwrap();
     assert_eq!(p["stdout_bytes"], json!([171; 8].to_vec()));
     assert_eq!(p["stdout_complete"], false);
-    assert!(p["failure"].as_str().unwrap().contains("bound"));
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("stdout bound (8 B)"), "{reason}");
+    assert!(
+        reason.contains(&format!("child {},", p["child_pid"])),
+        "{reason}"
+    );
+    assert!(reason.contains(&p["argv"].to_string()), "{reason}");
+    let (p, _) = run(dir.path(), vec!["streams".into()], b"", 8, 1, 4, false).unwrap();
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("stderr bound (1 B)"), "{reason}");
+    assert_eq!(p["stderr_bytes"], json!([255]));
+    assert_eq!(p["stderr_complete"], false);
     let t = Instant::now();
     let (p, _) = run(dir.path(), vec!["wait".into()], b"", 10, 10, 1, false).unwrap();
-    assert!(p["failure"].as_str().unwrap().contains("timeout"));
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("timeout (1s)"), "{reason}");
+    assert!(reason.contains(&p["argv"].to_string()), "{reason}");
     assert!(p["exit_signal"].as_i64().is_some());
     assert!(t.elapsed() < Duration::from_secs(8));
     assert_eq!(p["owned_work_joined"], true);
@@ -380,5 +393,64 @@ fn registered_path_reply_belongs_to_the_exact_query() {
     assert_eq!(
         registered_nonartifact_paths(&artifacts, &paths, |_| Err("query failed".into())),
         Err("query failed".into()),
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registration_snapshot_uses_fixed_modes_only_for_the_selected_reservations() {
+    use chrono_worktree::{facts::parse_tree, registered_snapshot_request};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let mut documents = BTreeMap::from([
+        ("cfg".into(), json!({"registries": {"filemap": "selected"}})),
+        ("selected".into(), json!({"files": []})),
+        ("other".into(), json!({"files": [], "reserved_files": []})),
+    ]);
+    let plain = registered_snapshot_request("entry", "cfg", &documents, || {
+        panic!("plain FILEMAP requested a Git tree")
+    })
+    .unwrap();
+    assert_eq!(
+        plain,
+        json!({"operation":"snapshot", "entry":"entry", "documents":documents})
+    );
+
+    documents.get_mut("selected").unwrap()["reserved_files"] = json!([{
+        "selector":{"directory":"proof","suffix":".lean"}, "owner":"verification",
+        "surface":"product", "verification":{"role":"data","roots":[]},
+        "cost":"unmeasured","edges":[]
+    }]);
+    let oid = "1".repeat(40);
+    let tree = [
+        format!("100644 blob {oid}\tproof/a.lean\0"),
+        format!("100755 blob {oid}\tproof/script\0"),
+        format!("120000 blob {oid}\tproof/link\0"),
+        format!("160000 commit {oid}\tmodule\0"),
+    ]
+    .concat();
+    for (raw, expected) in [
+        (
+            tree.as_bytes(),
+            json!({"proof/a.lean":"100644","proof/script":"100755","proof/link":"120000","module":"160000"}),
+        ),
+        (&b""[..], json!({})),
+    ] {
+        let snapshot = registered_snapshot_request("entry", "cfg", &documents, || {
+            Ok(Arc::new(parse_tree(raw)?))
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot,
+            json!({"operation":"snapshot", "entry":"entry", "documents":documents, "tree":expected})
+        );
+    }
+    assert_eq!(
+        registered_snapshot_request("entry", "cfg", &documents, || Err(
+            "fixed tree unavailable".into()
+        )),
+        Err("fixed tree unavailable".into())
     );
 }

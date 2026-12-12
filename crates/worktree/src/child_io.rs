@@ -251,7 +251,9 @@ pub(crate) fn capture(
                 if cancelled {
                     break;
                 }
-                failure.get_or_insert_with(|| "worktree command exceeded its timeout".into());
+                failure.get_or_insert_with(|| {
+                    format!("worktree command exceeded its timeout ({timeout:?})")
+                });
                 continue;
             }
             if fds[0].revents != 0 {
@@ -305,8 +307,15 @@ pub(crate) fn capture(
             if fds[4].revents != 0 {
                 terminal.take();
             }
-            if captured_out.exceeded || captured_err.exceeded {
-                failure.get_or_insert_with(|| "worktree command exceeded its stream bound".into());
+            for (name, stream) in [("stdout", &captured_out), ("stderr", &captured_err)] {
+                if stream.exceeded {
+                    failure.get_or_insert_with(|| {
+                        format!(
+                            "worktree command exceeded its {name} bound ({} B)",
+                            stream.limit
+                        )
+                    });
+                }
             }
         }
         for original in originals.into_iter().flatten() {

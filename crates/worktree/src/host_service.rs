@@ -4,15 +4,15 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-verus! {
-/// A retained service registration permits refreshing its configuration. An initial
-/// install also accepts matching files left by a previously interrupted install.
-pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (accepted: bool)
-    ensures accepted == (registered || !occupied_by_other),
-{
-    registered || !occupied_by_other
-}
+#[cfg(verus_keep_ghost)]
+#[path = "host_enroll.rs"]
+mod host_enroll;
+#[cfg(verus_keep_ghost)]
+pub use host_enroll::service_update_allowed;
+#[cfg(not(verus_keep_ghost))]
+pub use native::service_update_allowed;
 
+verus! {
 /// Existing receipts authorize only this manager and this clone's exact label and unit paths.
 pub fn service_record_matches(manager: bool, target: bool, paths: bool) -> (accepted: bool)
     ensures accepted == (manager && target && paths),

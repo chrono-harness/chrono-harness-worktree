@@ -1,3 +1,21 @@
+#[cfg(not(verus_keep_ghost))]
+use vstd::prelude::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+/// Git records commits in whole seconds, but the preview's clock can be
+/// between two seconds. At the cutoff, any elapsed fraction is significant.
+pub fn preview_lanes_expired(now: u64, between_seconds: bool, head: u64, cutoff: u64) -> (expired: bool)
+    ensures expired == (now as int - head as int > cutoff as int
+        || (between_seconds && now as int - head as int == cutoff as int)),
+{
+    super::clean_lanes_expired(now, head, cutoff)
+        || (between_seconds && now >= head && now - head == cutoff)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy)]
 enum LegacySelection {
     Expired(std::time::Duration),
@@ -6,6 +24,7 @@ enum LegacySelection {
 
 // Explicit cleanup and the queue worker share identity checks and physical disposal.
 // Only the worker owns requests and writes the maintenance status.
+#[cfg(not(verus_keep_ghost))]
 fn legacy_disposition(
     main: &Path,
     common: &Path,
@@ -14,11 +33,24 @@ fn legacy_disposition(
     row: &Row,
     selection: LegacySelection,
 ) -> Result<(&'static str, &'static str), String> {
-    use std::io::Write;
     let path = Path::new(&row["worktree"]);
     let Some(checkout) = policy.initialization_lease(common, path)? else {
         return Ok(("retained", "initialization_in_progress"));
     };
+    dispose_registered(main, common, coordinator, &checkout, row, selection)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn dispose_registered(
+    main: &Path,
+    common: &Path,
+    coordinator: &Lease,
+    checkout: &Lease,
+    row: &Row,
+    selection: LegacySelection,
+) -> Result<(&'static str, &'static str), String> {
+    use std::io::Write;
+    let path = Path::new(&row["worktree"]);
     let check = |expected: &Row| -> Result<&str, String> {
         let inventory = read_inventory(main)?;
         if inventory
@@ -109,6 +141,7 @@ fn legacy_disposition(
 
 // Resolve the calling checkout before removing any registration. A linked
 // checkout may itself have been selected. The coordinator survives the batch.
+#[cfg(not(verus_keep_ghost))]
 fn legacy_explicit(
     root: &Path,
     names: Option<&str>,
@@ -210,6 +243,7 @@ fn legacy_explicit(
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn legacy_maintenance(root: &Path) -> Result<Value, String> {
     use std::fs;
     use std::io::Write;
@@ -297,6 +331,7 @@ fn legacy_maintenance(root: &Path) -> Result<Value, String> {
     Ok(result)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn legacy_round(root: &Path) -> crate::CliOutput {
     match legacy_maintenance(root) {
         Ok(value) => crate::CliOutput {
