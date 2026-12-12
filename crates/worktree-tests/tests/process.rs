@@ -89,10 +89,23 @@ fn timeout_and_output_limit_leave_partial_results_and_reap_the_child() {
     let (p, _) = run(dir.path(), vec!["burst".into()], b"", 8, 8, 4, false).unwrap();
     assert_eq!(p["stdout_bytes"], json!([171; 8].to_vec()));
     assert_eq!(p["stdout_complete"], false);
-    assert!(p["failure"].as_str().unwrap().contains("bound"));
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("stdout bound (8 B)"), "{reason}");
+    assert!(
+        reason.contains(&format!("child {},", p["child_pid"])),
+        "{reason}"
+    );
+    assert!(reason.contains(&p["argv"].to_string()), "{reason}");
+    let (p, _) = run(dir.path(), vec!["streams".into()], b"", 8, 1, 4, false).unwrap();
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("stderr bound (1 B)"), "{reason}");
+    assert_eq!(p["stderr_bytes"], json!([255]));
+    assert_eq!(p["stderr_complete"], false);
     let t = Instant::now();
     let (p, _) = run(dir.path(), vec!["wait".into()], b"", 10, 10, 1, false).unwrap();
-    assert!(p["failure"].as_str().unwrap().contains("timeout"));
+    let reason = p["failure"].as_str().unwrap();
+    assert!(reason.contains("timeout (1s)"), "{reason}");
+    assert!(reason.contains(&p["argv"].to_string()), "{reason}");
     assert!(p["exit_signal"].as_i64().is_some());
     assert!(t.elapsed() < Duration::from_secs(8));
     assert_eq!(p["owned_work_joined"], true);
