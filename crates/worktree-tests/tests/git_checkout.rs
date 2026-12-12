@@ -1215,6 +1215,16 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
         ]);
         std::process::exit(i32::from(result.exit_code));
     }
+    if std::env::var_os("CHRONO_MAINTENANCE_SELECTOR").is_none() {
+        // Isolate this selector from unrelated concurrent test processes at fork time.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("CHRONO_MAINTENANCE_SELECTOR", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
     let host = allocation_fixture::Host::new(name, serde_json::json!({}));
     let invoke = || {
         let (receiver, sender) = UnixStream::pair().unwrap();
@@ -1244,7 +1254,9 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
         assert_ne!(part.bytes, 0);
         if let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() {
             assert_eq!(bytes[part.bytes - 1], b'L');
-            break fds.next().unwrap();
+            let fd = fds.next().unwrap();
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).unwrap();
+            break fd;
         }
     };
     let lock = host.common.join("worktree-maintenance/lock");
