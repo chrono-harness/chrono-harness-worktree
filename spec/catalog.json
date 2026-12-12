@@ -221,6 +221,7 @@
       "title": "按宿主基线创建和复用贡献工作树",
       "behavior": "宿主声明分支命名空间、允许的任务类型、兼容文件、提交年龄窗口、租约及准备命令。调用方选择基线和精确目的地或允许从登记库存复用。",
       "acceptance": [
+        "宿主的后备分配命令在同一物理目的地的初始化租约内运行。争用返回 73，其他目的地可并行。调用目录、参数、标准流、宿主传入的环境与子命令退出值保持原协议。",
         "预检拒绝参数缺失、无效的低空间覆盖和低于宿主阈值的显式新目录。低空间拒绝只入队一次，允许覆盖或等待复用选择时把控制交还给分配后端。",
         "已登记恢复在基准解析失败且宿主提供恢复提示时，重读 Git 预检结果，报告真实失败原因、待办与保留路径，且保持维护队列不变。已登记恢复在持有同一登记租约、基准提交确实不是祖先时报告 incompatible_base。显式目的地已有目录但无本仓登记时报告 repository_identity，文件及末端符号链接报告 missing_or_linked_tree，保留目标并通知维护一次。显式目的地仅检查该登记，可领取的命名目录使用同一领取和恢复协议。省略目的地时，有同名登记的请求交给续作入口。可领取的干净同伴原位接受准备，返回原分支、HEAD、复用理由和候选拒绝记录。失败后按原物理目录及 Git 登记恢复。",
         "显式空目的地在协调及初始化租约内接受宿主准备。开始后失败保留请求、登记与贡献者文件，同一请求可恢复。归还操作不排队，有归属的每次调用只通知一次维护。",
@@ -236,7 +237,8 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/222",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/229",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/231",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/233"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/233",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/298"
       ]
     },
     {

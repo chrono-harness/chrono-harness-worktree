@@ -95,7 +95,9 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, config_value, contributor_allocation, lock_path, run};
+pub(crate) use native::{
+    Policy, admission, config_value, contributor_allocation, initialization_command, lock_path, run,
+};
 
 #[path = "pool_claim.rs"]
 mod pool_claim;
@@ -168,6 +170,77 @@ mod native {
         resume_check: Option<Command>,
         prepared_resume: bool,
         fresh_prepare: Option<Command>,
+    }
+
+    pub(crate) fn initialization_command(args: &[String]) -> crate::CliOutput {
+        let usage =
+            "expected with-initialization-lease --host-root ROOT --path PATH -- PROGRAM [ARG...]";
+        let failure = |exit_code, message: &str| crate::CliOutput {
+            exit_code,
+            stdout: String::new(),
+            stderr: format!("{message}\n"),
+        };
+        let [
+            host_key,
+            root,
+            path_key,
+            path,
+            separator,
+            program,
+            child_args @ ..,
+        ] = args
+        else {
+            return failure(64, usage);
+        };
+        if host_key != "--host-root"
+            || path_key != "--path"
+            || separator != "--"
+            || root.is_empty()
+            || path.is_empty()
+            || program.is_empty()
+        {
+            return failure(64, usage);
+        }
+        match run_initialization(Path::new(root), Path::new(path), program, child_args) {
+            Ok(exit_code) => crate::CliOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(reason) => failure(73, &reason),
+        }
+    }
+
+    fn run_initialization(
+        root: &Path,
+        path: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<u8, String> {
+        use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
+
+        let (config, _) = crate::publication::committed_configuration(root)?;
+        let policy = config
+            .allocation
+            .ok_or("host allocation locks are not declared")?;
+        let common = crate::publication::git_common_dir(root, None)?;
+        let checkout = crate::document::physical_path(path).map_err(|e| e.to_string())?;
+        let lease = policy
+            .initialization_lease(&common, &checkout)?
+            .ok_or("checkout initialization is busy")?;
+        let metadata = lease.capability()?.metadata().map_err(|e| e.to_string())?;
+        if metadata.uid() != unsafe { libc::getuid() } || metadata.nlink() != 1 {
+            return Err("invalid checkout initialization lock owner or link count".into());
+        }
+        // The historical allocator holds the lease in its waiting parent.
+        let status = std::process::Command::new(program)
+            .args(args)
+            .status()
+            .map_err(|e| format!("could not start initialization command {program}: {e}"))?;
+        lease.stable()?;
+        // Python's subprocess returncode is negative for a signal, then SystemExit
+        // exposes its low byte to the calling .NET process.
+        Ok(status.code().unwrap_or_else(|| -status.signal().unwrap()) as u8)
     }
 
     /// The existing allocator owns successful and deferred requests and emits their receipts.

@@ -127,6 +127,22 @@ fn main() -> ExitCode {
     let dev = oid(&common, DEV);
     let scenario = fs::read_to_string(common.join("fixture-sync-case")).unwrap_or_default();
     match args {
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"] if primary => {
+            println!("{}", common.display());
+        }
+        ["cat-file", "blob", "HEAD:.chrono-harness/worktree.json"] if primary => {
+            io::stdout()
+                .write_all(
+                    &fs::read(
+                        common
+                            .join("fixture-commits")
+                            .join(&dev)
+                            .join("worktree.json"),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
         [
             "rev-parse",
             "--show-toplevel",
