@@ -122,12 +122,12 @@ mod runtime {
                     &self.common,
                     "worktree-maintenance/lock",
                 )?)?;
-                let name = format!(
-                    "worktree-initialization/{}.lock",
-                    crate::document::sha256(path.as_os_str().as_bytes())
-                );
-                let lock = crate::allocation::lock_path(&self.common, &name)?;
-                let Some(checkout) = Lease::acquire(&lock, None, true, true, None)? else {
+                let Some(checkout) = crate::allocation::initialization_lock(
+                    &self.common,
+                    "worktree-initialization",
+                    path,
+                )?
+                else {
                     return keep("initialization_in_progress");
                 };
                 dispose_registered(
