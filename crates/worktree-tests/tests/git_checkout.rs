@@ -2537,7 +2537,59 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(git_ref("refs/heads/interrupted"), head);
     assert!(!admin.exists() && !interrupted.exists());
 
-    let task_admin = linked(&task, Some("task"), &head);
+    let admin = linked(&old, Some("older"), &oldest);
+    linked(&task, Some("task"), &head);
+    fs::write(old.join("source"), "uncommitted").unwrap();
+    fs::write(admin.join("locked"), "fixture").unwrap();
+    let explicit = |base: &str, force: bool| {
+        let mut args = [
+            "clean-lanes",
+            "--legacy",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--base",
+            base,
+            "--report-base",
+            "display only",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if force {
+            args.push("--force".into());
+        }
+        chrono_worktree::run(&args)
+    };
+    assert_eq!(explicit("HEAD", false).exit_code, 64);
+    assert_eq!(explicit("missing-anchor", true).exit_code, 74);
+    assert!(admin.is_dir() && old.is_dir());
+    for count in [2, 1] {
+        let result = explicit("HEAD", true);
+        assert_eq!(result.exit_code, 0, "{} {}", result.stdout, result.stderr);
+        let mut rows: Vec<Value> = result
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.pop().unwrap(),
+            json!({"event":"clean_lanes_summary","status":"succeeded","mode":"force",
+                   "scope":"full","item_count":count,"base_revision":"display only"})
+        );
+        assert_eq!(rows.len(), count);
+        let recent = rows.iter().find(|row| row["path"] == json!(task)).unwrap();
+        assert_eq!(recent["action"], "skipped");
+        assert_eq!(recent["reason"], "head_not_older_than_6h");
+        assert!(task.is_dir());
+        if count == 2 {
+            let expired = rows.iter().find(|row| row["path"] == json!(old)).unwrap();
+            assert_eq!(expired["action"], "removed");
+            assert_eq!(expired["reason"], "head_older_than_6h");
+        }
+        assert!(!admin.exists() && !old.exists());
+        assert_eq!(git_ref("refs/heads/older"), oldest);
+    }
+
+    let task_admin = common.join("worktrees/disposable");
     let retained_bytes = |repo: &Value, reference: &str, path: &str| {
         assert_eq!(
             Path::new(repo.as_str().unwrap()),

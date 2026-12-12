@@ -23,7 +23,7 @@
 
 公开的工作树预览使用 `chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL]`。它按 Git 登记顺序检查关联检出，排除主检出并列出其余关联检出，并按登记 HEAD 的提交时间报告严格超过六小时的候选。脏树及 Git 锁定树也可以是到龄候选。预览只读 Git 和检出身份，通过标准输出返回逐项 JSON 和 `scope: "full"` 摘要。BASE 标签只用于回显。宿主以 `refs/remotes/origin/dev` 为 Git 基准，以 Make 的 BASE 值为标签。
 
-在末尾加 `--force` 会使用既有的受保护清理，遵守六小时和宿主配置中较长的阈值，并生成操作报告。带 Git 锁、待保全源码、未完成 Git 操作、忙租约或待修复登记的检出会保留。Git 移除失败与身份核验失败会使摘要和退出状态失败，分支继续保留。历史 Force 路径能删除带 Git 锁、未提交改动或未完成操作的到龄检出，也能处理通过旧身份核验的缺失指针或缺失路径。已搬走的检出在 Git 登记反向指针、公共目录和 HEAD 一致时仍可预览。受保护执行把此类登记留给具名恢复。历史宿主的 agent pending 提示由调用方负责。
+在末尾加 `--force` 会使用既有的受保护清理，遵守六小时和宿主配置中较长的阈值，并生成操作报告。带 Git 锁、待保全源码、未完成 Git 操作、忙租约或待修复登记的检出会保留。Git 移除失败与身份核验失败会使摘要和退出状态失败，分支继续保留。显式使用 `clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force` 可以按六小时规则执行历史清理，回执保留 `scope: "full"`。省略末尾的 `--force` 时，兼容入口返回用法错误。此入口能删除带 Git 锁、未提交改动或未完成操作的到龄检出，也能处理通过旧身份核验的缺失指针或缺失路径。已搬走的检出在 Git 登记反向指针、公共目录和 HEAD 一致时仍可预览。受保护执行把此类登记留给具名恢复。历史宿主的 agent pending 提示由调用方负责。
 
 `chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。维护命令加 `--summary` 可从关联工作树请求主检出运行一轮，并返回锁忙、完成或失败及本轮消费数。使用 PATH 中的固定 chrono-distribution 和 mise，从任一检出运行 `chrono-worktree host-maintenance-install --host-root . --label-prefix PREFIX --worker-pin PATH` 可安装或刷新当前用户的维护服务。PATH 是主检出提交中的 worker 发行 pin。安装器校验复制到克隆共享目录的程序，向 launchd 或 systemd 用户会话登记队列事件和 900 秒的定时维护，成功后排入一个请求。
 

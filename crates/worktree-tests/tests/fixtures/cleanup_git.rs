@@ -278,6 +278,12 @@ fn main() -> ExitCode {
                 println!("{base}");
             }
         }
+        ["show", "-s", "--format=%ct", oid] if cwd == main && *oid == base => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            println!("{}", now.as_secs());
+        }
         ["show", "-s", "--format=%ct", oid] if cwd == main || checkout == Some("older") => {
             assert_eq!(*oid, head(&registrations.join("older")).0);
             println!("946684800");

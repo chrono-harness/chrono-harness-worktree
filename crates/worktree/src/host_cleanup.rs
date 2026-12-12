@@ -610,6 +610,10 @@ mod native {
             Some((last, rest)) if last == "--force" => (true, rest),
             _ => (false, args),
         };
+        let (legacy, args) = match args.split_first() {
+            Some((first, rest)) if force && first == "--legacy" => (true, rest),
+            _ => (false, args),
+        };
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let (root, base, label) = match args.as_slice() {
             ["--host-root", root, "--base", base] if !base.is_empty() => (*root, *base, *base),
@@ -618,10 +622,12 @@ mod native {
             _ => return crate::CliOutput {
                 exit_code: 64,
                 stdout: String::new(),
-                stderr: "usage: chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\n".into(),
+                stderr: "usage: chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\n       chrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\n".into(),
             },
         };
-        let result = if force {
+        let result = if legacy {
+            legacy_explicit(Path::new(root), None, Some(base), true)
+        } else if force {
             run_cleanup("clean-lanes", Path::new(root), None, Some(base))
         } else {
             preview_lanes(Path::new(root), base)
@@ -652,6 +658,7 @@ mod native {
                     ("skipped", Some("head_not_older_than_6h"))
                 }
                 (Some("retained"), reason) => ("skipped", reason),
+                (Some("skipped"), reason) => ("skipped", reason),
                 (_, reason) => ("failed", reason),
             };
             let line = json!({"event":"clean_lanes_item","kind":"stale_worktree","path":item["path"],
