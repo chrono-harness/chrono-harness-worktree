@@ -228,11 +228,15 @@ For an explicit fresh destination, low available space returns 73 and queues one
 Success is quiet. An override, a request for any reusable checkout, or an existing directory allows
 the backend to perform its existing allocation and recovery checks.
 
-`check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 --path PATH [--path PATH]...`
+`check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 [--reuse-any 0|1] --path PATH [--path PATH]...`
 measures each requested path through its closest existing ancestor. It emits one ordered
 `worktree_disk` JSON line per path after all checks succeed. A low reading returns 73 with
 the caller's remedy unless overridden. The allocator owns any resulting notification.
 The check leaves destination directories and the maintenance queue unchanged.
+Pass `--reuse-any` with exactly two paths (host and destination) on entry to the allocation backend.
+An existing destination directory or a request for any reusable checkout then defers the check
+with exit 78 and empty streams unless an explicit override requires immediate disk receipts.
+Omit this option for the final check before fresh creation.
 
 本地完整检查遇到已安装工具升级时，Worktree 从已登记的上次本地上下文读取两端原件。
 固定提交、配置入口和配置摘要相符时，采集器复用该端登记的工具文件，核对文件长度、声明摘要和实际字节，

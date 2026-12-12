@@ -332,16 +332,16 @@ mod allocation;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::allocation::{
     allocatable_head, allocation_can_switch, candidate_path, contributor_base_preflight,
-    disk_decision, fresh_selection, immediate_disk_check, incompatible_resume, insufficient_disk,
-    prepared_destination, registered_preflight, registered_resume, resume_selection,
-    unregistered_destination,
+    defer_backend_disk, disk_decision, fresh_selection, immediate_disk_check, incompatible_resume,
+    insufficient_disk, prepared_destination, registered_preflight, registered_resume,
+    resume_selection, unregistered_destination,
 };
 #[cfg(verus_keep_ghost)]
 pub use allocation::{
     allocatable_head, allocation_can_switch, candidate_path, contributor_base_preflight,
-    disk_decision, fresh_selection, immediate_disk_check, incompatible_resume, insufficient_disk,
-    prepared_destination, registered_preflight, registered_resume, resume_selection,
-    unregistered_destination,
+    defer_backend_disk, disk_decision, fresh_selection, immediate_disk_check, incompatible_resume,
+    insufficient_disk, prepared_destination, registered_preflight, registered_resume,
+    resume_selection, unregistered_destination,
 };
 
 #[cfg(verus_keep_ghost)]
