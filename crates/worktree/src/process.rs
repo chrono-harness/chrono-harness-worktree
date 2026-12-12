@@ -250,7 +250,9 @@ pub(crate) fn observed(
     .map_err(|e| e.to_string())?;
     let out = captured.stdout.bytes;
     let err = captured.stderr.bytes;
-    let failure = captured.failure;
+    let failure = captured
+        .failure
+        .map(|cause| format!("{cause}; child {child_pid}, argv {}", json!(&argv)));
     let failure_record=failure.as_ref().map(|message| json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::process","code":"E_PROCESS_BOUND","message":message,"context":{"child_pid":child_pid},"source":null}}));
     let launch_original = if let Some(original) = evidence {
         let path = original.directory.join("launch.json");
