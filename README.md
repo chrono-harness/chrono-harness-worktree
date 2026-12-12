@@ -176,6 +176,8 @@ The provider retains the checkout, queues maintenance and emits the configured p
 A dirty or recent target and an already occupied branch produce a refusal and enqueue maintenance once.
 Hosts can set `CHRONO_WORKTREE_REFUSAL_ROUTES` to their contributor routes file to print its registered pending advisory after refusal.
 
+An external pool selector runs `chrono-worktree acquire-maintenance-lease --host-root ROOT` with a connected Unix socket as standard output. The Worktree component sends the byte `L` and one locked file descriptor through `SCM_RIGHTS`. The selector owns the lease until it closes the received descriptor or exits. A busy coordinator returns 75 and an invalid lock returns 73. The selector uses `host-maintenance-notify` after its operation.
+
 Use `resume-prepared` for an exact registration that requires an independently selected host
 preparation. It calls the same two host phases as `create-prepared` under the allocation leases.
 A failed preparation leaves a pending record in the existing checkout’s Git directory. The same
