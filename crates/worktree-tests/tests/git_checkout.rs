@@ -2170,10 +2170,17 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let link = root.join("manifest-link");
     symlink(&old_dir, &link).unwrap();
     let missing = root.join("missing-entry");
+    let nested_link = old_dir.join("original-link");
+    symlink("missing", &nested_link).unwrap();
+    fs::File::open(&old_dir)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let not_directory = recent.join("child");
     let manifest = root.join("manifest.json");
     fs::write(
         &manifest,
-        json!({"paths":[main, root, "/outside", missing, link, recent, old_dir, listed, listed]})
+        json!({"paths":[main, root, "/outside", missing, link, recent, old_dir, listed, listed, nested_link, not_directory]})
             .to_string(),
     )
     .unwrap();
@@ -2224,6 +2231,8 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let view: Value = serde_json::from_str(&applied.stdout).unwrap();
     assert_eq!(view["removed"], json!([old_dir, listed]));
     assert_eq!(view["entries"][8]["reason"], "missing");
+    assert_eq!(view["entries"][9]["reason"], "symlink");
+    assert_eq!(entries[10]["reason"], "missing");
     assert!(!listed.exists() && !common.join("worktrees/historical").exists() && link.is_symlink());
     let repeated = run_manifest(true, &main);
     assert_eq!(repeated.exit_code, 0);

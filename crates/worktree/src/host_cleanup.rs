@@ -12,6 +12,14 @@ pub use host_legacy_round::preview_lanes_expired;
 #[cfg(not(verus_keep_ghost))]
 pub use native::preview_lanes_expired;
 
+#[cfg(verus_keep_ghost)]
+#[path = "host_manifest.rs"]
+mod manifest;
+#[cfg(verus_keep_ghost)]
+pub use manifest::manifest_eligible;
+#[cfg(not(verus_keep_ghost))]
+pub use native::manifest_eligible;
+
 verus! {
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
@@ -44,14 +52,6 @@ pub fn host_removal_allowed(eligible: bool, leased: bool, attached: bool, pendin
     ensures allowed == (eligible && leased && attached && !pending_source),
 {
     eligible && leased && attached && !pending_source
-}
-
-/// A manifest selects a registered checkout independently of its filesystem age.
-/// Unregistered entries qualify only when their own mtime passes the threshold.
-pub fn manifest_eligible(protected: bool, registered: bool, old_enough: bool) -> (eligible: bool)
-    ensures eligible == (!protected && (registered || old_enough)),
-{
-    !protected && (registered || old_enough)
 }
 
 /// Named selections return the first refusal in argument order.
@@ -484,10 +484,10 @@ mod native {
 
     include!("host_legacy_round.rs");
     mod manifest {
-        use super::*;
         include!("host_manifest.rs");
     }
     pub(crate) use manifest::clean_manifest;
+    pub use manifest::manifest_eligible;
 
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;
