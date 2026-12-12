@@ -56,6 +56,26 @@ fn the_profile_and_birth_must_authorize_full_context() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn restore_only_a_complete_successful_local_acquisition() {
+    use input_policy::full_local_baseline as eligible;
+    proof {
+        reveal_strlit("pass");
+        reveal_strlit("warn");
+        reveal_strlit("error");
+        assert("error"@.len() != "pass"@.len() && "error"@.len() != "warn"@.len());
+    }
+    if !eligible(true, true, Some("pass"), true, true, true)
+        || !eligible(true, true, Some("warn"), true, true, true)
+        || eligible(false, true, Some("pass"), true, true, true)
+        || eligible(true, false, Some("pass"), true, true, true)
+        || eligible(true, true, Some("error"), true, true, true)
+        || eligible(true, true, None, true, true, true)
+        || eligible(true, true, Some("pass"), false, true, true)
+        || eligible(true, true, Some("pass"), true, false, true)
+        || eligible(true, true, Some("pass"), true, true, false) { panic!(); }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn requested_capture_preserves_unit_and_collection_scopes() {
     let full = input_policy::input_capture_scope(false, None);
     let unit = input_policy::input_capture_scope(true, Some("book"));
