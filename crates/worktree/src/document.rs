@@ -94,6 +94,42 @@ pub(crate) fn relative_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// realpath semantics also apply to an absent leaf after a previous removal.
+pub(crate) fn physical_path(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(physical) = path.canonicalize() {
+        return Ok(physical);
+    }
+    let mut current = std::env::current_dir()?;
+    for item in path.components() {
+        use std::path::Component::*;
+        match item {
+            RootDir => current = PathBuf::from("/"),
+            CurDir => (),
+            ParentDir => {
+                current.pop();
+            }
+            Normal(part) => {
+                current.push(part);
+                match current.canonicalize() {
+                    Ok(physical) => current = physical,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        ()
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Prefix(_) => return Err(std::io::Error::other("unsupported path prefix")),
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut current = root.to_owned();

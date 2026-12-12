@@ -56,6 +56,11 @@ pub(crate) mod child_io;
 #[cfg(verus_keep_ghost)]
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::ownership::initialization_lock_owner;
+#[cfg(verus_keep_ghost)]
+pub use ownership::initialization_lock_owner;
+
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;

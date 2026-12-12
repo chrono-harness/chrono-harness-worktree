@@ -10,6 +10,14 @@ use vstd::vpanic as panic;
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn initialization_accepts_only_the_caller_and_a_single_link() {
+    expect(policy::initialization_lock_owner(501, 501, 1));
+    expect(!policy::initialization_lock_owner(501, 502, 1));
+    expect(!policy::initialization_lock_owner(501, 501, 2));
+    expect(!policy::initialization_lock_owner(501, 501, 0));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn cli_success_requires_an_original_success_status_and_includes_service_handoffs() {
     broadcast use vstd::string::group_string_axioms;
     proof { reveal_strlit("created"); reveal_strlit("reconstructed"); reveal_strlit("recovered"); reveal_strlit("cleaned"); reveal_strlit("observed"); reveal_strlit("rebound"); reveal_strlit("finished"); reveal_strlit("maintained"); reveal_strlit("maintenance-requested"); reveal_strlit("maintenance-queue-empty"); reveal_strlit("imported"); reveal_strlit("migrated"); reveal_strlit("owner-deployed"); reveal_strlit("used"); reveal_strlit("failed"); reveal_strlit(""); reveal_strlit("Created"); reveal_strlit("created\0"); }

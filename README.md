@@ -187,6 +187,16 @@ the clone. They require a unique attached registration and run the host check in
 under its initialization lease. The receipt identifies its actual path and lists expired peers.
 A busy or ambiguous pool returns 78 before any host preparation starts.
 
+External allocators use the same checkout lock when running an initialization command.
+
+```sh
+chrono-worktree with-initialization --host-root "$source" --path "$destination" -- "$allocator" "$@"
+```
+
+The owner uses the host's committed allocation configuration and Git common directory.
+The child inherits the caller's working directory, environment, and streams. A busy
+checkout returns 73 before starting the child. A completed child supplies the exit status.
+
 The `resume-registered` entry accepts an exact attached destination, a compatible base and a host
 check command. An eligible checkout runs its existing resume preparation and updates its attribution
 under the allocation leases. It returns the original branch, resolved base and clone-local maintenance

@@ -20,6 +20,7 @@ pub(crate) use runtime::clean_manifest;
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::super::*;
+    use crate::document::physical_path;
     use std::{fs, io, os::unix::ffi::OsStrExt};
 
     #[derive(serde::Deserialize)]
@@ -89,41 +90,6 @@ mod runtime {
                 apply,
             })
         }
-    }
-
-    // realpath semantics also apply to an absent leaf after a previous removal.
-    fn physical_path(path: &Path) -> io::Result<PathBuf> {
-        if let Ok(physical) = path.canonicalize() {
-            return Ok(physical);
-        }
-        let mut current = std::env::current_dir()?;
-        for item in path.components() {
-            use std::path::Component::*;
-            match item {
-                RootDir => current = PathBuf::from("/"),
-                CurDir => (),
-                ParentDir => {
-                    current.pop();
-                }
-                Normal(part) => {
-                    current.push(part);
-                    match current.canonicalize() {
-                        Ok(physical) => current = physical,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                            ) =>
-                        {
-                            ()
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Prefix(_) => return Err(io::Error::other("unsupported path prefix")),
-            }
-        }
-        Ok(current)
     }
 
     enum Decision {

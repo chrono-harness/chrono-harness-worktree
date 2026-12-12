@@ -9,6 +9,13 @@ pub(crate) fn lease_kind(directory: bool, is_file: bool, is_dir: bool) -> (accep
     is_dir == directory && is_file != directory
 }
 
+/// The legacy checkout allocator accepts a lock file owned by this user with one name.
+pub fn initialization_lock_owner(owner: u32, caller: u32, links: u64) -> (accepted: bool)
+    ensures accepted == (owner == caller && links == 1),
+{
+    owner == caller && links == 1
+}
+
 pub(crate) fn lease_identity(expected: Option<&str>, observed: &str) -> (accepted: bool)
     ensures accepted == match expected { Some(value) => value@ == observed@, None => true },
 {
@@ -150,6 +157,24 @@ impl Lease {
                 .map_err(|e| format!("ownership lease unavailable; preserve work: {e}"))?
         };
         Ok(file)
+    }
+
+    /// Try to take the legacy allocator's per-checkout lock without waiting.
+    pub(crate) fn checkout_initialization(path: &Path) -> Result<Option<Self>, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !initialization_lock_owner(meta.uid(), unsafe { libc::getuid() }, meta.nlink()) {
+            return Err("invalid initialization lock ownership or link count".into());
+        }
+        Self::lock(file, path, None, false, true, None)
     }
 
     /// Wait for the kernel to release this coordinator's exclusive lock.

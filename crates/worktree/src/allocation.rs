@@ -95,7 +95,9 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Policy, admission, config_value, contributor_allocation, lock_path, run};
+pub(crate) use native::{
+    Policy, admission, config_value, contributor_allocation, initialize, lock_path, run,
+};
 
 #[path = "pool_claim.rs"]
 mod pool_claim;
@@ -632,6 +634,73 @@ mod native {
         Lease::acquire(&lock_path(common, relative)?, None, true, true, None)
     }
 
+    /// Run the caller's allocation under the same per-checkout lock as the native allocator.
+    pub(crate) fn initialize(args: &[String]) -> crate::CliOutput {
+        use std::os::unix::process::ExitStatusExt;
+        let [
+            host_option,
+            host,
+            path_option,
+            path,
+            separator,
+            program,
+            arguments @ ..,
+        ] = args
+        else {
+            return crate::CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "expected --host-root ROOT --path PATH -- PROGRAM [ARG ...]\n".into(),
+            };
+        };
+        if host_option != "--host-root"
+            || path_option != "--path"
+            || separator != "--"
+            || path.is_empty()
+            || host.is_empty()
+            || program.is_empty()
+        {
+            return crate::CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "invalid initialization command arguments\n".into(),
+            };
+        }
+        let guarded = || -> Result<u8, String> {
+            let root = Path::new(host);
+            let common = crate::publication::git_common_dir(root, None)?;
+            let (config, _) = crate::publication::committed_configuration(root)?;
+            let policy = config
+                .allocation
+                .ok_or("host allocation policy is missing")?;
+            let target =
+                crate::document::physical_path(Path::new(path)).map_err(|e| e.to_string())?;
+            let _lease = policy
+                .initialization_lease(&common, &target)?
+                .ok_or("checkout initialization is busy")?;
+            let status = std::process::Command::new(program)
+                .args(arguments)
+                .status()
+                .map_err(|e| e.to_string())?;
+            // Match the Python protocol's process exit when the child was signalled.
+            Ok(status
+                .code()
+                .unwrap_or_else(|| -status.signal().unwrap_or(1)) as u8)
+        };
+        match guarded() {
+            Ok(exit_code) => crate::CliOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(reason) => crate::CliOutput {
+                exit_code: 73,
+                stdout: String::new(),
+                stderr: format!("WORKTREE_RETAINED {reason}\n"),
+            },
+        }
+    }
+
     impl Policy {
         pub(crate) fn wait_for_coordinator(&self, common: &Path) -> Result<Lease, String> {
             Lease::exclusive_blocking(&lock_path(common, &self.maintenance_lock)?)
@@ -650,7 +719,18 @@ mod native {
                 self.initialization_locks,
                 sha256(path.as_os_str().as_bytes())
             );
-            lock(common, &relative)
+            let target = no_symlink_parents(common, &relative)?;
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(
+                    target
+                        .parent()
+                        .ok_or("invalid initialization lock parent")?,
+                )
+                .map_err(|e| e.to_string())?;
+            Lease::checkout_initialization(&target)
         }
         pub(crate) fn checkout_leases(
             &self,
