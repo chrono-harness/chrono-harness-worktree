@@ -128,6 +128,16 @@ fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
     let unknown = policy::agent_pending::complete_pending_view(true,1);
     proof { reveal_strlit("refs/heads/a"); reveal_strlit("refs/heads/b"); reveal_strlit("agent:x"); reveal_strlit("a"); reveal_strlit("b"); reveal_strlit(""); }
     assert(allocation && !other && !detached && !stale && released && !changed && !unknown);
+    let retain = policy::agent_pending::clear_changed_allocation(true,"refs/heads/a","refs/heads/a");
+    let renamed = policy::agent_pending::clear_changed_allocation(true,"refs/heads/b","refs/heads/a");
+    let detached_clear = policy::agent_pending::clear_changed_allocation(true,"","refs/heads/a");
+    let missing = policy::agent_pending::clear_changed_allocation(false,"","refs/heads/a");
+    assert(!retain && renamed && detached_clear && !missing);
+    let unavailable = policy::agent_pending::include_pending(1,false,true);
+    let own = policy::agent_pending::include_pending(2,true,false);
+    let released_view = policy::agent_pending::include_pending(1,true,true);
+    let foreign = policy::agent_pending::include_pending(0,false,false);
+    assert(unavailable && own && !released_view && !foreign);
     let done = policy::agent_pending::summary_hints(true,0);
     let owned = policy::agent_pending::summary_hints(true,1);
     let unknown = policy::agent_pending::summary_hints(false,0);

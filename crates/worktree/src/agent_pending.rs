@@ -25,6 +25,23 @@ pub fn complete_pending_view(identified: bool, unknown: usize) -> (complete: boo
     identified && unknown == 0
 }
 
+/// Detached HEAD has an empty branch and cannot retain a named allocation.
+pub fn clear_changed_allocation(present: bool, branch: &str, recorded: &str) -> (clear: bool)
+    ensures clear == (present && (branch@ == ""@ || branch@ != recorded@)),
+{
+    present && (branch == "" || branch != recorded)
+}
+
+/// A failed observation cannot establish release of a matching registration.
+pub fn include_pending(matches: usize, observed: bool, released: bool) -> (include: bool)
+    ensures
+        include == (matches > 0 && !(observed && released)),
+        matches > 0 && !observed ==> include,
+        observed && released ==> !include,
+{
+    matches > 0 && !(observed && released)
+}
+
 /// Summary hints follow the completeness of the same filtered observation.
 pub fn summary_hints(complete: bool, pending: usize) -> (flags: (bool, bool))
     ensures flags.0 == (!complete || pending > 0), flags.1 == !complete,
@@ -500,7 +517,11 @@ mod native {
                 };
                 verify_branch()?;
                 let allocation = &state["allocation"];
-                if !allocation.is_null() && allocation["branch"].as_str() != branch {
+                if super::clear_changed_allocation(
+                    !allocation.is_null(),
+                    branch.unwrap_or(""),
+                    allocation["branch"].as_str().unwrap_or(""),
+                ) {
                     state["allocation"] = Value::Null;
                     registration.publish(&state, verify_branch)?;
                 }
@@ -555,7 +576,11 @@ mod native {
                     view["status"] = json!("unavailable");
                     view["reason"] = json!(reason);
                 }
-                if !matched.is_empty() && !observed.unwrap_or(false) {
+                if super::include_pending(
+                    matched.len(),
+                    observed.is_ok(),
+                    observed.unwrap_or(false),
+                ) {
                     pending.push(view);
                 }
                 if creator.is_empty() {

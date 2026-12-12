@@ -865,6 +865,12 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::insufficient_disk(5,100,5));
     expect(!policy::insufficient_disk(6,100,5));
     expect(!policy::insufficient_disk(u64::MAX,u64::MAX,100));
+    let refused = policy::disk_decision(4,100,5,false);
+    let allowed = policy::disk_decision(4,100,5,true);
+    let enough = policy::disk_decision(5,100,5,true);
+    expect(refused.0 && !refused.1);
+    expect(!allowed.0 && allowed.1);
+    expect(!enough.0 && !enough.1);
     expect(allocation_can_switch(true, true, true, true));
     expect(!allocation_can_switch(false, true, true, true));
     expect(!allocation_can_switch(true, false, true, true));

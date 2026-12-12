@@ -32,6 +32,17 @@ pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     }
     (free as u128) * 100 < (total as u128) * (percent as u128)
 }
+
+/// The caller may override a refusal only for an insufficient sample.
+pub fn disk_decision(free: u64, total: u64, percent: u8, allow: bool) -> (outcome: (bool, bool))
+    ensures
+        outcome.0 == (!allow && (free as int) * 100 < (total as int) * (percent as int)),
+        outcome.1 == (allow && (free as int) * 100 < (total as int) * (percent as int)),
+        !(outcome.0 && outcome.1),
+{
+    let low = insufficient_disk(free, total, percent);
+    (low && !allow, low && allow)
+}
 /// Exact requests use their named path. A pool can require a unique branch registration
 /// or explicitly select the first eligible match in Git's inventory order.
 pub fn resume_selection(any: bool, exact_match: bool, branch_matches: usize, first_registered: bool) -> (eligible: bool)
@@ -507,9 +518,9 @@ mod native {
         remedy: &str,
         allow: bool,
     ) -> Result<Value, (u8, String)> {
-        let (low, mut payload) = sample_disk(path, threshold, allow)?;
+        let (refused, mut payload) = sample_disk(path, threshold, allow)?;
         payload["path"] = json!(label);
-        if low && !allow {
+        if refused {
             return Err((
                 73,
                 format!(
@@ -554,12 +565,12 @@ mod native {
         };
         let total_bytes = bytes(total)?;
         let available_bytes = bytes(free)?;
-        let low = super::insufficient_disk(free, total, threshold);
+        let (refused, overridden) = super::disk_decision(free, total, threshold, override_low);
         Ok((
-            low,
+            refused,
             json!({"path":path,"measured_path":parent,"total_bytes":total_bytes,
                         "available_bytes":available_bytes,"available_percent":100.0*(available_bytes as f64)/(total_bytes as f64),
-                        "overridden":low && override_low}),
+                        "overridden":overridden}),
         ))
     }
 
