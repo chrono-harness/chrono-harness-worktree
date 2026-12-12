@@ -214,12 +214,13 @@ one exported argument. The dispatcher passes each value as a single argument, in
 that contain spaces.
 
 A host that supplies its own allocation command can run it under the checkout lease with
-`chrono-worktree with-initialization-lease --host-root ROOT --path DEST -- PROGRAM [ARG...]`.
+`chrono-worktree with-initialization-lease --host-root ROOT --path DEST [--refusal-file FILE] -- PROGRAM [ARG...]`.
 The committed allocation policy in ROOT names the lock directory. DEST resolves from the
 invoking directory, including links to a checkout that has yet to be created. The parent holds
 the lease until PROGRAM exits. PROGRAM inherits the caller's directory, arguments, standard
 streams and environment. A busy checkout or a failure to start PROGRAM returns 73. A child
 exit passes through, including the legacy allocator's low-byte encoding of a negative signal.
+The optional refusal file is created exclusively when the component cannot acquire the checkout lease or start the command. A started child retains its streams and exit status, including exit 73, and leaves the refusal file absent.
 
 `allocation-admission` checks a contributor request before the host starts its allocation backend.
 It accepts the host’s threshold and remedy text. Invalid inputs preserve the individual usage codes.
