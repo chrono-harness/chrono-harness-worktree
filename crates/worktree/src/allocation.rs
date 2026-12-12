@@ -102,7 +102,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    Policy, acquire_maintenance, admission, config_value, contributor_allocation,
+    Policy, acquire_maintenance, admission, config_value, contributor_allocation, disk_check,
     initialization_command, initialization_lock, lock_path, run,
 };
 
@@ -445,9 +445,71 @@ mod native {
         Ok(())
     }
 
+    /// Read-only backend check. The invoking allocator owns any maintenance notification.
+    pub(crate) fn disk_check(args: &[String]) -> crate::CliOutput {
+        match disk_reports(args) {
+            Ok(stdout) => crate::CliOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            },
+            Err((exit_code, message)) => crate::CliOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: format!("{message}\n"),
+            },
+        }
+    }
+
+    fn disk_reports(args: &[String]) -> Result<String, (u8, String)> {
+        let usage = || (64, "invalid check-disk options".to_string());
+        let [min, threshold, hint, remedy, flag, allow, paths @ ..] = args else {
+            return Err(usage());
+        };
+        if min != "--minimum-available-percent"
+            || hint != "--low-disk-remedy"
+            || flag != "--allow-low-disk"
+            || !matches!(allow.as_str(), "0" | "1")
+            || paths.is_empty()
+            || paths.len() % 2 != 0
+        {
+            return Err(usage());
+        }
+        let threshold = threshold
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 100)
+            .ok_or_else(usage)?;
+        let mut reports = String::new();
+        for pair in paths.chunks_exact(2) {
+            if pair[0] != "--path" || pair[1].is_empty() {
+                return Err(usage());
+            }
+            let path = std::path::absolute(&pair[1])
+                .map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
+            let mut report =
+                checked_sample(&path, Path::new(&pair[1]), threshold, remedy, allow == "1")?;
+            report["event"] = json!("worktree_disk");
+            reports.push_str(&report.to_string());
+            reports.push('\n');
+        }
+        Ok(reports)
+    }
+
     fn disk_admission(path: &Path, threshold: u8, remedy: &str) -> Result<(), (u8, String)> {
-        let (low, payload) = sample_disk(path, threshold, false)?;
-        if low {
+        checked_sample(path, path, threshold, remedy, false).map(|_| ())
+    }
+
+    fn checked_sample(
+        path: &Path,
+        label: &Path,
+        threshold: u8,
+        remedy: &str,
+        allow: bool,
+    ) -> Result<Value, (u8, String)> {
+        let (low, mut payload) = sample_disk(path, threshold, allow)?;
+        payload["path"] = json!(label);
+        if low && !allow {
             return Err((
                 73,
                 format!(
@@ -455,7 +517,7 @@ mod native {
                 ),
             ));
         }
-        Ok(())
+        Ok(payload)
     }
 
     fn sample_disk(
