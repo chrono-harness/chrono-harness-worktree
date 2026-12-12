@@ -5341,6 +5341,7 @@ impl ExplicitCleanup {
                 owner: None,
             }));
         };
+        manager.reconcile_published_results()?;
         manager.adopt_live_policy(r)?;
         let entry = &manager.ledger.entries[index];
         let handoff = entry
