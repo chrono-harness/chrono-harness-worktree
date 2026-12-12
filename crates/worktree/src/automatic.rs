@@ -2427,6 +2427,20 @@ impl Manager {
                     paths.insert(terminal.receipt.path.clone());
                 }
             }
+            let observed = &e.enrollment["observed_explicit_removal"];
+            if !observed.is_null() {
+                for field in ["cleanup", "intent", "terminal_receipt"] {
+                    paths.insert(
+                        observed[field]["path"]
+                            .as_str()
+                            .ok_or("invalid observed cleanup reference")?
+                            .into(),
+                    );
+                }
+            }
+            if let Some(path) = e.enrollment["pending_explicit_cleanup"]["path"].as_str() {
+                paths.insert(path.into());
+            }
             for (index, attempt) in e.attempts.iter().enumerate() {
                 if retain_cleanup_attempt(
                     !e.enrollment["age_retirement"].is_null(),
@@ -4287,6 +4301,51 @@ impl Manager {
                 );
                 continue;
             }
+            let observed = &e.enrollment["observed_explicit_removal"];
+            if !observed.is_null() {
+                let outcome = (|| {
+                    let handoff = e
+                        .terminal_handoff()?
+                        .ok_or("observed cleanup terminal missing")?;
+                    if observed["terminal"] != handoff["established"]
+                        || observed["terminal_receipt"] != handoff["source"]
+                    {
+                        return Err("observed cleanup terminal generation changed".into());
+                    }
+                    for name in ["cleanup", "terminal_receipt"] {
+                        let receipt: Receipt = serde_json::from_value(observed[name].clone())
+                            .map_err(|e| e.to_string())?;
+                        self.receipt(&receipt)?;
+                    }
+                    let intent: Receipt = serde_json::from_value(observed["intent"].clone())
+                        .map_err(|e| e.to_string())?;
+                    self.receipt(&intent)?;
+                    self.check_absent_enrollment(
+                        &e,
+                        &r.inventory(&self.inputs.policy.coordinator_root)?,
+                    )?;
+                    self.pinned_retention(
+                        r,
+                        e.terminal
+                            .as_ref()
+                            .ok_or("observed cleanup terminal missing")?,
+                    )?;
+                    self.stable(r)?;
+                    _lease
+                        .as_ref()
+                        .ok_or("retained explicit cleanup requires exclusive ownership")?
+                        .stable()
+                })();
+                match outcome {
+                    Ok(()) => report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved",
+                        "worktree_removal":"observed-absent","history":"retained","explicit_cleanup_receipt":observed["cleanup"]})),
+                    Err(error) => {
+                        failures.push(format!("{}: {error}",e.path.display()));
+                        report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"failed","error":error}));
+                    }
+                }
+                continue;
+            }
             // A missing checkout has no cache filesystem to maintain. Observe
             // the original attachment under its lease without claiming that
             // the external removal finished this task or authorizes retirement.
@@ -4976,6 +5035,11 @@ impl Manager {
             preserved =
                 Some("needed evidence remains retained by policy and terminal owner".to_owned());
         }
+        if let Some(path) = e.enrollment["pending_explicit_cleanup"]["path"].as_str() {
+            return Err(format!(
+                "explicit cleanup handoff pending: recover original {path} with reconcile-cleanup"
+            ));
+        }
         if e.path.exists() {
             self.check_entry(r, &e, &t.head, None)?;
             if preserved.is_none() {
@@ -5236,6 +5300,544 @@ pub(crate) fn resume_start(
         ));
     }
     Ok(None)
+}
+
+/// Own the enrollment across the Git effect and publication of the explicit receipt.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct ExplicitCleanup {
+    manager: Manager,
+    owner: Option<(usize, Lease)>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl ExplicitCleanup {
+    pub(crate) fn prepare(
+        r: &mut Runner,
+        root: &Path,
+        config_path: &str,
+        config: &[u8],
+        cleanup: &Cleanup,
+        token: &str,
+        report: &mut Value,
+    ) -> Result<Option<Self>, String> {
+        let Some(mut manager) = Manager::open(
+            r,
+            root,
+            config_path,
+            config,
+            token,
+            &cleanup.path,
+            false,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(index) = manager.current_entry(&cleanup.path) else {
+            // Hold the address gate through explicit removal so a simultaneous import
+            // cannot enroll this checkout after the empty ledger was observed.
+            return Ok(Some(Self {
+                manager,
+                owner: None,
+            }));
+        };
+        manager.adopt_live_policy(r)?;
+        let entry = &manager.ledger.entries[index];
+        let handoff = entry
+            .terminal_handoff()?
+            .ok_or("finish the enrolled checkout before explicit cleanup")?;
+        let terminal = entry.terminal.as_ref().ok_or("missing terminal owner")?;
+        if manager.inputs.policy.coordinator_root != root
+            || entry.cache_only
+            || terminal.artifacts_only
+            || !entry.uses.is_empty()
+            || !entry.attempts.is_empty()
+            || !entry.cache_attempts.is_empty()
+            || !entry.enrollment["pending_explicit_cleanup"].is_null()
+            || entry.report_handoff_pending()
+            || terminal.head != cleanup.head
+            || entry.current_branch() != cleanup.branch
+            || manager.inputs.policy.retained_ref != cleanup.retained_ref
+        {
+            return Err(
+                "explicit cleanup conflicts with the checkout's terminal handoff or pending work"
+                    .into(),
+            );
+        }
+        let lease = manager
+            .lease(entry, true)?
+            .ok_or("enrolled checkout is in use")?;
+        manager.check_entry(r, entry, &terminal.head, None)?;
+        if crate::verified_lifecycle::retain_evidence(
+            terminal.dispose_evidence,
+            manager.evidence_present(&entry.path)?,
+        ) {
+            return Err("terminal owner retained evidence in the checkout".into());
+        }
+        manager.pinned_retention(r, terminal)?;
+        maintenance::retained_commit_reachable(
+            r,
+            root,
+            &terminal.retained_commit,
+            &cleanup.retained_commit,
+        )?;
+        report["terminal_handoff"] = handoff;
+        report["terminal_receipt"] = value!(terminal.receipt);
+        report["explicit_cleanup"] = value!(true);
+        let path = report["report_path"]
+            .as_str()
+            .ok_or("missing explicit cleanup address")?;
+        manager.ledger.entries[index].enrollment["pending_explicit_cleanup"] = value!({"path":path,"token":token,"terminal":report["terminal_handoff"]["established"]});
+        manager.save()?;
+        Ok(Some(Self {
+            manager,
+            owner: Some((index, lease)),
+        }))
+    }
+
+    pub(crate) fn stable(&self, r: &mut Runner) -> Result<(), String> {
+        self.manager.stable(r)?;
+        let Some((index, lease)) = &self.owner else {
+            return Ok(());
+        };
+        lease.stable()?;
+        let entry = &self.manager.ledger.entries[*index];
+        self.manager.pinned_retention(
+            r,
+            entry.terminal.as_ref().ok_or("missing cleanup terminal")?,
+        )?;
+        if !retirement::absent(&entry.path)?
+            && attachment_at(&entry.path, &entry.attachment.metadata)? != entry.attachment
+        {
+            return Err("explicit cleanup attachment changed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete(self, result: &Value) -> Result<(), String> {
+        let Self { mut manager, owner } = self;
+        let Some((index, lease)) = owner else {
+            return Ok(());
+        };
+        lease.stable()?;
+        let path = result["report_path"]
+            .as_str()
+            .ok_or("missing explicit cleanup address")?;
+        let root = &manager.inputs.policy.coordinator_root;
+        let role = manager.original_role()?;
+        let _guard = crate::retention::consumer_read_guard(root, path, &role)?;
+        let bytes = crate::recovery::state_bytes_for_consumer(root, path, Some(&role))?;
+        if json(&bytes)? != *result {
+            return Err("published explicit cleanup differs from its returned result".into());
+        }
+        let sha = sha256(&bytes);
+        if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
+            if !inventory.published_original(path, &sha, bytes.len() as u64)? {
+                return Err("explicit cleanup publication is incomplete".into());
+            }
+        }
+        let entry = &mut manager.ledger.entries[index];
+        let pending = &entry.enrollment["pending_explicit_cleanup"];
+        if pending["path"] != path
+            || pending["token"] != result["lock_reason"]
+            || pending["terminal"] != result["terminal_handoff"]["established"]
+        {
+            return Err("admitted explicit attempt changed".into());
+        }
+        if result["status"] == "cleaned"
+            && result["worktree_removal"] == "verified-absent"
+            && result["worktree_removed"] == true
+        {
+            entry.attempts.push(Attempt {
+                path: path.into(),
+                token: result["lock_reason"]
+                    .as_str()
+                    .ok_or("cleanup token")?
+                    .into(),
+                receipt: Some(Receipt {
+                    path: path.into(),
+                    sha256: sha,
+                }),
+            });
+            mark_explicit_disposed(entry, path)?;
+        } else if result["worktree_removal"] != "not-attempted" {
+            return Ok(());
+        }
+        entry
+            .enrollment
+            .as_object_mut()
+            .ok_or("invalid enrollment")?
+            .remove("pending_explicit_cleanup");
+        manager.save()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
+    entry.disposed_at = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs(),
+    );
+    entry.status = "disposed".into();
+    entry
+        .ownership
+        .as_mut()
+        .ok_or("missing enrollment owner")?
+        .cache_pending = false;
+    entry.cleanup = Some(CleanupProgress {
+        stage: crate::verified_lifecycle::CleanupStage::Disposed,
+        detail: "confirmed explicit cleanup receipt and terminal enrollment".into(),
+        report_path: Some(path.into()),
+    });
+    Ok(())
+}
+
+/// Recover an already published explicit removal. This path never removes a checkout or a ref.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn reconcile_explicit_cleanup(
+    r: &mut Runner,
+    root: &Path,
+    config_path: &str,
+    config: &[u8],
+    token: &str,
+    path: &Path,
+    head: &str,
+    expected_terminal: &str,
+    receipt: &maintenance::Receipt,
+    report: &mut Value,
+) -> Result<(), String> {
+    let mut manager = Manager::open(r, root, config_path, config, token, path, false, true)?
+        .ok_or("explicit cleanup recovery requires an adopted enrollment")?;
+    if manager.inputs.policy.coordinator_root != root {
+        return Err("recover explicit cleanup from its original coordinator".into());
+    }
+    // The caller names the terminal generation. Even exact receipt replay cannot
+    // authorize changing a new owner after a checkout address has been reused.
+    let matches: Vec<_> = manager
+        .ledger
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.path == path
+                && e.terminal.as_ref().and_then(|t| t.established.as_deref())
+                    == Some(expected_terminal)
+        })
+        .collect();
+    let [(index, entry)] = matches.as_slice() else {
+        return Err("missing or ambiguous terminal checkout generation".into());
+    };
+    let index = *index;
+    let terminal = entry.terminal.as_ref().ok_or("missing cleanup terminal")?;
+    let handoff = entry
+        .terminal_handoff()?
+        .ok_or("terminal facts were not established")?;
+    if manager.current_entry(path).is_some_and(|i| i != index)
+        || entry.cache_only
+        || terminal.head != head
+        || terminal.artifacts_only
+        || !entry.uses.is_empty()
+        || entry.report_handoff_pending()
+        || !entry.cache_attempts.is_empty()
+    {
+        return Err(
+            "explicit cleanup target has a conflicting generation, consumers or pending work"
+                .into(),
+        );
+    }
+    let lease = manager
+        .lease(entry, true)?
+        .ok_or("enrolled checkout is in use")?;
+    let _read = crate::retention::read_guard(root, &receipt.path)?;
+    let original_bytes = crate::recovery::state_bytes(root, &receipt.path)?;
+    if sha256(&original_bytes) != receipt.sha256 {
+        return Err("explicit cleanup receipt changed".into());
+    }
+    let original = json(&original_bytes)?;
+    let original_token = original["lock_reason"]
+        .as_str()
+        .ok_or("missing explicit cleanup token")?;
+    if original["schema"] != "chrono-worktree-report/v1"
+        || original["operation"] != "cleanup"
+        || original["status"] != "cleaned"
+        || original["worktree_removal"] != "verified-absent"
+        || original["worktree_removed"] != true
+        || !original["automatic_cleanup"].is_null()
+        || original["source_root"] != value!(root)
+        || original["config_path"] != config_path
+        || original["config_sha256"] != sha256(config)
+        || original["destination"] != value!(path)
+        || original["branch_ref"] != entry.current_branch()
+        || original["head"] != head
+        || original["retained_ref"] != manager.inputs.policy.retained_ref
+        || original["report_path"] != receipt.path
+        || !original_token.starts_with("cleanup-")
+        || receipt.path != format!("{}{}.json", r.config.report_directory, original_token)
+    {
+        return Err(
+            "original does not establish explicit removal of this terminal checkout".into(),
+        );
+    }
+    maintenance::explicit_plan(root, &original)?;
+    let source = original["source_commit"]
+        .as_str()
+        .ok_or("missing original source commit")?;
+    facts::full_oid(source)?;
+    let host_config = r.config.host_config.clone();
+    let (_, digest) = start::registrations(r, root, source, &host_config)?;
+    if original["registry_digest"] != digest || r.blob(root, source, config_path)? != config {
+        return Err("original cleanup policy differs from its fixed source".into());
+    }
+    let intent_path = format!("{}.intent.json", receipt.path);
+    let _intent_read = crate::retention::read_guard(root, &intent_path)?;
+    let intent_bytes = crate::recovery::state_bytes(root, &intent_path)?;
+    let intent_sha = sha256(&intent_bytes);
+    let intent = json(&intent_bytes)?;
+    if original["recovery_intent"] != value!({"path":intent_path,"sha256":intent_sha})
+        || intent["schema"] != "chrono-worktree-recovery-intent/v1"
+        || [
+            "operation",
+            "source_root",
+            "source_commit",
+            "config_path",
+            "config_sha256",
+            "registry_digest",
+            "report_path",
+            "lock_reason",
+            "destination",
+            "branch_ref",
+            "base",
+        ]
+        .iter()
+        .any(|k| intent[*k] != original[*k])
+    {
+        return Err("explicit removal does not bind its original intent".into());
+    }
+    if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
+        if !inventory.published_original(
+            &receipt.path,
+            &receipt.sha256,
+            original_bytes.len() as u64,
+        )? || !inventory.published_original(
+            &intent_path,
+            &intent_sha,
+            intent_bytes.len() as u64,
+        )? {
+            return Err("original explicit cleanup or intent publication is incomplete".into());
+        }
+    }
+    use crate::verified_lifecycle::{ExplicitRemovalBinding, explicit_removal_binding};
+    let binding = explicit_removal_binding(
+        original["explicit_cleanup"] == true,
+        original
+            .get("terminal_handoff")
+            .map(|facts| facts == &handoff),
+    );
+    if binding == ExplicitRemovalBinding::Reject {
+        return Err("explicit cleanup belongs to another terminal handoff".into());
+    }
+    if binding == ExplicitRemovalBinding::Historical {
+        // Older producers observed the Git attachment and the successful removal.
+        // Keep that evidence distinct from a pre-removal physical inode binding.
+        let terminal_original = json(&manager.receipt(&terminal.receipt)?)?;
+        if terminal_original["attachment"] != value!(entry.attachment)
+            || terminal_original["path"] != value!(path)
+            || terminal_original["head"] != head
+            || terminal_original["branch"] != entry.current_branch()
+            || terminal_original["retained_ref"] != manager.inputs.policy.retained_ref
+            || terminal_original["retained_commit"] != terminal.retained_commit
+        {
+            return Err("original terminal receipt differs from the enrolled attachment".into());
+        }
+        let terminal_path = no_symlink_parents(root, &terminal.receipt.path)?;
+        let intent_file = no_symlink_parents(root, &intent_path)?;
+        if fs::metadata(terminal_path)
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?
+            >= fs::metadata(intent_file)
+                .and_then(|m| m.created())
+                .map_err(|e| e.to_string())?
+        {
+            return Err(
+                "explicit cleanup intent does not follow the original terminal handoff".into(),
+            );
+        }
+        verify_explicit_git_removal(&original, root, entry, &manager.ledger.common, head)?;
+    }
+    let retained = original["retained_commit"]
+        .as_str()
+        .ok_or("missing explicit retained commit")?;
+    facts::full_oid(retained)?;
+    maintenance::retained_commit_reachable(r, root, &terminal.retained_commit, retained)?;
+    maintenance::saved_commit_with_reference(
+        r,
+        root,
+        head,
+        &manager.inputs.policy.retained_ref,
+        retained,
+        &manager.inputs.policy.retention,
+        true,
+    )?;
+    manager.check_absent_enrollment(entry, &r.inventory(root)?)?;
+    manager.stable(r)?;
+    lease.stable()?;
+    let pending = &entry.enrollment["pending_explicit_cleanup"];
+    if !pending.is_null()
+        && pending
+            != &value!({"path":receipt.path,"token":original_token,"terminal":expected_terminal})
+    {
+        return Err("another explicit attempt owns this enrollment".into());
+    }
+    let original_reference = value!({"path":receipt.path,"sha256":receipt.sha256});
+    report["terminal_handoff"] = handoff;
+    report["explicit_cleanup_receipt"] = original_reference.clone();
+    if binding == ExplicitRemovalBinding::Historical {
+        let observation = value!({"terminal":expected_terminal, "cleanup":original_reference,
+            "intent":original["recovery_intent"], "terminal_receipt":terminal.receipt});
+        if entry.status != "terminal" || !entry.attempts.is_empty() || !pending.is_null() {
+            return Err(
+                "an existing attempt or ownership transition conflicts with the historical cleanup"
+                    .into(),
+            );
+        }
+        report["attachment_evidence"] = value!("terminal-and-git-originals-current-absence");
+        report["history"] = value!("retained");
+        let previous = &entry.enrollment["observed_explicit_removal"];
+        if !previous.is_null() {
+            return if previous == &observation {
+                Ok(())
+            } else {
+                Err("conflicting historical removal observation".into())
+            };
+        }
+        let entry = &mut manager.ledger.entries[index];
+        entry.enrollment["observed_explicit_removal"] = observation;
+        entry.cleanup = Some(CleanupProgress {
+            stage: crate::verified_lifecycle::CleanupStage::Retained,
+            detail: "original Git removal and current absence verified; physical generation history retained".into(),
+            report_path: None,
+        });
+        return manager.save();
+    }
+    report["attachment_evidence"] = value!("enrolled-before-removal");
+    let existing = match entry.attempts.as_slice() {
+        [] if entry.status == "terminal" && !pending.is_null() => false,
+        [a] if a.path == receipt.path
+            && a.token == original_token
+            && a.receipt
+                .as_ref()
+                .is_some_and(|s| s.path == receipt.path && s.sha256 == receipt.sha256) =>
+        {
+            true
+        }
+        _ => return Err("conflicting disposal attempt or enrollment status".into()),
+    };
+    if entry.status == "disposed" {
+        return Ok(());
+    }
+    let entry = &mut manager.ledger.entries[index];
+    let recovered = Receipt {
+        path: receipt.path.clone(),
+        sha256: receipt.sha256.clone(),
+    };
+    if existing {
+        entry.attempts[0].receipt = Some(recovered);
+    } else {
+        entry.attempts.push(Attempt {
+            path: receipt.path.clone(),
+            token: original_token.into(),
+            receipt: Some(recovered),
+        });
+    }
+    entry
+        .enrollment
+        .as_object_mut()
+        .ok_or("invalid enrollment")?
+        .remove("pending_explicit_cleanup");
+    mark_explicit_disposed(entry, &receipt.path)?;
+    manager.save()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn verify_explicit_git_removal(
+    original: &Value,
+    root: &Path,
+    entry: &Entry,
+    common: &Path,
+    head: &str,
+) -> Result<(), String> {
+    let branch = maintenance::checkout_reference(entry.current_branch());
+    let output = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        entry.path.display(),
+        common.display(),
+        entry.attachment.metadata.display(),
+        head,
+        branch
+    );
+    let observed = value!([
+        "--no-replace-objects",
+        "rev-parse",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--absolute-git-dir",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD"
+    ]);
+    let remove = value!([
+        "--no-replace-objects",
+        "worktree",
+        "remove",
+        "--force",
+        "--",
+        entry.path
+    ]);
+    let mut observed_attachment = false;
+    for action in original["processes"]
+        .as_array()
+        .ok_or("missing original Git observations")?
+    {
+        let p = &action["process"];
+        if p["exit_code"] != 0
+            || !p["failure"].is_null()
+            || p["owned_work_joined"] != true
+            || p["executable"] != original["tool"]["path"]
+            || p["sha256"] != original["tool"]["sha256"]
+        {
+            continue;
+        }
+        let mut expected_argv = vec![original["tool"]["path"].clone()];
+        expected_argv.extend(
+            action["argv"]
+                .as_array()
+                .ok_or("missing Git command arguments")?
+                .iter()
+                .cloned(),
+        );
+        if p["argv"] != Value::Array(expected_argv) {
+            continue;
+        }
+        if action["root"] == value!(entry.path)
+            && p["cwd"] == value!(entry.path)
+            && action["argv"] == observed
+            && p["stdout_complete"] == true
+            && p["stdout_sha256"] == sha256(output.as_bytes())
+            && p["stdout_length"] == output.len()
+        {
+            observed_attachment = true;
+        }
+        if observed_attachment
+            && action["root"] == value!(root)
+            && p["cwd"] == value!(root)
+            && action["argv"] == remove
+        {
+            return Ok(());
+        }
+    }
+    Err("original Git process evidence does not establish removal of this attachment".into())
 }
 
 /// Preserve the original producer report at the surviving anchor before admitting use/finish.

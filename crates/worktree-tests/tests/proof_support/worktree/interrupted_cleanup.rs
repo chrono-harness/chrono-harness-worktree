@@ -12,6 +12,17 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn explicit_cleanup_requires_the_same_claimed_physical_generation() {
+    use policy::ExplicitRemovalBinding::*;
+    expect(matches!(policy::explicit_removal_binding(true, Some(true)), Physical));
+    expect(matches!(policy::explicit_removal_binding(false, None), Historical));
+    expect(matches!(policy::explicit_removal_binding(true, Some(false)), Reject));
+    expect(matches!(policy::explicit_removal_binding(true, None), Reject));
+    expect(matches!(policy::explicit_removal_binding(false, Some(true)), Reject));
+    expect(matches!(policy::explicit_removal_binding(false, Some(false)), Reject));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn published_and_preserved_receipts_keep_their_distinct_authorities() {
     broadcast use vstd::string::group_string_axioms;
     proof {

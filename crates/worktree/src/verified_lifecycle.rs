@@ -691,6 +691,26 @@ pub enum AdoptedPolicySource {
     RetainedTarget,
 }
 
+/// A legacy address observation preserves history. Only a producer that captured
+/// the same terminal generation before removal can establish physical disposal.
+#[derive(PartialEq, Eq, Debug)]
+pub enum ExplicitRemovalBinding { Physical, Historical, Reject }
+
+pub fn explicit_removal_binding(claims_binding: bool, terminal_matches: Option<bool>)
+    -> (binding: ExplicitRemovalBinding)
+    ensures
+        (binding is Physical) == (claims_binding && terminal_matches == Some(true)),
+        (binding is Historical) == (!claims_binding && terminal_matches.is_none()),
+        (binding is Reject) == !(claims_binding && terminal_matches == Some(true)
+            || !claims_binding && terminal_matches.is_none()),
+{
+    match (claims_binding, terminal_matches) {
+        (true, Some(true)) => ExplicitRemovalBinding::Physical,
+        (false, None) => ExplicitRemovalBinding::Historical,
+        _ => ExplicitRemovalBinding::Reject,
+    }
+}
+
 pub struct AutomaticCleanupReceipt {
     pub schema_matches: bool,
     pub cleanup_operation: bool,
