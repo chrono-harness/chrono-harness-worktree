@@ -1260,6 +1260,18 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
         }
     };
     let lock = host.common.join("worktree-maintenance/lock");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        lock.parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     assert!(fs::File::open(&lock).unwrap().try_lock().is_err());
     assert_eq!(invoke().0, 75);
     drop(lease);

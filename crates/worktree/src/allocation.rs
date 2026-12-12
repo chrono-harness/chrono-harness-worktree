@@ -220,7 +220,7 @@ mod native {
             .allocation
             .ok_or("host allocation locks are not declared")?;
         let common = crate::publication::git_common_dir(root, None)?;
-        let Some(lease) = policy.coordinator_lease(&common)? else {
+        let Some(lease) = private_lease(&common, &policy.maintenance_lock)? else {
             return Ok(75);
         };
         let file = lease.capability()?;
@@ -812,14 +812,18 @@ mod native {
         directory: &str,
         path: &Path,
     ) -> Result<Option<Lease>, String> {
+        private_lease(common, &initialization_relative(directory, path))
+    }
+
+    fn private_lease(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
         use std::os::unix::fs::DirBuilderExt;
-        let lock = no_symlink_parents(common, &initialization_relative(directory, path))?;
+        let lock = no_symlink_parents(common, relative)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(lock.parent().ok_or("invalid initialization lock parent")?)
+            .create(lock.parent().ok_or("invalid host lease parent")?)
             .map_err(|e| e.to_string())?;
-        Lease::initialization(&lock)
+        Lease::private_file(&lock)
     }
 
     impl Policy {
