@@ -30,6 +30,63 @@ const CONTENT: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn disk_receipts_keep_paths_and_cover_refusal_and_override_without_side_effects() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let future = root.join("future checkout").join("nested");
+    let check = |minimum: &str, allow: &str, last: &str| {
+        chrono_worktree::run(&[
+            "check-disk".into(),
+            "--minimum-available-percent".into(),
+            minimum.into(),
+            "--low-disk-remedy".into(),
+            "host remedy".into(),
+            "--allow-low-disk".into(),
+            allow.into(),
+            "--path".into(),
+            root.to_string_lossy().into_owned(),
+            "--path".into(),
+            last.into(),
+        ])
+    };
+    let last = future.to_str().unwrap();
+    for (minimum, allow, overridden) in [("0", "0", false), ("100", "1", true)] {
+        let result = check(minimum, allow, last);
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let rows: Vec<serde_json::Value> = result
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, path) in rows.iter().zip([root.to_str().unwrap(), last]) {
+            assert_eq!(row["event"], "worktree_disk");
+            assert_eq!(row["path"], path);
+            assert_eq!(row["measured_path"], root.to_str().unwrap());
+            assert_eq!(row["overridden"], overridden);
+            assert!(
+                row["total_bytes"].as_u64().unwrap() > row["available_bytes"].as_u64().unwrap()
+            );
+        }
+    }
+    let refusal = check("100", "0", last);
+    assert_eq!(refusal.exit_code, 73);
+    assert!(refusal.stderr.starts_with("WORKTREE_LOW_DISK "));
+    assert!(refusal.stderr.contains("host remedy"));
+    assert!(refusal.stdout.is_empty());
+    for invalid in [
+        check("0", "0", ""),
+        check("101", "0", last),
+        check("0", "2", last),
+    ] {
+        assert_eq!(invalid.exit_code, 64);
+        assert!(invalid.stdout.is_empty());
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor() {
     use std::{path::Path, process::Command};
     let scratch = tempfile::tempdir().unwrap();

@@ -228,6 +228,12 @@ For an explicit fresh destination, low available space returns 73 and queues one
 Success is quiet. An override, a request for any reusable checkout, or an existing directory allows
 the backend to perform its existing allocation and recovery checks.
 
+`check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 --path PATH [--path PATH]...`
+measures each requested path through its closest existing ancestor. It emits one ordered
+`worktree_disk` JSON line per path after all checks succeed. A low reading returns 73 with
+the caller's remedy unless overridden. The allocator owns any resulting notification.
+The check leaves destination directories and the maintenance queue unchanged.
+
 本地完整检查遇到已安装工具升级时，Worktree 从已登记的上次本地上下文读取两端原件。
 固定提交、配置入口和配置摘要相符时，采集器复用该端登记的工具文件，核对文件长度、声明摘要和实际字节，
 再用当前采集程序分别生成基线与候选快照。完整本地检查升级带配套文件的工具链时，Worktree 核对上次成功完整报告使用的上下文、基线快照和本机平台。当前 Inputs 采集候选，再按 SHA-256 和长度逐一读取和核对两端的保留文件。缺少适用的完整报告时，采集器仍要求本地文件满足固定声明。
