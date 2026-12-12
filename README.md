@@ -62,6 +62,25 @@
 
 程序核对原 Git 创建、解锁和当前附件，在修复后的 HEAD 登记保管方。成功报告保留原分支的创建时间和分叉点。发布中断后可以重用原计划，或从已经发布的记录继续运行本仓检查。
 
+## 恢复显式清理的登记
+
+对已登记的工作树，先运行 `finish`。从原协调检出执行显式 `cleanup` 时，程序在移除前锁定工作树登记，将终结记录写进清理收据。收据发布后，它把处置结果交回同一登记。
+
+若工作树和 Git 元数据均已移除，但登记尚未收到结果，从协调检出运行 `chrono-worktree reconcile-cleanup --host-root . --config .chrono-harness/worktree.json --plan .chrono-harness/state/worktrees/reconcile.json`。计划中的 `terminal` 取自目标登记的 `terminal.established`。收据路径指向原协调者的报告目录。
+
+```json
+{
+  "schema": "chrono-worktree-maintenance/v1",
+  "operation": "reconcile-cleanup",
+  "path": "/absolute/path/to/worktree",
+  "head": "<终结时的完整 Git 提交 OID>",
+  "terminal": "<终结登记的 SHA-256>",
+  "receipt": {"path": ".chrono-harness/state/worktrees/cleanup-….json", "sha256": "<清理原件的 SHA-256>"}
+}
+```
+
+恢复时会核对固定配置、清理意图、留存提交和 Git 登记。旧版收据缺少移除前的物理附件身份。程序据此核实原 Git 移除记录及当前地址缺失，保留终结记录和原件，后续维护报告 `observed-absent`。重复使用同一计划可核对已经完成的交接。
+
 ## 固定历史提交的工作树
 
 自行管理工作树的宿主可从主检出运行下列命令。使用当前主检出已提交的 .chrono-harness/worktree.json 选择 Git 和报告目录。目标目录必须尚未创建。历史提交只需在本地对象库中可读，可以早于宿主配置。命令报告成功后，目标登记为该提交的 detached HEAD。宿主管理后续使用与移除。已启用 automatic_cleanup 的主检出继续使用其登记入口。

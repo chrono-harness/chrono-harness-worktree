@@ -122,9 +122,9 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
-    path: String,
-    sha256: String,
+pub(crate) struct Receipt {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
 }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -199,6 +199,14 @@ enum Plan {
         remove_branch: bool,
         allow_absent_worktree: bool,
     },
+    #[serde(rename = "reconcile-cleanup")]
+    ReconcileCleanup {
+        schema: String,
+        path: String,
+        head: String,
+        terminal: String,
+        receipt: Receipt,
+    },
     #[serde(rename = "cleanup-fetch")]
     CleanupFetch {
         schema: String,
@@ -227,10 +235,44 @@ pub(crate) enum Retention {
     SameTree,
 }
 
+/// Validate the producer's saved plan against its reported cleanup effect.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn explicit_plan(root: &Path, report: &Value) -> Result<(), String> {
+    let plan = &report["maintenance_plan"];
+    let bytes: Vec<u8> =
+        serde_json::from_value(plan["input_bytes"].clone()).map_err(|e| e.to_string())?;
+    let Plan::Cleanup {
+        schema,
+        path,
+        branch,
+        head,
+        retained_ref,
+        retained_commit,
+        remove_branch,
+        ..
+    } = decode(&bytes)?
+    else {
+        return Err("original plan does not authorize explicit cleanup".into());
+    };
+    if schema != "chrono-worktree-maintenance/v1"
+        || plan["sha256"] != sha256(&bytes)
+        || value!(root.join(path)) != report["destination"]
+        || report["branch_ref"] != branch
+        || report["head"] != head
+        || report["base"] != head
+        || report["retained_ref"] != retained_ref
+        || report["retained_commit"] != retained_commit
+        || report["branch_removed"] != remove_branch
+    {
+        return Err("explicit cleanup result differs from its original plan".into());
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if args.len() != 7 {
-        return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
+        return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
     }
     let mut values = BTreeMap::new();
     for pair in args[1..].chunks_exact(2) {
@@ -315,6 +357,20 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             }
             (schema, "cleanup", head)
         }
+        Plan::ReconcileCleanup {
+            schema,
+            head,
+            terminal,
+            receipt,
+            ..
+        } => {
+            if !crate::document::valid_digest(terminal)
+                || !crate::document::valid_digest(&receipt.sha256)
+            {
+                return Err("invalid terminal or explicit cleanup digest".into());
+            }
+            (schema, "reconcile-cleanup", head)
+        }
         Plan::CleanupFetch {
             schema,
             receipt,
@@ -349,6 +405,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     }
     let origin = config.check_inputs.clone();
     let mut resume_lease = None;
+    let mut explicit = None;
     let result = start::with_report(
         &root,
         config_path,
@@ -361,7 +418,10 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             "observed"
         } else if matches!(operation, "rebind" | "resume-rebind") {
             "rebound"
-        } else if matches!(operation, "recover" | "recover-interrupted") {
+        } else if matches!(
+            operation,
+            "recover" | "recover-interrupted" | "reconcile-cleanup"
+        ) {
             "recovered"
         } else {
             "cleaned"
@@ -602,7 +662,50 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                         remove_branch,
                         allow_absent_worktree,
                     };
-                    cleanup.execute(r, &root, &registrations, token, report)
+                    explicit = crate::automatic::ExplicitCleanup::prepare(
+                        r,
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        &cleanup,
+                        token,
+                        report,
+                    )?;
+                    cleanup.execute_checked(
+                        r,
+                        &root,
+                        &registrations,
+                        token,
+                        report,
+                        "explicit",
+                        |r| {
+                            if let Some(handoff) = &explicit {
+                                handoff.stable(r)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                }
+                Plan::ReconcileCleanup {
+                    path,
+                    head,
+                    terminal,
+                    receipt,
+                    ..
+                } => {
+                    artifacts(&registrations, &[&receipt.path])?;
+                    crate::automatic::reconcile_explicit_cleanup(
+                        r,
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        token,
+                        &root.join(path),
+                        &head,
+                        &terminal,
+                        &receipt,
+                        report,
+                    )
                 }
                 Plan::CleanupFetch {
                     receipt,
@@ -666,6 +769,9 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         if let Some(crate::check_inputs::Policy::Full(policy)) = origin {
             crate::check_inputs::publish_resumed_origin(&root, &result, &policy)?;
         }
+    }
+    if let Some(handoff) = explicit {
+        handoff.complete(&result)?;
     }
     drop(resume_lease);
     Ok(result)
@@ -1089,24 +1195,6 @@ impl Cleanup {
             return Err("cleanup path or branch remains in use by a registered worktree".into());
         }
         Ok(())
-    }
-    pub(crate) fn execute(
-        self,
-        r: &mut Runner,
-        root: &Path,
-        registrations: &Registrations,
-        token: &str,
-        report: &mut Value,
-    ) -> Result<(), String> {
-        self.execute_checked(
-            r,
-            root,
-            registrations,
-            token,
-            report,
-            "explicit",
-            |_| Ok(()),
-        )
     }
     pub(crate) fn execute_checked(
         mut self,
