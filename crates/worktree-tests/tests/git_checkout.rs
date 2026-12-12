@@ -2538,6 +2538,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert!(!admin.exists() && !interrupted.exists());
 
     let admin = linked(&old, Some("older"), &oldest);
+    linked(&task, Some("task"), &head);
     fs::write(old.join("source"), "uncommitted").unwrap();
     fs::write(admin.join("locked"), "fixture").unwrap();
     let explicit = |base: &str, force: bool| {
@@ -2561,7 +2562,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(explicit("HEAD", false).exit_code, 64);
     assert_eq!(explicit("missing-anchor", true).exit_code, 74);
     assert!(admin.is_dir() && old.is_dir());
-    for count in [1, 0] {
+    for count in [2, 1] {
         let result = explicit("HEAD", true);
         assert_eq!(result.exit_code, 0, "{} {}", result.stdout, result.stderr);
         let mut rows: Vec<Value> = result
@@ -2575,16 +2576,20 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
                    "scope":"full","item_count":count,"base_revision":"display only"})
         );
         assert_eq!(rows.len(), count);
-        if count == 1 {
-            assert_eq!(rows[0]["action"], "removed");
-            assert_eq!(rows[0]["path"], json!(old));
-            assert_eq!(rows[0]["reason"], "head_older_than_6h");
+        let recent = rows.iter().find(|row| row["path"] == json!(task)).unwrap();
+        assert_eq!(recent["action"], "skipped");
+        assert_eq!(recent["reason"], "head_not_older_than_6h");
+        assert!(task.is_dir());
+        if count == 2 {
+            let expired = rows.iter().find(|row| row["path"] == json!(old)).unwrap();
+            assert_eq!(expired["action"], "removed");
+            assert_eq!(expired["reason"], "head_older_than_6h");
         }
         assert!(!admin.exists() && !old.exists());
         assert_eq!(git_ref("refs/heads/older"), oldest);
     }
 
-    let task_admin = linked(&task, Some("task"), &head);
+    let task_admin = common.join("worktrees/disposable");
     let retained_bytes = |repo: &Value, reference: &str, path: &str| {
         assert_eq!(
             Path::new(repo.as_str().unwrap()),
