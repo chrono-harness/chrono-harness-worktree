@@ -12,7 +12,7 @@ runs:
     - id: judge-routes
       uses: chrono-harness/chrono-harness-judge-routes@354056a4ab5aba498f03aace6ec82e795ce5afcb
     - id: judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@6a3dc233173f77af5e5bb5a0001547aaddd163e2
+      uses: chrono-harness/chrono-harness-judge-registration@c845dfab81af6fd9ffa357412c2f95131d1f2b8c
     - id: host-bootstrap
       uses: chrono-harness/chrono-harness-host-bootstrap@e9b3c998553a2095503a1a9d560fc40eeba578f2
     - shell: bash

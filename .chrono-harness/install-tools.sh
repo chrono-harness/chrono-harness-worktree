@@ -241,9 +241,9 @@ chrono-judge-cost chrono-harness/chrono-harness-judge-cost pinned
 chrono-judge-filemap chrono-harness/chrono-harness-judge-filemap pinned
 chrono-judge-mixed chrono-harness/chrono-harness-judge-mixed pinned
 chrono-judge-projects chrono-harness/chrono-harness-judge-projects pinned
-chrono-judge-registration chrono-harness/chrono-harness-judge-registration pinned
+chrono-judge-registration chrono-harness/chrono-harness-judge-registration v0.1.43
 chrono-judge-routes chrono-harness/chrono-harness-judge-routes v0.1.14
-chrono-judge-workflow chrono-harness/chrono-harness-judge-workflow pinned
+chrono-judge-workflow chrono-harness/chrono-harness-judge-workflow v0.1.15
 chrono-pr chrono-harness/chrono-harness-pr v0.1.28
 chrono-test-git chrono-harness/chrono-harness-test-git pinned
 chrono-test-git-profile chrono-harness/chrono-harness-test-git pinned
