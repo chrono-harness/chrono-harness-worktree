@@ -93,13 +93,13 @@ pub fn ci_installer_digest_matches(digest: &String) -> (accepted: bool)
 }
 
 pub fn deployed_tool_installer() -> (source: &'static str) {
-    include_str!("../install-tools.sh")
+    concat!(include_str!("../install-tools.sh"), "\0", include_str!("../installer/request.json"))
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "15ef81c7dece0bf893f91ac6ef663627319d26c6a0b387352da9dfd0e4184f00"@),
+    ensures accepted == (digest@ == "50287fcb3e88348ea8414916a206a09c0fce2ac25f26a736b61e782ebf5cb48b"@),
 {
-    *digest == "15ef81c7dece0bf893f91ac6ef663627319d26c6a0b387352da9dfd0e4184f00".to_string()
+    *digest == "50287fcb3e88348ea8414916a206a09c0fce2ac25f26a736b61e782ebf5cb48b".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
@@ -143,7 +143,7 @@ mod native {
             .collect::<String>();
         assert!(
             installer_digest_matches(&digest),
-            "install-tools.sh differs from the selected template"
+            "the launcher or its request differs from the selected host installation"
         );
     }
 
