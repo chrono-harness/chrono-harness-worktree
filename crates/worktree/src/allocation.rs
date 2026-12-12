@@ -23,6 +23,15 @@ pub fn immediate_disk_check(overridden: bool, reuse_any: bool, existing_director
     !overridden && !reuse_any && !existing_directory
 }
 
+/// A backend override still needs an immediate sample for its disk receipts.
+pub fn defer_backend_disk(overridden: bool, reuse_any: bool, existing_directory: bool) -> (defer: bool)
+    ensures
+        defer == (!overridden && (reuse_any || existing_directory)),
+        overridden ==> !defer,
+{
+    !overridden && (reuse_any || existing_directory)
+}
+
 /// Both sides of the percentage comparison fit the widened integer type.
 pub fn insufficient_disk(free: u64, total: u64, percent: u8) -> (low: bool)
     ensures low == ((free as int) * 100 < (total as int) * (percent as int)),
@@ -467,7 +476,11 @@ mod native {
             Err((exit_code, message)) => crate::CliOutput {
                 exit_code,
                 stdout: String::new(),
-                stderr: format!("{message}\n"),
+                stderr: if exit_code == 78 {
+                    String::new()
+                } else {
+                    format!("{message}\n")
+                },
             },
         }
     }
@@ -491,6 +504,30 @@ mod native {
             .ok()
             .filter(|n| *n <= 100)
             .ok_or_else(usage)?;
+        let paths = match paths {
+            [option, value, paths @ ..] if option == "--reuse-any" => {
+                let [first, host, second, destination] = paths else {
+                    return Err(usage());
+                };
+                if !matches!(value.as_str(), "0" | "1")
+                    || first != "--path"
+                    || host.is_empty()
+                    || second != "--path"
+                    || destination.is_empty()
+                {
+                    return Err(usage());
+                }
+                if super::defer_backend_disk(
+                    allow == "1",
+                    value == "1",
+                    Path::new(destination).is_dir(),
+                ) {
+                    return Err((78, String::new()));
+                }
+                paths
+            }
+            _ => paths,
+        };
         let mut reports = String::new();
         for pair in paths.chunks_exact(2) {
             if pair[0] != "--path" || pair[1].is_empty() {

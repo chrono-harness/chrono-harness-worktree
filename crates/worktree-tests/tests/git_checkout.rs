@@ -50,6 +50,31 @@ fn disk_receipts_keep_paths_and_cover_refusal_and_override_without_side_effects(
         ])
     };
     let last = future.to_str().unwrap();
+    for destination in [root.to_str().unwrap(), last] {
+        for reuse in ["0", "1"] {
+            for allow in ["0", "1"] {
+                let result = chrono_worktree::run(&[
+                    "check-disk".into(),
+                    "--minimum-available-percent".into(),
+                    "0".into(),
+                    "--low-disk-remedy".into(),
+                    "host remedy".into(),
+                    "--allow-low-disk".into(),
+                    allow.into(),
+                    "--reuse-any".into(),
+                    reuse.into(),
+                    "--path".into(),
+                    root.to_string_lossy().into_owned(),
+                    "--path".into(),
+                    destination.into(),
+                ]);
+                let deferred = allow == "0" && (reuse == "1" || destination != last);
+                assert_eq!(result.exit_code, if deferred { 78 } else { 0 });
+                assert_eq!(result.stdout.lines().count(), if deferred { 0 } else { 2 });
+                assert!(result.stderr.is_empty());
+            }
+        }
+    }
     for (minimum, allow, overridden) in [("0", "0", false), ("100", "1", true)] {
         let result = check(minimum, allow, last);
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
@@ -861,6 +886,10 @@ fn host_allocation_observes_both_age_boundaries_and_the_head_marker() {
     expect(!policy::immediate_disk_check(true,false,false));
     expect(!policy::immediate_disk_check(false,true,false));
     expect(!policy::immediate_disk_check(false,false,true));
+    expect(policy::defer_backend_disk(false,false,true));
+    expect(policy::defer_backend_disk(false,true,false));
+    expect(!policy::defer_backend_disk(false,false,false));
+    expect(!policy::defer_backend_disk(true,true,true));
     expect(policy::insufficient_disk(4,100,5));
     expect(!policy::insufficient_disk(5,100,5));
     expect(!policy::insufficient_disk(6,100,5));
