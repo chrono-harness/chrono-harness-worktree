@@ -1201,6 +1201,63 @@ fn contributor_dispatch_runs_the_selected_providers_and_preserves_terminal_outco
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use std::{io::IoSliceMut, mem::MaybeUninit};
+    use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Command};
+
+    let name = "external_selector_owns_the_maintenance_lease_after_the_component_exits";
+    if let Ok(root) = std::env::var("CHRONO_MAINTENANCE_LEASE_TEST") {
+        let result = chrono_worktree::run(&[
+            "acquire-maintenance-lease".into(),
+            "--host-root".into(),
+            root,
+        ]);
+        std::process::exit(i32::from(result.exit_code));
+    }
+    let host = allocation_fixture::Host::new(name, serde_json::json!({}));
+    let invoke = || {
+        let (receiver, sender) = UnixStream::pair().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("CHRONO_MAINTENANCE_LEASE_TEST", host.base.join("source"))
+            .env("PATH", host.base.join("bin"))
+            .stdout(OwnedFd::from(sender))
+            .status()
+            .unwrap();
+        (status.code().unwrap(), receiver)
+    };
+    let (code, socket) = invoke();
+    assert_eq!(code, 0);
+    // The Rust test harness can write its test name before the separate descriptor message.
+    let lease = loop {
+        let mut bytes = [0u8; 512];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let part = recvmsg(
+            &socket,
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut control,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert_ne!(part.bytes, 0);
+        if let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() {
+            assert_eq!(bytes[part.bytes - 1], b'L');
+            break fds.next().unwrap();
+        }
+    };
+    let lock = host.common.join("worktree-maintenance/lock");
+    assert!(fs::File::open(&lock).unwrap().try_lock().is_err());
+    assert_eq!(invoke().0, 75);
+    drop(lease);
+    fs::File::open(&lock).unwrap().try_lock().unwrap();
+    fs::hard_link(&lock, host.base.join("linked lock")).unwrap();
+    assert_eq!(invoke().0, 73);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn initialization_child_shares_the_physical_checkout_lease() {
     use allocation_fixture::Host;
     use serde_json::json;

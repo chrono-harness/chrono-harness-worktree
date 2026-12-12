@@ -10,6 +10,12 @@ pub fn allocatable_head(same: bool, marked: bool, age: u64, reuse: u64, limit: u
 {
     (reuse < limit) && (age <= limit) && (same || marked || (age > reuse))
 }
+/// Only the owner's single-link coordinator lock can be transferred to a selector.
+pub fn transferable_maintenance_lock(owner: u32, caller: u32, links: u64) -> (allowed: bool)
+    ensures allowed == (owner == caller && links == 1),
+{
+    owner == caller && links == 1
+}
 /// A possible reuse defers disk admission to the checkout owner.
 pub fn immediate_disk_check(overridden: bool, reuse_any: bool, existing_directory: bool) -> (immediate: bool)
     ensures immediate == (!overridden && !reuse_any && !existing_directory),
@@ -96,7 +102,8 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    Policy, admission, config_value, contributor_allocation, initialization_command, lock_path, run,
+    Policy, acquire_maintenance, admission, config_value, contributor_allocation,
+    initialization_command, lock_path, run,
 };
 
 #[path = "pool_claim.rs"]
@@ -170,6 +177,79 @@ mod native {
         resume_check: Option<Command>,
         prepared_resume: bool,
         fresh_prepare: Option<Command>,
+    }
+
+    /// Hand the kernel lease to the process that will select and prepare the checkout.
+    pub(crate) fn acquire_maintenance(args: &[String]) -> crate::CliOutput {
+        let result = match args {
+            [option, root] if option == "--host-root" && !root.is_empty() => {
+                send_maintenance(Path::new(root))
+            }
+            _ => {
+                return crate::CliOutput {
+                    exit_code: 64,
+                    stdout: String::new(),
+                    stderr: "expected acquire-maintenance-lease --host-root ROOT\n".into(),
+                };
+            }
+        };
+        match result {
+            Ok(exit_code) => crate::CliOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(reason) => crate::CliOutput {
+                exit_code: 73,
+                stdout: String::new(),
+                stderr: format!("{reason}\n"),
+            },
+        }
+    }
+
+    fn send_maintenance(root: &Path) -> Result<u8, String> {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::{
+            io::IoSlice,
+            mem::MaybeUninit,
+            os::{fd::AsFd, unix::fs::MetadataExt},
+        };
+
+        let (config, _) = crate::publication::committed_configuration(root)?;
+        let policy = config
+            .allocation
+            .ok_or("host allocation locks are not declared")?;
+        let common = crate::publication::git_common_dir(root, None)?;
+        let Some(lease) = policy.coordinator_lease(&common)? else {
+            return Ok(75);
+        };
+        let file = lease.capability()?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !super::transferable_maintenance_lock(
+            metadata.uid(),
+            unsafe { libc::getuid() },
+            metadata.nlink(),
+        ) {
+            return Err("invalid maintenance lock".into());
+        }
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let descriptors = [file.as_fd()];
+        if !control.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+            return Err("maintenance lease descriptor does not fit".into());
+        }
+        lease.stable()?;
+        let count = sendmsg(
+            std::io::stdout(),
+            &[IoSlice::new(b"L")],
+            &mut control,
+            SendFlags::empty(),
+        )
+        .map_err(|e| e.to_string())?;
+        if count != 1 {
+            return Err("incomplete maintenance lease transfer".into());
+        }
+        Ok(0)
     }
 
     pub(crate) fn initialization_command(args: &[String]) -> crate::CliOutput {
