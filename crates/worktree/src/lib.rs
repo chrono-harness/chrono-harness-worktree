@@ -74,6 +74,9 @@ pub use automatic::operation_scopes::conflicting_paths;
 pub use automatic::{RetainedArtifact, TemporaryHost};
 #[cfg(not(verus_keep_ghost))]
 mod check_inputs;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use check_inputs::local_pair::{InputWorkspace, expire_input_workspaces};
 #[cfg(not(verus_keep_ghost))]
 pub use check_inputs::observation_age::check as check_observation_age;
 #[cfg(not(verus_keep_ghost))]

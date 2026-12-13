@@ -368,6 +368,7 @@
     {
       "id": "worktree/local-check-input-pair",
       "title": "为本地完整检查采集两端原件",
+      "details": "采集工作区属于当前检出，按次持有目录租约。成功后释放临时工作区。失败或中断后由维护轮次按宿主终态保留期回收已确认归属且读者已结束的工作区。保留历史未知目录和已交给下游的配对原件。",
       "behavior": "在完整检查的 check_inputs 中登记 inputs_program 后，工作树根据本次获取的目标分支和已提交候选，用同一个已安装采集器从各自检出读取登记的输入并配对。无父提交的首次库存和轻量检查沿原入口执行。",
       "acceptance": [
         "使用正式工作树 start 和普通 check 交付两端提交、配置及原件路径；候选前移后按新端点重新采集。",
@@ -376,7 +377,8 @@
       ],
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/180"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/180",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/364"
       ]
     },
     {

@@ -422,7 +422,12 @@ fn linked_retention_status(
     // absent policies need no attachment probes, and foreign roots get no writes.
     let policy = no_symlink_parents(path, crate::retention::POLICY_PATH)?;
     match fs::symlink_metadata(policy) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok("not-adopted"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let stages = no_symlink_parents(path, crate::check_inputs::local_pair::WORKSPACES)?;
+            if !stages.try_exists().map_err(|e| e.to_string())? {
+                return Ok("not-adopted");
+            }
+        }
         Err(error) => return Err(error.to_string()),
         Ok(_) => {}
     }
@@ -855,6 +860,23 @@ fn run_round(
         },
     );
     report["output_retention"] = retention;
+    let keep = inputs
+        .policy
+        .terminal_history
+        .as_ref()
+        .map_or(86_400, |h| h.keep_seconds);
+    let mut captures = Vec::new();
+    let mut expire_captures = |r: &mut Runner, path: &Path, failures: &mut Vec<String>| {
+        match crate::check_inputs::local_pair::expire_input_workspaces(path, keep, |name| {
+            inputs.anchor_stable(r)?;
+            crate::artifact_disposal::source_safe(r, path, name)
+        }) {
+            Ok(0) => (),
+            Ok(n) => captures.push(value!({"source_root":path,"removed":n,"keep_seconds":keep})),
+            Err(error) => failures.push(format!("input workspaces {}: {error}", path.display())),
+        }
+    };
+    expire_captures(r, root, &mut failures);
     let mut linked_retention = Vec::new();
     let mut runtime_logs = Vec::new();
     maintain_logs(
@@ -885,6 +907,7 @@ fn run_round(
                 inventory.retention(&path, value!({"kind":"source-result","status":status}));
                 return Ok(status);
             }
+            expire_captures(r, &path, &mut failures);
             maintain_logs(
                 r,
                 root,
@@ -913,6 +936,7 @@ fn run_round(
         }
     }
     report["linked_output_retention"] = value!(linked_retention);
+    report["input_workspace_retention"] = value!(captures);
     report["runtime_logs"] = value!(runtime_logs);
     if standalone_expiry_ready(Some(&r.config.schema), failures.len(), namespace_complete) {
         match standalone_expiry::expire(r, token, inputs, &observation, report) {
