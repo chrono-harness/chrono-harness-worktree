@@ -39,11 +39,13 @@ fn any_overlap<T, F: Fn(&T, &T) -> bool>(left: &[T], right: &[T], overlap: &F) -
     false
 }
 
+#[verifier::prophetic]
 pub open spec fn witnessed<T, F: Fn(&T, &T) -> bool>(left: Seq<T>, right: Seq<T>, overlap: F) -> bool {
     exists|i: int, j: int| 0 <= i < left.len() && 0 <= j < right.len()
         && #[trigger] overlap.ensures((&left[i], &right[j]), true)
 }
 
+#[verifier::prophetic]
 pub open spec fn disjoint<T, F: Fn(&T, &T) -> bool>(left: Seq<T>, right: Seq<T>, overlap: F) -> bool {
     forall|i: int, j: int| 0 <= i < left.len() && 0 <= j < right.len()
         ==> #[trigger] overlap.ensures((&left[i], &right[j]), false)

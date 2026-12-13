@@ -25,6 +25,7 @@ pub(crate) fn release_fetched_ref<D>(base: &str, peeled: &str, remove: D)
     else { Err("fetched target is not a commit".to_string()) }
 }
 
+#[verifier::prophetic]
 pub open spec fn report_input_scope_result<S, T, R, E, O, P, C>(
     initial: S, operation: Seq<char>, publication: Option<T>,
     outputs: O, inputs: P, caller: C, out: (S, Result<Option<R>, E>),
