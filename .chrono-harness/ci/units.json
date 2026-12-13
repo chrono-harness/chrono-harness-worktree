@@ -94,7 +94,18 @@
       "promotions": {
         "main": "dev"
       },
-      "baseline_tool_recipe": ".config/mise/conf.d/chrono-harness.toml"
+      "baseline_tool_recipe": ".config/mise/conf.d/chrono-harness.toml",
+      "baseline_unit_originals": {
+        "worktree": {
+          "commit": "f9f065b88e032c01c5b247d94f9a9a36c7e19c5a",
+          "branch": "dev",
+          "run": 49083330339,
+          "attempt": 1,
+          "artifact_id": 16662968419,
+          "archive_sha256": "226c2f6497bb87142aca39092536ae4fcf2339157f21191d294d853b421e521b",
+          "download_action": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+        }
+      }
     }
   }
 }
