@@ -166,12 +166,7 @@ mod native {
             let modified = fs::symlink_metadata(path)
                 .and_then(|m| m.modified())
                 .map_err(|e| e.to_string())?;
-            Ok(crate::verified_lifecycle::expired_original(
-                0,
-                modified.elapsed().map_or(0, |t| t.as_secs()),
-                keep,
-                !owned,
-            ))
+            Ok(owned && modified.elapsed().is_ok_and(|age| age.as_secs() >= keep))
         };
         if !eligible()? {
             return Ok(false);
@@ -200,6 +195,7 @@ mod native {
             Ok(entries) => entries,
         };
         let mut count = 0;
+        let mut failures = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.file_type().map_err(|e| e.to_string())?.is_dir()
@@ -207,12 +203,30 @@ mod native {
                     .file_name()
                     .to_str()
                     .is_some_and(|name| name.starts_with("capture-"))
-                && reclaim(root, &entry.path(), keep, &mut source_safe)?
             {
-                count += 1;
+                let path = entry.path();
+                match reclaim(root, &path, keep, &mut source_safe) {
+                    Ok(true) => count += 1,
+                    Ok(false) => (),
+                    // A successful capture may already have removed its own directory.
+                    Err(_)
+                        if matches!(fs::symlink_metadata(&path),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound) =>
+                    {
+                        ()
+                    }
+                    Err(error) => failures.push(format!("{}: {error}", path.display())),
+                }
             }
         }
-        Ok(count)
+        if failures.is_empty() {
+            Ok(count)
+        } else {
+            Err(format!(
+                "removed {count}, preserved: {}",
+                failures.join("; ")
+            ))
+        }
     }
 
     struct RetainedEndpoint {

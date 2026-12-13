@@ -73,7 +73,18 @@ fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories()
     assert_eq!(fs::read(failed_path.join("original")).unwrap(), b"failure");
     assert!(expire_input_workspaces(root, 0, |_| Err("source".into())).is_err());
     assert!(path.exists() && failed_path.exists());
-    assert_eq!(expire(0), 2);
+    assert!(
+        expire_input_workspaces(root, 0, |name| {
+            if root.join(name) == path {
+                Err("source".into())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+    );
+    assert!(path.exists() && !failed_path.exists());
+    assert_eq!(expire(0), 1);
     assert!(!path.exists() && !failed_path.exists());
     assert!(target.exists() && unknown.exists() && old.exists());
 }
