@@ -11,6 +11,73 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn local_capture_requires_a_released_directory_and_protects_other_roots() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::{fs, os::unix::fs::symlink};
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let stage = InputWorkspace::allocate(root).unwrap();
+    let path = stage.path().to_owned();
+    let state = root.join(".chrono-harness/state");
+    assert_eq!(path.parent().unwrap(), state.join("input-workspaces"));
+    let historical = state.join("local-inputs-unknown");
+    fs::create_dir(&historical).unwrap();
+    let pair = state.join("pair.json");
+    fs::write(&pair, b"retained").unwrap();
+    symlink(&pair, path.join("tool")).unwrap();
+    let second = InputWorkspace::allocate(root).unwrap();
+    assert_ne!(stage.path(), second.path());
+    let reader = fs::File::open(second.path()).unwrap();
+    reader.lock_shared().unwrap();
+    assert!(!second.finish(true).unwrap());
+    let expire = |keep| expire_input_workspaces(root, keep, |_| Ok(())).unwrap();
+    assert_eq!(expire(0), 0);
+    drop(reader);
+    assert_eq!(expire(0), 1);
+    assert!(stage.finish(true).unwrap());
+    assert!(!path.exists());
+    assert!(historical.exists());
+    assert_eq!(fs::read(pair).unwrap(), b"retained");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::{fs, os::unix::fs::symlink};
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let failed = InputWorkspace::allocate(root).unwrap();
+    let failed_path = failed.path().to_owned();
+    fs::write(failed_path.join("original"), b"failure").unwrap();
+    assert!(!failed.finish(false).unwrap());
+    let interrupted = InputWorkspace::allocate(root).unwrap();
+    let path = interrupted.path().to_owned();
+    drop(interrupted);
+    let replaced = InputWorkspace::allocate(root).unwrap();
+    let target = replaced.path().to_owned();
+    drop(replaced);
+    let old = root.join("original");
+    fs::rename(&target, &old).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::copy(old.join("owner"), target.join("owner")).unwrap();
+    let state = target.parent().unwrap();
+    let unknown = state.join("capture-unknown");
+    fs::create_dir(&unknown).unwrap();
+    symlink(&old, state.join("capture-link")).unwrap();
+    let expire = |keep| expire_input_workspaces(root, keep, |_| Ok(())).unwrap();
+    assert_eq!(expire(86400), 0);
+    assert!(path.exists());
+    assert_eq!(fs::read(failed_path.join("original")).unwrap(), b"failure");
+    assert!(expire_input_workspaces(root, 0, |_| Err("source".into())).is_err());
+    assert!(path.exists() && failed_path.exists());
+    assert_eq!(expire(0), 2);
+    assert!(!path.exists() && !failed_path.exists());
+    assert!(target.exists() && unknown.exists() && old.exists());
+}
+
 verus! {
 #[cfg(verus_keep_ghost)]
 fn the_profile_and_birth_must_authorize_full_context() {

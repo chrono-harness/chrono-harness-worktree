@@ -51,11 +51,17 @@ pub fn retained_tool_matches(declared: &str, recorded: Option<&str>, observed: &
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use native::WORKSPACES;
+#[cfg(not(verus_keep_ghost))]
 pub(super) use native::capture;
+#[cfg(not(verus_keep_ghost))]
+pub use native::{InputWorkspace, expire_input_workspaces};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use crate::automatic::directory_id;
     use crate::document::{decode, digest, file_identity, no_symlink_parents, sha256};
+    use crate::ownership::DirectoryLease;
     use crate::prepared::Scope;
     use crate::process::{CommandSpec, resolve_program, run_process_observed};
     use crate::retention::{self, Guard, Inventory};
@@ -66,9 +72,148 @@ mod native {
         fs, io,
         os::unix::fs::symlink,
         path::{Path, PathBuf},
+        time::SystemTime,
     };
 
     const BASE_SNAPSHOT: &str = ".chrono-harness/state/local-base.json";
+    pub(crate) const WORKSPACES: &str = ".chrono-harness/state/input-workspaces";
+
+    pub struct InputWorkspace<'a> {
+        root: &'a Path,
+        path: PathBuf,
+        lease: DirectoryLease,
+    }
+
+    fn owner(root: &Path, path: &Path) -> Result<String, String> {
+        digest(&json!([
+            "chrono-input-workspace/v1",
+            directory_id(root)?,
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("workspace name")?,
+            directory_id(path)?
+        ]))
+    }
+
+    impl<'a> InputWorkspace<'a> {
+        pub fn allocate(root: &'a Path) -> Result<Self, String> {
+            let parent = no_symlink_parents(root, WORKSPACES)?;
+            fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+            let stage = tempfile::Builder::new()
+                .prefix("capture-")
+                .tempdir_in(parent)
+                .map_err(|e| e.to_string())?;
+            let lease = DirectoryLease::shared(stage.path())?;
+            let binding = owner(root, stage.path())?;
+            use std::io::Write;
+            fs::File::create_new(stage.path().join("owner"))
+                .and_then(|mut file| file.write_all(binding.as_bytes()))
+                .map_err(|e| e.to_string())?;
+            lease.stable()?;
+            Ok(Self {
+                root,
+                path: stage.keep(),
+                lease,
+            })
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn finish(self, success: bool) -> Result<bool, String> {
+            self.lease.stable()?;
+            if !success {
+                fs::File::open(&self.path)
+                    .and_then(|file| file.set_modified(SystemTime::now()))
+                    .map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+            // A child can outlive its launcher and retain the shared directory capability.
+            drop(self.lease);
+            reclaim(self.root, &self.path, 0, |_| Ok(()))
+        }
+    }
+
+    fn reclaim(
+        root: &Path,
+        path: &Path,
+        keep: u64,
+        mut source_safe: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let relative = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .ok_or("workspace outside checkout")?;
+        no_symlink_parents(root, relative)?;
+        let Some(lease) = DirectoryLease::acquire(path, true, None)? else {
+            return Ok(false);
+        };
+        let binding = owner(root, path)?;
+        let marker = path.join("owner");
+        let eligible = || -> Result<bool, String> {
+            lease.stable()?;
+            no_symlink_parents(root, relative)?;
+            match fs::symlink_metadata(&marker) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.to_string()),
+                Ok(m) if !m.is_file() || m.len() != binding.len() as u64 => return Ok(false),
+                Ok(_) => (),
+            }
+            let owned = owner(root, path)? == binding
+                && fs::read(&marker).map_err(|e| e.to_string())? == binding.as_bytes();
+            let modified = fs::symlink_metadata(path)
+                .and_then(|m| m.modified())
+                .map_err(|e| e.to_string())?;
+            Ok(crate::verified_lifecycle::expired_original(
+                0,
+                modified.elapsed().map_or(0, |t| t.as_secs()),
+                keep,
+                !owned,
+            ))
+        };
+        if !eligible()? {
+            return Ok(false);
+        }
+        source_safe(relative)?;
+        let guard = crate::removal::Guard::one(root, relative)?;
+        if let Some(guard) = &guard {
+            guard.stable()?;
+        }
+        if !eligible()? {
+            return Ok(false);
+        }
+        fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn expire_input_workspaces(
+        root: &Path,
+        keep: u64,
+        mut source_safe: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let directory = no_symlink_parents(root, WORKSPACES)?;
+        let entries = match fs::read_dir(directory) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.to_string()),
+            Ok(entries) => entries,
+        };
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("capture-"))
+                && reclaim(root, &entry.path(), keep, &mut source_safe)?
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
 
     struct RetainedEndpoint {
         snapshot: Value,
@@ -395,11 +540,7 @@ mod native {
                 output_limit_bytes: r.config.output_limit_bytes,
             },
         };
-        let state = no_symlink_parents(root, ".chrono-harness/state")?;
-        let stage = tempfile::Builder::new()
-            .prefix("local-inputs-")
-            .tempdir_in(&state)
-            .map_err(|e| e.to_string())?;
+        let stage = InputWorkspace::allocate(root)?;
         let relative = stage
             .path()
             .strip_prefix(root)
@@ -570,9 +711,10 @@ mod native {
             )?;
             Ok((pair, guard))
         })();
-        if result.is_err() {
-            let _preserved = stage.keep();
-        }
+        report["input_workspace_disposal"] = match stage.finish(result.is_ok()) {
+            Ok(removed) => json!({"removed":removed}),
+            Err(error) => json!({"error":error}),
+        };
         result
     }
 }

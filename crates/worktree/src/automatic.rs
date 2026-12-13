@@ -929,7 +929,7 @@ fn absolute(path: &Path, absent: bool) -> Result<PathBuf, String> {
     Ok(p)
 }
 #[cfg(not(verus_keep_ghost))]
-fn directory_id(path: &Path) -> Result<String, String> {
+pub(crate) fn directory_id(path: &Path) -> Result<String, String> {
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if m.file_type().is_symlink() {
         return Err("attachment must not be a symlink".into());

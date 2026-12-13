@@ -159,7 +159,9 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 开发者运行 `mise exec -- ./check.sh` 时，工作树租约覆盖整个检查。准备输入和原报告写入 `.chrono-harness/state/preparation/`，单元结果在 `.chrono-harness/state/worktree/`，汇总在 `.chrono-harness/state/collection/`。各次执行的证明编译库和依赖清单随操作报告管理，原生构建使用专属的 `native-check/` 临时目录。需要保留的结果应在当日清理前复制到持久存储。
 
-本地检查把输入配对清单和工具链文件保存在 `.chrono-harness/state/inputs/`，后续检查可复用该目录中的基线。清理策略把它与本地上下文同列为 `finish-dispose`。维护程序取得独占租约并核实交接或到期条件后才能回收。首次接管前已有的目录受历史保护。采集失败留下的 `.chrono-harness/state/local-inputs-*` 现场位于该目录之外，供排障使用。
+本地检查把输入配对清单和工具链文件保存在 `.chrono-harness/state/inputs/`，后续检查可复用该目录中的基线。清理策略把它与本地上下文同列为 `finish-dispose`。维护程序取得独占租约并核实交接或到期条件后才能回收。首次接管前已有的目录受历史保护。
+
+每次采集在当前检出的 `.chrono-harness/state/input-workspaces/` 下创建独立目录。采集者和子进程共享目录租约。成功后尝试立即回收，失败时刷新目录时间供排障。维护轮次按 `terminal_history.keep_seconds` 保留失败和中断现场（未设置时为 24 小时），从目录最后修改时间起算。维护程序核对归属、源码及现用读者，并在取得独占租约后回收。旧的 `.chrono-harness/state/local-inputs-*` 和没有归属记录的目录继续保留。
 
 在主检出运行 `mise exec -- chrono-worktree maintain` 可显式维护。宿主也可用 launchd 或 systemd 接管 Unix 数据报 socket，并调用 `chrono-worktree maintenance-service --host-root <主检出>`。在 .chrono-harness/maintenance.json 登记以下策略；state_directory 须与已提交的 cleanup 策略相同。宿主应先停用已有定时入口，再启用套接字。
 
