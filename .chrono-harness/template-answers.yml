@@ -103,12 +103,12 @@ strict_host_adapters:
     verus_macro_crate: vstd
 tool_install_channels: pinned
 tool_versions:
-    chrono-ci: v0.1.24
+    chrono-ci: v0.1.39
     chrono-diagnostics: v0.1.9
-    chrono-harness: v0.1.42
-    chrono-host-bootstrap: v0.1.26
-    chrono-judge-registration: v0.1.44
-    chrono-judge-routes: v0.1.15
-    chrono-judge-workflow: v0.1.15
-    chrono-pr: v0.1.28
-    chrono-worktree: v0.1.29
+    chrono-harness: v0.1.47
+    chrono-host-bootstrap: v0.1.27
+    chrono-judge-registration: v0.1.46
+    chrono-judge-routes: v0.1.18
+    chrono-judge-workflow: v0.1.16
+    chrono-pr: v0.1.33
+    chrono-worktree: v0.1.31
