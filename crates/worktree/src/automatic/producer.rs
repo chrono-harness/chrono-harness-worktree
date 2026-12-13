@@ -106,6 +106,7 @@ pub fn find_producer_declaration<R: ProducerDeclarations>(rows: &R, producer: &s
     Err(ProducerLookupError::Missing)
 }
 
+#[verifier::prophetic]
 pub open spec fn producer_visit_prefix<S, T, E, F>(rows: Seq<T>, states: Seq<S>,
     initial: S, visit: &F) -> bool
     where F: Fn(S, usize, &T) -> (S, Result<bool, E>),

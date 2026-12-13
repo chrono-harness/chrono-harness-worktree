@@ -11,6 +11,7 @@ pub use owner_deployment::{absent_attachment_conflict, known_absent_enrollment};
 
 verus! {
 
+#[verifier::prophetic]
 pub open spec fn admission_handoff_result<S, H, R, P>(initial: S,
     handoff: H, reload: R, protect: P, out: (S, Result<(), String>)) -> bool
     where H: FnOnce(S) -> (S, Result<(), String>),
@@ -69,6 +70,7 @@ pub fn admission_handoff<S, H, R, P>(initial: S, handoff: H, reload: R, protect:
     }
 }
 
+#[verifier::prophetic]
 pub open spec fn enrollment_write_result<S, W, A>(initial: S,
     write: W, after: A, out: (S, Result<(), String>)) -> bool
     where W: FnOnce(S) -> (S, Result<(), String>),
@@ -82,6 +84,7 @@ pub open spec fn enrollment_write_result<S, W, A>(initial: S,
         }
 }
 
+#[verifier::prophetic]
 pub open spec fn enrollment_record_result<S, B, W, A>(initial: S, grows: bool,
     before: B, write: W, after: A, out: (S, Result<(), String>)) -> bool
     where B: FnOnce(S) -> (S, Result<(), String>),

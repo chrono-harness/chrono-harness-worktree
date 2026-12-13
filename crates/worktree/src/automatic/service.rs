@@ -49,6 +49,7 @@ pub fn maintenance_exclusions<P>(coordinator: P, invoking: P) -> (excluded: Vec<
     excluded
 }
 
+#[verifier::prophetic]
 pub open spec fn maintenance_retention_result<S, T, R, A, C, F, D>(
     source: S, namespace_complete: bool, unprotected: usize,
     attempt: A, completed: C, failed: F, deferred: D, out: (S, R)) -> bool
@@ -110,6 +111,7 @@ pub open spec fn activation_error<S>(source: S, message: Seq<char>,
     }
 }
 
+#[verifier::prophetic]
 pub open spec fn activation_binding_result<S, T, B, D>(source: S, named: bool,
     address: T, binding: B, describe: D, out: (S, Result<(), String>)) -> bool
     where B: FnOnce(S, &T) -> (S, bool), D: FnOnce(S, T) -> (S, String),
@@ -144,6 +146,7 @@ fn check_activation_binding<S, T, B, D>(source: S, named: bool,
     }
 }
 
+#[verifier::prophetic]
 pub open spec fn activation_path_result<S, T, M, U, B, D>(source: S, named: bool,
     address: T, metadata: M, user: U, binding: B, describe: D,
     out: (S, Result<(), String>)) -> bool
@@ -201,6 +204,7 @@ fn check_activation_path<S, T, M, U, B, D>(source: S, named: bool,
     check_activation_binding(state, named, address, binding, describe)
 }
 
+#[verifier::prophetic]
 pub open spec fn activation_sequence_result<S, T, Q, E, A, M, U, B, D>(source: S,
     named: bool, datagram: i32, query: Q, last_error: E, address: A,
     metadata: M, user: U, binding: B, describe: D, out: (S, Result<(), String>)) -> bool
