@@ -107,7 +107,7 @@ tool_versions:
     chrono-diagnostics: v0.1.9
     chrono-harness: v0.1.50
     chrono-host-bootstrap: v0.1.29
-    chrono-judge-registration: v0.1.50
+    chrono-judge-registration: v0.1.51
     chrono-judge-routes: v0.1.20
     chrono-judge-workflow: v0.1.16
     chrono-pr: v0.1.35
