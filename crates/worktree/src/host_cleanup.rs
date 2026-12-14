@@ -96,6 +96,8 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 }
 }
 
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+pub use native::select_exact;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
     clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
@@ -237,23 +239,41 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Selection<'a> {
+        Expired,
+        Names(&'a str),
+        Exact(&'a str, &'a str),
+    }
+
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let (operation, root, names, base) = match args.as_slice() {
+        let (operation, root, selection, base) = match args.as_slice() {
             [cmd @ "remove-named", "--host-root", root, "--names", names] => {
-                (*cmd, *root, Some(*names), None)
+                (*cmd, *root, Selection::Names(names), None)
             }
+            [
+                cmd @ "remove-exact",
+                "--host-root",
+                root,
+                "--path",
+                path,
+                "--expected-head",
+                head,
+            ] => (*cmd, *root, Selection::Exact(path, head), None),
             [
                 cmd @ ("sweep-expired" | "preview-expired"),
                 "--host-root",
                 root,
                 "--base",
                 base,
-            ] => (*cmd, *root, None, Some(*base)),
-            [cmd @ "host-maintenance", "--host-root", root] => (*cmd, *root, None, Some("HEAD")),
+            ] => (*cmd, *root, Selection::Expired, Some(*base)),
+            [cmd @ "host-maintenance", "--host-root", root] => {
+                (*cmd, *root, Selection::Expired, Some("HEAD"))
+            }
             _ => return Err("invalid host cleanup arguments".into()),
         };
-        run_cleanup(operation, Path::new(root), names, base)
+        run_cleanup(operation, Path::new(root), selection, base)
     }
 
     fn bare_primary_identity(
@@ -292,10 +312,11 @@ mod native {
     fn run_cleanup(
         operation: &str,
         root: &Path,
-        names: Option<&str>,
+        selection: Selection<'_>,
         base: Option<&str>,
     ) -> Result<Value, String> {
         let full = operation == "clean-lanes";
+        let explicit = !matches!(selection, Selection::Expired);
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let (config, bytes) = committed_configuration(&root)?;
         if config.automatic_cleanup.is_some() {
@@ -342,11 +363,21 @@ mod native {
                 if let Some(base) = base {
                     r.oid(&root, &format!("{base}^{{commit}}"))?;
                 }
-                let selected = select(&inventory, &root, main, names, report)?;
+                let selected = match selection {
+                    Selection::Expired => linked_checkouts(&inventory, &root, main),
+                    Selection::Names(names) => {
+                        select(&inventory, &root, main, Some(names), report)?
+                    }
+                    Selection::Exact(path, head) => {
+                        report["expected_head"] = json!(head);
+                        report["expected_path"] = json!(path);
+                        vec![select_exact(&inventory, &root, main, path, head)?]
+                    }
+                };
                 let Some(coordinator) = policy.coordinator_lease(&common)? else {
                     report["round_started"] = json!(false);
                     report["requests_consumed"] = json!(0);
-                    if names.is_some() || full {
+                    if explicit || full {
                         report["classified_exit"] = json!(73);
                         report["items"]=json!(selected.iter().map(|row|json!({"path":row.get("worktree"),"outcome":"retained","reason":"host maintenance is busy"})).collect::<Vec<_>>());
                         return Err("host maintenance is busy".into());
@@ -372,7 +403,7 @@ mod native {
                         path,
                         row,
                         &policy,
-                        names.is_some(),
+                        explicit,
                         operation == "preview-expired",
                         if full { SIX_HOURS } else { 0 },
                         &coordinator,
@@ -381,7 +412,7 @@ mod native {
                         Ok(Outcome::WouldRemove) => item["outcome"] = json!("would_remove"),
                         Ok(Outcome::Removed) => item["outcome"] = json!("removed"),
                         Ok(Outcome::Retained(reason)) => {
-                            if names.is_some() {
+                            if explicit {
                                 classified_exit = classified_exit.max(73);
                             }
                             item["outcome"] = json!("retained");
@@ -628,7 +659,12 @@ mod native {
         let result = if legacy {
             legacy_explicit(Path::new(root), None, Some(base), true)
         } else if force {
-            run_cleanup("clean-lanes", Path::new(root), None, Some(base))
+            run_cleanup(
+                "clean-lanes",
+                Path::new(root),
+                Selection::Expired,
+                Some(base),
+            )
         } else {
             preview_lanes(Path::new(root), base)
         };
@@ -935,6 +971,31 @@ mod native {
                 path != root && path != main
             })
             .collect()
+    }
+
+    pub fn select_exact<'a>(
+        rows: &'a [Row],
+        root: &Path,
+        main: &Path,
+        path: &str,
+        head: &str,
+    ) -> Result<&'a Row, String> {
+        crate::facts::full_oid(head)?;
+        let target = Path::new(path);
+        if !target.is_absolute() || target == root || target == main {
+            return Err("expected an absolute path to a different linked checkout".into());
+        }
+        let mut matches = rows
+            .iter()
+            .filter(|row| row.get("worktree").is_some_and(|p| p == path));
+        let row = matches.next().ok_or("requested path is not registered")?;
+        if matches.next().is_some() || row.contains_key("prunable") || row.contains_key("locked") {
+            return Err("expected one live unlocked registration".into());
+        }
+        if row.get("HEAD").map(String::as_str) != Some(head) {
+            return Err("checkout no longer matches the confirmed HEAD".into());
+        }
+        Ok(row)
     }
 
     fn select<'a>(

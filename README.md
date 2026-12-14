@@ -15,6 +15,8 @@
 
 `chrono-worktree remove-named --host-root . --names "DIR1 DIR2"` 按已登记的目录名逐项清理。`chrono-worktree sweep-expired --host-root . --base HEAD` 处理 HEAD 提交年龄超过宿主阈值的关联工作树。结果列出每个检出的路径和处置。活动租约、待保全源码或 Git 操作会保留现场。分支引用继续指向原提交。
 
+临时镜像发布成功后，可用 `chrono-worktree remove-exact --host-root . --path "$physical_path" --expected-head "$confirmed_commit"` 清理单个工作树。路径须与已登记的物理绝对路径完全一致，提交须为远端已确认的完整 OID。命令核对登记、锁、HEAD 和待保全源码。目标不符时返回失败，保留现场。其他同名目录不参与选择。
+
 `chrono-worktree clean-manifest --manifest FILE --host-root REPO --root DIR` 按 JSON 中 `paths` 的原顺序预览，附加 `--delete` 后执行。默认根为 `/tmp/ie0904`，`--min-age-min` 默认 15，可带小数。登记工作树按 Git 身份处理。普通文件或目录按自身修改时间处理。输出保留每个路径、资格、原因、状态和有序的 `would_remove`、`removed`。逐项保留返回 0，用法错误返回 64，操作失败返回 74。调用方可用 `--source` 指定同一仓库，原操作员的 `--base REV` 可继续传入。
 
 宿主原先约定强制移除时，可显式调用 `remove-named --legacy --host-root ROOT --names NAMES [--force] --summary`。它先解析整批名称，按名称移除已登记的关联检出，包括脏树及 Git 锁定树，并保留分支。省略 `--force` 时单个 Git 删除限时 1,800 秒，指定时等待删除完成。`sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary` 校验基准并按登记 HEAD 的提交时间移除严格超过六小时的检出。这两个入口均从主检出执行，通过身份校验的关联调用检出也可被选中。移位检出的旧登记可被注销，移动后的工作目录仍在原处。

@@ -23,6 +23,52 @@ use std::{
 };
 #[cfg(not(verus_keep_ghost))]
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn exact_removal_never_falls_back_to_another_directory_or_commit() {
+    use chrono_worktree::select_exact;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    let main = Path::new("/main");
+    let caller = Path::new("/invoking");
+    let target = "/one with spaces/tree";
+    let row = |path: &str| {
+        BTreeMap::from([
+            ("worktree".into(), path.to_owned()),
+            ("HEAD".into(), COMMIT.to_owned()),
+        ])
+    };
+    let mut rows = vec![
+        row("/main"),
+        row("/invoking"),
+        row("/other/tree"),
+        row(target),
+    ];
+    assert_eq!(
+        select_exact(&rows, caller, main, target, COMMIT).unwrap(),
+        &rows[3]
+    );
+    for path in [
+        "tree",
+        "/main",
+        "/invoking",
+        "/missing/tree",
+        "/one with spaces/./tree",
+    ] {
+        assert!(select_exact(&rows, caller, main, path, COMMIT).is_err());
+    }
+    for head in [&COMMIT[..7], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+        assert!(select_exact(&rows, caller, main, target, head).is_err());
+    }
+    for marker in ["prunable", "locked"] {
+        rows[3].insert(marker.into(), String::new());
+        assert!(select_exact(&rows, caller, main, target, COMMIT).is_err());
+        rows[3].remove(marker);
+    }
+    rows.push(row(target));
+    assert!(select_exact(&rows, caller, main, target, COMMIT).is_err());
+}
 #[cfg(not(verus_keep_ghost))]
 const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 #[cfg(not(verus_keep_ghost))]
@@ -2713,6 +2759,27 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         );
         serde_json::from_str::<Value>(&result.stdout).unwrap()
     };
+    let exact = |target: &Path, expected: &str, code| {
+        let args = [
+            "remove-exact",
+            "--host-root",
+            main.to_str().unwrap(),
+            "--path",
+            target.to_str().unwrap(),
+            "--expected-head",
+            expected,
+        ]
+        .map(str::to_string);
+        let result = chrono_worktree::run(&args);
+        assert_eq!(
+            result.exit_code, code,
+            "{} {}",
+            result.stdout, result.stderr
+        );
+    };
+    exact(&task, &oldest, 2);
+    exact(&main, &head, 2);
+    assert!(task.join(".git").is_file());
     let batch = invoke("remove-named", "--names", "disposable nonexistent", 2);
     assert_eq!(batch["items"][0]["outcome"], "batch_refused");
     assert_eq!(batch["items"][1]["outcome"], "not_found");
@@ -2744,6 +2811,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert_eq!(ordered["items"].as_array().unwrap().len(), 2);
     fs::write(task.join("source"), "uncommitted").unwrap();
     let dirty = invoke("remove-named", "--names", "disposable", 2);
+    exact(&task, &head, 2);
     assert_eq!(
         dirty["items"][0]["reason"],
         "pending tracked or untracked source"
@@ -2993,6 +3061,10 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert!(!interrupted.exists() && !admin.exists());
     assert_eq!(git_ref("refs/heads/interrupted"), head);
     let historical = root.join("historical");
+    linked(&historical, Some("task"), &head);
+    exact(&historical, &head, 0);
+    assert!(!historical.exists());
+    assert_eq!(git_ref("refs/heads/task"), head);
     linked(&historical, None, &head);
     let historical_result = invoke("remove-named", "--names", "historical", 0);
     assert_eq!(historical_result["items"][0]["outcome"], "removed");
