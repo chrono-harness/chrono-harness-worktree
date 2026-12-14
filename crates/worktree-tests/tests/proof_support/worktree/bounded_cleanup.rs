@@ -89,6 +89,16 @@ fn terminal_history_requires_bound_disposal_under_both_originals() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn historical_removal_preserves_completed_cache_generations() {
+    expect(policy::historical_cache_attempt(true, false, true, 1, 1));
+    expect(policy::historical_cache_attempt(true, false, true, 1, 2));
+    expect(!policy::historical_cache_attempt(false, false, true, 1, 1));
+    expect(!policy::historical_cache_attempt(true, true, true, 1, 1));
+    expect(!policy::historical_cache_attempt(true, false, false, 1, 1));
+    expect(!policy::historical_cache_attempt(true, false, true, 2, 1));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn cache_history_requires_both_the_exact_intent_and_the_completed_result() {
     broadcast use vstd::string::group_string_axioms;
     proof { reveal_strlit("cleaned"); assert("cleaned"@.len() == 7);

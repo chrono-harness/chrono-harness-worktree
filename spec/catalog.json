@@ -133,7 +133,8 @@
       "behavior": "工作树实际存在时持续登记其清理阶段。缓存释放或 PR 合并后仍要核实际消费者、提交是否保全及保留条件。",
       "acceptance": [
         "缓存清理完成、已合并 PR、已移除检出可在状态中区分。仍存在的检出列出当前阻碍或可执行的下一步。",
-        "显式清理在持有排他租约时绑定现役终结记录。历史原件经恢复入口核实后，后续维护可报告地址缺失并保留旧物理附件记录。其他工作的收据、同址重用和未完成的删除均须保全。"
+        "显式清理在持有排他租约时绑定现役终结记录。历史原件经恢复入口核实后，后续维护可报告地址缺失并保留旧物理附件记录。其他工作的收据、同址重用和未完成的删除均须保全。",
+        "恢复历史地址缺失时逐条核对已完成缓存操作的所有者、代次、意图和成功原件。仍有待办或原件无法绑定时保留登记。"
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -143,7 +144,8 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16",
         "https://github.com/chrono-harness/chrono-harness-example/issues/94",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/16#issuecomment-7163279152",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/349"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/349",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/375"
       ]
     },
     {
@@ -469,5 +471,15 @@
       ]
     }
   ],
-  "deliveries": []
+  "deliveries": [
+    {
+      "requirement": "worktree/cleanup-state",
+      "tag": "v0.1.34",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/375#issuecomment-7695932327"
+      ]
+    }
+  ]
 }
