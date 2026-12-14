@@ -91,9 +91,9 @@ pub fn deployed_ci_installer() -> (source: &'static str) {
 }
 
 pub fn ci_installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "aa77f05720d2c16ce3a4beb2bb44839b607f09d8332fa2f7901dc221dc16b9b1"@),
+    ensures accepted == (digest@ == "41558741f6352d5d89c6c29443ee331de588433b2e0bad7d2afc9058ec315682"@),
 {
-    *digest == "aa77f05720d2c16ce3a4beb2bb44839b607f09d8332fa2f7901dc221dc16b9b1".to_string()
+    *digest == "41558741f6352d5d89c6c29443ee331de588433b2e0bad7d2afc9058ec315682".to_string()
 }
 
 pub fn deployed_tool_installer() -> (source: &'static str) {
