@@ -524,6 +524,14 @@ pub fn terminal_history_result(handoff: bool, same_checkout: bool, same_head: bo
         && matches!(cleanup_result(false, status, removal), CleanupStage::Disposed)
 }
 
+/// A historical observation may retain a finished cache attempt from its owner.
+pub fn historical_cache_attempt(historical: bool, pending: bool, completed: bool,
+    attempt_generation: u64, owner_generation: u64) -> (eligible: bool)
+    ensures eligible == (historical && !pending && completed && attempt_generation <= owner_generation),
+{
+    historical && !pending && completed && attempt_generation <= owner_generation
+}
+
 pub struct CacheHistoryBinding {
     pub receipt_matches: bool,
     pub result_checkout_matches: bool,

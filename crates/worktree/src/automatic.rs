@@ -4561,6 +4561,40 @@ impl Manager {
         }
         Ok(failures)
     }
+    fn verify_cache_history(
+        &self,
+        entry: &Entry,
+        owner: &Ownership,
+        attempt: &CacheAttempt,
+    ) -> Result<(), String> {
+        let receipt = attempt
+            .receipt
+            .as_ref()
+            .ok_or("cache history result missing")?;
+        let result = json(&self.receipt(receipt)?)?;
+        let intent = json(&self.receipt(&attempt.intent)?)?;
+        let binding = crate::verified_lifecycle::CacheHistoryBinding {
+            receipt_matches: receipt.path == attempt.path,
+            result_checkout_matches: result["destination"] == value!(entry.path),
+            result_generation_matches: result["cache_generation"] == attempt.generation,
+            result_intent_matches: result["cache_intent"] == value!(attempt.intent),
+            intent_checkout_matches: intent["binding"]["path"] == value!(entry.path),
+            intent_attachment_matches: intent["binding"]["attachment"]
+                == value!(entry.attachment),
+            intent_generation_matches: intent["binding"]["generation"]
+                == attempt.generation,
+            owner_matches: intent["binding"]["lease_id"] == owner.id,
+        };
+        if !crate::verified_lifecycle::cache_history_result(
+            &binding,
+            result["status"].as_str().unwrap_or(""),
+        ) {
+            return Err(
+                "cache history original does not establish completed generation".into(),
+            );
+        }
+        Ok(())
+    }
     fn rotate_cache_history(
         &mut self,
         r: &mut Runner,
@@ -4621,32 +4655,7 @@ impl Manager {
                     continue;
                 }
                 let verified = (|| {
-                    let receipt = attempt
-                        .receipt
-                        .as_ref()
-                        .ok_or("cache history result missing")?;
-                    let result = json(&self.receipt(receipt)?)?;
-                    let intent = json(&self.receipt(&attempt.intent)?)?;
-                    let binding = crate::verified_lifecycle::CacheHistoryBinding {
-                        receipt_matches: receipt.path == attempt.path,
-                        result_checkout_matches: result["destination"] == value!(entry.path),
-                        result_generation_matches: result["cache_generation"] == attempt.generation,
-                        result_intent_matches: result["cache_intent"] == value!(attempt.intent),
-                        intent_checkout_matches: intent["binding"]["path"] == value!(entry.path),
-                        intent_attachment_matches: intent["binding"]["attachment"]
-                            == value!(entry.attachment),
-                        intent_generation_matches: intent["binding"]["generation"]
-                            == attempt.generation,
-                        owner_matches: intent["binding"]["lease_id"] == owner.id,
-                    };
-                    if !crate::verified_lifecycle::cache_history_result(
-                        &binding,
-                        result["status"].as_str().unwrap_or(""),
-                    ) {
-                        return Err(
-                            "cache history original does not establish completed generation".into(),
-                        );
-                    }
+                    self.verify_cache_history(&entry, owner, attempt)?;
                     self.stable(r)?;
                     lease.stable()
                 })();
@@ -5544,7 +5553,6 @@ pub(crate) fn reconcile_explicit_cleanup(
         || terminal.artifacts_only
         || !entry.uses.is_empty()
         || entry.report_handoff_pending()
-        || !entry.cache_attempts.is_empty()
     {
         return Err(
             "explicit cleanup target has a conflicting generation, consumers or pending work"
@@ -5641,6 +5649,19 @@ pub(crate) fn reconcile_explicit_cleanup(
     );
     if binding == ExplicitRemovalBinding::Reject {
         return Err("explicit cleanup belongs to another terminal handoff".into());
+    }
+    for attempt in &entry.cache_attempts {
+        let owner = entry.ownership.as_ref().ok_or("missing cache owner")?;
+        if !crate::verified_lifecycle::historical_cache_attempt(
+            binding == ExplicitRemovalBinding::Historical,
+            owner.cache_pending,
+            attempt.completed_at.is_some(),
+            attempt.generation,
+            owner.generation,
+        ) {
+            return Err("cache work conflicts with the explicit cleanup receipt".into());
+        }
+        manager.verify_cache_history(entry, owner, attempt)?;
     }
     if binding == ExplicitRemovalBinding::Historical {
         // Older producers observed the Git attachment and the successful removal.
