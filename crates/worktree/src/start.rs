@@ -1059,6 +1059,7 @@ pub(crate) fn with_report_for_consumer<T>(
         operation,
         "allocate"
             | "remove-named"
+            | "remove-exact"
             | "preview-expired"
             | "sweep-expired"
             | "host-maintenance"
