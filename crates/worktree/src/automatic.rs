@@ -4579,19 +4579,15 @@ impl Manager {
             result_generation_matches: result["cache_generation"] == attempt.generation,
             result_intent_matches: result["cache_intent"] == value!(attempt.intent),
             intent_checkout_matches: intent["binding"]["path"] == value!(entry.path),
-            intent_attachment_matches: intent["binding"]["attachment"]
-                == value!(entry.attachment),
-            intent_generation_matches: intent["binding"]["generation"]
-                == attempt.generation,
+            intent_attachment_matches: intent["binding"]["attachment"] == value!(entry.attachment),
+            intent_generation_matches: intent["binding"]["generation"] == attempt.generation,
             owner_matches: intent["binding"]["lease_id"] == owner.id,
         };
         if !crate::verified_lifecycle::cache_history_result(
             &binding,
             result["status"].as_str().unwrap_or(""),
         ) {
-            return Err(
-                "cache history original does not establish completed generation".into(),
-            );
+            return Err("cache history original does not establish completed generation".into());
         }
         Ok(())
     }
