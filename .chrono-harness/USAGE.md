@@ -16,6 +16,8 @@
 
 产品位于 [`crates/worktree`](../crates/worktree)。原生测试位于 [`crates/worktree-tests`](../crates/worktree-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 执行本仓的检查。 本地和 GitHub 使用同一份 Git DELTA、证明根与原生测试登记。单元执行所有者发布、生命周期、待办提醒的三对 Verus 根和原生测试，汇总作业读取原件。
 
+检查按平台读取登记，从 PATH 取得 Git，并记录实际的工具版本和执行结果。Worktree 的工作树枚举使用 `git worktree list --porcelain -z`，该选项从 Git 2.36 起可用。原生检查使用系统 Bash，Rust 和 Verus 由本仓构建配置选择配套工具链。发行摘要用于核对下载的资产，Verus 的证明输出合同用于核对本次检查的证明原件。[Git 2.36 手册](https://github.com/git/git/blob/v2.36.0/Documentation/git-worktree.txt) · [组织依赖准入决定](https://github.com/chrono-harness/chrono-harness-main/pull/278)
+
 
 要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
 
