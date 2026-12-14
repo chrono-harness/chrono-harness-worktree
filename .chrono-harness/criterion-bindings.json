@@ -108,6 +108,9 @@
   {"requirement":"worktree/cleanup-state","criterion":"1752c4fa5cabefcb0afa81686b0be192012400f1","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
   {"requirement":"worktree/cleanup-state","criterion":"1752c4fa5cabefcb0afa81686b0be192012400f1","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/interrupted_cleanup.rs","owner":"worktree-tests"},
   {"requirement":"worktree/cleanup-state","criterion":"1752c4fa5cabefcb0afa81686b0be192012400f1","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+  {"requirement":"worktree/cleanup-state","criterion":"3e4d52187aa66a6aebf51c8b843bf604659b37c9","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
+  {"requirement":"worktree/cleanup-state","criterion":"3e4d52187aa66a6aebf51c8b843bf604659b37c9","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/cleanup-state","criterion":"3e4d52187aa66a6aebf51c8b843bf604659b37c9","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/bounded_cleanup.rs","owner":"worktree-tests"},
 
   {"requirement":"worktree/concurrent-host-acceptance","criterion":"41be76e6eb0219d071a34a0b9e2096c9c5a47321","kind":"source","path":"crates/worktree/src/ownership.rs","owner":"worktree"},
   {"requirement":"worktree/concurrent-host-acceptance","criterion":"41be76e6eb0219d071a34a0b9e2096c9c5a47321","kind":"source","path":"crates/worktree/src/process_fds.rs","owner":"worktree"},
