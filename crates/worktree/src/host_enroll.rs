@@ -238,6 +238,18 @@ fn config_bytes(
     let primary = path_text(primary)?;
     let queue = path_text(requests)?;
     let label = &layout.label;
+    // The staged worker has no sibling tools. Resolve the host's installed
+    // programs without persisting the installing shell's search path.
+    let search = if layout.enrolled {
+        if primary.contains(':') {
+            return Err("primary checkout cannot be a PATH entry".into());
+        }
+        Some(format!(
+            "/usr/bin:/bin:/usr/sbin:/sbin:{primary}/.chrono-harness/bin"
+        ))
+    } else {
+        None
+    };
     let operation = if layout.enrolled {
         "maintain"
     } else {
@@ -251,7 +263,9 @@ fn config_bytes(
         let mut value = json!({"Label":label,"ProgramArguments":argv,
                         "RunAtLoad":true,"StartInterval":INTERVAL_SECONDS,"WorkingDirectory":primary,
                         "ProcessType":"Background","StandardOutPath":layout.state.join("worker.log"),"StandardErrorPath":layout.state.join("worker.log")});
-        if !layout.enrolled {
+        if let Some(search) = &search {
+            value["EnvironmentVariables"] = json!({"PATH":search});
+        } else {
             value["WatchPaths"] = json!([queue]);
         }
         let tmp = tempfile::NamedTempFile::new_in(&layout.state).map_err(|e| e.to_string())?;
@@ -269,8 +283,12 @@ fn config_bytes(
         )?;
         return Ok(vec![fs::read(tmp.path()).map_err(|e| e.to_string())?]);
     }
+    let environment = search.map_or_else(String::new, |path| {
+        let escaped = unit_escape(&path).replace('"', "\\\"");
+        format!("Environment=\"PATH={escaped}\"\n")
+    });
     let mut units = vec![format!(
-        "[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} {operation} --host-root {}{}\n",
+        "[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\n{environment}ExecStart={} {operation} --host-root {}{}\n",
         unit_arg(worker),
         unit_arg(primary),
         if legacy { " --legacy" } else { "" }

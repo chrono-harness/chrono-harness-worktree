@@ -467,6 +467,7 @@
         "程序字节通过发行摘要校验后复制到共享运行目录。",
         "launchd 与 systemd 的定时间隔均为 7200 秒。服务管理器激活成功后登记服务，分配型宿主同时排入一个请求。",
         "受管宿主只开启定时维护，不监听分配队列，拒绝 legacy。卸载只处理原登记的服务文件。",
+        "受管定时服务按系统路径与主检出的 .chrono-harness/bin 查找工具，不继承安装会话的 PATH。不能作为单个搜索路径的主检出拒绝安装。",
         "拒绝不一致的登记和此前无关的配置。管理器拒绝后可重试。"
       ],
       "requires": [
@@ -474,7 +475,8 @@
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/208",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/389"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/389",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/397"
       ]
     }
   ],
