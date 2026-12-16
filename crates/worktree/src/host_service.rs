@@ -80,6 +80,7 @@ mod native {
 
     struct ServiceLayout {
         state: PathBuf,
+        enrolled: bool,
         label: String,
         manager: &'static str,
         target: String,
@@ -101,7 +102,17 @@ mod native {
         {
             return Err("invalid host service arguments".into());
         }
-        let state = crate::host_cleanup::queue_for_checkout(Path::new(root))?;
+        let common = crate::publication::git_common_dir(Path::new(root), None)?;
+        let (config, _) = crate::publication::committed_configuration(&common)?;
+        let enrolled = config.automatic_cleanup.is_some();
+        let state = if enrolled {
+            no_symlink_parents(&common, "chrono-worktree-timer")?
+        } else {
+            config
+                .allocation
+                .ok_or("host allocation policy is missing")?
+                .queue_directory(&common)?
+        };
         let label = format!("{prefix}.{}", &sha256(state.as_os_str().as_bytes())[..16]);
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -124,14 +135,17 @@ mod native {
                 "systemd",
                 label.clone(),
                 ["service", "path", "timer"]
+                    .into_iter()
+                    .filter(|ext| !enrolled || *ext != "path")
                     .map(|ext| units.join(format!("{label}.{ext}")))
-                    .to_vec(),
+                    .collect(),
             )
         } else {
             return Err("host maintenance requires launchd or systemd --user".into());
         };
         Ok(ServiceLayout {
             state,
+            enrolled,
             label,
             manager,
             target,
@@ -139,14 +153,27 @@ mod native {
         })
     }
 
+    fn systemd_triggers(layout: &ServiceLayout, operation: &str) -> Result<(), String> {
+        let path = format!("{}.path", layout.label);
+        let timer = format!("{}.timer", layout.label);
+        let mut args = vec!["--user", operation, "--now"];
+        if !layout.enrolled {
+            args.push(&path);
+        }
+        args.push(&timer);
+        stop(&layout.state, "systemctl", &args)
+    }
+
     fn remove(args: &[String]) -> Result<(), String> {
+        let layout = layout(args)?;
         let ServiceLayout {
             state,
             label,
             manager,
             target,
             files,
-        } = layout(args)?;
+            ..
+        } = &layout;
         let record_path = no_symlink_parents(&state, "service.json")?;
         let lock = Lease::exclusive_blocking(&no_symlink_parents(&state, "service-control.lock")?)?;
         let original =
@@ -154,15 +181,15 @@ mod native {
         let recorded: ServiceRecord =
             serde_json::from_slice(&original).map_err(|e| e.to_string())?;
         if !super::service_record_matches(
-            recorded.manager == manager,
-            recorded.target == target,
-            recorded.files == files,
+            recorded.manager == *manager,
+            recorded.target == *target,
+            recorded.files == *files,
         ) {
             return Err(
                 "registered service differs from this clone's manager, target or unit paths".into(),
             );
         }
-        if manager == "launchd" {
+        if *manager == "launchd" {
             let (code, reason) = manager_call(&state, "launchctl", &["bootout", &target])?;
             if code != 0 {
                 // A retry may follow a successful bootout and an interrupted file removal.
@@ -176,17 +203,7 @@ mod native {
                 }
             }
         } else {
-            stop(
-                &state,
-                "systemctl",
-                &[
-                    "--user",
-                    "disable",
-                    "--now",
-                    &format!("{label}.path"),
-                    &format!("{label}.timer"),
-                ],
-            )?;
+            systemd_triggers(&layout, "disable")?;
             stop(
                 &state,
                 "systemctl",
@@ -197,7 +214,7 @@ mod native {
         if fs::read(&record_path).map_err(|e| e.to_string())? != original {
             return Err("service registration changed during removal".into());
         }
-        for path in &files {
+        for path in files {
             remove_file(path)?;
         }
         remove_file(&record_path)
