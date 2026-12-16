@@ -77,14 +77,16 @@ impl Session {
         let program = crate::installed_tool("chrono-harness");
         let mut command = Command::new(program);
         command.arg("retained-artifacts-v1");
-        if crate::maintenance_signal::RoundGuard::active()
-            && (root
+        if crate::maintenance_signal::RoundGuard::active() {
+            if root
                 .join(crate::maintenance_signal::POLICY_PATH)
                 .try_exists()
                 .map_err(|e| e.to_string())?
-                || std::env::var_os(crate::maintenance_signal::CONTEXT_ENV).is_some())
-        {
-            command.arg("--maintenance-round");
+                || std::env::var_os(crate::maintenance_signal::CONTEXT_ENV).is_some()
+            {
+                command.arg("--maintenance-round");
+            }
+            crate::process_fds::forward_command(&mut command, &[])?;
         }
         let mut child = command
             .current_dir(root)

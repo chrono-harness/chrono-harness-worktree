@@ -91,6 +91,12 @@
 chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ../historical
 ```
 
+## 同一台机器如何排队清理
+
+在共享同一本地根目录的 macOS 和 Linux 主机上，Worktree 只读打开 `/`，以独占 `flock` 串行执行清理。不同用户、项目和独立克隆共用内核锁，无需创建锁文件或修改权限。不同容器或 chroot 的根目录如果指向不同的设备或 inode，就不能提供这一保证。
+
+`maintain`、有事件的 `maintenance-service`、`host-maintenance`、具名、精确和到龄移除、`clean-lanes --force`、`clean-manifest --delete`、显式 cleanup 系列和 `retire-evidence` 先等整机锁，再按原规则取得宿主与目标租约。服务等待时保留队列。普通业务、通知和预览不取整机锁。锁失败时保留目标并报错。受管删除子进程继承锁，最后一个描述符关闭后内核自动释放。继承锁的命令再次调用清理会收到 `nested machine cleanup`，应把独立清理留到当前轮次结束后执行。
+
 ## 到期工作树在哪一轮进入清理
 
 `maintain` 枚举协调者登记的工作树，按路径排序并逐项处理。对普通关联工作树，年龄取自物理目录创建时间。宿主配置复用窗口 R 和删除窗口 D，要求 0 < R < D。协调者和仅管理缓存的目录由各自的策略清理。[枚举](crates/worktree/src/automatic/service.rs) · [年龄读取](crates/worktree/src/automatic/age.rs)
