@@ -211,6 +211,10 @@
   {"requirement":"worktree/host-agent-attribution","criterion":"8e8da8b668c33541d995f9e0f043303280114609","kind":"test","path":"crates/worktree-tests/tests/verified_attention.rs","owner":"worktree-tests"},
   {"requirement":"worktree/host-agent-attribution","criterion":"8e8da8b668c33541d995f9e0f043303280114609","kind":"rule","rule":"evidence.program-state","repository":"chrono-harness/chrono-harness-instructions","sha256":"294cb612315bae0ec03e82773272d5e299999e40beaf6b91ebbe8ce377ad46dc"},
 
+  {"requirement":"worktree/host-checkout-removal","criterion":"bf81deeafe1bda8f6af4f73c60407753fabe1c26","kind":"source","path":"crates/worktree/src/host_cleanup.rs","owner":"worktree"},
+  {"requirement":"worktree/host-checkout-removal","criterion":"bf81deeafe1bda8f6af4f73c60407753fabe1c26","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-checkout-removal","criterion":"bf81deeafe1bda8f6af4f73c60407753fabe1c26","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+
   {"requirement":"worktree/host-checkout-removal","criterion":"f9d481863e3f7694de724fab9cf605a42f23224b","kind":"source","path":"crates/worktree/src/host_cleanup.rs","owner":"worktree"},
   {"requirement":"worktree/host-checkout-removal","criterion":"f9d481863e3f7694de724fab9cf605a42f23224b","kind":"source","path":"crates/worktree/src/ownership.rs","owner":"worktree"},
   {"requirement":"worktree/host-checkout-removal","criterion":"f9d481863e3f7694de724fab9cf605a42f23224b","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
@@ -259,9 +263,10 @@
   {"requirement":"worktree/import-detached-head","criterion":"6bd42bdc5186fc6f518b247c5b3dc3203c103029","kind":"test","path":"crates/worktree-tests/tests/verified_lifecycle.rs","owner":"worktree-tests"},
   {"requirement":"worktree/import-detached-head","criterion":"6bd42bdc5186fc6f518b247c5b3dc3203c103029","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"94f3c2b65244ae14c74171be68e350f41f2bffa3f44688722f742ed21d01d5f3"},
 
-  {"requirement":"worktree/import-detached-head","criterion":"44608e76559bb025048bcf17f86229aa007fe52e","kind":"source","path":"crates/worktree/src/automatic/age.rs","owner":"worktree"},
-  {"requirement":"worktree/import-detached-head","criterion":"44608e76559bb025048bcf17f86229aa007fe52e","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/age.rs","owner":"worktree-tests"},
-  {"requirement":"worktree/import-detached-head","criterion":"44608e76559bb025048bcf17f86229aa007fe52e","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+  {"requirement":"worktree/import-detached-head","criterion":"fbf322057d3d4bb4ee1bbc187fd98e24f70e9a2c","kind":"source","path":"crates/worktree/src/automatic/age.rs","owner":"worktree"},
+  {"requirement":"worktree/import-detached-head","criterion":"fbf322057d3d4bb4ee1bbc187fd98e24f70e9a2c","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/import-detached-head","criterion":"fbf322057d3d4bb4ee1bbc187fd98e24f70e9a2c","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/age.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/import-detached-head","criterion":"fbf322057d3d4bb4ee1bbc187fd98e24f70e9a2c","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
 
   {"requirement":"worktree/import-existing-policy","criterion":"9642b47037696be83cc3a7ecf881c6b4fee8ba52","kind":"source","path":"crates/worktree/src/automatic/migration.rs","owner":"worktree"},
   {"requirement":"worktree/import-existing-policy","criterion":"9642b47037696be83cc3a7ecf881c6b4fee8ba52","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/policy_migration.rs","owner":"worktree-tests"},
@@ -290,6 +295,21 @@
   {"requirement":"worktree/local-check-input-pair","criterion":"6938c5e6b429722d9312b72101932657193dc012","kind":"source","path":"crates/worktree/src/check_inputs/local_pair.rs","owner":"worktree"},
   {"requirement":"worktree/local-check-input-pair","criterion":"6938c5e6b429722d9312b72101932657193dc012","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/check_inputs.rs","owner":"worktree-tests"},
   {"requirement":"worktree/local-check-input-pair","criterion":"6938c5e6b429722d9312b72101932657193dc012","kind":"rule","rule":"delta.selection","repository":"chrono-harness/chrono-harness-instructions","sha256":"f26c3fa58ebefaf4af5c5abd7c674abf6cedcc370e76144b8e83b82af7dee6cd"},
+
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"source","path":"crates/worktree/src/automatic/producer/rolling.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"source","path":"crates/worktree/src/check_inputs/local_pair.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/temporary.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/check_inputs.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/maintenance-round","criterion":"423c7e2f169a6182f29279377a426f83d2b26146","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"source","path":"crates/worktree/src/ownership.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"source","path":"crates/worktree/src/lib.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"source","path":"crates/worktree/src/automatic/service.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"source","path":"crates/worktree/src/host_manifest.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/maintenance-round","criterion":"daa1a67936dd41966aecf8beba96bf1bd59e59c1","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
 
   {"requirement":"worktree/maintenance-round","criterion":"ec70fec067ddb74446149b032e55006dbb9bd949","kind":"source","path":"crates/worktree/src/maintenance.rs","owner":"worktree"},
   {"requirement":"worktree/maintenance-round","criterion":"ec70fec067ddb74446149b032e55006dbb9bd949","kind":"source","path":"crates/worktree/src/automatic/inventory.rs","owner":"worktree"},
@@ -325,9 +345,19 @@
   {"requirement":"worktree/recover-checkout-state","criterion":"b664b9e90bcd65b129c65dbaabfbdf4ccb3d1ee3","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/policy_migration.rs","owner":"worktree-tests"},
   {"requirement":"worktree/recover-checkout-state","criterion":"b664b9e90bcd65b129c65dbaabfbdf4ccb3d1ee3","kind":"rule","rule":"recovery.bounded","repository":"chrono-harness/chrono-harness-instructions","sha256":"f80b714723a2d9234450ab66eddbaa9bd2cc173a2be8f20b1e68d497f0a055f1"},
 
-  {"requirement":"worktree/recover-checkout-state","criterion":"a2b737939e1da9e4b327efa60759d1531fb9e181","kind":"source","path":"crates/worktree/src/automatic/age.rs","owner":"worktree"},
-  {"requirement":"worktree/recover-checkout-state","criterion":"a2b737939e1da9e4b327efa60759d1531fb9e181","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/age.rs","owner":"worktree-tests"},
-  {"requirement":"worktree/recover-checkout-state","criterion":"a2b737939e1da9e4b327efa60759d1531fb9e181","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"source","path":"crates/worktree/src/automatic/age.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/age.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"198832ecaa70cb4c6f7fff0efbfec3447c762cff","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
+
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"source","path":"crates/worktree/src/automatic/age.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"source","path":"crates/worktree/src/maintenance.rs","owner":"worktree"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/age.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/recover-checkout-state","criterion":"c0f3d9a600345b9d6af6bbd9750b9a24ac2f8b6a","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"9ccb4292defb365e1725a93697e5a3106edb451d23a050fc1ee4f47a952fbcff"},
 
   {"requirement":"worktree/recover-checkout-state","criterion":"fef72ff04a48c2d63eeb95d9dfe605b3109aaac6","kind":"source","path":"crates/worktree/src/automatic/migration.rs","owner":"worktree"},
   {"requirement":"worktree/recover-checkout-state","criterion":"fef72ff04a48c2d63eeb95d9dfe605b3109aaac6","kind":"source","path":"crates/worktree/src/recovery.rs","owner":"worktree"},
@@ -349,10 +379,19 @@
   {"requirement":"worktree/host-service-installation","criterion":"f1530c95ee13d395e22ed246dfad423a7dc3be85","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
   {"requirement":"worktree/host-service-installation","criterion":"f1530c95ee13d395e22ed246dfad423a7dc3be85","kind":"rule","rule":"registry.explicit","repository":"chrono-harness/chrono-harness-instructions","sha256":"ea2e2e7aa4c70517b9de13c1ac03aab147df7976a36831de888096b0f45dae87"},
 
-  {"requirement":"worktree/host-service-installation","criterion":"e3f0882ab8f79e0f8d2c4d5f7db8de6adb98a96f","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
-  {"requirement":"worktree/host-service-installation","criterion":"e3f0882ab8f79e0f8d2c4d5f7db8de6adb98a96f","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
-  {"requirement":"worktree/host-service-installation","criterion":"e3f0882ab8f79e0f8d2c4d5f7db8de6adb98a96f","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
-  {"requirement":"worktree/host-service-installation","criterion":"e3f0882ab8f79e0f8d2c4d5f7db8de6adb98a96f","kind":"rule","rule":"registry.explicit","repository":"chrono-harness/chrono-harness-instructions","sha256":"ea2e2e7aa4c70517b9de13c1ac03aab147df7976a36831de888096b0f45dae87"},
+  {"requirement":"worktree/host-service-installation","criterion":"9d7e343f87167736319506a13ad378eaf688efec","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"9d7e343f87167736319506a13ad378eaf688efec","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"9d7e343f87167736319506a13ad378eaf688efec","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-service-installation","criterion":"9d7e343f87167736319506a13ad378eaf688efec","kind":"rule","rule":"registry.explicit","repository":"chrono-harness/chrono-harness-instructions","sha256":"ea2e2e7aa4c70517b9de13c1ac03aab147df7976a36831de888096b0f45dae87"},
+
+  {"requirement":"worktree/host-service-installation","criterion":"527792069dc03238940b6d7cfb03b6c717065670","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"527792069dc03238940b6d7cfb03b6c717065670","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"527792069dc03238940b6d7cfb03b6c717065670","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-service-installation","criterion":"527792069dc03238940b6d7cfb03b6c717065670","kind":"rule","rule":"registry.explicit","repository":"chrono-harness/chrono-harness-instructions","sha256":"ea2e2e7aa4c70517b9de13c1ac03aab147df7976a36831de888096b0f45dae87"},
+
+  {"requirement":"worktree/host-service-installation","criterion":"06d54df15d061bea3d6ed398df261b51f0b6fa8b","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"06d54df15d061bea3d6ed398df261b51f0b6fa8b","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-service-installation","criterion":"06d54df15d061bea3d6ed398df261b51f0b6fa8b","kind":"rule","rule":"registry.explicit","repository":"chrono-harness/chrono-harness-instructions","sha256":"ea2e2e7aa4c70517b9de13c1ac03aab147df7976a36831de888096b0f45dae87"},
 
   {"requirement":"worktree/host-service-installation","criterion":"120a56679ecdd0a1905f06f8957ca33e1747236a","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
   {"requirement":"worktree/host-service-installation","criterion":"120a56679ecdd0a1905f06f8957ca33e1747236a","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
