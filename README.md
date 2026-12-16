@@ -163,7 +163,9 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 本地检查把输入配对清单和工具链文件保存在 `.chrono-harness/state/inputs/`，后续检查可复用该目录中的基线。清理策略把它与本地上下文同列为 `finish-dispose`。维护程序取得独占租约并核实交接或到期条件后才能回收。首次接管前已有的目录受历史保护。
 
-每次采集在当前检出的 `.chrono-harness/state/input-workspaces/` 下创建独立目录。采集者和子进程共享目录租约。成功后尝试立即回收，失败时刷新目录时间供排障。维护轮次按 `terminal_history.keep_seconds` 保留失败和中断现场（未设置时为 24 小时），从目录最后修改时间起算。维护程序核对归属、源码及现用读者，并在取得独占租约后回收。旧的 `.chrono-harness/state/local-inputs-*` 和没有归属记录的目录继续保留。
+每次采集在当前检出的 `.chrono-harness/state/input-workspaces/` 下创建独立目录。采集者和子进程共享目录租约。成功后尝试立即回收，失败时刷新目录时间供排障。维护轮次按 `terminal_history.keep_seconds` 保留失败和中断现场（未设置时为 24 小时）。旧的 `.chrono-harness/state/local-inputs-*` 和没有归属记录的目录继续保留。
+
+`maintain` 只对归属已核实的采集工作区和生产者的 `rolling_directory` 整目录分配应用六小时空闲下限。生产者及读者必须持有对应租约。维护取得独占，核对交接和源码，以目录及内部成员最近的修改时间计算空闲期。只汇总时间，不跟随链接或记录文件清单。未满 21600 秒、原件仍在使用、含嵌套检出或跨卷时保留。较长的诊断期继续生效，正常完成的任务仍可主动释放自己的临时目录。
 
 在主检出运行 `mise exec -- chrono-worktree maintain` 可显式维护。宿主也可用 launchd 或 systemd 接管 Unix 数据报 socket，并调用 `chrono-worktree maintenance-service --host-root <主检出>`。在 .chrono-harness/maintenance.json 登记以下策略；state_directory 须与已提交的 cleanup 策略相同。宿主应先停用已有定时入口，再启用套接字。
 

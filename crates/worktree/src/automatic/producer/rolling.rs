@@ -6,6 +6,19 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Maintenance needs both an elapsed retention interval and six hours of inactivity.
+pub fn temporary_idle(elapsed: Option<u64>, keep: u64) -> (ready: bool)
+    ensures ready == match elapsed {
+        None => false,
+        Some(age) => age >= 21600 && age >= keep,
+    },
+{
+    match elapsed {
+        None => false,
+        Some(age) => age >= 21600 && age >= keep,
+    }
+}
+
 pub fn rolling_disposal(owned: bool, expired: bool, released: bool, exclusive: bool) -> (allowed: bool)
     ensures allowed <==> (owned && expired && released && exclusive),
 {
@@ -34,6 +47,41 @@ pub fn clamp_rolling_deadline(since: u64, keep: u64, cap: u64) -> (deadline: u64
 
 #[cfg(not(verus_keep_ghost))]
 use super::*;
+
+/// Caller holds the producer's exclusive lease. Keep one iterator per level,
+/// never follow links or take custody of a nested checkout or another volume.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
+    use std::os::unix::fs::MetadataExt;
+    let root = fs::symlink_metadata(path)?;
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut latest = root.modified()?;
+    let mut pending = vec![fs::read_dir(path)?];
+    while let Some(entries) = pending.last_mut() {
+        let Some(entry) = entries.next() else {
+            pending.pop();
+            continue;
+        };
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.dev() != root.dev()
+            || entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
+        {
+            return Ok(None);
+        }
+        latest = latest.max(meta.modified()?);
+        if meta.is_dir() {
+            pending.push(fs::read_dir(entry.path())?);
+        } else if !meta.is_file() && !meta.is_symlink() {
+            return Ok(None);
+        }
+    }
+    Ok(latest.elapsed().ok().map(|age| age.as_secs()))
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,7 +476,10 @@ pub(super) fn drain(
         retention.failure_keep_seconds,
         retention.interrupted_keep_seconds,
     );
-    let expires = rolling.expires(since, keep)?;
+    // A birth deadline cannot shorten an active task or its diagnostic window.
+    let expires = since
+        .checked_add(keep.max(21600))
+        .ok_or("temporary expiry overflow")?;
     let released = object.consumers.values().all(|c| c.released);
     if !crate::verified_lifecycle::rolling_disposal(
         true,
@@ -453,6 +504,19 @@ pub(super) fn drain(
             "metadata":retire(policy, inputs, r, &mut store, object, held, false)?}),
         );
     }
+    let allocation = directory.join(&object.path);
+    let idle = || match idle_seconds(&allocation) {
+        Ok(age) => Ok(temporary_idle(age, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && rolling.disposal_intent.is_some() => {
+            Ok(
+                matches!(fs::symlink_metadata(&allocation), Err(missing) if missing.kind() == std::io::ErrorKind::NotFound),
+            )
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if !idle()? {
+        return Ok(protected("recent directory activity or unsafe member"));
+    }
     if rolling.disposal_intent.is_none() {
         let intent = Store::receipt_in(
             directory,
@@ -471,7 +535,6 @@ pub(super) fn drain(
     let current = store.state.objects[i].clone();
     let record_path = no_symlink_parents(directory, &Store::record_name(&object.path)?)?;
     let record = fs::read(&record_path).map_err(|e| e.to_string())?;
-    let allocation = directory.join(&object.path);
     let name = allocation
         .strip_prefix(&inputs.policy.coordinator_root)
         .map_err(|e| e.to_string())?
@@ -483,7 +546,7 @@ pub(super) fn drain(
     let effect = artifact_disposal::dispose(
         &inputs.policy.coordinator_root,
         &[name.clone()],
-        &[allocation],
+        std::slice::from_ref(&allocation),
         &mut result,
         || {
             inputs.stable(r)?;
@@ -492,7 +555,12 @@ pub(super) fn drain(
             if fs::read(&record_path).map_err(|e| e.to_string())? != record {
                 return Err("rolling allocation references changed before deletion".into());
             }
-            crate::artifact_disposal::source_safe(r, &inputs.policy.coordinator_root, &name)
+            crate::artifact_disposal::source_safe(r, &inputs.policy.coordinator_root, &name)?;
+            if !idle()? {
+                return Err("temporary allocation changed during disposal".into());
+            }
+            held.stable()?;
+            store.stable(&current)
         },
     );
     match effect {
