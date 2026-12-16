@@ -263,7 +263,35 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
         chrono_worktree::with_maintenance_observer(
             move |kind, _| {
                 if kind == "service-before-lease" {
-                    arrived.send(()).unwrap();
+                    let contender = fs::File::open("/").unwrap();
+                    let excluded =
+                        matches!(contender.try_lock(), Err(fs::TryLockError::WouldBlock));
+                    drop(contender);
+                    for command in ["maintain", "remove-exact", "cleanup", "host-maintenance"] {
+                        let nested = chrono_worktree::run(&[command.into()]);
+                        assert_eq!(nested.exit_code, 2);
+                        assert!(
+                            nested.stderr.contains("nested machine cleanup"),
+                            "{command}"
+                        );
+                    }
+                    let manifest = tempfile::NamedTempFile::new().unwrap();
+                    let mut args = vec![
+                        "clean-manifest".into(),
+                        "--root".into(),
+                        "/tmp".into(),
+                        "--manifest".into(),
+                        manifest.path().to_str().unwrap().into(),
+                    ];
+                    // Invalid JSON stops before repository access. Only deletion requires the lease.
+                    assert_eq!(chrono_worktree::run(&args).exit_code, 64);
+                    args.push("--delete".into());
+                    assert!(
+                        chrono_worktree::run(&args)
+                            .stderr
+                            .contains("nested machine cleanup")
+                    );
+                    arrived.send(excluded).unwrap();
                     finish.recv().unwrap();
                 }
             },
@@ -276,7 +304,7 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
             },
         )
     });
-    before_lease.recv_timeout(Duration::from_secs(10)).unwrap();
+    let excluded = before_lease.recv_timeout(Duration::from_secs(10)).unwrap();
     resume.send(()).unwrap();
     // The lock owner's successor can still take the queued hint; a crashed
     // waiter must not consume it before ownership is obtained.
@@ -288,6 +316,10 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
     assert_eq!(
         worker.join().unwrap().unwrap()["status"],
         "maintenance-queue-empty"
+    );
+    assert!(
+        excluded,
+        "service must exclude cleanup in independent clones"
     );
 
     UnixDatagram::unbound()
@@ -301,6 +333,8 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
     )
     .unwrap_err();
     assert!(error.contains("No such file"), "{error}");
+    let root_lock = fs::File::open("/").unwrap();
+    root_lock.lock().unwrap();
 }
 
 #[test]
@@ -330,6 +364,28 @@ fn maintenance_selects_a_round_only_for_received_events() {
     expect(!policy::maintenance_has_events(0));
     expect(policy::maintenance_has_events(1));
     expect(policy::maintenance_has_events(64));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn cleanup_excludes_writers_without_serializing_business_or_preview() {
+    expect(policy::direct_cleanup("maintain", false));
+    expect(policy::direct_cleanup("host-maintenance", false));
+    expect(policy::direct_cleanup("cleanup", false));
+    expect(policy::direct_cleanup("cleanup-remote", false));
+    expect(policy::direct_cleanup("cleanup-fetch", false));
+    expect(policy::direct_cleanup("cleanup-fetch-interrupted", false));
+    expect(policy::direct_cleanup("retire-evidence", false));
+    expect(policy::direct_cleanup("remove-named", false));
+    expect(policy::direct_cleanup("remove-exact", false));
+    expect(policy::direct_cleanup("sweep-expired", false));
+    expect(policy::direct_cleanup("clean-lanes", true));
+    expect(!policy::direct_cleanup("clean-lanes", false));
+    expect(!policy::direct_cleanup("preview-expired", true));
+    expect(!policy::direct_cleanup("host-maintenance-notify", false));
+    expect(!policy::direct_cleanup("maintenance-service", false));
+    expect(!policy::direct_cleanup("use", true));
+    expect(!policy::direct_cleanup("check", false));
+    expect(!policy::direct_cleanup("start", false));
 }
 }
 

@@ -304,13 +304,13 @@ pub use recovery_verification::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-pub use crate::successful_report_status;
+pub use crate::{direct_cleanup, successful_report_status};
 #[cfg(verus_keep_ghost)]
 #[path = "lib.rs"]
 #[rustfmt::skip]
 mod cli_status_owner;
 #[cfg(verus_keep_ghost)]
-pub use cli_status_owner::successful_report_status;
+pub use cli_status_owner::{direct_cleanup, successful_report_status};
 
 #[cfg(verus_keep_ghost)]
 #[path = "log_retention.rs"]

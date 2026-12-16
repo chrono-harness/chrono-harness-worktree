@@ -3459,6 +3459,12 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         let service = fs::read_to_string(&files[0]).unwrap();
         assert!(service.contains(&digest));
         assert_eq!(service.contains("--legacy"), legacy);
+        if manager == "launchd" {
+            assert!(service.contains("<integer>7200</integer>"));
+        } else {
+            let timer = fs::read_to_string(&files[2]).unwrap();
+            assert!(timer.lines().any(|line| line == "OnUnitActiveSec=7200"));
+        }
         assert_eq!(request_count(), initial + i + 1);
     }
     assert_eq!(remove().exit_code, 0);
@@ -3548,4 +3554,36 @@ locked = "true"
     } else {
         assert!(log.ends_with(&format!("systemctl --user disable --now {label}.path {label}.timer\nsystemctl --user stop {label}.service\n")));
     }
+
+    // Switching the committed owner must never schedule the HEAD-age sweep.
+    let mut enrolled = config.clone();
+    enrolled.as_object_mut().unwrap().remove("allocation");
+    enrolled["automatic_cleanup"] = json!(".chrono-harness/cleanup.json");
+    fs::write(
+        common.join("committed-worktree.json"),
+        serde_json::to_vec(&enrolled).unwrap(),
+    )
+    .unwrap();
+    let refused = install(true);
+    assert_eq!(refused.exit_code, 1);
+    assert!(refused.stderr.contains("legacy"));
+    let result = install(false);
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    let timer: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(timer["interval_seconds"], 7200);
+    assert_eq!(timer["operation"], "maintain");
+    assert!(timer.get("notification").is_none());
+    let paths: Vec<std::path::PathBuf> = serde_json::from_value(timer["files"].clone()).unwrap();
+    let unit = fs::read_to_string(&paths[0]).unwrap();
+    assert!(unit.contains("maintain") && !unit.contains("host-maintenance"));
+    if manager == "launchd" {
+        assert!(!unit.contains("WatchPaths"));
+        assert!(unit.contains("<integer>7200</integer>"));
+    } else {
+        assert_eq!(paths.len(), 2);
+        let timer = fs::read_to_string(&paths[1]).unwrap();
+        assert!(timer.lines().any(|line| line == "OnUnitActiveSec=7200"));
+    }
+    assert_eq!(remove().exit_code, 0);
+    assert!(paths.iter().all(|path| !path.exists()));
 }

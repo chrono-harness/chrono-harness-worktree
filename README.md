@@ -27,7 +27,9 @@
 
 在末尾加 `--force` 会使用既有的受保护清理，遵守六小时和宿主配置中较长的阈值，并生成操作报告。带 Git 锁、待保全源码、未完成 Git 操作、忙租约或待修复登记的检出会保留。Git 移除失败与身份核验失败会使摘要和退出状态失败，分支继续保留。显式使用 `clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force` 可以按六小时规则执行历史清理，回执保留 `scope: "full"`。省略末尾的 `--force` 时，兼容入口返回用法错误。此入口能删除带 Git 锁、未提交改动或未完成操作的到龄检出，也能处理通过旧身份核验的缺失指针或缺失路径。已搬走的检出在 Git 登记反向指针、公共目录和 HEAD 一致时仍可预览。受保护执行把此类登记留给具名恢复。历史宿主的 agent pending 提示由调用方负责。
 
-`chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。维护命令加 `--summary` 可从关联工作树请求主检出运行一轮，并返回锁忙、完成或失败及本轮消费数。使用 PATH 中的固定 chrono-distribution 和 mise，从任一检出运行 `chrono-worktree host-maintenance-install --host-root . --label-prefix PREFIX --worker-pin PATH` 可安装或刷新当前用户的维护服务。PATH 是主检出提交中的 worker 发行 pin。安装器校验复制到克隆共享目录的程序，向 launchd 或 systemd 用户会话登记队列事件和 900 秒的定时维护，成功后排入一个请求。
+`chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。维护命令加 `--summary` 可从关联工作树请求主检出运行一轮，并返回锁忙、完成或失败及本轮消费数。使用 PATH 中的固定 chrono-distribution 和 mise，从任一检出运行 `chrono-worktree host-maintenance-install --host-root . --label-prefix PREFIX --worker-pin PATH` 可安装或刷新当前用户的维护服务。PATH 是主检出提交中的 worker 发行 pin。安装器校验复制到克隆共享目录的程序，向 launchd 或 systemd 用户会话登记队列事件和 7200 秒的定时维护，成功后排入一个请求。
+
+主检出的 `automatic_cleanup` 已指向受管策略时，同一安装命令每两小时直接调用 `maintain`，不使用分配队列，也不接受 `--legacy`。安装收据的 `operation` 和 `interval_seconds` 标明实际入口和间隔。定时服务的工作程序按主检出提交的发行固定，宿主需让用户服务能找到登记的依赖程序。使用原标签前缀重新安装可刷新旧间隔，切换保管方式前先卸载原服务。服务未运行、租约尚未释放或保全失败时，到期对象会继续留在原处。
 
 若服务平台没有预编译 worker，安装命令可用 `--worker-source-pin PATH` 指向主检出已提交的 Worktree Cargo mise 配置。该配置固定完整 Git 提交，选择 `chrono-worktree` crate、同名可执行文件和锁定依赖。安装器通过 Cargo 将源码构建到临时目录，再用生成文件的 SHA-256 命名常驻 worker。此方式需要可用的 Rust 工具链。
 
@@ -90,6 +92,12 @@
 ```sh
 chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ../historical
 ```
+
+## 同一台机器如何排队清理
+
+在共享同一本地根目录的 macOS 和 Linux 主机上，Worktree 只读打开 `/`，以独占 `flock` 串行执行清理。不同用户、项目和独立克隆共用内核锁，无需创建锁文件或修改权限。不同容器或 chroot 的根目录如果指向不同的设备或 inode，就不能提供这一保证。
+
+`maintain`、有事件的 `maintenance-service`、`host-maintenance`、具名、精确和到龄移除、`clean-lanes --force`、`clean-manifest --delete`、显式 cleanup 系列和 `retire-evidence` 先等整机锁，再按原规则取得宿主与目标租约。服务等待时保留队列。普通业务、通知和预览不取整机锁。锁失败时保留目标并报错。受管删除子进程继承锁，最后一个描述符关闭后内核自动释放。继承锁的命令再次调用清理会收到 `nested machine cleanup`，应把独立清理留到当前轮次结束后执行。
 
 ## 到期工作树在哪一轮进入清理
 
