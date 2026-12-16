@@ -4010,6 +4010,11 @@ impl Manager {
             &[self.inputs.registrations.config(), target_regs.config()],
         )?;
         let paths = artifact_disposal::paths(r, &e.path, &head, &names)?;
+        let initial = if expired_source_preserved && self.idle_mode(&e) {
+            age::existing_outputs(&e.path, &names)?
+        } else {
+            Vec::new()
+        };
         let binding = value!({"path":e.path,"branch":e.current_branch(),"attachment":e.attachment,"lease_path":owner.path,"lease_id":owner.id,
             "head":head,"policy_sha256":self.policy_binding(&e)?.policy_sha256,"config_sha256":sha256(&self.inputs.config_bytes),
             "anchor_registry_digest":self.inputs.anchor_filemap_digest,
@@ -4060,7 +4065,7 @@ impl Manager {
         self.outside_enrollment_readonly(r, |manager, r| {
             artifact_disposal::dispose(&e.path, &names, &paths, report, || {
                 manager.check_entry(r, &e, &head, None)?;
-                if expired_source_preserved && !manager.age_eligible(&e, true)? {
+                if expired_source_preserved && !manager.age_after_disposals(&e, true, &initial)? {
                     return Err("checkout no longer qualifies for expired cache disposal".into());
                 }
                 artifact_disposal::paths(r, &e.path, &head, &names)?;
@@ -4398,7 +4403,7 @@ impl Manager {
                     }
                 }
             }
-            if idle && (age || !retirement::absent(&e.path)?) {
+            if idle && (age || retirement::absent(&e.path) != Ok(true)) {
                 let result = _lease
                     .as_ref()
                     .ok_or_else(|| "idle observation requires exclusive lease".to_string())

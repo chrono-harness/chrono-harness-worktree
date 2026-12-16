@@ -76,6 +76,11 @@ fn nanos(time: SystemTime) -> Result<u64, String> {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn last_write(root: &Path) -> Result<u64, String> {
+    activity(root, &BTreeSet::new())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn activity(root: &Path, disposal_parents: &BTreeSet<PathBuf>) -> Result<u64, String> {
     use std::os::unix::fs::MetadataExt;
     let mut stack = vec![root.to_owned()];
     let mut last = 0;
@@ -83,9 +88,11 @@ pub fn last_write(root: &Path) -> Result<u64, String> {
         let m = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         let changed = u64::try_from(m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128)
             .map_err(|_| "invalid checkout change time")?;
-        last = last
-            .max(changed)
-            .max(nanos(m.modified().map_err(|e| e.to_string())?)?);
+        if !m.is_dir() || !disposal_parents.contains(&path) {
+            last = last
+                .max(changed)
+                .max(nanos(m.modified().map_err(|e| e.to_string())?)?);
+        }
         if m.is_dir() {
             for item in fs::read_dir(&path).map_err(|e| e.to_string())? {
                 stack.push(item.map_err(|e| e.to_string())?.path());
@@ -494,11 +501,34 @@ impl Manager {
     }
 
     pub(super) fn age_eligible(&self, e: &Entry, deleting: bool) -> Result<bool, String> {
+        self.age_after_disposals(e, deleting, &[])
+    }
+
+    pub(super) fn age_after_disposals(
+        &self,
+        e: &Entry,
+        deleting: bool,
+        initial: &[PathBuf],
+    ) -> Result<bool, String> {
         let Some(policy) = &self.inputs.policy.age_policy else {
             return Ok(false);
         };
         if e.cache_only || e.path == self.inputs.policy.coordinator_root {
             return Ok(false);
+        }
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "BISECT_START",
+            "sequencer",
+            "index.lock",
+        ] {
+            if !super::retirement::absent(&e.attachment.metadata.join(marker))? {
+                return Err(format!("unfinished Git operation: {marker}"));
+            }
         }
         let (reuse, delete) = match policy {
             AgePolicy::Idle {
@@ -509,7 +539,15 @@ impl Manager {
                 if !idle_due(now, since, 0, *idle_after_seconds) {
                     return Ok(false);
                 }
-                let mut last = last_write(&e.path)?;
+                // Removing an artifact changes its immediate parent. Recheck
+                // every child, including files added during this attempt.
+                let mut parents = BTreeSet::new();
+                for path in initial {
+                    if super::retirement::absent(path)? {
+                        parents.insert(path.parent().ok_or("missing output parent")?.to_owned());
+                    }
+                }
+                let mut last = activity(&e.path, &parents)?;
                 for name in ["HEAD", "index", "logs/HEAD"] {
                     let path = e.attachment.metadata.join(name);
                     match fs::symlink_metadata(&path) {
@@ -888,7 +926,7 @@ impl Manager {
             receipt: None,
         });
         self.save()?;
-        let names = self
+        let names: Vec<String> = self
             .inputs
             .policy
             .artifacts
@@ -896,6 +934,11 @@ impl Manager {
             .filter(|a| select_artifact(&a.disposition, true, false))
             .map(|a| a.path.clone())
             .collect();
+        let initial = if self.idle_mode(&e) && e.path.try_exists().map_err(|err| err.to_string())? {
+            existing_outputs(&e.path, &names)?
+        } else {
+            Vec::new()
+        };
         Cleanup {
             path: e.path.clone(),
             branch: e.current_branch().into(),
@@ -930,8 +973,8 @@ impl Manager {
                     head,
                     &Retention::Ancestor,
                 )?;
-                if e.path.exists() {
-                    if !self.age_eligible(&e, true)? {
+                if e.path.try_exists().map_err(|err| err.to_string())? {
+                    if !self.age_after_disposals(&e, true, &initial)? {
                         return Err("checkout no longer has verified deletion age".into());
                     }
                     let lock = r
@@ -939,6 +982,9 @@ impl Manager {
                         .into_iter()
                         .find(|row| row.get("worktree").is_some_and(|p| Path::new(p) == e.path))
                         .and_then(|row| row.get("locked").cloned());
+                    if lock.as_deref().is_some_and(|owner| owner != token) {
+                        return Err("unrecognized worktree lock during retirement".into());
+                    }
                     self.check_entry(r, &e, head, lock.as_deref())?;
                     verify_source(
                         r,
@@ -956,4 +1002,16 @@ impl Manager {
         report["age_outcome"] = value!("expired-checkout-verified-absent-source-branches-retained");
         Ok(())
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn existing_outputs(root: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut outputs = Vec::new();
+    for name in names {
+        let path = no_symlink_parents(root, name.trim_end_matches('/'))?;
+        if !super::retirement::absent(&path)? {
+            outputs.push(path);
+        }
+    }
+    Ok(outputs)
 }

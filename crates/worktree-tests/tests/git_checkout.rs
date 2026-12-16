@@ -112,10 +112,13 @@ fn idle_observes_in_place_writes_below_an_old_directory_without_following_links(
     file.set_modified(future).unwrap();
     let start = std::time::Instant::now();
     let last = last_write(root).unwrap();
-    eprintln!(
+    use std::io::Write;
+    writeln!(
+        std::io::stderr(),
         "idle scan 512 files, two directories, one symlink in {:?}",
         start.elapsed()
-    );
+    )
+    .unwrap();
     assert_eq!(
         last as u128,
         file.metadata()
