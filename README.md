@@ -29,7 +29,7 @@
 
 `chrono-worktree host-maintenance --host-root <主检出>` 在宿主维护锁内执行同一到龄清理，并写入锁所在目录的 `status.json`。从主检出或关联工作树运行 `chrono-worktree host-maintenance-notify --host-root .` 可将一个请求放入主检出所声明的 `requests/`。请求文件以 32 位小写十六进制 UUIDv4 命名。入队返回 0 和服务安装状态，队列不可用时返回 1 和原因。在这两个检出中运行 `chrono-worktree host-maintenance-status --host-root .` 可查看已登记的服务、上次维护收据和排队目录的条目数。忙锁和失败保留请求，本轮完成后只确认开始时收到的请求。维护命令加 `--summary` 可从关联工作树请求主检出运行一轮，并返回锁忙、完成或失败及本轮消费数。使用 PATH 中的固定 chrono-distribution 和 mise，从任一检出运行 `chrono-worktree host-maintenance-install --host-root . --label-prefix PREFIX --worker-pin PATH` 可安装或刷新当前用户的维护服务。PATH 是主检出提交中的 worker 发行 pin。安装器校验复制到克隆共享目录的程序，向 launchd 或 systemd 用户会话登记队列事件和 7200 秒的定时维护，成功后排入一个请求。
 
-主检出的 `automatic_cleanup` 已指向受管策略时，同一安装命令每两小时直接调用 `maintain`，不使用分配队列，也不接受 `--legacy`。安装收据的 `operation` 和 `interval_seconds` 标明实际入口和间隔。定时服务的工作程序按主检出提交的发行固定，宿主需让用户服务能找到登记的依赖程序。使用原标签前缀重新安装可刷新旧间隔，切换保管方式前先卸载原服务。服务未运行、租约尚未释放或保全失败时，到期对象会继续留在原处。
+主检出的 `automatic_cleanup` 已指向受管策略时，同一安装命令每两小时直接调用 `maintain`，不使用分配队列，也不接受 `--legacy`。安装收据的 `operation` 和 `interval_seconds` 标明实际入口和间隔。定时服务的工作程序按主检出提交的发行固定，受管定时服务先查系统目录，再到主检出的 `.chrono-harness/bin` 查找宿主安装的依赖程序。安装该服务的主检出路径不能含冒号。使用原件保管的宿主要在该目录安装 `chrono-harness`。使用原标签前缀重新安装可刷新旧间隔，切换保管方式前先卸载原服务。服务未运行、租约尚未释放或保全失败时，到期对象会继续留在原处。
 
 若服务平台没有预编译 worker，安装命令可用 `--worker-source-pin PATH` 指向主检出已提交的 Worktree Cargo mise 配置。该配置固定完整 Git 提交，选择 `chrono-worktree` crate、同名可执行文件和锁定依赖。安装器通过 Cargo 将源码构建到临时目录，再用生成文件的 SHA-256 命名常驻 worker。此方式需要可用的 Rust 工具链。
 

@@ -3576,11 +3576,22 @@ locked = "true"
     let paths: Vec<std::path::PathBuf> = serde_json::from_value(timer["files"].clone()).unwrap();
     let unit = fs::read_to_string(&paths[0]).unwrap();
     assert!(unit.contains("maintain") && !unit.contains("host-maintenance"));
+    let search = format!(
+        "/usr/bin:/bin:/usr/sbin:/sbin:{}/.chrono-harness/bin",
+        main.display()
+    );
     if manager == "launchd" {
+        assert!(unit.contains("<key>EnvironmentVariables</key>"));
+        assert!(unit.contains("<key>PATH</key>"));
+        assert!(unit.contains(&format!("<string>{search}</string>")));
         assert!(!unit.contains("WatchPaths"));
         assert!(unit.contains("<integer>7200</integer>"));
     } else {
         assert_eq!(paths.len(), 2);
+        assert!(
+            unit.lines()
+                .any(|s| s == format!("Environment=\"PATH={search}\""))
+        );
         let timer = fs::read_to_string(&paths[1]).unwrap();
         assert!(timer.lines().any(|line| line == "OnUnitActiveSec=7200"));
     }
