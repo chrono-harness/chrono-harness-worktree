@@ -214,7 +214,7 @@ pub use automatic_verification::service::{
 
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
-    clamp_rolling_deadline, rolling_disposal, rolling_keep,
+    clamp_rolling_deadline, rolling_disposal, rolling_keep, temporary_idle,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::{
@@ -224,7 +224,7 @@ pub use crate::automatic::producer::{
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::producer::rolling::{
-    clamp_rolling_deadline, rolling_disposal, rolling_keep,
+    clamp_rolling_deadline, rolling_disposal, rolling_keep, temporary_idle,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::producer::{

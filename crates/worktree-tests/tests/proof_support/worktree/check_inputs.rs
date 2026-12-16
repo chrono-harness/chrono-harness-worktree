@@ -12,6 +12,83 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
+fn age_workspace(path: &std::path::Path) {
+    use std::{fs, time::SystemTime};
+    for entry in fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        fs::File::open(entry.path())
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn a_recent_member_or_nested_checkout_blocks_only_its_own_directory() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::fs;
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let make = || InputWorkspace::allocate(root).unwrap().path().to_owned();
+    let large = make();
+    let protected = make();
+    let sibling = make();
+    for n in 0..512 {
+        fs::write(large.join(n.to_string()), "old").unwrap();
+    }
+    fs::write(protected.join(".git"), "gitdir: ../external").unwrap();
+    for path in [&large, &protected, &sibling] {
+        age_workspace(path);
+    }
+    let start = std::time::Instant::now();
+    fs::write(large.join("511"), "new").unwrap();
+    assert_eq!(expire_input_workspaces(root, 0, |_| Ok(())).unwrap(), 1);
+    assert!(protected.exists() && large.exists() && !sibling.exists());
+    eprintln!(
+        "512 members, three directories, mock source check {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_checks_nested_writes_again_after_source_validation() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::{fs, time::SystemTime};
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let stage = InputWorkspace::allocate(root).unwrap();
+    let path = stage.path().to_owned();
+    let nested = path.join("nested");
+    let output = nested.join("object");
+    fs::create_dir(&nested).unwrap();
+    fs::write(&output, "old").unwrap();
+    drop(stage);
+    let age = |p| {
+        fs::File::open(p)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap()
+    };
+    for p in [&path, &nested, &output, &path.join("owner")] {
+        age(p);
+    }
+    let count = expire_input_workspaces(root, 21600, |_| {
+        fs::write(&output, "new").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(fs::read(&output).unwrap(), b"new");
+    assert_eq!(expire_input_workspaces(root, 1, |_| Ok(())).unwrap(), 0);
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn local_capture_requires_a_released_directory_and_protects_other_roots() {
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
@@ -30,11 +107,14 @@ fn local_capture_requires_a_released_directory_and_protects_other_roots() {
     let second = InputWorkspace::allocate(root).unwrap();
     assert_ne!(stage.path(), second.path());
     let reader = fs::File::open(second.path()).unwrap();
+    let delayed = second.path().to_owned();
     reader.lock_shared().unwrap();
     assert!(!second.finish(true).unwrap());
     let expire = |keep| expire_input_workspaces(root, keep, |_| Ok(())).unwrap();
     assert_eq!(expire(0), 0);
     drop(reader);
+    assert_eq!(expire(0), 0);
+    age_workspace(&delayed);
     assert_eq!(expire(0), 1);
     assert!(stage.finish(true).unwrap());
     assert!(!path.exists());
@@ -71,6 +151,8 @@ fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories()
     assert_eq!(expire(86400), 0);
     assert!(path.exists());
     assert_eq!(fs::read(failed_path.join("original")).unwrap(), b"failure");
+    age_workspace(&failed_path);
+    age_workspace(&path);
     assert!(expire_input_workspaces(root, 0, |_| Err("source".into())).is_err());
     assert!(path.exists() && failed_path.exists());
     assert!(

@@ -131,14 +131,14 @@ mod native {
             }
             // A child can outlive its launcher and retain the shared directory capability.
             drop(self.lease);
-            reclaim(self.root, &self.path, 0, |_| Ok(()))
+            reclaim(self.root, &self.path, None, |_| Ok(()))
         }
     }
 
     fn reclaim(
         root: &Path,
         path: &Path,
-        keep: u64,
+        keep: Option<u64>,
         mut source_safe: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<bool, String> {
         let relative = path
@@ -163,10 +163,13 @@ mod native {
             }
             let owned = owner(root, path)? == binding
                 && fs::read(&marker).map_err(|e| e.to_string())? == binding.as_bytes();
-            let modified = fs::symlink_metadata(path)
-                .and_then(|m| m.modified())
-                .map_err(|e| e.to_string())?;
-            Ok(owned && modified.elapsed().is_ok_and(|age| age.as_secs() >= keep))
+            if !owned || keep.is_none() {
+                return Ok(owned);
+            }
+            use crate::automatic::producer::rolling::{idle_seconds, temporary_idle};
+            let age = idle_seconds(path).map_err(|e| e.to_string())?;
+            lease.stable()?;
+            Ok(temporary_idle(age, keep.unwrap()))
         };
         if !eligible()? {
             return Ok(false);
@@ -205,7 +208,7 @@ mod native {
                     .is_some_and(|name| name.starts_with("capture-"))
             {
                 let path = entry.path();
-                match reclaim(root, &path, keep, &mut source_safe) {
+                match reclaim(root, &path, Some(keep), &mut source_safe) {
                     Ok(true) => count += 1,
                     Ok(false) => (),
                     // A successful capture may already have removed its own directory.
