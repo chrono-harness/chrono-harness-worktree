@@ -258,9 +258,11 @@ pub fn snapshot(
             "100644"
         };
         let existing = expected.unwrap_or(staged).get(&name);
-        let oid = if let Some(entry) = existing
-            && facts::matches(root, &name, entry)?
-        {
+        let matched = match existing {
+            Some(entry) if facts::matches(root, &name, entry)? => Some(entry),
+            _ => None,
+        };
+        let oid = if let Some(entry) = matched {
             entry.oid.clone()
         } else if expected.is_some() {
             return Err(format!(
@@ -322,20 +324,16 @@ fn verify_source(
     saved: &Value,
 ) -> Result<(), String> {
     let index = read_index(&r.git(target, &["ls-files", "--stage", "-z"])?)?;
-    let expected = r.tree(
-        target,
-        saved["index_commit"]
-            .as_str()
-            .ok_or("missing retained index")?,
-    )?;
-    if index != *expected {
+    let read = |r: &mut Runner, field: &str| {
+        let id = saved[field].as_str().ok_or("missing recovery commit")?;
+        facts::full_oid(id)?;
+        facts::parse_tree(&r.git(target, &["ls-tree", "-r", "-z", id])?)
+    };
+    if index != read(r, "index_commit")? {
         return Err("original index changed after preservation".into());
     }
-    let source = r.tree(
-        target,
-        saved["head"].as_str().ok_or("missing retained source")?,
-    )?;
-    if working_tree(r, target, config, &index, Some(&source))? != *source {
+    let source = read(r, "head")?;
+    if working_tree(r, target, config, &index, Some(&source))? != source {
         return Err("working source changed after preservation".into());
     }
     Ok(())
