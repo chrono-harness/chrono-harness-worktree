@@ -108,6 +108,28 @@ fn inherited() -> Result<Vec<RawFd>, String> {
         .collect()
 }
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn carries_directory(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let target = path.metadata().map_err(|e| e.to_string())?;
+    let inherited = inherited()?;
+    SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        let local = scopes
+            .iter()
+            .flat_map(|(_, fds)| fds.iter().map(AsRawFd::as_raw_fd));
+        for fd in inherited.into_iter().chain(local) {
+            let metadata = owned_copy(fd)
+                .and_then(|copy| std::fs::File::from(copy).metadata())
+                .map_err(|e| e.to_string())?;
+            if (metadata.dev(), metadata.ino()) == (target.dev(), target.ino()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn forward_command(
     command: &mut Command,
     extra: &[BorrowedFd<'_>],

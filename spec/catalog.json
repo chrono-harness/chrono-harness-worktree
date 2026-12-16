@@ -388,9 +388,10 @@
     {
       "id": "worktree/maintenance-round",
       "title": "按事件执行完整维护轮次",
-      "behavior": "同一物理协调者的显式 maintain 与 OS 事件激活共用独占维护租约。执行者阻塞等租约，有限批次消费事件，队列清空后退出；退出边界的新事件由 OS 再激活。",
+      "behavior": "在共享同一物理根目录的 macOS 或 Linux 主机上，所有用户、项目和独立克隆的显式清理、宿主维护和 OS 事件维护共用整机独占锁。依次取得整机、协调者和目标租约。执行者按有限批次消费事件，队列清空后退出，退出边界的新事件由 OS 再激活。",
       "acceptance": [
         "对生产者已登记的整目录分配及本地采集工作区，取得独占并核实身份、原件与消费者后，内部最后写入满 21600 秒且保留期结束才自动回收。目录内改写重置空闲期，未知归属、跨卷、嵌套检出或活动读者保留。",
+        "事件等待整机或协调者租约期间不出队。嵌套清理拒绝再入，最后一个持有者退出即释放。普通业务、通知和只读预览无需取得整机锁。",
         "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
         "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。"
       ],
@@ -460,17 +461,19 @@
     {
       "id": "worktree/host-service-installation",
       "title": "登记宿主自动维护服务",
-      "behavior": "安装或刷新克隆的固定维护程序，使用主检出提交登记的发行，在当前用户的服务管理器中启用队列和定时维护。",
+      "behavior": "安装或刷新克隆的固定维护程序。按主检出提交的配置在用户服务中每两小时执行一次维护。已登记 automatic_cleanup 的宿主使用 maintain，分配型宿主保留 host-maintenance 队列。",
       "acceptance": [
         "程序字节通过发行摘要校验后复制到共享运行目录。",
-        "服务管理器激活成功后登记服务并排入一个请求。",
+        "launchd 与 systemd 的定时间隔均为 7200 秒。服务管理器激活成功后登记服务，分配型宿主同时排入一个请求。",
+        "受管宿主只开启定时维护，不监听分配队列，拒绝 legacy。卸载只处理原登记的服务文件。",
         "拒绝不一致的登记和此前无关的配置。管理器拒绝后可重试。"
       ],
       "requires": [
         "worktree/host-allocation"
       ],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/208"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/208",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/389"
       ]
     }
   ],

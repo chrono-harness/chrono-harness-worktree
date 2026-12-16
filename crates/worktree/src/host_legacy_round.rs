@@ -112,13 +112,14 @@ fn dispose_registered(
     if matches!(selection, LegacySelection::Named { force: false }) {
         crate::publication::bootstrap_git_with_timeout(main, &args, 1800)?;
     } else {
-        let removed = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        command
             .current_dir(main)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
+            .args(args);
+        crate::process_fds::forward_command(&mut command, &[])?;
+        let removed = command.output().map_err(|e| e.to_string())?;
         if !removed.status.success() {
             return Err(String::from_utf8_lossy(&removed.stderr)
                 .trim_end()
