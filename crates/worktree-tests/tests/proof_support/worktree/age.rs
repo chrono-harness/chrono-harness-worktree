@@ -9,6 +9,18 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn idle_requires_a_known_quiet_window_including_the_last_write() {
+    let end = 21_600_000_000_001u64;
+    expect(!policy::idle_due(end, None, 0, 21600));
+    expect(!policy::idle_due(end, Some(2), 0, 21600));
+    expect(policy::idle_due(end, Some(1), 0, 21600));
+    expect(!policy::idle_due(end, Some(1), 2, 21600));
+    expect(!policy::idle_due(end, Some(1), u64::MAX, 21600));
+    expect(!policy::idle_due(end, Some(end), end, 0));
+    expect(!policy::idle_due(u64::MAX, Some(0), 0, u64::MAX));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn age_preservation_is_skipped_only_without_disposal_and_with_retained_file() {
     expect(!policy::age_preservation_required(false, true));
     expect(policy::age_preservation_required(false, false));

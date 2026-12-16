@@ -4212,7 +4212,10 @@ impl Manager {
             let e = self.ledger.entries[i].clone();
             let cache_pending = e.ownership.as_ref().is_some_and(|o| o.cache_pending);
             let cache = crate::verified_lifecycle::active_cache(&e.status, cache_pending);
-            let age = if matches!(e.status.as_str(), "active" | "terminal" | "retained")
+            let idle = self.idle_mode(&e);
+            let age = if idle {
+                e.enrollment["age_retirement"].is_null()
+            } else if matches!(e.status.as_str(), "active" | "terminal" | "retained")
                 && e.enrollment["age_retirement"].is_null()
             {
                 match self.age_eligible(&e, false) {
@@ -4249,6 +4252,9 @@ impl Manager {
                     continue;
                 }
                 DrainTarget::ExcludedPath => {
+                    if idle {
+                        self.reset_idle(i)?;
+                    }
                     report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"invoking source or destination"}));
                     continue;
                 }
@@ -4257,12 +4263,18 @@ impl Manager {
                     match crate::verified_lifecycle::drain_lease(self.lease(&e, true)) {
                         DrainLease::Held(lease) => Some(lease),
                         DrainLease::Busy => {
+                            if idle {
+                                self.reset_idle(i)?;
+                            }
                             self.progress(i, crate::verified_lifecycle::CleanupStage::WaitingForConsumers,
                             "live registered consumers hold enrollment lease; retry after their release", report)?;
                             report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"live registered consumers hold enrollment lease"}));
                             continue;
                         }
                         DrainLease::Failed(error) => {
+                            if idle {
+                                self.reset_idle(i)?;
+                            }
                             self.progress(
                                 i,
                                 crate::verified_lifecycle::CleanupStage::Failed,
@@ -4280,6 +4292,9 @@ impl Manager {
                 }
             };
             if let Some(lease) = &_lease {
+                if idle && !e.uses.is_empty() {
+                    self.reset_idle(i)?;
+                }
                 if let Err(error) = self.reconcile_uses(i, lease) {
                     self.progress(
                         i,
@@ -4381,6 +4396,25 @@ impl Manager {
                             .push(value!({"path":e.path,"status":"failed","error":error}));
                         continue;
                     }
+                }
+            }
+            if idle && (age || !retirement::absent(&e.path)?) {
+                let result = _lease
+                    .as_ref()
+                    .ok_or_else(|| "idle observation requires exclusive lease".to_string())
+                    .and_then(|lease| self.observe_idle(r, i, lease));
+                if result != Ok(true) {
+                    let reason = match result {
+                        Err(error) => {
+                            self.reset_idle(i)?;
+                            error
+                        }
+                        Ok(_) => "continuous idle window not established".into(),
+                    };
+                    report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
+                        "status":"preserved","idle_observation":self.ledger.entries[i].enrollment["idle_observation"],
+                        "preserved_reason":reason}));
+                    continue;
                 }
             }
             let observation = match &_lease {
@@ -6306,6 +6340,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         let intent = manager.immutable(&format!("use-intent-{token}.json"), &value!({"schema":"chrono-worktree-managed-use-intent/v2","path":target,"attachment":e.attachment,"lease_path":owner.path,"lease_id":owner.id,"operation":use_operation,"report_path":report["report_path"],"managed_process_original":report["managed_process_original"]}))?;
                         report["managed_use_intent"] = value!(intent);
                     }
+                    manager.ledger.entries[i].enrollment["idle_observation"] = Value::Null;
                     manager.ledger.entries[i].uses.push(token.into());
                     manager.save()?;
                     let coordinator = manager.inputs.policy.coordinator_root.clone();

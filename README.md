@@ -93,6 +93,14 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 ## 到期工作树在哪一轮进入清理
 
+**按连续闲置时间回收。** 在 `chrono-worktree-automatic-cleanup/v2` 中将整个 `age_policy` 设为 `{"idle_after_seconds":21600,"preserved_branch_prefix":"retained/"}`。正整数秒数同时约束复用和删除，不能混用创建年龄字段。已有登记沿用政策迁移入口。只在所有使用方都接入使用租约的受管检出启用。未登记的外部读者不会留下可靠的文件写入时间。
+
+首次取得排他租约并核实附件后开始观察。受管使用、忙碌或无法核实的租约重置观察。工作树文件、目录、索引、HEAD 和 HEAD 日志的修改或状态变更也推迟回收。维护轮次在窗口满六小时后才可处置，未声明的忽略文件和未完成的 Git 操作留在原处。
+
+**恢复两份修改。** 从回执 `source_preservation` 取出 `original_ref`、`index_ref` 和 `retained_ref`。在全新目录用 `git worktree add --detach "$new_path" "$original_ref"` 取回原 HEAD，在该目录用 `git read-tree --reset -u "$retained_ref"` 取回工作区，再用 `git read-tree "$index_ref"` 仅恢复暂存区。用 `git status` 查看暂存、未暂存和未跟踪文件。若 Git 配置了检出过滤器，可用 `git cat-file blob "$retained_ref:$file"` 读取原始字节。恢复分支仅在本地创建。
+
+**按创建时间回收。** 以下 R、D 规则只适用于另一种独立配置。
+
 `maintain` 枚举协调者登记的工作树，按路径排序并逐项处理。对普通关联工作树，年龄取自物理目录创建时间。宿主配置复用窗口 R 和删除窗口 D，要求 0 < R < D。协调者和仅管理缓存的目录由各自的策略清理。[枚举](crates/worktree/src/automatic/service.rs) · [年龄读取](crates/worktree/src/automatic/age.rs)
 
 **单次访问的保证。** 对已登记、状态为 active、没有已启动退役意图的普通工作树，设本轮读到目录年龄 a。程序在 a > R 时开始复用，在 a > D 时允许按年龄删除。恰好 a = D 时仅通过复用年龄判断。由于 R < D，任何读到 a > D 的访问都同时通过这两项年龄判断，并将工作树送入本轮租约与保全检查，即使没有待清缓存。Verus 直接验证生产代码使用的这两项判定；专属证明覆盖任意有序窗口、阈值相等和越过一纳秒的观察。[年龄判定](crates/worktree/src/automatic/age.rs) · [本轮选择](crates/worktree/src/automatic.rs) · [Verus 合同](crates/worktree/src/verified_lifecycle.rs) · [专属证明](crates/worktree-tests/tests/verified_lifecycle.rs)
