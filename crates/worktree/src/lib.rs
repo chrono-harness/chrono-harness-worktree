@@ -68,6 +68,8 @@ mod artifact_disposal;
 pub use artifact_disposal::{ArtifactFootprint, artifact_footprint};
 #[cfg(not(verus_keep_ghost))]
 mod automatic;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+pub use automatic::age::{last_write, read_index, snapshot};
 #[cfg(feature = "producer-birth-test")]
 #[doc(hidden)]
 #[cfg(not(verus_keep_ghost))]

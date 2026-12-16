@@ -26,6 +26,114 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
+    use chrono_worktree::{read_index, snapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("file"), b"B").unwrap();
+    fs::write(root.join("new"), b"C").unwrap();
+    let blob = |byte: u8| {
+        hex::encode(Sha256::digest([
+            b'b', b'l', b'o', b'b', b' ', b'1', 0, byte,
+        ]))
+    };
+    let index = read_index(format!("100644 {} 0\tfile\0", blob(b'A')).as_bytes()).unwrap();
+    assert!(read_index(format!("100644 {} 2\tfile\0", blob(b'A')).as_bytes()).is_err());
+    let config = serde_json::json!({"artifacts":[]});
+    let mut git = |args: &[&str], input: Option<&[u8]>| match (args, input) {
+        (["ls-files", "--others", "-z", "--", "."], None)
+        | (
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ],
+            None,
+        ) => Ok(b"new\0".to_vec()),
+        (["hash-object", "-w", "--no-filters", "--stdin"], Some([c @ (b'B' | b'C')])) => {
+            Ok(blob(*c).into_bytes())
+        }
+        (["cat-file", "blob", oid], None) if *oid == blob(b'B') => Ok(vec![b'B']),
+        (["cat-file", "blob", oid], None) if *oid == blob(b'C') => Ok(vec![b'C']),
+        _ => panic!("unexpected git call {args:?} {input:?}"),
+    };
+    let source = snapshot(root, &config, &index, None, &mut git).unwrap();
+    assert_eq!(
+        source,
+        read_index(
+            format!(
+                "100644 {} 0\tfile\0100644 {} 0\tnew\0",
+                blob(b'B'),
+                blob(b'C')
+            )
+            .as_bytes()
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        snapshot(root, &config, &index, Some(&source), &mut git).unwrap(),
+        source
+    );
+    for fail in ["hash-object", "cat-file", "ignored"] {
+        let result = snapshot(root, &config, &index, None, |args, input| {
+            if args[0] == fail {
+                if fail == "hash-object" {
+                    return Err("write failed".into());
+                }
+                return Ok(vec![0]);
+            }
+            if fail == "ignored" && args.contains(&"--exclude-standard") {
+                return Ok(vec![]);
+            }
+            git(args, input)
+        });
+        assert!(result.is_err());
+    }
+    fs::write(root.join("file"), b"D").unwrap();
+    assert!(snapshot(root, &config, &index, Some(&source), git).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_observes_in_place_writes_below_an_old_directory_without_following_links() {
+    use chrono_worktree::last_write;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink(root, root.join("loop")).unwrap();
+    for n in 0..512 {
+        fs::write(root.join(format!("sub/{n}")), b"A").unwrap();
+    }
+    let file = fs::File::open(root.join("sub/0")).unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    file.set_modified(future).unwrap();
+    let start = std::time::Instant::now();
+    let last = last_write(root).unwrap();
+    use std::io::Write;
+    writeln!(
+        std::io::stderr(),
+        "idle scan 512 files, two directories, one symlink in {:?}",
+        start.elapsed()
+    )
+    .unwrap();
+    assert_eq!(
+        last as u128,
+        file.metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    assert!(last_write(&root.join("missing")).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn exact_removal_never_falls_back_to_another_directory_or_commit() {
     use chrono_worktree::select_exact;
     use std::collections::BTreeMap;

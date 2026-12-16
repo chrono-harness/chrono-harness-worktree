@@ -100,7 +100,7 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 pub use native::select_exact;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
-    clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
+    Directory, clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
     queue_for_checkout, receipt, round_receipt, run, status,
 };
 
@@ -1666,13 +1666,13 @@ mod native {
     }
 
     #[derive(Default)]
-    struct Directory {
+    pub(crate) struct Directory {
         entries: BTreeMap<String, (String, String)>,
         directories: BTreeMap<String, Directory>,
     }
 
     impl Directory {
-        fn insert(&mut self, path: &str, mode: &str, oid: &str) -> Result<(), String> {
+        pub(crate) fn insert(&mut self, path: &str, mode: &str, oid: &str) -> Result<(), String> {
             if let Some((first, rest)) = path.split_once('/') {
                 return self
                     .directories
@@ -1690,7 +1690,7 @@ mod native {
             Ok(())
         }
 
-        fn store(self, r: &mut Runner, path: &Path) -> Result<String, String> {
+        pub(crate) fn store(self, r: &mut Runner, path: &Path) -> Result<String, String> {
             let mut input = Vec::new();
             for (name, (mode, oid)) in self.entries {
                 input.extend_from_slice(format!("{mode} blob {oid}\t{name}\0").as_bytes());
@@ -1702,7 +1702,7 @@ mod native {
             let result = r.input(path, &["mktree", "-z"], &input)?;
             if result.exit_code != 0 {
                 return Err(format!(
-                    "could not store ignored file tree: {}",
+                    "could not store retained file tree: {}",
                     result.stderr
                 ));
             }

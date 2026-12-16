@@ -180,7 +180,7 @@ pub struct Entry {
 #[cfg(not(verus_keep_ghost))]
 pub type Tree = BTreeMap<String, Entry>;
 #[cfg(not(verus_keep_ghost))]
-fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
+pub(crate) fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
     if raw.last().is_some_and(|c| *c != 0) {
         return Err("incomplete Git inventory".into());
     }
@@ -188,7 +188,7 @@ fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
     Ok(text.split_terminator('\0'))
 }
 #[cfg(not(verus_keep_ghost))]
-fn fields<'a>(line: &'a str, what: &str) -> Result<([&'a str; 3], &'a str), String> {
+pub(crate) fn fields<'a>(line: &'a str, what: &str) -> Result<([&'a str; 3], &'a str), String> {
     let (meta, path) = line
         .split_once('\t')
         .ok_or_else(|| format!("invalid Git {what} row"))?;
@@ -276,7 +276,7 @@ fn physical(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
     Ok(Some(path))
 }
 #[cfg(not(verus_keep_ghost))]
-fn matches(root: &Path, name: &str, entry: &Entry) -> Result<bool, String> {
+pub(crate) fn matches(root: &Path, name: &str, entry: &Entry) -> Result<bool, String> {
     if entry.kind != "blob" || !matches!(entry.mode.as_str(), "100644" | "100755" | "120000") {
         return Ok(false);
     }

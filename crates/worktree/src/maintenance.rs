@@ -1197,6 +1197,27 @@ impl Cleanup {
         Ok(())
     }
     pub(crate) fn execute_checked(
+        self,
+        r: &mut Runner,
+        root: &Path,
+        registrations: &Registrations,
+        token: &str,
+        report: &mut Value,
+        enrollment_kind: &str,
+        guard: impl FnMut(&mut Runner) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.execute_with_source(
+            r,
+            root,
+            registrations,
+            token,
+            report,
+            enrollment_kind,
+            guard,
+            start::cleanliness,
+        )
+    }
+    pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
         root: &Path,
@@ -1205,6 +1226,7 @@ impl Cleanup {
         report: &mut Value,
         enrollment_kind: &str,
         mut guard: impl FnMut(&mut Runner) -> Result<(), String>,
+        verify_source: impl Fn(&mut Runner, &Path, &Value) -> Result<(), String>,
     ) -> Result<(), String> {
         guard(r)?;
         report["worktree_removed"] = value!(false);
@@ -1273,7 +1295,7 @@ impl Cleanup {
                     .as_array_mut()
                     .unwrap()
                     .retain(|a| self.discard_artifacts.iter().any(|p| a["path"] == *p));
-                start::cleanliness(r, &target, &disposal)?;
+                verify_source(r, &target, &disposal)?;
                 self.disposal_paths(r, &target)?;
                 let path = target.to_str().ok_or("cleanup path is not UTF-8")?;
                 recovery::publish(root, report)?;
@@ -1281,7 +1303,7 @@ impl Cleanup {
                 r.git(root, &["worktree", "lock", "--reason", token, "--", path])?;
                 identity(r, root, &target, &self.branch, &self.head, Some(token))?;
                 self.saved(r, root)?;
-                start::cleanliness(r, &target, &disposal)?;
+                verify_source(r, &target, &disposal)?;
                 let artifacts = self.disposal_paths(r, &target)?;
                 crate::artifact_disposal::dispose(
                     &target,
@@ -1290,12 +1312,12 @@ impl Cleanup {
                     report,
                     || guard(r),
                 )?;
-                start::cleanliness(r, &target, &disposal)?;
+                verify_source(r, &target, &disposal)?;
                 self.saved(r, root)?;
                 start::unlock(r, root, path, &branch_ref, &self.head)?;
                 identity(r, root, &target, &self.branch, &self.head, None)?;
                 self.saved(r, root)?;
-                start::cleanliness(r, &target, &disposal)?;
+                verify_source(r, &target, &disposal)?;
                 guard(r)?;
                 report["worktree_removal"] = value!("attempted-unverified");
                 r.git(root, &["worktree", "remove", "--force", "--", path])?;
