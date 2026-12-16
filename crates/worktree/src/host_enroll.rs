@@ -224,6 +224,9 @@ fn unit_arg(value: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+const INTERVAL_SECONDS: u64 = 7200;
+
+#[cfg(not(verus_keep_ghost))]
 fn config_bytes(
     layout: &ServiceLayout,
     primary: &Path,
@@ -235,14 +238,22 @@ fn config_bytes(
     let primary = path_text(primary)?;
     let queue = path_text(requests)?;
     let label = &layout.label;
-    let mut argv = vec![worker, "host-maintenance", "--host-root", primary];
+    let operation = if layout.enrolled {
+        "maintain"
+    } else {
+        "host-maintenance"
+    };
+    let mut argv = vec![worker, operation, "--host-root", primary];
     if legacy {
         argv.push("--legacy");
     }
     if layout.manager == "launchd" {
-        let value = json!({"Label":label,"ProgramArguments":argv,
-                        "RunAtLoad":true,"StartInterval":900,"WatchPaths":[queue],"WorkingDirectory":primary,
+        let mut value = json!({"Label":label,"ProgramArguments":argv,
+                        "RunAtLoad":true,"StartInterval":INTERVAL_SECONDS,"WorkingDirectory":primary,
                         "ProcessType":"Background","StandardOutPath":layout.state.join("worker.log"),"StandardErrorPath":layout.state.join("worker.log")});
+        if !layout.enrolled {
+            value["WatchPaths"] = json!([queue]);
+        }
         let tmp = tempfile::NamedTempFile::new_in(&layout.state).map_err(|e| e.to_string())?;
         fs::write(
             tmp.path(),
@@ -258,11 +269,24 @@ fn config_bytes(
         )?;
         return Ok(vec![fs::read(tmp.path()).map_err(|e| e.to_string())?]);
     }
-    Ok(vec![
-        format!("[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} host-maintenance --host-root {}{}\n",unit_arg(worker),unit_arg(primary),if legacy { " --legacy" } else { "" }).into_bytes(),
-        format!("[Path]\nPathChanged={}\n[Install]\nWantedBy=default.target\n",unit_escape(queue)).into_bytes(),
-        b"[Timer]\nOnStartupSec=60\nOnUnitActiveSec=900\n[Install]\nWantedBy=timers.target\n".to_vec(),
-    ])
+    let mut units = vec![format!(
+        "[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\nExecStart={} {operation} --host-root {}{}\n",
+        unit_arg(worker),
+        unit_arg(primary),
+        if legacy { " --legacy" } else { "" }
+    )
+    .into_bytes()];
+    if !layout.enrolled {
+        units.push(
+            format!(
+                "[Path]\nPathChanged={}\n[Install]\nWantedBy=default.target\n",
+                unit_escape(queue)
+            )
+            .into_bytes(),
+        );
+    }
+    units.push(format!("[Timer]\nOnStartupSec=60\nOnUnitActiveSec={INTERVAL_SECONDS}\n[Install]\nWantedBy=timers.target\n").into_bytes());
+    Ok(units)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -290,17 +314,7 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
         )
     } else {
         stop(&layout.state, "systemctl", &["--user", "daemon-reload"])?;
-        stop(
-            &layout.state,
-            "systemctl",
-            &[
-                "--user",
-                "enable",
-                "--now",
-                &format!("{}.path", layout.label),
-                &format!("{}.timer", layout.label),
-            ],
-        )
+        systemd_triggers(layout, "enable")
     }
 }
 
@@ -327,6 +341,9 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         namespace.clone(),
         prefix.clone(),
     ])?;
+    if layout.enrolled && legacy {
+        return Err("legacy cleanup cannot own an enrolled checkout".into());
+    }
     let primary = PathBuf::from(crate::host_cleanup::primary_checkout(Path::new(root))?);
     fs::DirBuilder::new()
         .recursive(true)
@@ -352,11 +369,13 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         .map(PathBuf::from)
         .ok_or("missing user home")?;
     let requests = no_symlink_parents(&layout.state, "requests")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&requests)
-        .map_err(|e| e.to_string())?;
+    if !layout.enrolled {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&requests)
+            .map_err(|e| e.to_string())?;
+    }
     let worker = stage_worker(&primary, &layout.state, pin, from_source)?;
     let configs = config_bytes(&layout, &primary, &worker, &requests, legacy)?;
     let mut old = Vec::new();
@@ -396,6 +415,12 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     }
     let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":if legacy {"legacy"} else {"chrono-worktree"},
         "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
+    service["interval_seconds"] = json!(INTERVAL_SECONDS);
+    service["operation"] = json!(if layout.enrolled {
+        "maintain"
+    } else {
+        "host-maintenance"
+    });
     let mut activation_attempted = false;
     let update = (|| {
         for (path, data) in layout.files.iter().zip(&configs) {
@@ -417,17 +442,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
             let stopped = if layout.manager == "launchd" {
                 stop(&layout.state, "launchctl", &["bootout", &layout.target])
             } else {
-                stop(
-                    &layout.state,
-                    "systemctl",
-                    &[
-                        "--user",
-                        "disable",
-                        "--now",
-                        &format!("{}.path", layout.label),
-                        &format!("{}.timer", layout.label),
-                    ],
-                )
+                systemd_triggers(&layout, "disable")
             };
             if let Err(error) = stopped {
                 errors.push(error);
@@ -453,9 +468,11 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         }
         return Err(errors.join("; "));
     }
-    let installed = crate::host_cleanup::enqueue(&primary)?;
     service["status"] = json!("installed");
-    service["notification"] = json!({"status":"queued","service_installed":installed});
+    if !layout.enrolled {
+        let installed = crate::host_cleanup::enqueue(&primary)?;
+        service["notification"] = json!({"status":"queued","service_installed":installed});
+    }
     Ok(service)
 }
 
