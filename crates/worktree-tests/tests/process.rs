@@ -263,7 +263,12 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
         chrono_worktree::with_maintenance_observer(
             move |kind, _| {
                 if kind == "service-before-lease" {
-                    arrived.send(()).unwrap();
+                    let contender = fs::File::open("/").unwrap();
+                    let excluded = matches!(
+                        contender.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    );
+                    arrived.send(excluded).unwrap();
                     finish.recv().unwrap();
                 }
             },
@@ -276,7 +281,7 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
             },
         )
     });
-    before_lease.recv_timeout(Duration::from_secs(10)).unwrap();
+    let excluded = before_lease.recv_timeout(Duration::from_secs(10)).unwrap();
     resume.send(()).unwrap();
     // The lock owner's successor can still take the queued hint; a crashed
     // waiter must not consume it before ownership is obtained.
@@ -289,6 +294,7 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
         worker.join().unwrap().unwrap()["status"],
         "maintenance-queue-empty"
     );
+    assert!(excluded, "service must exclude cleanup in independent clones");
 
     UnixDatagram::unbound()
         .unwrap()
