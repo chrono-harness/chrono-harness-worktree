@@ -252,6 +252,14 @@ mod runtime {
             Ok(s) => s,
             Err(e) => return failure(64, e),
         };
+        let _machine = match request
+            .apply
+            .then(crate::ownership::DirectoryLease::machine_cleanup)
+            .transpose()
+        {
+            Ok(lease) => lease,
+            Err(error) => return failure(74, error),
+        };
         let manifest: Manifest = match fs::read(request.manifest)
             .map_err(|e| e.to_string())
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))

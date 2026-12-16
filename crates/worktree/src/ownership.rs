@@ -200,6 +200,16 @@ pub(crate) struct DirectoryLease(Lease);
 
 #[cfg(not(verus_keep_ghost))]
 impl DirectoryLease {
+    /// The same local root inode across all users, projects and independent clones.
+    /// Never infer permission to clean from a descriptor supplied by the caller.
+    pub(crate) fn machine_cleanup() -> Result<Self, String> {
+        let root = Path::new("/");
+        if crate::process_fds::carries_directory(root)? {
+            return Err("nested machine cleanup refused; preserve work".into());
+        }
+        Self::blocking(root, true).map_err(|e| format!("machine cleanup lock on /: {e}"))
+    }
+
     pub(crate) fn shared(path: &Path) -> Result<Self, String> {
         Self::blocking(path, false)
     }

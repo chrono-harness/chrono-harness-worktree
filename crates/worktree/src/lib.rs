@@ -5,6 +5,24 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+/// The event worker locks only after observing a pending datagram.
+/// Manifest options are resolved separately by the manifest parser.
+pub fn direct_cleanup(command: &str, force: bool) -> (needed: bool)
+    ensures needed == (command@ == "maintain"@ || command@ == "host-maintenance"@
+        || command@ == "remove-named"@ || command@ == "remove-exact"@
+        || command@ == "sweep-expired"@ || (command@ == "clean-lanes"@ && force)
+        || command@ == "cleanup"@ || command@ == "cleanup-fetch"@
+        || command@ == "cleanup-fetch-interrupted"@ || command@ == "cleanup-remote"@
+        || command@ == "retire-evidence"@),
+{
+    command == "maintain" || command == "host-maintenance"
+        || command == "remove-named" || command == "remove-exact"
+        || command == "sweep-expired" || (command == "clean-lanes" && force)
+        || command == "cleanup" || command == "cleanup-fetch"
+        || command == "cleanup-fetch-interrupted" || command == "cleanup-remote"
+        || command == "retire-evidence"
+}
+
 pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
     ensures successful == match status {
         None => false,
@@ -335,6 +353,21 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn run(args: &[String]) -> CliOutput {
+    let force = args.last().is_some_and(|arg| arg == "--force");
+    let _machine = if args.first().is_some_and(|cmd| direct_cleanup(cmd, force)) {
+        match ownership::DirectoryLease::machine_cleanup() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!("E_WORKTREE: {error}\n"),
+                };
+            }
+        }
+    } else {
+        None
+    };
     if args
         .first()
         .is_some_and(|cmd| cmd == "acquire-maintenance-lease")

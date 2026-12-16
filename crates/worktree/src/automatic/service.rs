@@ -1144,6 +1144,7 @@ fn run_queued_events(
 ) -> Result<(), String> {
     // Only the activated worker waits. Leave hints queued while an explicit
     // round owns the lease, including if this process is interrupted waiting.
+    let _machine = crate::ownership::DirectoryLease::machine_cleanup()?;
     let path = singleton_path(root, &policy.state_directory)?;
     observe_boundary("service-before-lease", &path);
     let executor = Lease::exclusive_blocking(&path)?;
