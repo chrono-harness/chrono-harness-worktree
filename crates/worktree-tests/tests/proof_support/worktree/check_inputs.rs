@@ -13,6 +13,39 @@ use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn maintenance_checks_nested_writes_again_after_source_validation() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::{fs, time::SystemTime};
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let stage = InputWorkspace::allocate(root).unwrap();
+    let path = stage.path().to_owned();
+    let nested = path.join("nested");
+    let output = nested.join("object");
+    fs::create_dir(&nested).unwrap();
+    fs::write(&output, "old").unwrap();
+    drop(stage);
+    let age = |p| {
+        fs::File::open(p)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap()
+    };
+    for p in [&path, &nested, &output, &path.join("owner")] {
+        age(p);
+    }
+    let count = expire_input_workspaces(root, 21600, |_| {
+        fs::write(&output, "new").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(fs::read(&output).unwrap(), b"new");
+    assert_eq!(expire_input_workspaces(root, 1, |_| Ok(())).unwrap(), 0);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn local_capture_requires_a_released_directory_and_protects_other_roots() {
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, os::unix::fs::symlink};
