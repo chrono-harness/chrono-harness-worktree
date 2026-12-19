@@ -1,0 +1,6 @@
+生命周期命令默认使用 --host-root . --config .chrono-harness/worktree.json，须显式启用自动清理。
+用 status 核对保管责任及待办。出现 E_WORKTREE 时保留原收据与路径。
+创建后登记失败时用原计划执行 resume-start。移除前先检查租约。
+统一维护使用已接入的系统套接字激活，事件策略在 maintenance.json。
+事件入队不代表已移除工作树。这里不判断 PR 或合并结果。
+英文帮助：chrono-worktree --help

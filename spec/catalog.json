@@ -4,44 +4,44 @@
   "requirements": [
     {
       "id": "worktree/cleanup-manifest",
-      "title": "按清单预览或删除临时目录中的文件和登记工作树",
-      "behavior": "保留每一个输入路径和顺序。默认预览，显式删除复用登记工作树的身份检查、锁和原生删除；普通文件与目录按自身修改时间决定。",
+      "title": "Preview or delete temporary files and registered worktrees from a manifest",
+      "behavior": "Preserve every input path in order. Preview by default. Explicit deletion reuses identity checks, locking and native removal for registered worktrees. Ordinary files and directories use their own modification times.",
       "acceptance": [
-        "临时根、根外路径、符号链接、仍在年龄窗口内的普通项、主检出和包含登记工作树的父目录都有逐项原因。",
-        "新建的登记工作树可预览并删除。重复清理报告 missing。目录中的新文件不改变目录自身的年龄判定。"
+        "Give an individual reason for the temporary root, paths outside it, symlinks, ordinary entries inside the age window, the main checkout and parents containing registered worktrees.",
+        "A newly registered worktree can be previewed and removed. Repeating cleanup reports missing. New files inside a directory do not change the age test on the directory itself."
       ],
       "requires": [],
       "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/282"]
     },
     {
       "id": "worktree/require-common-dir",
-      "title": "从独立的宿主锚点核对 Git 公共目录",
-      "behavior": "调用方给出锚点检出或预期公共目录。比较规范化后的物理路径，工作树可以尚未登记。",
+      "title": "Check the Git common directory against an independent host anchor",
+      "behavior": "The caller supplies an anchor checkout or expected common directory. Compare canonical physical paths even before worktree enrollment.",
       "acceptance": [
-        "主检出、其关联工作树与符号别名返回 0。独立 clone 返回 1 并报告双方的公共目录。",
-        "锚点或目标不可用时返回 2 并报告原因。核验不写维护状态。"
+        "The main checkout, linked worktrees and symbolic aliases return 0. An independent clone returns 1 and reports both common directories.",
+        "An unavailable anchor or target returns 2 and explains why. Verification writes no maintenance state."
       ],
       "requires": [],
       "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/263"]
     },
     {
       "id": "worktree/initial-remote-default",
-      "title": "从新仓默认分支创建首次配置 PR 的工作树",
-      "behavior": "宿主在 worktree.json 启用 initial_remote_default 后，start 对无父提交读取登记远端的 HEAD 与完整提交，抓取该分支，复核 HEAD 并从同一提交建立工作树。",
+      "title": "Create the first configuration PR worktree from a new repository's default branch",
+      "behavior": "With initial_remote_default enabled in worktree.json, start reads HEAD and the full commit from the registered remote for a parentless source, fetches that branch, rechecks HEAD and creates a worktree at the same commit.",
       "acceptance": [
-        "本地源提交、远端声明和实际抓取必须对应同一无父提交。远端改名、提交前移或缺少符号 HEAD 时报告失败。",
-        "未选择此项或本地源提交有父提交时，按工作流登记的固定目标分支创建。两端仍须登记相同的工作树配置和工作流目标。"
+        "The local source, remote declaration and actual fetch must identify the same parentless commit. A remote rename, advanced commit or missing symbolic HEAD fails.",
+        "If disabled or the local source has parents, use the workflow's registered fixed target branch. Both endpoints must still register identical worktree configuration and workflow targets."
       ],
       "requires": [],
       "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/253"]
     },
     {
       "id": "worktree/sync-default-branch",
-      "title": "创建任务工作树时快进本地默认分支",
-      "behavior": "start、reconstruct 和基于登记远端分支的 allocate 成功后，默认用本次取得的提交快进已有的同名本地默认分支。宿主可以在工作树配置中关闭同步。",
+      "title": "Fast-forward the local default branch on task worktree creation",
+      "behavior": "After start, reconstruct or allocate from a registered remote branch succeeds, fast-forward the existing local default branch of the same name to the fetched commit by default. Hosts can disable synchronization in worktree configuration.",
       "acceptance": [
-        "远端 HEAD 声明的分支和提交都与本次抓取相符时才同步。主检出在该分支时同时快进索引和文件。",
-        "显式关闭时跳过同步。保全本地独有历史、未提交工作、其他工作树和进行中的 Git 操作；收据单独报告同步结果。"
+        "Synchronize only if both branch and commit advertised by remote HEAD match this fetch. When the main checkout uses that branch, fast-forward its index and files too.",
+        "Skip synchronization when explicitly disabled. Protect local-only history, uncommitted work, other worktrees and ongoing Git operations. Report synchronization separately in the receipt."
       ],
       "requires": [],
       "evidence": [
@@ -50,10 +50,10 @@
     },
     {
       "id": "worktree/adopt-unregistered-checkout",
-      "title": "补登其他客户端创建的工作树",
-      "behavior": "维护按 Git 的工作树库存与逐地址登记比对，指出漏项、空记录、漂移附件和未知所有权。受管使用前显式导入当前保管。",
+      "title": "Enroll worktrees created by other clients",
+      "behavior": "Maintenance compares Git's worktree inventory with per-address enrollments and identifies omissions, empty records, drifting attachments and unknown ownership. Explicitly import current custody before managed use.",
       "acceptance": [
-        "另一个客户端创建的工作树可在维护差异中看到；补登保留历史创建者、任务结果或消费者状态的 unknown。"
+        "A worktree from another client appears in the maintenance differences. Enrollment preserves unknown historical creators, task outcomes and consumer states."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -67,11 +67,11 @@
     },
     {
       "id": "worktree/checkout-detached",
-      "title": "从固定历史提交建立独立工作树",
-      "behavior": "自行管理工作树的宿主在主检出运行 checkout-detached，以主检出已提交的配置选择 Git 和报告目录，将本地对象库中的完整提交 OID 检出到尚未创建的目标目录。历史提交可以早于宿主配置。",
+      "title": "Create a separate worktree at a pinned historical commit",
+      "behavior": "Hosts managing their own worktrees run checkout-detached from the main checkout. Its committed configuration selects Git and the report directory. Check out a full commit OID from the local object store into a new destination. The commit can predate host configuration.",
       "acceptance": [
-        "成功后 Git 登记和实际路径指向同一物理工作树，与主检出共享仓库，detached HEAD 等于指定 OID。",
-        "已启用 automatic_cleanup、目标已占用或 OID 对应非提交对象时拒绝操作。部分失败保留原现场，后续使用及移除归调用宿主。"
+        "On success, Git registration and the actual path identify the same physical worktree sharing the main repository, with detached HEAD at the requested OID.",
+        "Reject automatic_cleanup, an occupied destination or a noncommit object. Preserve partial failures in place. The calling host owns subsequent use and removal."
       ],
       "requires": [],
       "evidence": [
@@ -81,35 +81,35 @@
     },
     {
       "id": "worktree/checkout-lifecycle",
-      "title": "登记物理工作树及其未办事项",
-      "behavior": "协调宿主在创建前保存 intent，为每个实际工作树维护独立的持久登记。创建、重建、导入、使用、交接和清理均沿该记录进行。记录保存仓库、物理附件与代际、路径、分支或 HEAD、原操作回执、使用保护及已有交付证据。",
+      "title": "Register physical worktrees and outstanding obligations",
+      "behavior": "The coordinating host persists intent before creation and maintains an independent durable record for each physical worktree. Creation, reconstruction, import, use, handoff and cleanup follow that record. Store repository, physical attachment and generation, path, branch or HEAD, original receipts, usage protection and existing delivery evidence.",
       "acceptance": [
-        "日常入口向当前创建者列出待维护的工作树、工作状态、清理状态、阻碍和下一步。保留创立时的明确身份，导入者只接管当前保管。",
-        "登记缺失、损坏或忙碌时报告已知对象和缺口，其他可观察目标仍可操作。",
-        "start 已创建并解锁工作树而后续登记失败时，协调者可用原收据、目标目录、分支和修复提交完成登记。重复恢复须沿用原创建时间、分叉点与已发布的出生记录。",
-        "清理中断后可从协调宿主接续原操作；核实 Git 登记及物理路径均移除后才报告已回收。"
+        "Routine commands show the current creator pending worktrees, work state, cleanup state, blockers and next steps. Keep the explicit creation identity. An importer takes current custody only.",
+        "When records are missing, corrupt or busy, report known objects and gaps. Other observable targets remain operable.",
+        "If enrollment fails after start creates and unlocks a worktree, the coordinator can finish it with the original receipt, destination, branch and repair commit. Repeated recovery reuses the original creation time, fork point and published birth record.",
+        "Resume interrupted cleanup from the coordinating host. Report reclamation only after verifying removal of both the physical path and Git registration."
       ],
-      "details": "必要源码、提交、证据和活跃消费者须有明确保留及释放条件。完成工作与清理检出分别登记。后续入口可恢复漏调 finish 的责任，提醒本身不授予删除资格。",
+      "details": "Specify retention and release conditions for required source, commits, evidence and active consumers. Register work completion separately from checkout cleanup. Later commands can recover missed finish obligations. A reminder grants no deletion authority.",
       "requires": []
     },
     {
       "id": "worktree/checkout-reuse",
-      "title": "复用兼容工作树并交接协作范围",
-      "behavior": "按实际仓库、分支或固定提交、输入与工具绑定、已有工作的保存情况和读写范围选择工作树。在授权隔离区复用兼容检出，需要隔离时从当时最新 dev 创建 feature 或 integration 分支。",
+      "title": "Reuse compatible worktrees and hand off collaboration scope",
+      "behavior": "Select by actual repository, branch or pinned commit, inputs and tool bindings, preservation of existing work and read/write scope. Reuse compatible checkouts in an authorized isolated area. When isolation is needed, create a feature or integration branch from the latest dev at that time.",
       "acceptance": [
-        "只读固定提交直接读取 Git 对象。构建等有写入的操作受到相应使用保护。",
-        "参与者声明语义读写范围；交接分别给出源码、任务、检查、落地和清理的已知结果。"
+        "Read fixed commits directly from Git objects. Protect operations that write, including builds, for their actual use.",
+        "Participants declare semantic read and write scope. Hand off known source, task, check, landing and cleanup results separately."
       ],
-      "details": "写 index、更新 ref 与切换整树仅在相应操作期间排除冲突。每个参与者及仍用资源的子孙持续持有自己的保护。",
+      "details": "Exclude conflicts only during index writes, ref updates and whole-tree switches. Each participant and descendant still using a resource maintains its own protection.",
       "requires": []
     },
     {
       "id": "worktree/checkout-snapshot-gitlinks",
-      "title": "核对固定快照中的 Git 子模块",
-      "behavior": "工作树在交付本地检查输入前，按固定父树中的 .gitmodules、gitlink 和当前索引认定子模块边界。子模块提交用独立工作树的 Git 状态核对，父仓文件仍逐个核对。",
+      "title": "Check Git submodules in pinned snapshots",
+      "behavior": "Before delivering local check inputs, identify submodule boundaries from the pinned parent tree's .gitmodules and gitlinks and the current index. Check submodule commits against the independent worktree's Git state and verify parent files individually.",
       "acceptance": [
-        "索引 stage 0 的模式和 OID 与父树一致时，接受实际存在的空子模块目录，或 Git 根为该路径且 HEAD 等于 gitlink 的干净子模块检出。",
-        "未声明路径、缺失路径、符号链接替换、错误提交、索引冲突和脏子模块拒绝交付，并指明路径。空目录的快照只绑定父仓 gitlink，使用子模块文件的操作需要独立验证其输入。"
+        "When stage 0 index mode and OID match the parent tree, accept an existing empty submodule directory or a clean submodule checkout rooted there with HEAD equal to the gitlink.",
+        "Reject undeclared or missing paths, symlink replacements, wrong commits, index conflicts and dirty submodules with the offending path. Empty directory snapshots bind only the parent gitlink. Operations using submodule files must verify their inputs separately."
       ],
       "requires": [],
       "evidence": [
@@ -118,23 +118,23 @@
     },
     {
       "id": "worktree/cleanup-leases",
-      "title": "以逐目标租约保护缓存处置",
-      "behavior": "automatic_cleanup/v2 以目标 metadata 租约和物理附件代际的共享或独占租约管理使用与回收。普通操作、check 和 bootstrap 将使用保护传给仍在访问资源的自有子孙，统一维护在取得独占后恢复未调用 finish 的处置。",
+      "title": "Protect cache disposal with per-target leases",
+      "behavior": "automatic_cleanup/v2 uses target metadata leases and shared or exclusive leases on physical attachment generations for use and reclamation. Ordinary operations, check and bootstrap pass protection to descendants still accessing resources. Unified maintenance takes exclusive access before recovering missed finish disposal.",
       "acceptance": [
-        "活跃子进程保持租约时释放父进程不会使目标合格。",
-        "独占后，仅两端已登记且具备对应释放条件的 dispose 或 finish-dispose 产物可回收；每次恢复有独立原件及处置回执。"
+        "Releasing the parent while an active child holds a lease leaves the target ineligible.",
+        "After exclusivity, reclaim only dispose or finish-dispose artifacts registered at both endpoints that meet their respective release conditions. Each recovery has independent originals and a disposal receipt."
       ],
-      "details": "finish-dispose 的资格来自明确 finish 释放、实际检出处置，或严格超过宿主登记的删除阈值并完成源码保全。只保留 bin 或证据的检出仍可释放其他合格缓存。",
+      "details": "finish-dispose eligibility comes from explicit finish release, actual checkout disposal or strictly exceeding the host deletion threshold with source preserved. Checkouts retained solely for bin or evidence can still release other eligible caches.",
       "requires": []
     },
     {
       "id": "worktree/cleanup-state",
-      "title": "分别报告交付和工作树移除",
-      "behavior": "工作树实际存在时持续登记其清理阶段。缓存释放或 PR 合并后仍要核实际消费者、提交是否保全及保留条件。",
+      "title": "Report delivery and worktree removal separately",
+      "behavior": "Continue tracking cleanup stages while the worktree exists. After cache release or PR merge, verify actual consumers, commit preservation and retention conditions.",
       "acceptance": [
-        "缓存清理完成、已合并 PR、已移除检出可在状态中区分。仍存在的检出列出当前阻碍或可执行的下一步。",
-        "显式清理在持有排他租约时绑定现役终结记录。历史原件经恢复入口核实后，后续维护可报告地址缺失并保留旧物理附件记录。其他工作的收据、同址重用和未完成的删除均须保全。",
-        "恢复历史地址缺失时逐条核对已完成缓存操作的所有者、代次、意图和成功原件。仍有待办或原件无法绑定时保留登记。"
+        "Status distinguishes completed cache cleanup, merged PR and removed checkout. Existing checkouts show current blockers or an actionable next step.",
+        "Explicit cleanup binds the active terminal record under an exclusive lease. Once recovery verifies historical originals, maintenance can report a missing address and retain the previous physical attachment record. Preserve receipts for other work, address reuse and unfinished deletions.",
+        "When recovering a missing historical address, verify owner, generation, intent and original success evidence for each completed cache operation. Keep registration if work remains or originals cannot be bound."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -150,11 +150,11 @@
     },
     {
       "id": "worktree/concurrent-host-acceptance",
-      "title": "在实际宿主验证并行工作树保全和回收",
-      "behavior": "宿主用已安装的工作树工具同时运行实际工作，检查兼容复用、源码保全及漏调 finish 后由登记调度触发的维护。",
+      "title": "Verify parallel worktree protection and reclamation on a real host",
+      "behavior": "The host runs actual work concurrently with the installed tool and checks compatible reuse, source protection and scheduled maintenance after a missed finish.",
       "acceptance": [
-        "两个并行消费者中一个退出时另一个仍可访问原资源。",
-        "漏调 finish 后由实际宿主触发维护，按政策回收合格产物，并可核对未完成源码和原结果。"
+        "When one of two concurrent consumers exits, the other retains access to the original resource.",
+        "After a missed finish, the actual host triggers maintenance. Reclaim eligible artifacts under policy while keeping unfinished source and original results verifiable."
       ],
       "requires": [
         "runner/operation-object-state",
@@ -169,11 +169,11 @@
     },
     {
       "id": "worktree/concurrent-worktree-access",
-      "title": "协调编辑和 Git 索引、引用的冲突",
-      "behavior": "协作者在实际工作树所有者处保护读写范围、Git index、受影响 ref 和整树变换。互不冲突的编辑可并行。",
+      "title": "Coordinate edits with conflicting Git index and reference operations",
+      "behavior": "Collaborators protect read and write scopes, the Git index, affected refs and whole-tree transformations at the actual owner. Independent edits can proceed concurrently.",
       "acceptance": [
-        "两个操作争用同一 index、ref 或重建目标时只在冲突期互斥。",
-        "释放一个参与者的租约后，仍访问检出的其他参与者和子进程继续受保护。"
+        "Two operations contending for one index, ref or reconstruction target exclude each other only for the conflict duration.",
+        "Releasing one participant's lease keeps other participants and children still accessing the checkout protected."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance"
@@ -185,11 +185,11 @@
     },
     {
       "id": "worktree/fixed-revision-read",
-      "title": "读取固定修订并复用已有检出",
-      "behavior": "只读搜索与 diff 使用现有检出和固定 Git 对象。续接任务前核验物理检出、已保存工作、提交及任务输入。",
+      "title": "Read pinned revisions and reuse existing checkouts",
+      "behavior": "Use existing checkouts and pinned Git objects for read-only searches and diffs. Verify physical checkout, saved work, commits and task inputs before resuming.",
       "acceptance": [
-        "读取另一修订后，共享检出的分支、索引及已有修改原样可用。",
-        "在复用目录创建新分支时能核对起点是当时最新 dev，原适用检查仍执行。"
+        "After reading another revision, the branch, index and existing changes in the shared checkout remain intact.",
+        "When creating a branch in a reused directory, verify it started at the then-current dev and continue to run the applicable checks."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -203,10 +203,10 @@
     },
     {
       "id": "worktree/handoff-observations",
-      "title": "交接时核实工作和消费者",
-      "behavior": "交接记录源码是否保全、自有任务是否结束、检查原结果、实际落地提交及仍在使用的对象。保留每个缺口及恢复条件。",
+      "title": "Verify work and consumers at handoff",
+      "behavior": "Record source preservation, completion of owned tasks, original check results, actual landed commit and objects still in use. Retain each gap and its recovery condition.",
       "acceptance": [
-        "已保存提交且检查通过、仍有使用方或未取得落地证据时，分别输出已核实项与未完成项；工作树仍受原保护。"
+        "If a commit is saved and checks passed but consumers remain or landing evidence is missing, report verified and outstanding items separately. Keep existing worktree protection."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -223,17 +223,17 @@
     },
     {
       "id": "worktree/host-allocation",
-      "title": "按宿主基线创建和复用贡献工作树",
-      "behavior": "宿主声明分支命名空间、允许的任务类型、兼容文件、提交年龄窗口、租约及准备命令。调用方选择基线和精确目的地或允许从登记库存复用。",
+      "title": "Create and reuse contributor worktrees from a host baseline",
+      "behavior": "The host declares branch namespace, allowed task types, compatibility files, commit age window, leases and preparation command. The caller chooses the baseline and exact destination or allows reuse from registered inventory.",
       "acceptance": [
-        "外部工作树选择器通过本地 Unix 套接字领取已加锁的协调者文件描述符。生产进程退出后，维护或其它选择器仍须等待最后一个持有方关闭描述符。争用返回 75，异常锁文件返回 73。",
-        "宿主的后备分配命令在同一物理目的地的初始化租约内运行。按目录 0700 和文件 0600 创建租约，已有权限保持。争用返回 73，其他目的地可并行。调用目录、参数、标准流、宿主传入的环境与子命令退出值保持原协议。",
-        "预检拒绝参数缺失、无效的低空间覆盖和低于宿主阈值的显式新目录。低空间拒绝只入队一次，允许覆盖或等待复用选择时把控制交还给分配后端。",
-        "后端只读磁盘检查依序采样路径或最近的现有祖先，成功时逐条报告空间和覆盖标志。低空间拒绝返回 73 并附宿主提示，不创建目标、不入队、不输出部分成功结果。",
-        "已登记恢复在基准解析失败且宿主提供恢复提示时，重读 Git 预检结果，报告真实失败原因、待办与保留路径，且保持维护队列不变。已登记恢复在持有同一登记租约、基准提交确实不是祖先时报告 incompatible_base。显式目的地已有目录但无本仓登记时报告 repository_identity，文件及末端符号链接报告 missing_or_linked_tree，保留目标并通知维护一次。显式目的地仅检查该登记，可领取的命名目录使用同一领取和恢复协议。省略目的地时，有同名登记的请求交给续作入口。可领取的干净同伴原位接受准备，返回原分支、HEAD、复用理由和候选拒绝记录。失败后按原物理目录及 Git 登记恢复。",
-        "显式空目的地在协调及初始化租约内接受宿主准备。开始后失败保留请求、登记与贡献者文件，同一请求可恢复。归还操作不排队，有归属的每次调用只通知一次维护。",
-        "当前任务分支可保留脏源码并在相容基线上续作。不同分支只能在干净、未锁定、无进行中的 Git 操作、HEAD 标记或年龄及兼容文件均符合策略时复用。",
-        "实际登记路径、分支、HEAD 及基线可核对。新分配检查可用磁盘，保留既有分支和失败后现场。宿主启用 Git fsmonitor 时，分配与准备期间产生的 Git 命令禁止自动启动监控守护进程，以便事务退出后可复用同一目的地。"
+        "External worktree selectors receive a locked coordinator descriptor over a local Unix socket. After the producer exits, maintenance or another selector must still wait until the last holder closes the descriptor. Contention returns 75 and an abnormal lock file returns 73.",
+        "Run the fallback host allocator under an initialization lease for the same physical destination. Create lease directories with 0700 and files with 0600. Preserve existing permissions. Contention returns 73. Other destinations can proceed concurrently. Preserve working directory, arguments, standard streams, host environment and child exit value under the existing protocol.",
+        "Preflight rejects missing arguments, invalid low-space overrides and explicit new destinations below the host threshold. A low-space refusal queues once. An allowed override or a pending reuse choice hands control back to the allocation backend.",
+        "Read-only backend disk checks sample paths or their nearest existing ancestors in order. On success report each capacity and override flag. Insufficient space returns 73 with host guidance, creates no destination, queues nothing and emits no partial success.",
+        "When a registered resume cannot resolve the base and the host supplies recovery hints, reread Git preflight and report the actual failure, pending work and retained paths without changing the maintenance queue. Under the same enrollment lease, report incompatible_base only if the base really is not an ancestor. For an explicit destination report repository_identity for an existing directory without local registration and missing_or_linked_tree for a file or final symlink. Preserve the target and notify maintenance once. Inspect only the requested enrollment. A claimable named directory uses the same claim and recovery protocol. Without a destination, route an existing same-name request to resume. Prepare a claimable clean peer in place and return its former branch, HEAD, reuse reason and candidate rejections. After failure recover against the original physical directory and Git registration.",
+        "An explicit empty destination receives host preparation under coordination and initialization leases. Failure after startup retains the request, registration and contributor files so the same request can resume. Returning work skips the queue. Notify maintenance only once per attributable invocation.",
+        "The current task branch can keep dirty source and resume on a compatible base. Cross-branch reuse requires a clean unlocked checkout without pending Git operations and with compliant HEAD marker or age and compatibility files.",
+        "Verify the registered path, branch, HEAD and baseline. Check available disk for a new allocation and retain existing branches and failure state. When the host enables Git fsmonitor, suppress automatic daemon startup in Git commands during allocation and preparation so the destination can be reused after the transaction exits."
       ],
       "requires": [],
       "evidence": [
@@ -251,12 +251,12 @@
     },
     {
       "id": "worktree/host-agent-pending",
-      "title": "读取贡献者工作树的待办归属",
-      "behavior": "从 Git 工作树登记及其 version 1 agent-state.json 读取创建者与当前分支分配。调用方选择身份环境变量和 stale 配置键。",
+      "title": "Read ownership of pending contributor worktrees",
+      "behavior": "Read creator and current branch assignment from Git worktree registration and its version 1 agent-state.json. The caller selects identity environment variables and the stale configuration key.",
       "acceptance": [
-        "按优先级选取首个已设置的身份。附着分支只在 stale 标记等于当前 HEAD 时归还。分离 HEAD 的创建者仍能看到工作树。",
-        "切换分支后在登记目录锁内清除旧分配，返回原分支须重新认领。主检出不进入待办。",
-        "记录缺失、损坏、锁竞争和四秒扫描预算耗尽均返回不完整观察。以标准输出返回 JSON，以标准错误输出摘要和宿主提供的维护提示。逐检查出的提示可插入经过 shell 引号处理的路径与目录名；不完整观察使用独立提示。"
+        "Choose the first set identity by priority. Return an attached branch only when the stale marker equals its current HEAD. A detached worktree stays visible to its creator.",
+        "After switching branches, clear the former assignment under the registration directory lock. Returning to the original branch requires a new claim. Omit the main checkout from pending work.",
+        "Missing or corrupt records, lock contention or exhausting the four-second scan budget produce incomplete observations. Write JSON on stdout and summary and host maintenance hints on stderr. Per-checkout hints can interpolate shell-quoted paths and directory names. Incomplete observations use a separate hint."
       ],
       "requires": [
         "worktree/host-allocation"
@@ -268,11 +268,11 @@
     },
     {
       "id": "worktree/host-agent-attribution",
-      "title": "在原生分配时记录贡献者归属",
-      "behavior": "宿主用 allocate 的重复 --identity-env 参数或既有 attribution_identity_env 配置声明有序的身份输入。两处同时声明时在分配前拒绝。分配器在创建、重分配及同分支续作时更新 Git 登记目录中的版本一记录。",
+      "title": "Record contributor attribution during native allocation",
+      "behavior": "Declare ordered identity inputs via repeated allocate --identity-env arguments or the existing attribution_identity_env setting. Reject specifying both before allocation. Update the version one record in the Git registration directory on creation, reassignment and same-branch resume.",
       "acceptance": [
-        "新工作树登记后先写创建者与分配，再 checkout 和调用 post-checkout。分支重分配后、准备前写分配。成功续作只更新当前分支。",
-        "已知和未知创建者均保留，未知调用者保留已有同分支分配。登记更换、锁竞争和损坏记录在分配结果中表示观察失败。"
+        "After registering a new worktree, write creator and assignment before checkout and post-checkout. On reassignment write the assignment before preparation. A successful resume updates only the current branch.",
+        "Retain known and unknown creators. An unknown caller preserves any same-branch assignment. Report observation failure in the allocation result on registration replacement, lock contention or corrupt records."
       ],
       "requires": [
         "worktree/host-agent-pending",
@@ -284,15 +284,15 @@
     },
     {
       "id": "worktree/host-checkout-removal",
-      "title": "按物理路径、登记名称或 HEAD 年龄保全和清理贡献工作树",
-      "behavior": "精确名称须在任何删除前全部解析。在协调者和初始化租约下核验登记、HEAD 与源码，并仅对满足条件的关联检出执行原生 Git 移除。",
+      "title": "Protect and remove contributor worktrees by physical path, registered name or HEAD age",
+      "behavior": "Resolve all exact names before deleting anything. Verify registration, HEAD and source under coordinator and initialization leases. Use native Git removal only on eligible linked checkouts.",
       "acceptance": [
-        "remove-exact 只接受绝对路径与完整提交 OID，按原样匹配唯一登记。缺失、别名、锁定、主检出、调用检出、HEAD 改变或待保全源码均保留。不同路径的同名登记不影响选择。",
-        "默认模式保留主检出、调用检出、活动租约、未完成 Git 操作与含待保全源码的检出。符合年龄阈值的干净检出及显式选择的干净检出可以移除，原分支仍可读取。清理期间的 Git 命令禁止自动启动 fsmonitor 守护进程，正常 Git 子进程继续持有事务租约。",
-        "显式 legacy 具名或到龄删除从主检出执行。具名先解析整批名称，原生 Git 移除限时 1,800 秒，显式 force 允许无时限完成。到龄入口解析指定 Git 基准并回显单独的标签，按登记 HEAD 的提交时间移除严格超过六小时的关联检出。两者可移除脏树及 Git 锁定树，保留分支，不消费维护队列。clean-lanes 的显式兼容执行须同时指定 --legacy 和 --force，完整范围回执使用 full，未指定 --legacy 的强制执行仍保留待保全源码与锁定检出。",
-        "宿主显式登记的忽略目录可在本克隆的独立 Git 引用中保全常规文件及执行位。清理前再次核验字节树与引用，其余忽略文件保留在原检出。",
-        "裸主仓库从自己的 HEAD 读取维护策略。关联工作树与直接 worker 调用均核对 Git 公共目录和主仓库身份，完成本轮后确认请求。",
-        "主检出或关联工作树可向主检出登记的维护队列提交独立请求。服务未装或协调租约忙时仍可入队。成功返回 queued 和安装状态，创建失败则返回 unavailable 及退出码 1。"
+        "remove-exact accepts only absolute paths and full commit OIDs, matching one registration literally. Keep missing, aliased, locked, main and calling checkouts and those with changed HEAD or source to preserve. Same-name registrations at different paths do not affect selection.",
+        "Default mode preserves the main and calling checkouts, active leases, ongoing Git operations and source needing protection. Clean checkouts meeting the age threshold or explicitly selected can be removed while the original branch remains readable. Suppress automatic fsmonitor daemon startup in cleanup Git commands. Normal Git children keep the transaction lease.",
+        "Run explicit legacy named or age-based removal from the main checkout. Resolve all names first. Native Git removal times out after 1800 seconds unless explicit force allows unlimited completion. Age-based removal resolves the specified Git base, echoes a separate label and removes linked checkouts whose registered HEAD commit is strictly over six hours old. Both modes can remove dirty and Git-locked trees, keep branches and leave the maintenance queue untouched. Explicit clean-lanes compatibility execution needs both --legacy and --force. The full scope receipt uses full. Forced execution without --legacy still protects source needing preservation and locked checkouts.",
+        "Preserve regular files and executable bits from explicitly registered ignored directories in independent local Git refs. Recheck the byte tree and refs before cleanup. Leave other ignored files in their original checkout.",
+        "A bare main repository reads maintenance policy from its own HEAD. Linked worktrees and direct worker invocations check both Git common directory and main repository identity. Acknowledge the request after the round.",
+        "Main and linked checkouts can submit independent requests to the main checkout's registered maintenance queue even without a service or while the coordinator lease is busy. Success returns queued and installation state. Creation failure returns unavailable and exit 1."
       ],
       "requires": [
         "worktree/host-allocation"
@@ -305,13 +305,13 @@
     },
     {
       "id": "worktree/host-publication",
-      "title": "在登记检出中提交检查点并确认远端保全",
-      "behavior": "宿主操作在工作树租约内使用普通 Git 提交检查点、快进发布或按分支 HEAD 标记归还。宿主声明写者已汇合后才允许 finalize。",
+      "title": "Commit checkpoints in registered checkouts and confirm remote preservation",
+      "behavior": "Host operations under a worktree lease use ordinary Git to checkpoint, fast-forward publication or mark a branch returned by HEAD. Allow finalize only after the host declares that all writers have joined.",
       "acceptance": [
-        "检查点可显式等待正在持有的宿主维护租约释放，再在检出初始化租约下保存源码。",
-        "检查点拒绝未合并索引，清洁检出保持同一提交，消息文件按字节交给 Git。",
-        "发布只接受当前分支上的提交，目标分支已包含该提交时可直接确认。对发生分叉的目标保留双方提交；目标必须为独立远端。",
-        "未汇合写者或目标分支不符时，在提交和推送前拒绝 finalize。标记归还只改登记分支的宿主配置。"
+        "Checkpoint can explicitly wait for the held host maintenance lease to be released before saving source under the checkout initialization lease.",
+        "Reject an unmerged index. A clean checkout stays at the same commit. Pass the message file bytes unchanged to Git.",
+        "Publish commits only from the current branch. If the destination already contains the commit, confirm directly. Keep both commits when histories diverge. Require an independent remote.",
+        "Reject finalize before committing or pushing when writers remain or the destination branch differs. Marking a return changes only the registered branch's host configuration."
       ],
       "requires": [
         "worktree/host-allocation"
@@ -322,11 +322,11 @@
     },
     {
       "id": "worktree/import-detached-head",
-      "title": "导入分离 HEAD 并保护未解决索引",
-      "behavior": "按实际 detached 状态、提交与物理附件登记工作树，接受带未解决索引的显式导入并保护未完成源码。",
+      "title": "Import detached HEAD and protect an unresolved index",
+      "behavior": "Register a worktree by actual detached state, commit and physical attachment. Accept explicit imports with unresolved indexes and protect unfinished source.",
       "acceptance": [
-        "导入后原 HEAD、冲突索引及源码均可读取。",
-        "年龄保全分别保存原 HEAD、索引、工作区和 reflog 独有提交，不改变原分支和索引。合格处置保留本地恢复分支。"
+        "The original HEAD, conflicted index and source remain readable after import.",
+        "Age-based preservation saves original HEAD, index, working files and reflog-only commits separately without changing the original branch or index. Eligible disposal retains local recovery branches."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance"
@@ -338,11 +338,11 @@
     },
     {
       "id": "worktree/import-existing-policy",
-      "title": "导入带有旧配置的工作树",
-      "behavior": "显式导入以调用宿主现行政策绑定目标在原提交中保存的输入。后续消费或迁移核现行格式和原绑定，处置按两端实际登记路径进行。",
+      "title": "Import worktrees with older configurations",
+      "behavior": "Explicit import uses current calling host policy to bind inputs stored at the target's original commit. Later use or migration checks current format and original bindings. Disposal follows actual registered paths at both endpoints.",
       "acceptance": [
-        "带旧配置或较少产物的检出可登记并观察状态，原配置、源码、HEAD、索引保持可读。",
-        "需要绑定的目标输入有未提交修改时拒绝导入并给出具体原因。"
+        "Enroll and inspect checkouts with earlier configurations or fewer artifacts while keeping the original configuration, source, HEAD and index readable.",
+        "Refuse import with a specific reason if required target inputs have uncommitted changes."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance"
@@ -354,10 +354,10 @@
     },
     {
       "id": "worktree/interrupted-checkout",
-      "title": "接续中断的创建、交接和清理",
-      "behavior": "协调宿主在发布操作结果前持久记录仍未交接和待清理责任，后续入口按同一对象、原尝试和阻碍恢复。",
+      "title": "Resume interrupted creation, handoff and cleanup",
+      "behavior": "Before publishing results, the coordinating host persists outstanding handoff and cleanup obligations. Subsequent commands recover using the same object, original attempt and blockers.",
       "acceptance": [
-        "分别中断创建、交接、清理，或省略 finish，在新会话中可取得原身份和部分结果并继续；缺失的工作终态显示为 unknown。"
+        "After interrupting creation, handoff or cleanup separately, or omitting finish, a new session can retrieve original identity and partial results and continue. Missing terminal work state appears as unknown."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -371,13 +371,13 @@
     },
     {
       "id": "worktree/local-check-input-pair",
-      "title": "为本地完整检查采集两端原件",
-      "details": "采集工作区属于当前检出，按次持有目录租约。成功后释放临时工作区。失败或中断后由维护轮次按宿主终态保留期回收已确认归属且读者已结束的工作区。保留历史未知目录和已交给下游的配对原件。",
-      "behavior": "在完整检查的 check_inputs 中登记 inputs_program 后，工作树根据本次获取的目标分支和已提交候选，用同一个已安装采集器从各自检出读取登记的输入并配对。无父提交的首次库存和轻量检查沿原入口执行。",
+      "title": "Collect original inputs at both endpoints for full local checks",
+      "details": "The current checkout owns the per-run leased collection directory. Release temporary scratch after success. After failure or interruption, maintenance applies the host terminal retention period and reclaims only confirmed owned scratch whose readers have finished. Keep unknown historical directories and paired originals already handed downstream.",
+      "behavior": "With inputs_program registered in check_inputs for a full check, use the same installed collector to pair registered inputs from the checkouts of the fetched target branch and committed candidate. Parentless first inventory and lightweight checks keep their existing entry points.",
       "acceptance": [
-        "使用正式工作树 start 和普通 check 交付两端提交、配置及原件路径；候选前移后按新端点重新采集。",
-        "相同输入的并发请求绑定相同配对，错误端点、安装内容不符或失败的采集不得交付为成功。",
-        "有执行单元的本地单元与收集请求按固定 DELTA 投影采集，显式单元增加自己的义务；选中单元共享同一上下文。"
+        "Use the official worktree start and ordinary check to deliver both commits, configurations and original paths. Recollect against new endpoints when the candidate advances.",
+        "Concurrent requests for the same inputs bind the same pair. Wrong endpoints, mismatched installation or failed collection cannot be delivered as success.",
+        "For local unit and collection requests with execution units, collect against a fixed DELTA projection. Explicit units add their own obligations. Selected units share one context."
       ],
       "requires": [],
       "evidence": [
@@ -387,15 +387,15 @@
     },
     {
       "id": "worktree/maintenance-round",
-      "title": "按事件执行完整维护轮次",
-      "behavior": "在共享同一物理根目录的 macOS 或 Linux 主机上，所有用户、项目和独立克隆的显式清理、宿主维护和 OS 事件维护共用整机独占锁。依次取得整机、协调者和目标租约。执行者按有限批次消费事件，队列清空后退出，退出边界的新事件由 OS 再激活。",
+      "title": "Run a complete maintenance round on events",
+      "behavior": "On macOS or Linux hosts sharing a physical root, explicit cleanup, host maintenance and OS event maintenance share a machine-wide exclusive lock across users, projects and independent clones. Acquire machine, coordinator and target leases in order. Consume events in finite batches and exit once the queue drains. The OS reactivates the worker for events arriving at exit.",
       "acceptance": [
-        "对生产者已登记的整目录分配及本地采集工作区，取得独占并核实身份、原件与消费者后，内部最后写入满 21600 秒且保留期结束才自动回收。目录内改写重置空闲期，未知归属、跨卷、嵌套检出或活动读者保留。",
-        "事件等待整机或协调者租约期间不出队。嵌套清理拒绝再入，最后一个持有者退出即释放。普通业务、通知和只读预览无需取得整机锁。",
-        "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
-        "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。"
+        "For producer-registered whole-directory allocations and local collection scratch, take exclusive access and verify identity, originals and consumers. Automatically reclaim only after at least 21600 seconds since the last internal write and expiry of retention. Internal edits reset idle time. Keep unknown ownership, other volumes, nested checkouts and active readers.",
+        "Keep events queued while waiting for machine or coordinator leases. Reject reentrant nested cleanup and release on exit of the last holder. Ordinary work, notification and read-only preview require no machine lock.",
+        "Each round reports full inventory, usage units and time window, eligibility and blockers, actual actions and original receipts. Enumeration or measurement failure reports partial or unknown.",
+        "Join owned tasks before completing the operation. A wake failure preserves the original wake error, pending work and original business exit. Duplicate hints cannot cause unlimited retry."
       ],
-      "details": "单纯时间流逝不触发产品维护。宿主已登记的调度服务可以产生事件；收到事件与真正完成回收分别报告。",
+      "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately.",
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/23"
@@ -403,11 +403,11 @@
     },
     {
       "id": "worktree/partial-disposal",
-      "title": "证据移交后继续未完成的清理",
-      "behavior": "证据所有者迁移必要原件时核对身份、字节及消费者引用。仅释放这些原件后才继续适用的工作树清理，保留部分移除的恢复登记。",
+      "title": "Continue incomplete cleanup after evidence handoff",
+      "behavior": "When migrating required originals, the evidence owner verifies identity, bytes and consumer references. Resume applicable worktree cleanup only after releasing those originals. Keep recovery registration for partial removal.",
       "acceptance": [
-        "原件及引用已接管时可独立回收符合条件的旧产物。",
-        "路径或 Git 登记任一仍在时保留原清理状态。活跃或保留对象在滚动后仍能接续。"
+        "Once originals and references transfer, reclaim eligible old artifacts independently.",
+        "Retain cleanup state while either path or Git registration exists. Active or retained objects remain resumable after rotation."
       ],
       "requires": [
         "worktree/concurrent-host-acceptance",
@@ -423,34 +423,34 @@
     },
     {
       "id": "worktree/per-checkout-locks",
-      "title": "按物理工作树隔离登记和锁",
-      "behavior": "每个物理工作树独立保存生命周期登记及互斥。start、reconstruct、use、check、bootstrap、finish 只持久交接本目标责任并通知维护，由统一执行者处理跨目标回收。共享程序替换须排除全部实际使用方。",
+      "title": "Isolate registration and locks by physical worktree",
+      "behavior": "Keep independent lifecycle registration and mutual exclusion for each physical worktree. start, reconstruct, use, check, bootstrap and finish durably hand off only this target's obligations and notify maintenance. A unified worker handles cross-target collection. Replacing a shared program must exclude all actual users.",
       "acceptance": [
-        "一个目标忙碌、登记损坏或清理失败时，其余无依赖工作树仍可使用和维护。",
-        "全库存、产物和保留扫描期间，其他目标的合法业务可进入，无须等待 main metadata 的长期排他锁。"
+        "Other independent worktrees remain usable and maintainable when one target is busy, has corrupt registration or fails cleanup.",
+        "Valid operations on other targets can begin during full inventory, artifact and retention scans without waiting for prolonged exclusive main metadata access."
       ],
       "requires": []
     },
     {
       "id": "worktree/recover-checkout-state",
-      "title": "恢复工作树登记、证据与当前保管",
-      "behavior": "协调者在目标租约下核实物理附件、当前政策及固定 Git 输入，以独立回执恢复中断的 birth、导入、迁移和处置。新消费建立新代际并保留旧 intent 与结果。",
+      "title": "Recover registration, evidence and current custody",
+      "behavior": "Under the target lease, the coordinator checks physical attachment, current policy and fixed Git inputs and uses independent receipts to recover interrupted birth, import, migration and disposal. New use creates a fresh generation while preserving earlier intent and results.",
       "acceptance": [
-        "migrate --path 核验原 birth 与两端登记，将已核验的当前绑定原子写入逐地址 enrollment。中断保留原结果及引用，重入从该绑定继续。",
-        "v2 可独立选用 idle_after_seconds。首次观察、受管使用和最近写入后均满窗口才允许年龄复用及删除。创建时间模式仍须严格超过已登记的对应阈值。",
-        "原 HEAD、暂存、工作区字节、未跟踪源码和 reflog 独有提交由本地分支保全。删除前复查引用和内容。主检出、活跃或未知使用方、未处置的忽略文件及必要原件仍受保护。",
-        "导入政策绑定固定的来源提交与输入摘要。原证据缺失、租约未知、附件或引用漂移时保留原件和失败原因。"
+        "migrate --path verifies original birth and registration at both endpoints, then atomically writes the verified current binding to per-address enrollment. Interruption preserves original results and references. Reentry continues from that binding.",
+        "v2 can select idle_after_seconds independently. The full window must elapse after first observation, managed use and last write before age-based reuse or deletion. Creation-time mode still requires strictly exceeding the corresponding registered threshold.",
+        "Local branches preserve original HEAD, staged content, working bytes, untracked source and reflog-only commits. Recheck refs and content before deletion. Protect the main checkout, active or unknown users, unresolved ignored files and necessary originals.",
+        "Bind import policy to pinned source commit and input digest. Retain originals and failure reasons for missing original evidence, unknown leases or drifting attachments or refs."
       ],
-      "details": "明确接管 main 的历史缓存时，migrate --adopt-cache 核实物理 main、完整 HEAD、逐项 dispose 路径及消费者释放，产生不可覆盖回执。已结束使用的证据别名可按 retire-evidence 逐项核路径、长度、摘要、保留原件、所有者及真实删除结果。分支或 detached 状态、已登记但完全缺失的检出，以及有消费者的旧分页数据，在核实原身份与排除条件后才可进行相应所有者升级。",
+      "details": "To explicitly adopt historical main caches, migrate --adopt-cache verifies physical main, full HEAD, individual dispose paths and consumer release, producing a non-overwritable receipt. For retired evidence aliases, retire-evidence checks path, length, digest, retained original, owner and actual deletion for each. Upgrading owners for branch or detached states, registered but entirely absent checkouts and old paginated data with consumers requires original identity and exclusion checks.",
       "requires": []
     },
     {
       "id": "worktree/host-service-removal",
-      "title": "卸载克隆登记的宿主工作树服务",
-      "behavior": "从主检出或关联检出，读取主检出声明的维护目录，并向所属用户的服务管理器停用并删除该克隆的服务。",
+      "title": "Uninstall a clone's registered host worktree service",
+      "behavior": "From the main or a linked checkout, read the maintenance directory declared by the main checkout and use the owning user's service manager to deactivate and remove this clone's service.",
       "acceptance": [
-        "管理器、目标和文件列表必须同时对应克隆的服务身份。",
-        "停用失败时保留登记和配置。成功后队列和上轮状态保留。"
+        "Manager, target and file list must all match the clone's service identity.",
+        "Keep registration and configuration if deactivation fails. Keep the queue and last round state after success."
       ],
       "requires": [
         "worktree/host-allocation"
@@ -461,14 +461,14 @@
     },
     {
       "id": "worktree/host-service-installation",
-      "title": "登记宿主自动维护服务",
-      "behavior": "安装或刷新克隆的固定维护程序。按主检出提交的配置在用户服务中每两小时执行一次维护。已登记 automatic_cleanup 的宿主使用 maintain，分配型宿主保留 host-maintenance 队列。",
+      "title": "Register automatic host maintenance",
+      "behavior": "Install or refresh the clone's pinned worker. The user service runs every two hours against committed main checkout configuration. Hosts registering automatic_cleanup use maintain. Allocation hosts keep the host-maintenance queue.",
       "acceptance": [
-        "程序字节通过发行摘要校验后复制到共享运行目录。",
-        "launchd 与 systemd 的定时间隔均为 7200 秒。服务管理器激活成功后登记服务，分配型宿主同时排入一个请求。",
-        "受管宿主只开启定时维护，不监听分配队列，拒绝 legacy。卸载只处理原登记的服务文件。",
-        "受管定时服务按系统路径与主检出的 .chrono-harness/bin 查找工具，不继承安装会话的 PATH。不能作为单个搜索路径的主检出拒绝安装。",
-        "拒绝不一致的登记和此前无关的配置。管理器拒绝后可重试。"
+        "Verify worker bytes against the release digest before copying to the shared runtime directory.",
+        "Both launchd and systemd use 7200-second intervals. Register the service after successful manager activation and also enqueue one request for allocation hosts.",
+        "Managed hosts enable scheduled maintenance only, skip allocation queue monitoring and reject legacy mode. Uninstall handles only originally registered service files.",
+        "Managed scheduled services look up tools via system paths and the main checkout's .chrono-harness/bin without inheriting the installer's PATH. Reject installation if the main checkout cannot form one search path.",
+        "Reject inconsistent registration and unrelated preexisting configuration. Allow retry after manager refusal."
       ],
       "requires": [
         "worktree/host-allocation"
