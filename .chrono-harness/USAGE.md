@@ -1,34 +1,48 @@
-# chrono-harness-worktree 使用说明
+<a id="chrono-harness-worktree-使用说明"></a>
+# Using chrono-harness-worktree
 
-组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
+[简体中文](USAGE.zh-CN.md) · [Product guide](../README.md) · [Project and examples](https://github.com/chrono-harness/chrono-harness-main)
 
-创建、管理与清理任务工作树。
+Create, manage and clean up task worktrees. Target `dev` for everyday development and pull requests. Stable releases come from `main`.
 
-开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
+## Start from a fresh checkout
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。各分支、标签和 detached HEAD 使用相同规则。
+From the repository root, trust the checked-in mise configuration once, then install the selected tools.
 
-开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见根 [CLAUDE.md](../CLAUDE.md)。
+```sh
+mise trust
+mise run harness-setup
+```
 
-用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。
+Run setup at the start of each task. After it refreshes the rules, read [AGENTS.md](../AGENTS.md) or its [CLAUDE.md alias](../CLAUDE.md). Check local reminders with `mise exec -- chrono-pr pr-reminders`. Query GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` using the actual PR number and full head SHA.
 
-## 本地工作树维护
+## Read command help
 
-在主检出运行 `mise run harness-setup` 会按[发行固定值](maintenance-worker.toml)安装或刷新本克隆每两小时一次的维护。CI 和关联检出跳过安装。`CHRONO_WORKTREE_TIMER=off mise run harness-setup` 只跳过本次安装。要停用已有服务，在主检出运行 `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree`。
+For a build of this revision, run `chrono-worktree --help` for English or `chrono-worktree --help=zh-CN` for Chinese. Older pinned tools may lack this option. On `E_WORKTREE`, keep the receipt, check `status` and follow the [recovery guide](../README.md).
 
-升级后用 `mise exec -- chrono-worktree status --host-root .` 查看登记与保护原因。旧登记不会自动改写。核对目标检出的归属、尚未交接的工作和[清理策略](cleanup.json)后，在主检出逐项运行 `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy`，其中 `path` 是已登记检出的绝对路径。若迁移被拒绝，保留现场并按回执处理。
+## Choose tool versions
 
-原策略以创建后 23 小时和 24 小时分别判定复用与删除。现在两者都要求连续空闲 24 小时，首次观察、受管使用和最近写入均须满足窗口。只读访问需使用租约。仍在使用、身份未知、诊断未交接或保全失败的工作继续保留。维护不删除原分支。按回执 `source_preservation` 中的 `original_ref`、`index_ref` 和 `retained_ref` 在新目录[恢复并核对差异](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50)。
+The default `pinned` policy reads [the mise recipe](../.config/mise/conf.d/chrono-harness.toml). The `tool_versions` template answer selects stable, preview or an exact tag for each tool. To try each selected organization tool's latest prerelease, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. Replace `preview` with `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the repository selection. Branches, tags and detached HEAD follow the same rules.
 
-## 本仓验证
+<a id="本仓验证"></a>
+## Verify changes
 
-产品位于 [`crates/worktree`](../crates/worktree)。原生测试位于 [`crates/worktree-tests`](../crates/worktree-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 执行本仓的检查。 本地和 GitHub 使用同一份 Git DELTA、证明根与原生测试登记。单元执行所有者发布、生命周期、待办提醒的三对 Verus 根和原生测试，汇总作业读取原件。
+Run `mise exec -- ./check.sh` from the repository root. See the [product](../crates/worktree) and [native tests](../crates/worktree-tests). Local and GitHub checks share the Git DELTA, proof roots and native test registration. Units run the three pairs of Verus roots and native tests for owner publication, lifecycle and reminders. The aggregate job reads the original results.
 
-检查按平台读取登记，从 PATH 取得 Git，并记录实际的工具版本和执行结果。Worktree 的工作树枚举使用 `git worktree list --porcelain -z`，该选项从 Git 2.36 起可用。原生检查使用系统 Bash，Rust 和 Verus 由本仓构建配置选择配套工具链。发行摘要用于核对下载的资产，Verus 的证明输出合同用于核对本次检查的证明原件。[Git 2.36 手册](https://github.com/git/git/blob/v2.36.0/Documentation/git-worktree.txt) · [组织依赖准入决定](https://github.com/chrono-harness/chrono-harness-main/pull/278)
+Checks read the platform registration, locate Git on PATH and record actual versions and results. Worktree enumeration uses `git worktree list --porcelain -z`, available since [Git 2.36](https://github.com/git/git/blob/v2.36.0/Documentation/git-worktree.txt). Native checks use system Bash. Build configuration pairs Rust with Verus. Verify downloaded assets against release digests and proof originals against the Verus output contract. See the [dependency decision](https://github.com/chrono-harness/chrono-harness-main/pull/278).
 
+## Switch the managed language
 
-要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
+In a clean checkout, select English or Simplified Chinese. Commit the regenerated files and answers together.
 
 ```sh
 uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
 ```
+
+## Local worktree maintenance
+
+Run `mise run harness-setup` in the primary checkout to install or refresh this clone's two-hour maintenance service using the [pinned worker](maintenance-worker.toml). CI and linked checkouts skip installation. `CHRONO_WORKTREE_TIMER=off mise run harness-setup` skips this installation only. To stop an existing service, run `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree` in the primary checkout.
+
+After an upgrade, use `mise exec -- chrono-worktree status --host-root .` to review registrations and protection reasons. Existing registrations require explicit migration. Confirm the checkout's owner, pending work and [cleanup policy](cleanup.json) before running `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy` in the primary checkout for each registered absolute path. If migration fails, preserve the checkout and follow the receipt.
+
+Previously, reuse and deletion depended on creation age (23 and 24 hours respectively). Both now require 24 continuous idle hours since first observation, last managed use and last write. Readers must hold a lease. Active or unknown usage, pending diagnostic handoffs and preservation failures protect the checkout. Maintenance keeps the original branch. Use `original_ref`, `index_ref` and `retained_ref` from the receipt's `source_preservation` to [restore and check the changes](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50) in a new directory.

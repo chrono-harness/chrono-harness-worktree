@@ -1,0 +1,6 @@
+Lifecycle commands default to --host-root . --config .chrono-harness/worktree.json and require explicit automatic cleanup adoption.
+Use status to check custody and outstanding work. Keep the original receipt and path on E_WORKTREE.
+If enrollment failed after creation, use resume-start with the original plan. Check leases before removal.
+Unified maintenance uses adopted OS socket activation. Event-only policy is in maintenance.json.
+A queued event does not prove removal. No PR or merge verdict.
+Chinese help: chrono-worktree --help=zh-CN
