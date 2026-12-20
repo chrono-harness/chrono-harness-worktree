@@ -470,7 +470,10 @@ mod native {
     }
 
     fn valid_nullable_id(value: &Value) -> bool {
-        value.is_null() || value.as_str().is_some_and(|id| super::valid_id(id.as_bytes()))
+        value.is_null()
+            || value
+                .as_str()
+                .is_some_and(|id| super::valid_id(id.as_bytes()))
     }
 
     fn record(raw: &str, stamp: [u64; 2]) -> Result<Value, Error> {

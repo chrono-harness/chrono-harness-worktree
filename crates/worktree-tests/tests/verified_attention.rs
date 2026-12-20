@@ -19,7 +19,9 @@ fn attribution_keeps_the_original_scope_and_token_grammar() {
     assert!(!valid_id(format!("a{longest}").as_bytes()));
     assert!(!valid_id(format!("{longest}x").as_bytes()));
     assert!(valid_id(b"session-2:7._-Z"));
-    for invalid in ["", "a", ":b", "a:", "A:b", "0a:b", "a:b:c", "a:_b", "a:/", "a:b\0"] {
+    for invalid in [
+        "", "a", ":b", "a:", "A:b", "0a:b", "a:b:c", "a:_b", "a:/", "a:b\0",
+    ] {
         assert!(!valid_id(invalid.as_bytes()), "{invalid:?}");
     }
     assert!(!valid_id(&[b'a', b':', 0xff]));
