@@ -274,6 +274,14 @@ fn policy_namespace_binds_protocol_and_physical_address() {
     let moved_state = policy::policy_namespace_matches(&expected, &directory);
     assert(same && !old_protocol && !moved_owner && !moved_state);
     if !same || old_protocol || moved_owner || moved_state { panic!(); }
+    let active = policy::coordinator_history(true, &expected, &independent);
+    let data = policy::coordinator_history(false, &expected, &independent);
+    let wrong = policy::coordinator_history(false, &expected, &coordinator);
+    let relocated = policy::coordinator_history(false, &expected, &directory);
+    assert(active == Some(false) && data == Some(true) && wrong.is_none() && relocated.is_none());
+    if active != Some(false) || data != Some(true) || wrong.is_some() || relocated.is_some() {
+        panic!();
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

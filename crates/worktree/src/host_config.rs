@@ -80,14 +80,6 @@ fn select(entry: &str, policy: &Value) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn read(
-    entry: &str,
-    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<Resolved, String> {
-    read_policy(entry, false, read)
-}
-
-#[cfg(not(verus_keep_ghost))]
 pub(crate) fn read_policy(
     entry: &str,
     historical: bool,

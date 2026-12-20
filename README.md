@@ -8,6 +8,8 @@ Create, manage and clean up task worktrees. From the repository root, install th
 
 Set `"git":{"program":"git"}` in the worktree configuration and declare PATH or give an explicit path. Omit `sha256` and `expected_version`. Existing null values mean no constraint. Non-null values fail configuration parsing. Select current host policy by platform with `chrono-git-configs/v1` or point directly to a schema 5 document. Upgrade the registration reader and declarations together. Schema 3 and 4 documents are limited to historical inputs and migration. Identity selectors v2 and v3 have no safe platform-only mapping.
 
+For automatic protection, validate the fixed registrations of a separate Git coordinator as data only after checking common ownership. The invoking checkout always requires schema 5.
+
 The version probe records its actual output. Git commands must supply the capabilities they use. A failed command retains its diagnostic. Each probe and bound command checks the executable before and after running. This catches lasting changes, including during the last command, but cannot establish publisher identity or detect a transient replacement restored between reads. Keep trusted installation and download verification in place.
 
 ## Choose a checkout

@@ -1268,7 +1268,19 @@ pub(crate) fn registrations(
     head: &str,
     config_path: &str,
 ) -> Result<(Registrations, String), String> {
-    let resolved = crate::host_config::read(config_path, |path| r.blob(root, head, path))?;
+    fixed_registrations(r, root, head, config_path, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn fixed_registrations(
+    r: &mut Runner,
+    root: &Path,
+    head: &str,
+    config_path: &str,
+    historical: bool,
+) -> Result<(Registrations, String), String> {
+    let resolved =
+        crate::host_config::read_policy(config_path, historical, |path| r.blob(root, head, path))?;
     let mut values = resolved.values;
     let client = r.registration()?;
     let mut pending = Vec::new();
