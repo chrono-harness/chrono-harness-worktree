@@ -1,4 +1,4 @@
-//! Process-boundary fixture for the two host allocation scenarios.
+//! Process-boundary fixture for allocation and default-branch synchronization.
 
 #[cfg(not(verus_keep_ghost))]
 use std::{
@@ -36,7 +36,11 @@ fn lane(branch: &str) -> (accepted: bool)
 #[cfg(not(verus_keep_ghost))]
 fn head(admin: &Path) -> String {
     let pointer = fs::read_to_string(admin.join("HEAD")).unwrap();
-    pointer.trim_end().strip_prefix("ref: ").unwrap().to_owned()
+    pointer
+        .trim_end()
+        .strip_prefix("ref: ")
+        .unwrap_or("HEAD")
+        .to_owned()
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -136,7 +140,7 @@ fn main() -> ExitCode {
                     &fs::read(
                         common
                             .join("fixture-commits")
-                            .join(&dev)
+                            .join(oid(&common, &head(&admin)))
                             .join("worktree.json"),
                     )
                     .unwrap(),
@@ -211,15 +215,16 @@ fn main() -> ExitCode {
                 eprintln!("fixture: remote unavailable");
                 return ExitCode::from(128);
             }
-            let branch = if scenario == "renamed-default" {
+            let fetched = common.join(UPSTREAM).is_file();
+            let branch = if fetched && scenario == "renamed-default" {
                 "refs/heads/trunk"
             } else {
                 DEV
             };
-            let tip = if scenario == "remote-moved" {
+            let tip = if fetched && scenario == "remote-moved" {
                 "cccccccccccccccccccccccccccccccccccccccc".into()
             } else {
-                oid(&common, UPSTREAM)
+                oid(&common, "fixture-upstream")
             };
             println!("ref: {branch}\tHEAD\n{tip}\tHEAD");
             if scenario == "behind" {
@@ -285,7 +290,11 @@ fn main() -> ExitCode {
                 eprintln!("fixture: ignored file would be overwritten");
                 return ExitCode::from(1);
             }
-            assert_eq!(scenario, "behind");
+            if scenario == "commit-changed" {
+                // Simulate a concurrent writer restoring the previous commit before readback.
+                return ExitCode::SUCCESS;
+            }
+            assert!(matches!(scenario.as_str(), "behind" | "unchecked"));
             fs::write(common.join(DEV), format!("{target}\n")).unwrap();
             checkout(&common, &cwd, target);
         }
@@ -298,14 +307,36 @@ fn main() -> ExitCode {
             "--no-auto-maintenance",
             "--refmap=",
             "--",
-            ".",
-            mapping,
+            "upstream",
+            "refs/heads/dev:refs/remotes/upstream/dev",
         ] if primary => {
-            assert_eq!(scenario, "unchecked");
-            let target = oid(&common, UPSTREAM);
-            assert_eq!(*mapping, format!("{target}:{DEV}"));
-            assert_ne!(head(&admin), DEV);
-            fs::write(common.join(DEV), format!("{target}\n")).unwrap();
+            assert!(!matches!(
+                scenario.as_str(),
+                "current" | "disabled" | "offline"
+            ));
+            new_ref(&common, UPSTREAM, &oid(&common, "fixture-upstream"));
+        }
+        [
+            "-c",
+            "submodule.recurse=false",
+            "switch",
+            "--no-guess",
+            "--no-overwrite-ignore",
+            "--",
+            "dev",
+        ] if primary => {
+            assert!(matches!(
+                scenario.as_str(),
+                "unchecked" | "matching" | "branch-changed" | "dirty-hook"
+            ));
+            assert_eq!(head(&admin), "refs/heads/other");
+            fs::write(admin.join("HEAD"), format!("ref: {DEV}\n")).unwrap();
+            checkout(&common, &cwd, &dev);
+            if scenario == "branch-changed" {
+                fs::write(admin.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+            } else if scenario == "dirty-hook" {
+                fs::write(cwd.join("pin"), "local edits").unwrap();
+            }
         }
         ["rev-parse", "--verify", "--end-of-options", DEV] if primary => println!("{dev}"),
         ["check-ref-format", reference] if primary => {
@@ -326,7 +357,7 @@ fn main() -> ExitCode {
         ["rev-parse", "--verify", "--end-of-options", revision] if primary => {
             let base = revision.strip_suffix("^{commit}").unwrap();
             match base {
-                "upstream/dev" => println!("{}", oid(&common, UPSTREAM)),
+                "upstream/dev" | UPSTREAM => println!("{}", oid(&common, UPSTREAM)),
                 "dev" => println!("{dev}"),
                 other if other == dev => println!("{dev}"),
                 _ => panic!("unexpected base revision: {revision}"),
@@ -470,8 +501,10 @@ fn main() -> ExitCode {
 fn print_row(worktree: &Path, common: &Path, admin: &Path) {
     let reference = head(admin);
     let revision = oid(common, &reference);
-    print!(
-        "worktree {}\0HEAD {revision}\0branch {reference}\0\0",
-        worktree.display()
-    );
+    print!("worktree {}\0HEAD {revision}\0", worktree.display());
+    if reference == "HEAD" {
+        print!("detached\0\0");
+    } else {
+        print!("branch {reference}\0\0");
+    }
 }

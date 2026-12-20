@@ -1,4 +1,4 @@
-//! Physical checkout state and isolated production CLI calls for allocation tests.
+//! Physical checkout state and isolated CLI calls for allocation and default-branch sync.
 
 use vstd::prelude::*;
 
@@ -30,6 +30,8 @@ const IDENTITY: &str = "CHRONO_TEST_ATTRIBUTION_ID";
 #[cfg(not(verus_keep_ghost))]
 const FIRST_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 #[cfg(not(verus_keep_ghost))]
+pub const FETCHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+#[cfg(not(verus_keep_ghost))]
 const POLICY: &str = ".chrono-harness/worktree.json";
 
 #[cfg(not(verus_keep_ghost))]
@@ -54,7 +56,7 @@ pub struct Host {
     _temp: tempfile::TempDir,
     test: &'static str,
     pub base: PathBuf,
-    main: PathBuf,
+    pub main: PathBuf,
     pub common: PathBuf,
 }
 
@@ -128,6 +130,71 @@ impl Host {
         fs::write(marker, format!("{head}\n")).unwrap();
     }
 
+    pub fn sync_case(test: &'static str, scenario: &str) -> Self {
+        let host = Self::new(test, json!({}));
+        let config = host.main.join(POLICY);
+        let mut policy: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        policy["remote"] = json!("upstream");
+        if scenario == "disabled" {
+            policy["sync_default_branch"] = json!(false);
+        }
+        let policy = serde_json::to_vec(&policy).unwrap();
+        let commits = host.common.join("fixture-commits");
+        fs::write(&config, &policy).unwrap();
+        fs::write(commits.join(FIRST_HEAD).join("worktree.json"), &policy).unwrap();
+        let tip = if matches!(scenario, "current" | "matching" | "branch-changed") {
+            FIRST_HEAD
+        } else {
+            fs::create_dir(commits.join(FETCHED)).unwrap();
+            fs::write(commits.join(FETCHED).join("pin"), "two").unwrap();
+            fs::write(commits.join(FETCHED).join("worktree.json"), policy).unwrap();
+            FETCHED
+        };
+        fs::write(host.common.join("fixture-upstream"), tip).unwrap();
+        fs::write(host.common.join("fixture-sync-case"), scenario).unwrap();
+        if matches!(
+            scenario,
+            "unchecked"
+                | "matching"
+                | "dirty-other"
+                | "attached"
+                | "busy"
+                | "diverged"
+                | "branch-changed"
+                | "dirty-hook"
+        ) {
+            fs::write(
+                host.common.join("refs/heads/other"),
+                format!("{FIRST_HEAD}\n"),
+            )
+            .unwrap();
+            fs::write(host.common.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+        }
+        match scenario {
+            "dirty" | "dirty-other" | "assume-unchanged" => {
+                fs::write(host.main.join("pin"), "local edits").unwrap();
+            }
+            "detached" => fs::write(host.common.join("HEAD"), format!("{FIRST_HEAD}\n")).unwrap(),
+            "rebase" => fs::create_dir(host.common.join("rebase-merge")).unwrap(),
+            "attached" => {
+                let linked = host.base.join("task");
+                let admin = host.common.join("worktrees/task");
+                fs::create_dir(&linked).unwrap();
+                fs::create_dir(&admin).unwrap();
+                fs::write(admin.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+                fs::write(admin.join("HEAD"), "ref: refs/heads/dev\n").unwrap();
+                fs::write(
+                    linked.join(".git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+                fs::write(linked.join("pin"), "task edits").unwrap();
+            }
+            _ => {}
+        }
+        host
+    }
+
     pub fn invoke(
         &self,
         path: &Path,
@@ -149,6 +216,18 @@ impl Host {
         ]
         .to_vec();
         args.extend_from_slice(options);
+        self.call(&args, identity, exit)
+    }
+
+    pub fn sync_default(&self, exit: u8) -> Value {
+        self.call(
+            &["sync-default", "--host-root", self.main.to_str().unwrap()],
+            None,
+            exit,
+        )
+    }
+
+    fn call(&self, args: &[&str], identity: Option<&str>, exit: u8) -> Value {
         let mut command = Command::new(env::current_exe().unwrap());
         command
             .args(["--exact", self.test, "--nocapture"])
@@ -157,7 +236,7 @@ impl Host {
             .env("PATH", self.base.join("bin"))
             .env("HOME", self.base.join("home"))
             .env(CHILD, &self.base)
-            .env(REQUEST, serde_json::to_string(&args).unwrap());
+            .env(REQUEST, serde_json::to_string(args).unwrap());
         if let Some(identity) = identity {
             command.env(IDENTITY, identity);
         }

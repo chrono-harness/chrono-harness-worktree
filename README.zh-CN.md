@@ -13,9 +13,24 @@
 
 新仓可以在模板的 `.chrono-harness/worktree.json` 里登记 `"initial_remote_default": true`。首次安装后，从初始提交运行 `chrono-worktree start` 创建集成工作树，在新工作树运行 setup 并提交生成的绑定。工作树检查远端默认分支名和无父提交的完整 OID。后续提交使用工作流登记的目标分支。
 
-成功执行 `start`、`reconstruct`，或用 `allocate --base origin/trunk` 这样的远端分支分配工作树后，程序会核对登记远端的默认分支。抓取的分支名和提交均与远端 HEAD 一致时，程序快进已有的同名本地分支。主检出在该分支且干净时，索引和文件一起更新。如果默认分支由另一个任务工作树检出，程序会保留它。收据中的 `default_branch_sync` 给出结果及原因，包括本地领先、历史分叉、工作区有改动和远端已前移。使用固定提交或本地基线分配工作树时跳过同步。
+## 同步主检出
 
-要关闭自动同步，在宿主的 `.chrono-harness/worktree.json` 顶层设置并提交 `"sync_default_branch": false`。省略该字段时启用。
+宿主在任务开始和收尾时调用 `chrono-worktree sync-default --host-root ROOT`，确认默认分支推送或合并落地后也可立即调用。`ROOT` 可以是主检出或关联工作树的根目录。命令读取主检出已提交的 `.chrono-harness/worktree.json`。同步默认启用。在该文件顶层设置并提交 `"sync_default_branch": false` 后，`sync-default` 不访问网络。
+
+启用时，每次调用都核对登记远端的 HEAD。主检出的分支和提交都已相符时无需抓取。否则，只有抓取的分支名和完整提交 ID 均与远端 HEAD 相符，才允许切换或快进。`start`、`reconstruct` 和基于远端分支的分配（如 `allocate --base origin/trunk`）成功后，复用本次抓取结果做同一判断。使用固定提交或本地基线时跳过同步。
+
+只有主检出干净、空闲且位于具名分支时，程序才会切回已有的本地默认分支。原分支和关联工作树保持不变。程序不会强制切换、重置或自动暂存改动。操作后会回读分支和提交。
+
+请读取 JSON 收据中的 `default_branch_sync.status` 和 `default_branch_sync.reason`。`sync-default` 即使跳过或禁用同步，顶层也会报告 `status: succeeded`，退出 0。错误退出 2。
+
+| 同步状态 | 含义 |
+| --- | --- |
+| `up-to-date` | 主检出的分支和提交原本就与远端相符。 |
+| `switched` | 已切回默认分支，该分支原本就指向目标提交。 |
+| `fast-forwarded` | 已快进本地默认分支并更新索引和文件，必要时先切回默认分支。 |
+| `skipped` | 为保护现场跳过同步。例如主检出有改动、被占用或 HEAD 分离，目标分支缺失或被占用，本地历史领先或分叉，或远端在抓取后已前移。 |
+| `disabled` | 已提交的配置关闭了同步。 |
+| `error` | 同步失败，例如无法连接远端。 |
 
 ## 保存和发布工作
 

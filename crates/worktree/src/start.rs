@@ -1058,6 +1058,7 @@ pub(crate) fn with_report_for_consumer<T>(
     if matches!(
         operation,
         "allocate"
+            | "sync-default"
             | "remove-named"
             | "remove-exact"
             | "preview-expired"

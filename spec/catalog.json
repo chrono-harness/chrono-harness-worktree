@@ -37,15 +37,18 @@
     },
     {
       "id": "worktree/sync-default-branch",
-      "title": "Fast-forward the local default branch on task worktree creation",
-      "behavior": "After start, reconstruct or allocate from a registered remote branch succeeds, fast-forward the existing local default branch of the same name to the fetched commit by default. Hosts can disable synchronization in worktree configuration.",
+      "title": "Return the main checkout to the registered remote's default branch",
+      "behavior": "Hosts call chrono-worktree sync-default --host-root ROOT at task start and finish and may call it after a confirmed push or merge to the default branch. Successful start, reconstruct and allocate from a registered remote branch reuse their fetch for the same decision. Pinned commits and local baselines skip synchronization.",
       "acceptance": [
         "Synchronize only if both branch and commit advertised by remote HEAD match this fetch. When the main checkout uses that branch, fast-forward its index and files too.",
-        "Skip synchronization when explicitly disabled. Protect local-only history, uncommitted work, other worktrees and ongoing Git operations. Report synchronization separately in the receipt."
+        "Skip synchronization when explicitly disabled. Protect local-only history, uncommitted work, other worktrees and ongoing Git operations. Report synchronization separately in the receipt.",
+        "Only switch a clean, idle main checkout on a named branch to an existing, available local default branch. Preserve the previous branch. Skip a detached HEAD, a missing or occupied target and an ahead or diverged local default. Verify the resulting branch and commit. Report switched for a switch alone, fast-forwarded for any fast-forward and up-to-date only when both already match.",
+        "From any checkout root, sync-default reads the main checkout's committed policy. With sync_default_branch false it makes no network request. A repeated call on a matching checkout verifies remote HEAD without fetching. Read default_branch_sync.status and reason in the JSON report. Updates, up-to-date, skipped and disabled return succeeded and exit 0. Errors exit 2."
       ],
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/191"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/191",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/409"
       ]
     },
     {

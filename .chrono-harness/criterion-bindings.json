@@ -36,6 +36,16 @@
   {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
   {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"f632ce486893b590a310dbff5fa9e3f7e8a9211b6d62b9483540778e14eb511d"},
 
+  {"requirement":"worktree/sync-default-branch","criterion":"346443d72d1f00615bad16b17e348b34f4ad6ce1","kind":"source","path":"crates/worktree/src/default_branch.rs","owner":"worktree"},
+  {"requirement":"worktree/sync-default-branch","criterion":"346443d72d1f00615bad16b17e348b34f4ad6ce1","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/sync-default-branch","criterion":"346443d72d1f00615bad16b17e348b34f4ad6ce1","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"f632ce486893b590a310dbff5fa9e3f7e8a9211b6d62b9483540778e14eb511d"},
+
+  {"requirement":"worktree/sync-default-branch","criterion":"0bcfae51df8bcf91079024b769995e82edeae93d","kind":"source","path":"crates/worktree/src/default_branch.rs","owner":"worktree"},
+  {"requirement":"worktree/sync-default-branch","criterion":"0bcfae51df8bcf91079024b769995e82edeae93d","kind":"source","path":"crates/worktree/src/lib.rs","owner":"worktree"},
+  {"requirement":"worktree/sync-default-branch","criterion":"0bcfae51df8bcf91079024b769995e82edeae93d","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/sync-default-branch","criterion":"0bcfae51df8bcf91079024b769995e82edeae93d","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"worktree/sync-default-branch","criterion":"0bcfae51df8bcf91079024b769995e82edeae93d","kind":"rule","rule":"evidence.program-state","repository":"chrono-harness/chrono-harness-instructions","sha256":"eefe38e1d01b1a7d216ca2df509a30c2caff30e4d43369db4e5040812c0600f0"},
+
   {"requirement":"worktree/adopt-unregistered-checkout","criterion":"f501077ef650ae6e3209d982692db869cdeeddfe","kind":"source","path":"crates/worktree/src/registration.rs","owner":"worktree"},
   {"requirement":"worktree/adopt-unregistered-checkout","criterion":"f501077ef650ae6e3209d982692db869cdeeddfe","kind":"source","path":"crates/worktree/src/automatic/migration.rs","owner":"worktree"},
   {"requirement":"worktree/adopt-unregistered-checkout","criterion":"f501077ef650ae6e3209d982692db869cdeeddfe","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/policy_migration.rs","owner":"worktree-tests"},

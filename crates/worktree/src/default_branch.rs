@@ -24,7 +24,7 @@ pub(crate) fn initial_root_matches(reference: &str, source: &str, fetched: &str,
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{advertised_head, sync};
+pub(crate) use native::{advertised_head, run, sync};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -32,6 +32,84 @@ mod native {
     use crate::{facts::full_oid, ownership::DirectoryLease, start::Runner};
     use serde_json::{Value, json};
     use std::path::Path;
+
+    pub(crate) fn run(args: &[String]) -> Result<Value, String> {
+        let [option, path] = args else {
+            return Err("expected sync-default --host-root ROOT".into());
+        };
+        if option != "--host-root" || path.is_empty() {
+            return Err("expected sync-default --host-root ROOT".into());
+        }
+        let common = crate::publication::git_common_dir(Path::new(path), None)?;
+        let root = common
+            .parent()
+            .filter(|p| p.join(".git") == common)
+            .ok_or("cannot establish the primary checkout from the Git common directory")?;
+        let (config, bytes) = crate::publication::committed_configuration(root)?;
+        crate::start::with_report(
+            root,
+            ".chrono-harness/worktree.json",
+            config,
+            &bytes,
+            "sync-default",
+            "succeeded",
+            |r, _, report| {
+                let outcome =
+                    refresh(r, root).unwrap_or_else(|e| json!({"status":"error","reason":e}));
+                report["default_branch_sync"] = outcome;
+                if report["default_branch_sync"]["status"] == "error" {
+                    return Err(report["default_branch_sync"]["reason"]
+                        .as_str()
+                        .unwrap_or("default branch synchronization failed")
+                        .to_string());
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn refresh(r: &mut Runner, root: &Path) -> Result<Value, String> {
+        if !r.config.sync_default_branch {
+            return Ok(json!({"status":"disabled","reason":"disabled by host policy"}));
+        }
+        let remote = r.config.remote.clone();
+        let Some((reference, oid)) = advertised_head(r, root, &remote)? else {
+            return Ok(json!({"status":"skipped","reason":"no advertised default branch"}));
+        };
+        let branch = reference
+            .strip_prefix("refs/heads/")
+            .ok_or("invalid default branch")?;
+        let id = r.checkout_identity(root)?;
+        if id.top != root || id.common != id.metadata || id.common != root.join(".git") {
+            return Err("primary checkout identity changed".into());
+        }
+        if matches_advertised_head(&id.branch, &id.head, &reference, &oid) {
+            return Ok(
+                json!({"status":"up-to-date","remote":remote,"branch":branch,
+                "target":oid,"after":id.head,"reason":"primary matches remote HEAD"}),
+            );
+        }
+        // Limit the fetch to the named branch, without touching FETCH_HEAD or caller refmaps.
+        r.git(root, &["check-ref-format", &reference])?;
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        r.git(
+            root,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--refmap=",
+                "--",
+                &remote,
+                &format!("{reference}:{tracking}"),
+            ],
+        )?;
+        let base = r.oid(root, &format!("{tracking}^{{commit}}"))?;
+        Ok(sync(r, root, &remote, branch, &base))
+    }
 
     pub(crate) fn sync(
         r: &mut Runner,
@@ -123,14 +201,13 @@ mod native {
             ));
         }
         receipt["before"] = json!(local);
-        if local == base {
-            return Ok(("up-to-date", "local and remote commits match".into()));
-        }
-        let ancestor = r.command(root, &["merge-base", "--is-ancestor", local, base])?;
-        match ancestor.exit_code {
-            0 => {}
-            1 => return Ok(("skipped", "local history is ahead or diverged".into())),
-            code => return Err(format!("Git merge-base exited {code}: {}", ancestor.stderr)),
+        if local != base {
+            let ancestor = r.command(root, &["merge-base", "--is-ancestor", local, base])?;
+            match ancestor.exit_code {
+                0 => {}
+                1 => return Ok(("skipped", "local history is ahead or diverged".into())),
+                code => return Err(format!("Git merge-base exited {code}: {}", ancestor.stderr)),
+            }
         }
 
         let inventory = r.inventory(root)?;
@@ -139,60 +216,94 @@ mod native {
         let Some(_lease) = DirectoryLease::acquire(primary_path, true, None)? else {
             return Ok(("skipped", "primary worktree is busy".into()));
         };
-        let mut owners = inventory
-            .iter()
-            .filter(|row| row.get("branch").is_some_and(|name| name == reference));
-        if let Some(owner) = owners.next() {
-            if owners.next().is_some()
-                || owner != primary
-                || owner.contains_key("locked")
-                || owner.contains_key("prunable")
-            {
-                return Ok((
-                    "skipped",
-                    "default branch has a protected worktree attachment".into(),
-                ));
-            }
-            if let Some(reason) = update_checkout(r, primary_path, reference, local, base)? {
+        let (Some(current), Some(head)) = (primary.get("branch"), primary.get("HEAD")) else {
+            return Ok(("skipped", "primary checkout has no attached branch".into()));
+        };
+        if !current.starts_with("refs/heads/")
+            || primary.contains_key("locked")
+            || primary.contains_key("prunable")
+            || inventory.iter().skip(1).any(|row| {
+                row.get("branch")
+                    .is_some_and(|b| b == reference || b == current)
+            })
+        {
+            return Ok(("skipped", "protected worktree attachment".into()));
+        }
+        let switching = current != reference;
+        if switching || local != base {
+            if let Some(reason) = protected(r, primary_path, current, head, reference)? {
                 return Ok(("skipped", reason));
             }
+            if switching {
+                let branch = reference
+                    .strip_prefix("refs/heads/")
+                    .ok_or("invalid default branch")?;
+                r.git(
+                    primary_path,
+                    &[
+                        "-c",
+                        "submodule.recurse=false",
+                        "switch",
+                        "--no-guess",
+                        "--no-overwrite-ignore",
+                        "--",
+                        branch,
+                    ],
+                )?;
+                receipt["previous_branch"] = json!(current);
+            }
+            if local != base {
+                // Recheck after switching. A checkout hook may have changed HEAD or files.
+                if switching {
+                    if let Some(reason) = protected(r, primary_path, reference, local, reference)? {
+                        return Ok(("skipped", reason));
+                    }
+                } else if head != local {
+                    return Ok(("skipped", "local default branch changed".into()));
+                }
+                r.git(
+                    primary_path,
+                    &[
+                        "-c",
+                        "submodule.recurse=false",
+                        "merge",
+                        "--ff-only",
+                        "--no-squash",
+                        "--no-autostash",
+                        "--no-overwrite-ignore",
+                        base,
+                    ],
+                )?;
+            }
+        }
+
+        let after = r.checkout_identity(primary_path)?;
+        receipt["after"] = json!(after.head);
+        if after.top != primary_path
+            || after.common != after.metadata
+            || !matches_advertised_head(&after.branch, &after.head, reference, base)
+        {
+            return Err("primary checkout changed during synchronization".into());
+        }
+        let status = if local != base {
+            "fast-forwarded"
+        } else if switching {
+            "switched"
         } else {
-            // Git fetch checks every registered checkout and enforces fast-forward
-            // updates to refs/heads. Use the object already fetched by the caller.
-            let refspec = format!("{base}:{reference}");
-            r.git(
-                root,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-prune",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--no-auto-maintenance",
-                    "--refmap=",
-                    "--",
-                    ".",
-                    &refspec,
-                ],
-            )?;
-        }
-        let after = r.oid(root, reference)?;
-        receipt["after"] = json!(after);
-        if after != base {
-            return Err("local default branch changed during synchronization".into());
-        }
+            "up-to-date"
+        };
         Ok((
-            "fast-forwarded",
-            "verified the local branch at the advertised commit".into(),
+            status,
+            "verified primary branch and advertised commit".into(),
         ))
     }
 
-    fn update_checkout(
+    fn protected(
         r: &mut Runner,
         root: &Path,
         reference: &str,
         local: &str,
-        base: &str,
+        target: &str,
     ) -> Result<Option<String>, String> {
         let flags =
             r.index_observation(root, &["ls-files", "-v", "-z"], r.config.output_limit_bytes)?;
@@ -239,6 +350,7 @@ mod native {
             "ORIG_HEAD.lock",
             "packed-refs.lock",
             &format!("{reference}.lock"),
+            &format!("{target}.lock"),
         ] {
             if id
                 .metadata
@@ -249,20 +361,6 @@ mod native {
                 return Ok(Some(format!("active Git operation: {marker}")));
             }
         }
-        // Even a clean status can hide ignored files the incoming commit would replace.
-        r.git(
-            root,
-            &[
-                "-c",
-                "submodule.recurse=false",
-                "merge",
-                "--ff-only",
-                "--no-squash",
-                "--no-autostash",
-                "--no-overwrite-ignore",
-                base,
-            ],
-        )?;
         Ok(None)
     }
 }

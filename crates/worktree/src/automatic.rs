@@ -6461,6 +6461,24 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
         },
     );
     drop(_use_guard.take());
+    // Release lifecycle leases before any network work. A failed refresh cannot
+    // undo a completed handoff. The sync operation publishes its own receipt.
+    let mut result = result;
+    if operation == "finish"
+        && !flags.contains("--artifacts-only")
+        && let Ok(report) = &mut result
+        && report["status"] == "finished"
+        && let Some(root) = report["lifecycle_coordinator_root"].as_str()
+    {
+        report["default_branch_sync"] =
+            match crate::default_branch::run(&["--host-root".into(), root.into()]) {
+                Ok(sync) if sync["default_branch_sync"].is_object() => {
+                    sync["default_branch_sync"].clone()
+                }
+                Ok(sync) => value!({"status":"error","reason":sync["error"]}),
+                Err(error) => value!({"status":"error","reason":error}),
+            };
+    }
     if let Ok(report) = &result {
         if matches!(
             operation.as_str(),
