@@ -24,6 +24,21 @@ fn maintenance_wakes_keep_the_boundaries_and_the_original_failure(length: usize,
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn scope_requires_bound_authority_and_original_completion() {
+    expect(policy::authorized_owner(true,false,true,true,true));
+    expect(policy::authorized_owner(false,true,true,true,true));
+    expect(!policy::authorized_owner(false,false,true,true,true));
+    expect(!policy::authorized_owner(true,true,false,true,true));
+    expect(!policy::authorized_owner(true,true,true,false,true));
+    expect(!policy::authorized_owner(true,true,true,true,false));
+    expect(policy::owner_completed(true,true,true,true));
+    expect(!policy::owner_completed(false,true,true,true));
+    expect(!policy::owner_completed(true,false,true,true));
+    expect(!policy::owner_completed(true,true,false,true));
+    expect(!policy::owner_completed(true,true,true,false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn maintenance_keeps_coordinator_and_invoking_roots_in_order() {
     let roots = policy::maintenance_exclusions(17u64, u64::MAX);
     expect(roots.len() == 2);

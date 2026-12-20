@@ -23,7 +23,7 @@ use crate::retention::{self, Publication};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(verus_keep_ghost))]
-fn timestamp() -> Result<u64, String> {
+pub(super) fn timestamp() -> Result<u64, String> {
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

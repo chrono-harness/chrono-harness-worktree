@@ -318,6 +318,11 @@ pub(crate) mod producer;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod producer;
 #[cfg(verus_keep_ghost)]
+#[path = "automatic/scope.rs"]
+pub(crate) mod scope;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod scope;
+#[cfg(verus_keep_ghost)]
 #[path = "automatic/service.rs"]
 pub(crate) mod service;
 #[cfg(not(verus_keep_ghost))]
@@ -5983,6 +5988,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
             "--stage-result",
             "--stage-sha256",
             "--report-consumer",
+            "--scope",
+            "--scope-sha256",
         ]
         .contains(&key.as_str())
             || n + 1 >= args.len()
@@ -5993,8 +6000,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
         }
         n += 2;
     }
-    if (values.contains_key("--bootstrap-config")
-        && !matches!(operation.as_str(), "bootstrap" | "deploy-owner"))
+    if (values.contains_key("--scope-sha256") && !values.contains_key("--scope"))
+        || (values.contains_key("--scope") && operation != "maintain")
+        || (values.contains_key("--bootstrap-config")
+            && !matches!(operation.as_str(), "bootstrap" | "deploy-owner"))
         || (operation == "bootstrap" && !values.contains_key("--bootstrap-config"))
         || (values.contains_key("--path") && operation == "bootstrap")
         || (values.contains_key("--unit") && operation != "check")
@@ -6055,6 +6064,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
         _ => return Err("unknown lifecycle operation".into()),
     };
     if operation == "maintain" {
+        if let Some(path) = values.get("--scope") {
+            return scope::dispatch(
+                &invoking,
+                config_path,
+                Path::new(path),
+                values.get("--scope-sha256").copied(),
+                values.get("--report-consumer").copied(),
+            );
+        }
         return service::maintain(
             &invoking,
             config_path,
