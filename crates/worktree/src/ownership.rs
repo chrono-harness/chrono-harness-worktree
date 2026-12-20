@@ -60,7 +60,43 @@ pub(crate) struct Lease {
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct KernelAttempts<'a> {
+    file: &'a File,
+    exclusive: bool,
+    timed_from: Option<Instant>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl policy::WaitSource<policy::LeaseEvent, u64> for KernelAttempts<'_> {
+    // verus-boundary 2ea3eb218dcdd34246d22bfe856e89f2364c15390996418c455a7e9c171fb152 Read one native locking_mode result and sample elapsed nanoseconds only on timed contention.
+    fn receive_event(&mut self) -> policy::LeaseEvent {
+        use policy::LeaseEvent;
+        match policy::locking_mode(
+            self.exclusive,
+            || self.file.try_lock(),
+            || self.file.try_lock_shared(),
+        ) {
+            Ok(()) => LeaseEvent::Acquired,
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                LeaseEvent::Interrupted
+            }
+            Err(TryLockError::Error(e)) => LeaseEvent::Failed(e.to_string()),
+            Err(TryLockError::WouldBlock) => LeaseEvent::Contended(
+                self.timed_from
+                    .map_or(0, |began| began.elapsed().as_nanos()),
+            ),
+        }
+    }
+
+    // verus-boundary aa45e0276c7942aca978a7c526b88f4910db492d8e267df43c704c94c5345c5f Sleep for the nanoseconds supplied by wait_lease.
+    fn apply_event(&mut self, nanos: u64) {
+        std::thread::sleep(Duration::from_nanos(nanos));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Lease {
+    // verus-boundary 4592d0e425b81f59e7243881834c862b7591ec7d942fc4cba4af61afa2165e42 Supply metadata to lease_kind and lease_binding, kernel attempts to wait_lease and post-lock scope registration and path formatting to finish_lease.
     fn lock(
         file: File,
         path: &Path,
@@ -79,28 +115,24 @@ impl Lease {
                 .map(|m| inode(&m))
                 .map_err(|e| e.to_string())
         })?;
-        let began = Instant::now();
-        loop {
-            let result =
-                policy::locking_mode(exclusive, || file.try_lock(), || file.try_lock_shared());
-            match result {
-                Ok(()) => break,
-                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(TryLockError::Error(e)) => return Err(e.to_string()),
-                Err(TryLockError::WouldBlock) => {
-                    let Some(bound) = wait else { return Ok(None) };
-                    let remaining = bound.saturating_sub(began.elapsed());
-                    if remaining.is_zero() {
-                        return Err(format!(
-                            "ownership remains busy at {}; kernel ownership was not expired",
-                            path.display()
-                        ));
-                    }
-                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                }
-            }
-        }
-        Self::held(file, path, id, directory).map(Some)
+        let end = policy::wait_lease(
+            &mut KernelAttempts {
+                file: &file,
+                exclusive,
+                timed_from: wait.map(|_| Instant::now()),
+            },
+            wait.map(|limit| limit.as_nanos()),
+        );
+        policy::finish_lease(
+            end,
+            || Self::held(file, path, id, directory),
+            || {
+                format!(
+                    "ownership remains busy at {}; kernel ownership was not expired",
+                    path.display()
+                )
+            },
+        )
     }
 
     // verus-boundary a08d6c2c88cc790ee9be13b426d88bf1f500a198a0a4fe52c3752755bb6187e4 Register the live file descriptor and supply the constructed native lease to held_lease for a post-lock stability check.
