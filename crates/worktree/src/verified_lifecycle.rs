@@ -57,7 +57,7 @@ pub(crate) mod child_io;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 #[cfg(not(verus_keep_ghost))]
-use crate::{ownership, process_fds, removal, retention_session};
+use crate::{ownership, prepared, process_fds, registration, removal, retention_session};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;
@@ -2699,6 +2699,350 @@ pub fn remote_target(target: Option<&str>) -> (out: Result<String,String>)
             let mut reference = "refs/heads/".to_string();
             reference.push_str(name);
             Ok(reference)
+        },
+    }
+}
+
+pub fn registration_bound(length: usize, tree: bool, limit: usize) -> (out: Result<usize,String>)
+    ensures
+        if length + 256 > usize::MAX {
+            out.is_err() && (out->Err_0)@ == "registration response bound overflow"@
+        } else {
+            out.is_ok() && out.unwrap() == if tree && limit > length + 256 { limit as int }
+                else { length + 256 }
+        },
+{
+    if length > usize::MAX - 256 { return Err("registration response bound overflow".to_string()); }
+    let bound = length + 256;
+    Ok(if tree && bound < limit { limit } else { bound })
+}
+
+/// Both protocol clients must prefer a capture failure to an exit diagnostic.
+/// Decode the original stdout only after a clean exit.
+pub fn command_response<'a,T,E,D>(failure: Option<String>, code: i32,
+    bytes: &'a [u8], diagnostic: E, decode: D) -> (out: Result<T,String>)
+    where E: FnOnce(i32) -> String, D: FnOnce(&'a [u8]) -> Result<T,String>,
+    requires
+        failure.is_none() && code != 0 ==> diagnostic.requires((code,)),
+        failure.is_none() && code == 0 ==> decode.requires((bytes,)),
+    ensures match failure {
+        Some(e) => out == Err(e),
+        None => if code != 0 { out.is_err() && diagnostic.ensures((code,),out->Err_0) }
+            else { decode.ensures((bytes,),out) },
+    },
+{
+    if let Some(e) = failure { return Err(e); }
+    if code != 0 { return Err(diagnostic(code)); }
+    decode(bytes)
+}
+
+pub fn prepared_path(relative: Result<(),String>, in_state: bool) -> (out: Result<(),String>)
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(()) => if in_state { out == Ok(()) }
+            else { out.is_err() && (out->Err_0)@ == "check artifact must be in .chrono-harness/state/"@ },
+    },
+{
+    relative?;
+    if in_state { Ok(()) } else { Err("check artifact must be in .chrono-harness/state/".to_string()) }
+}
+
+pub fn prepare_request<F>(schema: &str, source: &str, absolute: bool, native: bool,
+    prepared_input: bool, send: F) -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires send.requires(()),
+    ensures if schema@ == "chrono-check-input-request/v1"@ && source@ == "local"@ &&
+        absolute && !native && !prepared_input { send.ensures((),out) }
+    else { out.is_err() && (out->Err_0)@ == "expected a local unprepared worktree request"@ },
+{
+    if !prepared::accepts_local_request(schema,source,absolute,native,prepared_input) {
+        return Err("expected a local unprepared worktree request".to_string());
+    }
+    send()
+}
+
+pub fn retain_prepared<'a,F>(path: &'a str, published: Result<bool,String>, local: F)
+    -> (out: Result<String,String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires published == Ok(false) ==> local.requires(()),
+    ensures match published {
+        Err(e) => out == Err(e),
+        Ok(true) => out.is_ok() && out.unwrap()@ == path@,
+        Ok(false) => match out {
+            Err(e) => local.ensures((),Err(e)),
+            Ok(name) => local.ensures((),Ok(())) && name@ == path@,
+        },
+    },
+{
+    if !published? { local()?; }
+    Ok(path.to_string())
+}
+
+pub fn registration_program<'a>(program: Option<&'a str>) -> (picked: &'a str)
+    ensures picked == match program { Some(p) => p, None => "chrono-judge-registration" },
+{
+    match program { Some(p) => p, None => "chrono-judge-registration" }
+}
+
+pub fn bind_registration<T,F>(schema: &str, configured: bool, standalone: T, bind: F)
+    -> (out: Result<T,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires bind.requires(()),
+    ensures if schema@ == "chrono-worktree-config/v3"@ && !configured { out == Ok(standalone) }
+        else { bind.ensures((),out) },
+{
+    if schema == "chrono-worktree-config/v3" && !configured { Ok(standalone) }
+    else { bind() }
+}
+
+pub fn registration_route<R,T,L,Q>(registered: Option<R>, local: L, query: Q)
+    -> (out: Result<T,String>)
+    where L: FnOnce() -> Result<T,String>, Q: FnOnce(R) -> Result<T,String>,
+    requires registered.is_none() ==> local.requires(()),
+        registered.is_some() ==> query.requires((registered.unwrap(),)),
+    ensures match registered {
+        None => local.ensures((),out),
+        Some(r) => query.ensures((r,),out),
+    },
+{
+    match registered { Some(r) => query(r), None => local() }
+}
+
+pub fn snapshot_tree<T,F>(reserved: bool, read: F) -> (out: Result<Option<T>,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires reserved ==> read.requires(()),
+    ensures if !reserved { out == Ok(None) } else { match out {
+        Ok(None) => false, Ok(Some(tree)) => read.ensures((),Ok(tree)), Err(e) => read.ensures((),Err(e)),
+    } },
+{
+    if reserved { Ok(Some(read()?)) } else { Ok(None) }
+}
+
+pub fn checked_batch(paths: &[String], reply: Result<Vec<String>,String>)
+    -> (out: Result<Vec<String>,String>)
+    ensures match reply {
+        Err(e) => out == Err(e),
+        Ok(rows) => if registration::remaining_paths(paths@,rows@,0,0) {
+            out == Ok(rows)
+        } else { out.is_err() && (out->Err_0)@ == "registration returned paths outside the queried batch"@ },
+    },
+{
+    let rows = reply?;
+    if !registration::ordered_paths(paths,&rows) {
+        return Err("registration returned paths outside the queried batch".to_string());
+    }
+    Ok(rows)
+}
+
+pub fn custody_path(expected: &str, observed: Option<&str>) -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (observed.is_some() && observed.unwrap()@ == expected@),
+        out.is_err() ==> (out->Err_0)@ == "registration custody FILEMAP path differs"@,
+{
+    match observed {
+        Some(path) if path == expected => Ok(()),
+        _ => Err("registration custody FILEMAP path differs".to_string()),
+    }
+}
+
+pub fn custody_reply(valid: Option<bool>) -> (out: Result<(),String>)
+    ensures out.is_ok() == (valid == Some(true)),
+        out.is_err() ==> (out->Err_0)@ == "registration custody FILEMAP is not valid"@,
+{
+    match valid {
+        Some(true) => Ok(()),
+        _ => Err("registration custody FILEMAP is not valid".to_string()),
+    }
+}
+
+pub fn artifact_component(name: &str) -> (valid: bool)
+    ensures valid == (name@ != ""@ && name@ != "."@ && name@ != ".."@ && name@ != ".git"@),
+{
+    name != "" && name != "." && name != ".." && name != ".git"
+}
+
+pub fn artifact_directory<'a,F>(path: Option<&'a str>, strip: F) -> (out: Result<(&'a str,&'a str),String>)
+    where F: FnOnce(&'a str) -> Option<&'a str>,
+    requires path.is_some() ==> strip.requires((path.unwrap(),)),
+    ensures match path {
+        None => out.is_err() && (out->Err_0)@ == "missing artifact path"@,
+        Some(p) => match out {
+            Ok((prefix,physical)) => prefix == p && strip.ensures((p,),Some(physical)),
+            Err(e) => strip.ensures((p,),None) && e@ == "worktree artifact must name a directory"@,
+        },
+    },
+{
+    let prefix = match path {
+        Some(p) => p,
+        None => return Err("missing artifact path".to_string()),
+    };
+    match strip(prefix) {
+        Some(dir) => Ok((prefix,dir)),
+        None => Err("worktree artifact must name a directory".to_string()),
+    }
+}
+
+pub fn register_directory<'a>(result: &mut Vec<&'a str>, prefix: &'a str,
+    relative: Result<(),String>, is_tracked: Option<bool>, components: bool)
+    -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (relative.is_ok() && is_tracked == Some(false) && components &&
+            forall|i:int| 0 <= i < old(result).len() ==> #[trigger] old(result)@[i]@ != prefix@),
+        final(result)@ == if out.is_ok() { old(result)@.push(prefix) } else { old(result)@ },
+        match relative {
+            Err(e) => out == Err(e),
+            Ok(()) => out.is_err() ==> (out->Err_0)@ == if is_tracked != Some(false) || !components {
+                "invalid worktree artifact directory: "@ + prefix@
+            } else { "duplicate worktree artifact directory: "@ + prefix@ },
+        },
+{
+    relative?;
+    if !matches!(is_tracked,Some(false)) || !components {
+        let mut error = "invalid worktree artifact directory: ".to_string();
+        error.push_str(prefix);
+        return Err(error);
+    }
+    let mut i = 0;
+    while i < result.len()
+        invariant
+            result@ == old(result)@, i <= result.len(), relative.is_ok(),
+            is_tracked == Some(false), components,
+            forall|j:int| 0 <= j < i ==> #[trigger] result@[j]@ != prefix@,
+        decreases result.len() - i,
+    {
+        if result[i] == prefix {
+            let mut error = "duplicate worktree artifact directory: ".to_string();
+            error.push_str(prefix);
+            return Err(error);
+        }
+        i += 1;
+    }
+    result.push(prefix);
+    Ok(())
+}
+
+pub open spec fn filtered_paths(paths: Seq<String>, keep: Seq<bool>) -> Seq<Seq<char>>
+    decreases keep.len(),
+{
+    if keep.len() == 0 { Seq::empty() } else {
+        let prior = filtered_paths(paths,keep.drop_last());
+        if keep.last() { prior.push(paths[keep.len()-1]@) } else { prior }
+    }
+}
+
+/// Keep each occurrence independently, including repeated paths. The
+/// native caller supplies only starts_with for one path and one prefix.
+pub fn standalone_paths<F>(paths: &[String], prefixes: &[&str], starts: F) -> (out: Vec<String>)
+    where F: Fn(&String,&str) -> bool,
+    requires forall|s:&String,p:&str| starts.requires((s,p)),
+    ensures exists|keep:Seq<bool>| keep.len() == paths.len() &&
+        #[trigger] filtered_paths(paths@,keep) == out@.map_values(|s:String| s@) &&
+        forall|i:int| 0 <= i < paths.len() ==> if #[trigger] keep[i] {
+            forall|j:int| 0 <= j < prefixes.len() ==> #[trigger] starts.ensures((&paths@[i],prefixes@[j]),false)
+        } else {
+            exists|j:int| 0 <= j < prefixes.len() && #[trigger] starts.ensures((&paths@[i],prefixes@[j]),true)
+        },
+{
+    let mut result = Vec::<String>::new();
+    let mut i = 0;
+    let ghost mut keep = Seq::<bool>::empty();
+    assert(result@.map_values(|s:String| s@) =~= Seq::<Seq<char>>::empty());
+    while i < paths.len()
+        invariant
+            i <= paths.len(), keep.len() == i,
+            filtered_paths(paths@,keep) == result@.map_values(|s:String| s@),
+            forall|s:&String,p:&str| starts.requires((s,p)),
+            forall|k:int| 0 <= k < i ==> if #[trigger] keep[k] {
+                forall|j:int| 0 <= j < prefixes.len() ==> #[trigger] starts.ensures((&paths@[k],prefixes@[j]),false)
+            } else {
+                exists|j:int| 0 <= j < prefixes.len() && #[trigger] starts.ensures((&paths@[k],prefixes@[j]),true)
+            },
+        decreases paths.len() - i,
+    {
+        let path = &paths[i];
+        let mut j = 0;
+        while j < prefixes.len() && !starts(path,prefixes[j])
+            invariant
+                j <= prefixes.len(), forall|s:&String,p:&str| starts.requires((s,p)),
+                forall|k:int| 0 <= k < j ==> #[trigger] starts.ensures((path,prefixes@[k]),false),
+            decreases prefixes.len() - j,
+        { j += 1; }
+        let selected = j == prefixes.len();
+        if selected { result.push(path.as_str().to_string()); }
+        proof {
+            let next = keep.push(selected);
+            assert(next.drop_last() =~= keep);
+            assert(filtered_paths(paths@,next) =~= result@.map_values(|s:String| s@));
+            assert forall|k:int| 0 <= k < i+1 implies if #[trigger] next[k] {
+                forall|n:int| 0 <= n < prefixes.len() ==> #[trigger] starts.ensures((&paths@[k],prefixes@[n]),false)
+            } else {
+                exists|n:int| 0 <= n < prefixes.len() && #[trigger] starts.ensures((&paths@[k],prefixes@[n]),true)
+            } by {
+                if k < i { assert(next[k] == keep[k]); }
+                else if !selected { assert(starts.ensures((path,prefixes@[j as int]),true)); }
+            }
+            keep = next;
+        }
+        i += 1;
+    }
+    result
+}
+
+/// Reject policy disagreement before consuming fixed documents. The projects
+/// lookup hands its remaining document map to the workflow lookup.
+pub fn load_registries<'a,S,T,C,D>(state: S, selected: &str, effective: &'a str, config: C, take: D)
+    -> (out: Result<(T,T,T),String>)
+    where C: FnOnce(S,&'a str) -> Option<(S,T)>,
+        D: Fn(S,&T,&'static str) -> Result<(S,T),String>,
+    requires
+        config.requires((state,effective)),
+        forall|s:S,t:T,key:&'static str| take.requires((s,&t,key)),
+    ensures if selected@ != effective@ {
+        out.is_err() && (out->Err_0)@ == "registration and worktree selected different fixed policies"@
+    } else {
+        (config.ensures((state,effective),None) && out.is_err() &&
+            (out->Err_0)@ == "missing validated lifecycle configuration"@) ||
+        (exists|a:S,c:T| #[trigger] config.ensures((state,effective),Some((a,c))) &&
+            ((out.is_err() && take.ensures((a,&c,"projects"),Err(out->Err_0))) ||
+            (exists|b:S,p:T| #[trigger] take.ensures((a,&c,"projects"),Ok((b,p))) &&
+                ((out.is_err() && take.ensures((b,&c,"workflow"),Err(out->Err_0))) ||
+                (exists|z:S,w:T| #[trigger] take.ensures((b,&c,"workflow"),Ok((z,w))) && out == Ok((c,p,w)))))))
+    },
+{
+    if !registration::same_config(selected,effective) {
+        return Err("registration and worktree selected different fixed policies".to_string());
+    }
+    let (s,c) = match config(state,effective) {
+        None => return Err("missing validated lifecycle configuration".to_string()),
+        Some(pair) => pair,
+    };
+    let (s,p) = take(s,&c,"projects")?;
+    let (_,w) = take(s,&c,"workflow")?;
+    Ok((c,p,w))
+}
+
+pub fn registry_document<'a,T,F>(field: &str, path: Option<&'a str>, read: F)
+    -> (out: Result<T,String>)
+    where F: FnOnce(&'a str) -> Option<T>,
+    requires path.is_some() ==> read.requires((path.unwrap(),)),
+    ensures match path {
+        None => out.is_err() && (out->Err_0)@ == "missing validated registry path"@,
+        Some(p) => match out {
+            Ok(t) => read.ensures((p,),Some(t)),
+            Err(e) => read.ensures((p,),None) && e@ == "missing validated "@ + field@ + " registry"@,
+        },
+    },
+{
+    let path = match path {
+        Some(p) => p, None => return Err("missing validated registry path".to_string()),
+    };
+    match read(path) {
+        Some(t) => Ok(t),
+        None => {
+            let mut error = "missing validated ".to_string();
+            error.push_str(field);
+            error.push_str(" registry");
+            Err(error)
         },
     }
 }
