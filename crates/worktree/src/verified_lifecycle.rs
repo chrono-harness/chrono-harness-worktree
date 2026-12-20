@@ -1416,6 +1416,272 @@ pub fn previous_terminal<T>(previous: Option<(T,bool)>) -> (history: Option<T>)
     match previous { Some((receipt,false)) => Some(receipt), _ => None }
 }
 
+/// Absence is the only metadata result that permits untracked operation.
+pub fn retention_inventory<I,F>(policy: Result<(),(bool,String)>, connect: F)
+    -> (out: Result<Option<I>,String>)
+    where F: FnOnce() -> Result<I,String>,
+    requires policy.is_ok() ==> connect.requires(()),
+    ensures match policy {
+        Err((missing,e)) => out == if missing { Ok(None) } else { Err(e) },
+        Ok(()) => match out {
+            Ok(Some(i)) => connect.ensures((),Ok(i)),
+            Ok(None) => false,
+            Err(e) => connect.ensures((),Err(e)),
+        },
+    },
+{
+    match policy {
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+        Ok(()) => Ok(Some(connect()?)),
+    }
+}
+
+/// Only sessions that accepted explicit read scopes may enter the weak cache.
+pub fn retention_session<S,C,O,F,R>(cached: Option<C>, open: O, enable: F, register: R)
+    -> (out: Result<C,String>)
+    where O: FnOnce() -> Result<S,String>, F: FnOnce(S) -> Result<S,String>, R: FnOnce(S) -> C,
+    requires cached.is_none() ==> open.requires(()) &&
+        (forall|s:S| enable.requires((s,)) && register.requires((s,))),
+    ensures match cached {
+        Some(c) => out == Ok(c),
+        None => (out.is_err() && open.ensures((),Err(out->Err_0))) ||
+            (exists|s:S| #[trigger] open.ensures((),Ok(s)) && match out {
+                Err(e) => enable.ensures((s,),Err(e)),
+                Ok(c) => exists|ready:S| #[trigger] enable.ensures((s,),Ok(ready)) && register.ensures((ready,),c),
+            }),
+    },
+{
+    if let Some(c) = cached { return Ok(c); }
+    let session = open()?;
+    let ready = enable(session)?;
+    Ok(register(ready))
+}
+
+/// Both ordinary reads and report references bind the release token to
+/// the inventory that actually issued it.
+pub fn held_original<I,G,F,B>(inventory: Result<Option<I>,String>, acquire: F, bind: B)
+    -> (out: Result<Option<G>,String>)
+    where F: FnOnce(&I) -> Result<Option<u64>,String>, B: FnOnce(I,u64) -> G,
+    requires match inventory {
+        Ok(Some(i)) => acquire.requires((&i,)) && (forall|token:u64| bind.requires((i,token))),
+        _ => true,
+    },
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(None),
+        Ok(Some(i)) => match out {
+            Err(e) => acquire.ensures((&i,),Err(e)),
+            Ok(None) => acquire.ensures((&i,),Ok(None)),
+            Ok(Some(g)) => exists|token:u64| #[trigger] acquire.ensures((&i,),Ok(Some(token))) &&
+                bind.ensures((i,token),g),
+        },
+    },
+{
+    let owner = match inventory? { None => return Ok(None), Some(i) => i };
+    match acquire(&owner)? {
+        None => Ok(None),
+        Some(token) => Ok(Some(bind(owner,token))),
+    }
+}
+
+pub fn report_role<F>(slot: &str, hash: F) -> (role: String)
+    where F: FnOnce(&str) -> String,
+    requires hash.requires((slot,)),
+    ensures exists|h:String| #[trigger] hash.ensures((slot,),h) && role@ == "current-report:"@ + h@,
+{
+    let digest = hash(slot);
+    let mut role = "current-report:".to_string();
+    role.push_str(digest.as_str());
+    role
+}
+
+pub fn selected_publication<T,F>(accepted: Result<bool,String>, build: F)
+    -> (out: Result<Option<T>,String>)
+    where F: FnOnce() -> T,
+    requires accepted == Ok(true) ==> build.requires(()),
+    ensures match accepted {
+        Err(e) => out == Err(e),
+        Ok(false) => out == Ok(None),
+        Ok(true) => out.is_ok() && out->Ok_0.is_some() && build.ensures((),out->Ok_0.unwrap()),
+    },
+{
+    if accepted? { Ok(Some(build())) } else { Ok(None) }
+}
+
+pub fn publication_prefix(directory: &str) -> (prefix: String)
+    ensures prefix@ == directory@ + "/"@,
+{
+    let mut prefix = directory.to_string();
+    prefix.push_str("/");
+    prefix
+}
+
+pub fn publication_member(suffix: Option<&str>) -> (out: Result<String,String>)
+    ensures match suffix {
+        Some(name) => out.is_ok() && out->Ok_0@ == name@,
+        None => out.is_err() && out->Err_0@ == "member outside publication"@,
+    },
+{
+    match suffix {
+        Some(name) => Ok(name.to_string()),
+        None => Err("member outside publication".to_string()),
+    }
+}
+
+pub fn replacement_address<T,F>(relative: Result<String,String>, published: &str, reserve: F)
+    -> (out: Result<T,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires reserve.requires(()),
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(p) => if p@ == published@ { reserve.ensures((),out) }
+            else { out.is_err() && out->Err_0@ == "replacement outside publication"@ },
+    },
+{
+    if relative?.as_str() != published {
+        return Err("replacement outside publication".to_string());
+    }
+    reserve()
+}
+
+/// Only the admitted path may be opened. Sync the same file after writing
+/// all of the original bytes, preserving the first error.
+pub fn write_admitted<'a,P,F,O,W,S>(admitted: Result<P,String>, bytes: &'a [u8], open: O, write: W, sync: S)
+    -> (out: Result<(),String>)
+    where O: FnOnce(P) -> Result<F,String>, W: FnOnce(F,&'a [u8]) -> Result<F,String>,
+        S: FnOnce(F) -> Result<(),String>,
+    requires admitted.is_ok() ==> open.requires((admitted.unwrap(),)),
+        forall|f:F| write.requires((f,bytes)),
+        forall|f:F| sync.requires((f,)),
+    ensures match admitted {
+        Err(e) => out == Err(e),
+        Ok(p) => (out.is_err() && open.ensures((p,),Err(out->Err_0))) ||
+            (exists|f:F| #[trigger] open.ensures((p,),Ok(f)) &&
+                ((out.is_err() && write.ensures((f,bytes),Err(out->Err_0))) ||
+                    (exists|written:F| #[trigger] write.ensures((f,bytes),Ok(written)) &&
+                        sync.ensures((written,),out)))),
+    },
+{
+    let file = open(admitted?)?;
+    let written = write(file,bytes)?;
+    sync(written)
+}
+
+pub fn finish_publication<F>(open: &mut bool, complete: F) -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires complete.requires(()),
+    ensures !*final(open), complete.ensures((),out),
+{
+    *open = false;
+    complete()
+}
+
+pub fn close_unfinished<F>(open: bool, close: F) -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires open ==> close.requires(()),
+    ensures if open { close.ensures((),out) } else { out == Ok(()) },
+{
+    if open { close() } else { Ok(()) }
+}
+
+pub fn create_output<I,P,A,D,F>(inventory: Result<Option<I>,String>, directory: bool,
+    adopted: A, mkdir: D, file: F) -> (out: Result<Option<P>,String>)
+    where A: FnOnce(I,bool) -> Result<Option<P>,String>, D: FnOnce() -> Result<(),String>,
+        F: FnOnce() -> Result<(),String>,
+    requires match inventory {
+        Err(_) => true,
+        Ok(Some(i)) => adopted.requires((i,directory)),
+        Ok(None) => if directory { mkdir.requires(()) } else { file.requires(()) },
+    },
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(Some(i)) => adopted.ensures((i,directory),out),
+        Ok(None) => match out {
+            Ok(Some(_)) => false,
+            Ok(None) => if directory { mkdir.ensures((),Ok(())) } else { file.ensures((),Ok(())) },
+            Err(e) => if directory { mkdir.ensures((),Err(e)) } else { file.ensures((),Err(e)) },
+        },
+    },
+{
+    if let Some(owner) = inventory? { return adopted(owner,directory); }
+    if directory { mkdir()?; } else { file()?; }
+    Ok(None)
+}
+
+pub fn copy_original<P,C,F>(publication: Option<P>, copy: C, plain: F) -> (out: Result<(),String>)
+    where C: FnOnce(P) -> Result<(),String>, F: FnOnce() -> Result<(),String>,
+    requires match publication { Some(p) => copy.requires((p,)), None => plain.requires(()) },
+    ensures match publication { Some(p) => copy.ensures((p,),out), None => plain.ensures((),out) },
+{
+    match publication { Some(p) => copy(p), None => plain() }
+}
+
+pub enum RetentionScope<'a> {
+    Inputs,
+    Output(&'a str),
+    Publication(&'a str),
+}
+
+pub fn scope_fields<'a>(scope: RetentionScope<'a>) -> (fields: (Option<&'a str>,bool))
+    ensures fields == match scope {
+        RetentionScope::Inputs => (None,true),
+        RetentionScope::Output(path) => (Some(path),false),
+        RetentionScope::Publication(path) => (Some(path),true),
+    },
+{
+    match scope {
+        RetentionScope::Inputs => (None,true),
+        RetentionScope::Output(p) => (Some(p),false),
+        RetentionScope::Publication(p) => (Some(p),true),
+    }
+}
+
+/// OS paths outside the root and non-UTF-8 paths have distinct diagnostics.
+pub fn relative_output<'a,F>(relative: Option<Option<&'a str>>, validate: F) -> (out: Result<String,String>)
+    where F: FnOnce(&'a str) -> Result<(),String>,
+    requires forall|s:&'a str| validate.requires((s,)),
+    ensures match relative {
+        None => out.is_err() && out->Err_0@ == "output outside adopted host"@,
+        Some(None) => out.is_err() && out->Err_0@ == "output path UTF8"@,
+        Some(Some(p)) => match out {
+            Ok(text) => text@ == p@ && validate.ensures((p,),Ok(())),
+            Err(e) => validate.ensures((p,),Err(e)),
+        },
+    },
+{
+    match relative {
+        None => Err("output outside adopted host".to_string()),
+        Some(None) => Err("output path UTF8".to_string()),
+        Some(Some(p)) => { validate(p)?; Ok(p.to_string()) },
+    }
+}
+
+pub fn output_fragment(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (forall|i:int| 0 <= i < bytes.len() ==> #[trigger] bytes@[i] != 47),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|k:int| 0 <= k < i ==> #[trigger] bytes@[k] != 47,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == b'/' { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn output_address(prefix: &[u8], suffix: &[u8]) -> (out: Result<(),String>)
+    ensures out.is_ok() == ((forall|i:int| 0 <= i < prefix.len() ==> #[trigger] prefix@[i] != 47)
+        && (forall|j:int| 0 <= j < suffix.len() ==> #[trigger] suffix@[j] != 47)),
+        out.is_err() ==> out->Err_0@ == "output address prefix/suffix"@,
+{
+    if !output_fragment(prefix) || !output_fragment(suffix) {
+        return Err("output address prefix/suffix".to_string());
+    }
+    Ok(())
+}
+
 /// The two pending ledger lists and their report bindings have a fixed order.
 pub const RESULT_KINDS: usize = 2;
 
