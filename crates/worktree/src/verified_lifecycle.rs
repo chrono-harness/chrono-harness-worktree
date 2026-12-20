@@ -1071,6 +1071,351 @@ pub fn verify_worklist<T,S,N,M,V>(initial: S, inputs: Vec<T>, size: N, mark: M, 
     }
 }
 
+/// Only a missing file permits reconstruction. A rejected existing original
+/// never falls through to publication, even when its decoder fails.
+pub fn reconcile_file<T,P,M>(read: Result<Vec<u8>,(bool,String)>, present: P, missing: M)
+    -> (out: Result<T,String>)
+    where P: FnOnce(Vec<u8>) -> Result<T,String>, M: FnOnce() -> Result<T,String>,
+    requires match read {
+        Ok(b) => present.requires((b,)),
+        Err((absent,_)) => absent ==> missing.requires(()),
+    },
+    ensures match read {
+        Ok(b) => present.ensures((b,),out),
+        Err((absent,e)) => if absent { missing.ensures((),out) } else { out == Err(e) },
+    },
+{
+    match read {
+        Ok(bytes) => present(bytes),
+        Err((true,_)) => missing(),
+        Err((false,e)) => Err(e),
+    }
+}
+
+pub fn lifecycle_result<'a,R,T,S,U>(path: &str, receipt: Option<(&'a str,R)>, sealed: S, unsealed: U)
+    -> (out: Result<T,String>)
+    where S: FnOnce(R) -> Result<T,String>, U: FnOnce() -> Result<T,String>,
+    requires match receipt {
+        None => unsealed.requires(()),
+        Some((p,r)) => p@ == path@ ==> sealed.requires((r,)),
+    },
+    ensures match receipt {
+        None => unsealed.ensures((),out),
+        Some((p,r)) => if p@ == path@ { sealed.ensures((r,),out) } else {
+            out.is_err() && out->Err_0@ == "original lifecycle result path changed"@
+        },
+    },
+{
+    match receipt {
+        None => unsealed(),
+        Some((p,r)) => {
+            if p != path { return Err("original lifecycle result path changed".to_string()); }
+            sealed(r)
+        },
+    }
+}
+
+/// Existing retained inputs require byte equality before reuse.
+pub fn reuse_original<X,R,P>(reuse: bool, file_exists: X, same: R, publish: P)
+    -> (out: Result<(),String>)
+    where X: FnOnce() -> bool, R: FnOnce() -> Result<bool,String>, P: FnOnce() -> Result<(),String>,
+    requires reuse ==> file_exists.requires(()) && same.requires(()), publish.requires(()),
+    ensures ((!reuse || file_exists.ensures((),false)) && publish.ensures((),out))
+        || (reuse && file_exists.ensures((),true) && (
+            (same.ensures((),Ok(true)) && out.is_ok()) ||
+            (out.is_err() && (same.ensures((),Err(out->Err_0)) ||
+                (same.ensures((),Ok(false)) && out->Err_0@ == "retained lifecycle input changed"@))))),
+{
+    if reuse && file_exists() {
+        if !same()? { return Err("retained lifecycle input changed".to_string()); }
+        return Ok(());
+    }
+    publish()
+}
+
+pub fn original_owner<I,A>(opened: Result<Option<I>,String>, accepts: A)
+    -> (out: Result<Option<I>,String>)
+    where A: FnOnce(&I) -> Result<bool,String>,
+    requires match opened { Ok(Some(i)) => accepts.requires((&i,)), _ => true },
+    ensures match opened {
+        Ok(Some(i)) => match out {
+            Err(e) => accepts.ensures((&i,),Err(e)),
+            Ok(Some(owner)) => owner == i && accepts.ensures((&i,),Ok(true)),
+            Ok(None) => accepts.ensures((&i,),Ok(false)),
+        },
+        _ => out == opened,
+    },
+{
+    match opened? {
+        Some(i) => if accepts(&i)? { Ok(Some(i)) } else { Ok(None) },
+        None => Ok(None),
+    }
+}
+
+/// The publication guard stays live through replacement and dependency binding.
+pub fn publish_automatic<I,D,P,G,A,W,B,C,U>(owner: Result<Option<I>,String>,
+    dependencies: G, create: A, write: W, bind: B, complete: C, plain: U)
+    -> (out: Result<(),String>)
+    where G: FnOnce() -> Result<D,String>, A: FnOnce(I) -> Result<P,String>,
+        W: FnOnce(&P) -> Result<(),String>, B: FnOnce(D) -> Result<(),String>,
+        C: FnOnce(P) -> Result<(),String>, U: FnOnce() -> Result<(),String>,
+    requires match owner {
+        Err(_) => true,
+        Ok(None) => plain.requires(()),
+        Ok(Some(i)) => dependencies.requires(()) && create.requires((i,)) &&
+            (forall|p:P| write.requires((&p,)) && complete.requires((p,))) &&
+            (forall|d:D| bind.requires((d,))),
+    },
+    ensures match owner {
+        Err(e) => out == Err(e),
+        Ok(None) => plain.ensures((),out),
+        Ok(Some(i)) => (out.is_err() && dependencies.ensures((),Err(out->Err_0))) ||
+            (exists|d:D| #[trigger] dependencies.ensures((),Ok(d)) &&
+                ((out.is_err() && create.ensures((i,),Err(out->Err_0))) ||
+                (exists|p:P| #[trigger] create.ensures((i,),Ok(p)) &&
+                    ((out.is_err() && write.ensures((&p,),out)) ||
+                        (write.ensures((&p,),Ok(())) && (
+                            (out.is_err() && bind.ensures((d,),out)) ||
+                            (bind.ensures((d,),Ok(())) && complete.ensures((p,),out)))))))),
+    },
+{
+    match owner? {
+        None => plain(),
+        Some(i) => {
+            let deps = dependencies()?;
+            let publication = create(i)?;
+            write(&publication)?;
+            bind(deps)?;
+            complete(publication)
+        },
+    }
+}
+
+/// Releasing the producer's recovery role requires durable ledger attachment.
+pub fn record_recovery<S,T,E,A,W,R>(state: S, receipt: T, attach: A, save: W, release: R)
+    -> (out: Result<S,E>)
+    where A: FnOnce(S,T) -> Result<S,E>, W: FnOnce(S) -> Result<S,E>, R: FnOnce(S) -> Result<S,E>,
+    requires attach.requires((state,receipt)),
+        forall|s:S| save.requires((s,)) && release.requires((s,)),
+    ensures (out.is_err() && attach.ensures((state,receipt),out)) ||
+        (exists|a:S| #[trigger] attach.ensures((state,receipt),Ok(a)) &&
+            ((out.is_err() && save.ensures((a,),out)) ||
+                (exists|saved:S| #[trigger] save.ensures((a,),Ok(saved)) && release.ensures((saved,),out)))),
+{
+    let attached = attach(state,receipt)?;
+    let saved = save(attached)?;
+    release(saved)
+}
+
+pub fn managed_lease<'a,T,L,F>(owner: Option<(&'a T,bool)>, gate: bool, acquire: F)
+    -> (out: Result<Option<L>,String>)
+    where F: FnOnce(&'a T) -> Result<Option<L>,String>,
+    requires match owner { Some((o,true)) => gate ==> acquire.requires((o,)), _ => true },
+    ensures match owner {
+        None => out.is_err() && out->Err_0@ == "enrollment has no kernel ownership; preserve legacy state"@,
+        Some((o,inside)) => if gate && inside { acquire.ensures((o,),out) } else {
+            out.is_err() && out->Err_0@ == "enrollment lease policy mismatch"@
+        },
+    },
+{
+    let (o,inside) = match owner {
+        Some(v) => v,
+        None => return Err("enrollment has no kernel ownership; preserve legacy state".to_string()),
+    };
+    if !gate || !inside { return Err("enrollment lease policy mismatch".to_string()); }
+    acquire(o)
+}
+
+/// Ownership is relevant only after both checkout fields match.
+pub fn interrupted_use_binding(path: bool, attachment: bool, owner: Option<(bool,bool)>)
+    -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (path && attachment && owner == Some((true,true))),
+        out.is_err() ==> out->Err_0@ == if path && attachment && owner.is_none() {
+            "missing use ownership"@
+        } else { "interrupted use intent binding changed; preserve record"@ },
+{
+    if path && attachment {
+        match owner {
+            None => return Err("missing use ownership".to_string()),
+            Some((true,true)) => return Ok(()),
+            _ => (),
+        }
+    }
+    Err("interrupted use intent binding changed; preserve record".to_string())
+}
+
+pub fn birth_recovery_needed<F>(adopted: bool, kind: Option<&str>, sealed: bool, recovered: bool, ready: F)
+    -> (out: Result<bool,String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires ready.requires(()),
+    ensures if !adopted && required_text(kind,"birth") && !sealed && !recovered {
+        out == Ok(true)
+    } else {
+        match out { Ok(b) => !b && ready.ensures((),Ok(())), Err(e) => ready.ensures((),Err(e)) }
+    },
+{
+    if adopted || !facts::identity_text(kind,"birth") || sealed || recovered {
+        ready()?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub fn release_interrupted_birth<'a,L,V,R,H>(adopted: Option<AdoptedBirth>,
+    source: Option<&'a str>, report: Option<&'a str>, stable: L, validate: V, release: R, recheck: H)
+    -> (out: Result<(),String>)
+    where H: FnOnce() -> Result<(),String>, L: FnOnce() -> Result<(),String>, V: FnOnce(&'a str) -> Result<(),String>,
+        R: FnOnce(&'a str,&'a str) -> Result<(),String>,
+    requires stable.requires(()), recheck.requires(()), forall|p:&'a str| validate.requires((p,)),
+        forall|s:&'a str,p:&'a str| release.requires((s,p)),
+    ensures match adopted {
+        Some(AdoptedBirth::InterruptedNotEstablished) =>
+            (out.is_err() && stable.ensures((),out)) ||
+            (stable.ensures((),Ok(())) && match (source,report) {
+                (None,_) => out.is_err() && out->Err_0@ == "birth original source root"@,
+                (Some(_),None) => out.is_err() && out->Err_0@ == "birth original report path"@,
+                (Some(s),Some(p)) => (out.is_err() && validate.ensures((p,),out)) ||
+                    (validate.ensures((p,),Ok(())) && ((out.is_err() && release.ensures((s,p),out)) ||
+                        (release.ensures((s,p),Ok(())) && recheck.ensures((),out)))),
+            }),
+        _ => out == Ok(()),
+    },
+{
+    if let Some(AdoptedBirth::InterruptedNotEstablished) = adopted {
+        stable()?;
+        let s = match source { Some(s) => s, None => return Err("birth original source root".to_string()) };
+        let p = match report { Some(p) => p, None => return Err("birth original report path".to_string()) };
+        validate(p)?;
+        release(s,p)?;
+        recheck()?;
+    }
+    Ok(())
+}
+
+pub fn reconciled_birth<V>(schema: Option<&str>, bound: bool, verify: V)
+    -> (out: Result<(),String>)
+    where V: FnOnce() -> Result<(),String>,
+    requires verify.requires(()),
+    ensures if required_text(schema,"chrono-worktree-interrupted-birth/v2") && bound {
+        verify.ensures((),out)
+    } else { out.is_err() && out->Err_0@ == "interrupted birth reconciliation binding changed"@ },
+{
+    if !facts::identity_text(schema,"chrono-worktree-interrupted-birth/v2") || !bound {
+        return Err("interrupted birth reconciliation binding changed".to_string());
+    }
+    verify()
+}
+
+pub fn birth_report_source(inside: bool, source: Option<&str>) -> (out: Result<&str,String>)
+    ensures if !inside {
+        out.is_err() && out->Err_0@ == "birth original report is outside registered lifecycle evidence"@
+    } else { match source {
+        Some(s) => out == Ok(s),
+        None => out.is_err() && out->Err_0@ == "birth original source root"@,
+    }},
+{
+    if !inside {
+        return Err("birth original report is outside registered lifecycle evidence".to_string());
+    }
+    match source { Some(s) => Ok(s), None => Err("birth original source root".to_string()) }
+}
+
+pub fn seal_enrollment(status: &str, kind: Option<&str>, report: bool) -> (out: Result<(),String>)
+    ensures out.is_ok() == (status@ == "active"@ && required_text(kind,"birth") && report),
+        out.is_err() ==> out->Err_0@ == "birth enrollment changed before receipt publication"@,
+{
+    require_match(status == "active" && facts::identity_text(kind,"birth") && report,
+        "birth enrollment changed before receipt publication".to_string())
+}
+
+/// Keep the exclusive lease for the caller's subsequent cache or terminal handoff.
+pub fn finish_recovery<S,L,A,U,B>(owned: bool, state: S, acquire: A, uses: U, birth: B)
+    -> (out: Result<Option<L>,String>)
+    where A: FnOnce(&S) -> Result<Option<L>,String>,
+        U: FnOnce(S,&L) -> Result<S,String>, B: FnOnce(S,&L) -> Result<(),String>,
+    requires owned ==> acquire.requires((&state,)) &&
+        (forall|l:L| uses.requires((state,&l))) &&
+        (forall|s:S,l:L| birth.requires((s,&l))),
+    ensures if !owned { out == Ok(None) } else {
+        match out {
+            Ok(None) => false,
+            Ok(Some(l)) => acquire.ensures((&state,),Ok(Some(l))) &&
+                (exists|s:S| #[trigger] uses.ensures((state,&l),Ok(s)) && birth.ensures((s,&l),Ok(()))),
+            Err(e) => acquire.ensures((&state,),Err(e))
+                || (acquire.ensures((&state,),Ok(None)) && e@ == "worktree has live registered consumers; preserve it"@)
+                || (exists|l:L| #[trigger] acquire.ensures((&state,),Ok(Some(l))) &&
+                    (uses.ensures((state,&l),Err(e)) ||
+                        (exists|s:S| #[trigger] uses.ensures((state,&l),Ok(s)) && birth.ensures((s,&l),Err(e))))),
+        }
+    },
+{
+    if !owned { return Ok(None); }
+    let lease = match acquire(&state)? {
+        None => return Err("worktree has live registered consumers; preserve it".to_string()),
+        Some(l) => l,
+    };
+    let next = uses(state,&lease)?;
+    birth(next,&lease)?;
+    Ok(Some(lease))
+}
+
+pub fn finish_route(cache_only: bool, denied: Option<&str>) -> (out: Result<bool,String>)
+    ensures match denied {
+        Some(error) => out.is_err() && out->Err_0@ == error@,
+        None => out == Ok(cache_only),
+    },
+{
+    match denied { Some(error) => Err(error.to_string()), None => Ok(cache_only) }
+}
+
+pub fn landing_pin<'a,F>(pin: Option<&'a str>, retained: &str, validate: F) -> (out: Result<(),String>)
+    where F: FnOnce(&'a str) -> Result<(),String>,
+    requires match pin { Some(p) => validate.requires((p,)), None => true },
+    ensures match pin {
+        None => out == Ok(()),
+        Some(p) => (out.is_err() && validate.ensures((p,),out)) ||
+            (validate.ensures((p,),Ok(())) && if p@ == retained@ { out == Ok(()) }
+                else { out.is_err() && out->Err_0@ == "verified landing pin differs from retained reference"@ }),
+    },
+{
+    if let Some(p) = pin {
+        validate(p)?;
+        if p != retained { return Err("verified landing pin differs from retained reference".to_string()); }
+    }
+    Ok(())
+}
+
+pub fn snapshot_artifacts(only: bool, dispose: bool, idle: bool, leased: bool) -> (take: bool)
+    ensures take == (only && !dispose && idle && leased),
+{
+    only && !dispose && idle && leased
+}
+
+/// Never probe the report directory or its parents. A generation read error
+/// preserves the artifact, while an unsafe path aborts the handoff.
+pub fn finish_artifact<T,P,G>(selected: bool, parent: bool, child: bool, path: P, generation: G)
+    -> (out: Result<Option<Result<String,String>>,String>)
+    where P: FnOnce() -> Result<Option<T>,String>, G: FnOnce(T) -> Result<String,String>,
+    requires path.requires(()), forall|p:T| generation.requires((p,)),
+    ensures if selected && !parent && !child {
+        match out {
+            Err(e) => path.ensures((),Err(e)),
+            Ok(None) => path.ensures((),Ok(None)),
+            Ok(Some(g)) => exists|p:T| #[trigger] path.ensures((),Ok(Some(p))) && generation.ensures((p,),g),
+        }
+    } else { out == Ok(None) },
+{
+    if !selected || parent || child { return Ok(None); }
+    match path()? { None => Ok(None), Some(p) => Ok(Some(generation(p))) }
+}
+
+pub fn previous_terminal<T>(previous: Option<(T,bool)>) -> (history: Option<T>)
+    ensures history == match previous { Some((receipt,false)) => Some(receipt), _ => None },
+{
+    match previous { Some((receipt,false)) => Some(receipt), _ => None }
+}
+
 /// The two pending ledger lists and their report bindings have a fixed order.
 pub const RESULT_KINDS: usize = 2;
 
