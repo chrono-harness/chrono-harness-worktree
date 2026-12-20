@@ -193,6 +193,8 @@ pub use crate::automatic::migration::{
     policy_state_conflict, policy_state_present, store_current_policy,
 };
 #[cfg(not(verus_keep_ghost))]
+pub use crate::automatic::scope::{authorized_owner, owner_completed};
+#[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::service::{
     maintenance_exclusions, maintenance_has_events, maintenance_retention_phase, next_enrollment,
     validate_activation_sequence,
@@ -204,6 +206,8 @@ pub use automatic_verification::migration::{
     adopted_policy_binding_error, checkout_migration_ready, policy_migration_decision,
     policy_state_conflict, policy_state_present, store_current_policy,
 };
+#[cfg(verus_keep_ghost)]
+pub use automatic_verification::scope::{authorized_owner, owner_completed};
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
 #[cfg(verus_keep_ghost)]

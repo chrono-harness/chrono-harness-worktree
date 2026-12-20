@@ -149,6 +149,7 @@ impl Session {
     /// The owner emits observations as they occur. The inventory writer consumes each row immediately.
     pub(crate) fn observe_maintenance(
         &mut self,
+        request: Value,
         mut observe: impl FnMut(Value),
     ) -> Result<Value, String> {
         #[derive(serde::Deserialize)]
@@ -157,7 +158,7 @@ impl Session {
             Observation { observation: Value },
             Complete(Result<Value, String>),
         }
-        self.send(json!({"operation":"observe-maintenance"}))?;
+        self.send(request)?;
         loop {
             let frame =
                 serde_json::from_str::<Frame>(&self.receive()?).map_err(|e| e.to_string())?;

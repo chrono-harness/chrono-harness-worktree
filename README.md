@@ -132,6 +132,32 @@ For self-managed hosts, run the following from main. Committed `.chrono-harness/
 chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ../historical
 ```
 
+## Maintain several clones
+
+Use `chrono-worktree maintain --host-root PRIMARY --scope /absolute/scope.json` from a trusted, configured primary. The entry publishes one summary. Omit `--scope` for ordinary single-clone maintenance. Keep the local JSON under the operator's control. Start with an empty `owners` array for discovery only. The entry still publishes its receipt.
+
+```json
+{
+  "schema": "chrono-worktree-scope/v1",
+  "roots": ["/work/projects"],
+  "owners": [{
+    "root": "/work/projects/a",
+    "root_id": "1:123",
+    "common_id": "1:124",
+    "config_sha256": "<SHA-256 of worktree.json>",
+    "cleanup_sha256": "<SHA-256 of cleanup.json>"
+  }]
+}
+```
+
+Use absolute physical roots and trusted primary directories. Obtain each decimal device and inode pair from the primary and its physical `.git` directory respectively. Pin the exact bytes of both files in `.chrono-harness/` as lowercase hex. Authorize only independently trusted installations, including their Git metadata, programs, environment and policy. Discovered names and hashes provide no authorization. A primary must be inside the roots or be the entry explicitly listed as an owner. Include its linked checkout locations. Worktree reads directory entries and Git pointers without following symlinks or invoking discovered programs. An unrelated checkout needs no integration. It stays protected.
+
+The existing machine lock covers the whole run. Each listed owner uses its own coordinator and target leases, release conditions, idle clock and retention policy. Each runs at most once. Scope files cannot call other scopes. After adopting a compatible retention owner, a primary can independently select `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` and `"expire_collection_baselines":true` on its owner record. Linked roots and older installations retain the default request. Missing selected results fail the round.
+
+Append the same `--scope /absolute/scope.json` to the managed `host-maintenance-install` command. The 7200-second service pins the file with `--scope-sha256`. A changed file stops dispatch. Reinstalling with the same identity refreshes the worker. Explicitly uninstall before changing or dropping the scope. To roll back, uninstall with the scoped worker and install the previous worker without a scope.
+
+Read `maintenance_scope` in the entry's `report_path`. Check `complete`, `errors`, `members` and each `owners[].receipt` relative to that owner. Each original links its full inventory and actual actions. Discovery partitions paths into disjoint groups. Overlapping roots share one traversal and each explicit directory has a row. Each hard-link name contributes its own 512-byte block count, so shared blocks can appear more than once. Read errors and identity changes make the observation incomplete. `remaining` is a second non-atomic observation after dispatch. Physical release is unknown. Partial runs return 2. Correct the failed input before the next round. Preserve original reports, unknown attachments, active leases and unfinished work.
+
 <a id="同一台机器如何排队清理"></a>
 ## Coordinate machine-wide cleanup
 

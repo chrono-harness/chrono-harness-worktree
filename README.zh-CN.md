@@ -122,6 +122,32 @@
 chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ../historical
 ```
 
+## 多克隆维护
+
+在可信主检出使用 `chrono-worktree maintain --host-root PRIMARY --scope /绝对路径/scope.json`。省略 `--scope` 沿用单仓维护。范围文件由操作者独立保管。先用空的 `owners` 数组只盘点，入口仍发布回执。
+
+```json
+{
+  "schema": "chrono-worktree-scope/v1",
+  "roots": ["/work/projects"],
+  "owners": [{
+    "root": "/work/projects/a",
+    "root_id": "1:123",
+    "common_id": "1:124",
+    "config_sha256": "<SHA-256 of worktree.json>",
+    "cleanup_sha256": "<SHA-256 of cleanup.json>"
+  }]
+}
+```
+
+目录须为绝对物理路径。两个身份分别取主目录和实体 `.git` 的十进制设备号与 inode，两个小写十六进制摘要取自 `.chrono-harness/` 下对应文件的原始字节。仅登记已独立信任的安装，包括 Git 元数据、程序、环境和策略。发现的路径和摘要不能授权。主检出必须位于范围内，或明确列为入口自身。范围应包含关联树所在位置。盘点只读目录和 Git 指针，不跟随软链接，不运行发现的程序。外部客户端无需接入，未知内容保留。
+
+整轮只取一次机器锁，每个受托仓至多运行一次，沿用自己的协调者、目标租约、交接条件、空闲时钟和保留窗口。范围不能递归调用其他范围。采用兼容的原件所有者后，可在主检出的登记项分别选用 `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` 和 `"expire_collection_baselines":true`。关联树和未选的安装仍用原请求。选中的结果缺失时标记不完整。
+
+受管 `host-maintenance-install` 末尾可追加相同的 `--scope /绝对路径/scope.json`。7200 秒定时服务用 `--scope-sha256` 固定范围文件，字节变化拒绝调度。原范围可原样重装。变更或取消先显式卸载。回退时用当前版本卸载，再按单仓方式安装旧版本。
+
+在入口 `report_path` 读取 `maintenance_scope`，核对 `complete`、`errors`、`members` 和相对各主检出的 `owners[].receipt`。原件关联完整清单和实际动作。重叠范围只遍历一次，每个显式目录独立列行。按路径统计 512 字节分配块，同一文件的多个硬链接分别计数，共享块可能重复。读错或身份变化标为不完整。`remaining` 为调度后再次测量，非原子，物理释放未知。部分失败返回 2。保留原回执、未知附件、活跃租约和未交接工作，修复失败输入后由后续轮次接续。
+
 ## 同一台机器如何排队清理
 
 在共享同一本地根目录的 macOS 和 Linux 主机上，Worktree 只读打开 `/`，以独占 `flock` 串行执行清理。不同用户、项目和独立克隆共用内核锁，无需创建锁文件或修改权限。不同容器或 chroot 的根目录如果指向不同的设备或 inode，就不能提供这一保证。

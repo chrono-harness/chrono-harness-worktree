@@ -332,7 +332,25 @@ pub(super) fn maintain(
     trigger: &str,
     consumer: Option<&str>,
 ) -> Result<Value, String> {
-    round(root, config_path, trigger, None, consumer)
+    round(root, config_path, trigger, None, consumer, None)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn scoped_round(
+    root: &Path,
+    config_path: &str,
+    config: Vec<u8>,
+    owner: &scope::Owner,
+    scan: &scope::Scan,
+) -> Result<Value, String> {
+    round(
+        root,
+        config_path,
+        "scope",
+        None,
+        None,
+        Some((owner, scan, config)),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -342,9 +360,14 @@ fn round(
     trigger: &str,
     held: Option<&Lease>,
     consumer: Option<&str>,
+    scoped: Option<(&scope::Owner, &scope::Scan, Vec<u8>)>,
 ) -> Result<Value, String> {
     let _internal = RoundGuard::enter();
-    let (config, bytes) = crate::configuration(root, config_path)?;
+    let (config, bytes) = if let Some((_, _, raw)) = &scoped {
+        crate::parse_configuration(raw.clone())?
+    } else {
+        crate::configuration(root, config_path)?
+    };
     // Keep executor ownership through the final parent publication and recovery handoff.
     let executor = std::cell::RefCell::new(None);
     start::with_report_for_consumer(
@@ -358,6 +381,9 @@ fn round(
         |r, report| {
             let inputs = PolicyInputs::load(r, root, config_path, &bytes)?
                 .ok_or("automatic cleanup is not opted in")?;
+            if scoped.is_some() && root != inputs.policy.coordinator_root {
+                return Err("scoped maintenance requires a physical primary".into());
+            }
             let policy = service_policy(r, &inputs)?;
             report["maintenance_policy"] = value!(policy);
             if let Some(held) = held {
@@ -401,7 +427,31 @@ fn round(
                 return Ok(());
             }
             report["round_started"] = value!(true);
-            run_round(r, token, report, &inputs, root)
+            if let Some((owner, scan, _)) = &scoped {
+                owner.check(scan, root, true)?;
+                let directory =
+                    no_symlink_parents(root, inputs.policy.state_directory.trim_end_matches('/'))?;
+                let observation = Observation {
+                    inputs: &inputs,
+                    directory: &directory,
+                    scope: root,
+                };
+                let mut paths = observation.enrollment_paths()?;
+                for row in r.inventory(root)? {
+                    paths.push(PathBuf::from(&row["worktree"]));
+                }
+                for path in paths {
+                    scan.admit(root, &path)?;
+                }
+            }
+            run_round(
+                r,
+                token,
+                report,
+                &inputs,
+                root,
+                scoped.as_ref().map(|(owner, _, _)| *owner),
+            )
         },
     )
 }
@@ -552,6 +602,7 @@ fn maintain_logs(
 fn maintain_retention_inventory(
     root: &Path,
     inventory: &mut inventory::Report,
+    owner: Option<&scope::Owner>,
 ) -> Result<Option<Value>, String> {
     match fs::symlink_metadata(root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -574,8 +625,11 @@ fn maintain_retention_inventory(
         Err(error) => return Err(error.to_string()),
         Ok(_) => {}
     }
+    let request = owner
+        .map(scope::Owner::request)
+        .unwrap_or_else(|| value!({"operation":"observe-maintenance"}));
     let result = crate::retention_session::Session::open(&root)?
-        .observe_maintenance(|row| inventory.retention(&root, row))?;
+        .observe_maintenance(request, |row| inventory.retention(&root, row))?;
     // Individual observations are already complete above. Keep source accounting
     // and quota errors without duplicating the compact samples in the parent.
     let mut summary = result.clone();
@@ -643,6 +697,7 @@ fn run_round(
     report: &mut Value,
     inputs: &PolicyInputs,
     invoking_root: &Path,
+    owner: Option<&scope::Owner>,
 ) -> Result<(), String> {
     let root = &inputs.policy.coordinator_root;
     let exclude = maintenance_exclusions(root.clone(), invoking_root.to_path_buf());
@@ -834,7 +889,7 @@ fn run_round(
         namespace_complete,
         unprotected.len(),
         |(inventory, failures)| {
-            let result = maintain_retention_inventory(root, inventory);
+            let result = maintain_retention_inventory(root, inventory, owner);
             ((inventory, failures), result)
         },
         |state, result| (state, value!(result)),
@@ -860,6 +915,12 @@ fn run_round(
         },
     );
     report["output_retention"] = retention;
+    if let Some(owner) = owner {
+        if let Err(error) = owner.validate(&report["output_retention"]) {
+            inventory.error("retention", &error);
+            failures.push(error);
+        }
+    }
     let keep = inputs
         .policy
         .terminal_history
@@ -916,7 +977,7 @@ fn run_round(
                 &mut failures,
                 &mut runtime_logs,
             );
-            let result = maintain_retention_inventory(&path, &mut inventory)?;
+            let result = maintain_retention_inventory(&path, &mut inventory, None)?;
             Ok::<_, String>(if result.is_some() {
                 "reported"
             } else {
@@ -1149,7 +1210,7 @@ fn run_queued_events(
     observe_boundary("service-before-lease", &path);
     let executor = Lease::exclusive_blocking(&path)?;
     serve(socket, || {
-        let report = round(root, config_path, "event", Some(&executor), None)?;
+        let report = round(root, config_path, "event", Some(&executor), None, None)?;
         // Each round already has its own retained original. Do not accumulate reports.
         eprintln!(
             "{}",

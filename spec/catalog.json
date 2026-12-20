@@ -398,10 +398,11 @@
         "Each round reports full inventory, usage units and time window, eligibility and blockers, actual actions and original receipts. Enumeration or measurement failure reports partial or unknown.",
         "Join owned tasks before completing the operation. A wake failure preserves the original wake error, pending work and original business exit. Duplicate hints cannot cause unlimited retry."
       ],
-      "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately.",
+      "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately. An explicit maintenance scope inventories physical roots without running discovered code. Only pinned primary owners under those roots or the explicitly selected entry may run their single-owner policy, sequentially under the existing machine lease. Preserve unknown or changed attachments, active readers and retained originals. Report gaps and independent results with original receipts. Pin scope bytes at installation and require uninstall before changing an installed scope. Omission keeps the single-owner default.",
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/413"
       ]
     },
     {
