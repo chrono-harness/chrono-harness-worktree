@@ -3172,23 +3172,17 @@ impl Manager {
         self.inputs.registry_digest = registry_digest;
         Ok(())
     }
+    // verus-boundary e9b9a99e9e9aabbb9fe6e802d669d871a4ead90b3167b10918ab6fae442e4575 Supply native ledger path equality, namespace and gate checks and the symlink-safe destination to ledger_update_path.
     fn update_path(&self) -> Result<PathBuf, String> {
-        if self.inputs.policy.schema == "chrono-worktree-automatic-cleanup/v2"
-            && self._gate.lease.is_none()
-        {
-            return Err("enrollment update requires its current admission capability".into());
-        }
-        if self
-            .ledger
-            .entries
-            .iter()
-            .any(|entry| entry.path != self.scope)
-        {
-            return Err("enrollment update cannot write another worktree".into());
-        }
-        self._namespace.stable()?;
-        self._gate.stable()?;
-        no_symlink_parents(&self.record_directory, "ledger.json")
+        crate::verified_lifecycle::ledger_update_path(
+            &self.inputs.policy.schema,
+            self._gate.lease.is_some(),
+            self.ledger.entries.len(),
+            |i| self.ledger.entries[i].path == self.scope,
+            || self._namespace.stable(),
+            || self._gate.stable(),
+            || no_symlink_parents(&self.record_directory, "ledger.json"),
+        )
     }
     // verus-boundary 90303a344ca41b567a3bb6587fa067252b16f51546a17b62a60e9ccc7299445a Read the prior ledger and supply the native path-set inclusion result and write callback to require_match and after_check.
     fn save_result_handoff(&self) -> Result<(), String> {
@@ -3208,35 +3202,38 @@ impl Manager {
             || write_json(&path, &self.ledger, false).map(|_| ()),
         )
     }
+    // verus-boundary e144927e6f9d2ef294e9283fbd8143f9aaef329d09c04e031489a0ce282b66de Supply inventory acquisition, ledger decoding, native path sets and reference writes to save_enrollment and publish_enrollment_record.
     fn save(&self) -> Result<(), String> {
         let path = self.update_path()?;
-        let inventory = crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root)?;
-        let Some(inventory) = inventory else {
-            return write_json(&path, &self.ledger, false).map(|_| ());
-        };
-        let previous: Ledger = decode(&fs::read(&path).map_err(|e| e.to_string())?)?;
-        let previous = self.original_paths(&previous)?;
-        let next = self.original_paths(&self.ledger)?;
-        let grows = !next.is_subset(&previous);
-        let role = self.original_role()?;
-        let (_, result) = publish_enrollment_record(
-            (),
-            grows,
-            |()| {
-                let mut paths = previous;
-                paths.extend(next.iter().cloned());
-                let result =
-                    inventory.reference_paths(&role, &paths.into_iter().collect::<Vec<_>>());
-                ((), result)
+        crate::verified_lifecycle::save_enrollment(
+            crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root),
+            || write_json(&path, &self.ledger, false).map(|_| ()),
+            |inventory, write| {
+                let previous: Ledger = decode(&fs::read(&path).map_err(|e| e.to_string())?)?;
+                let previous = self.original_paths(&previous)?;
+                let next = self.original_paths(&self.ledger)?;
+                let grows = !next.is_subset(&previous);
+                let role = self.original_role()?;
+                let (_, result) = publish_enrollment_record(
+                    (),
+                    grows,
+                    |()| {
+                        let mut paths = previous;
+                        paths.extend(next.iter().cloned());
+                        let result = inventory
+                            .reference_paths(&role, &paths.into_iter().collect::<Vec<_>>());
+                        ((), result)
+                    },
+                    |()| ((), write()),
+                    |()| {
+                        let result = inventory
+                            .reference_paths(&role, &next.iter().cloned().collect::<Vec<_>>());
+                        ((), result)
+                    },
+                );
+                result
             },
-            |()| ((), write_json(&path, &self.ledger, false).map(|_| ())),
-            |()| {
-                let result =
-                    inventory.reference_paths(&role, &next.iter().cloned().collect::<Vec<_>>());
-                ((), result)
-            },
-        );
-        result
+        )
     }
     // verus-boundary 20e792b078b6f3166e58670c0a831475199e065187fbf4e86665b2163a730d4e Supply the native namespace, gate and runner input checks to after_check.
     fn stable(&self, r: &mut Runner) -> Result<(), String> {
