@@ -3239,9 +3239,12 @@ impl Manager {
                 .filter(|a| select_artifact(&a.disposition, true, false))
                 .map(|a| a.path.as_str())
                 .collect();
-            if owned.iter().collect::<BTreeSet<_>>().len() != owned.len()
-                || (!e.has_adopted_policy() && declared != registered)
-            {
+            if !crate::verified_lifecycle::valid_main_ownership(
+                owned.len(),
+                owned.iter().collect::<BTreeSet<_>>().len(),
+                e.has_adopted_policy(),
+                declared == registered,
+            ) {
                 return Err(
                     "main cache ownership does not match its exact artifact registration".into(),
                 );
@@ -3257,15 +3260,15 @@ impl Manager {
         lock: Option<&str>,
     ) -> Result<(), String> {
         let kernel = self.inputs.policy.schema == "chrono-worktree-automatic-cleanup/v2";
-        if kernel && e.ownership.is_none() {
-            return Err(
-                "kernel enrollment ownership is missing; preserve legacy/unknown work".into(),
-            );
+        if let Some(error) = crate::verified_lifecycle::enrollment_owner_error(
+            kernel,
+            e.ownership
+                .as_ref()
+                .map(|owner| owner.path.starts_with(&self.inputs.policy.state_directory)),
+        ) {
+            return Err(error.into());
         }
         if let Some(owner) = &e.ownership {
-            if !kernel || !owner.path.starts_with(&self.inputs.policy.state_directory) {
-                return Err("enrollment ownership policy mismatch".into());
-            }
             let path = no_symlink_parents(&self.inputs.policy.coordinator_root, &owner.path)?;
             if crate::ownership::identity(&path)? != owner.id {
                 return Err("enrollment lease identity changed".into());
@@ -3278,10 +3281,12 @@ impl Manager {
                 return Err("main cache ownership is not adopted at this coordinator".into());
             }
             let observed = r.checkout_identity(&e.path)?;
-            if observed.top != e.path
-                || observed.common != self.ledger.common
-                || observed.head != head
-                || main_attachment(&e.path, &observed.metadata)? != e.attachment
+            if !crate::verified_lifecycle::same_main_checkout(
+                observed.top == e.path,
+                observed.common == self.ledger.common,
+                &observed.head,
+                head,
+            ) || main_attachment(&e.path, &observed.metadata)? != e.attachment
             {
                 return Err("main cache attachment changed; preserve outputs".into());
             }
@@ -3525,9 +3530,12 @@ impl Manager {
         };
         self.check_entry(r, &entry, &head, None)?;
         let host_config = decode::<crate::Config>(&self.inputs.config_bytes)?.host_config;
-        let target_snapshot = if head == self.inputs.source_head
-            && host_config == self.inputs.registrations.entry_path()
-        {
+        let target_snapshot = if crate::verified_lifecycle::same_registry_snapshot(
+            &head,
+            &self.inputs.source_head,
+            &host_config,
+            self.inputs.registrations.entry_path(),
+        ) {
             None
         } else {
             Some(start::registrations(r, &entry.path, &head, &host_config)?)
@@ -4002,9 +4010,12 @@ impl Manager {
         // check_entry just verified the live attachment and common repository.
         // Equal immutable commits use the already observed coordinator registry;
         // different commits acquire their own snapshot. No live check is reused.
-        let target_snapshot = if head == self.inputs.source_head
-            && host_config == self.inputs.registrations.entry_path()
-        {
+        let target_snapshot = if crate::verified_lifecycle::same_registry_snapshot(
+            &head,
+            &self.inputs.source_head,
+            &host_config,
+            self.inputs.registrations.entry_path(),
+        ) {
             None
         } else {
             Some(start::registrations(r, &e.path, &head, &host_config)?)

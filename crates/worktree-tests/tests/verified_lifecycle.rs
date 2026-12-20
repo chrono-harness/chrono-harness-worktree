@@ -1256,6 +1256,62 @@ fn present_import_restoration_requires_explicit_maintenance_and_managed_original
 
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn settled_age_requires_a_live_owner_and_completed_receipts() {
+    use policy::CleanupStage::*;
+    use policy::settled_age_candidate as settled;
+    expect(policy::age_candidate(false, false));
+    expect(!policy::age_candidate(true, false));
+    expect(!policy::age_candidate(false, true));
+    expect(settled("active", Some(false), Some(&CachesReleased), false));
+    expect(settled("retained", Some(false), Some(&Retained), false));
+    expect(!settled("disposed", Some(false), Some(&Retained), false));
+    expect(!settled("active", None, Some(&Retained), false));
+    expect(!settled("active", Some(true), Some(&Retained), false));
+    expect(!settled("active", Some(false), None, false));
+    expect(!settled("active", Some(false), Some(&WaitingForConsumers), false));
+    expect(!settled("active", Some(false), Some(&CachesReleased), true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn main_ownership_and_snapshot_identity_are_independent() {
+    use policy::{enrollment_owner_error, valid_main_ownership, same_main_checkout, same_registry_snapshot};
+    expect(enrollment_owner_error(true, None).is_some());
+    expect(enrollment_owner_error(false, None).is_none());
+    expect(enrollment_owner_error(false, Some(true)).is_some());
+    expect(enrollment_owner_error(true, Some(false)).is_some());
+    expect(enrollment_owner_error(true, Some(true)).is_none());
+    expect(valid_main_ownership(1, 1, true, false));
+    expect(valid_main_ownership(1, 1, false, true));
+    expect(!valid_main_ownership(2, 1, true, true));
+    expect(!valid_main_ownership(1, 1, false, false));
+    expect(same_main_checkout(true, true, "ab", "ab"));
+    expect(!same_main_checkout(false, true, "ab", "ab"));
+    expect(!same_main_checkout(true, false, "ab", "ab"));
+    expect(!same_main_checkout(true, true, "ab", "ac"));
+    expect(same_registry_snapshot("ab", "ab", "a", "a"));
+    expect(!same_registry_snapshot("ab", "ac", "a", "a"));
+    expect(!same_registry_snapshot("ab", "ab", "a", "b"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn release_requires_the_recorded_attachment_and_current_generation() {
+    use policy::release_generation as release;
+    let schema = Some("chrono-main-cache-release/v1");
+    expect(release(None, true, true, Some(7)).is_err());
+    expect(release(Some("chrono-main-cache-release/v10"), true, true, Some(7)).is_err());
+    expect(release(schema, false, true, Some(7)).is_err());
+    expect(release(schema, true, false, Some(7)).is_err());
+    expect(release(schema, true, true, None).is_err());
+    match release(schema, true, true, Some(7)) {
+        Ok(generation) => {
+            expect(policy::reusable_release(false, false, 7, Some(generation)));
+            expect(!policy::reusable_release(false, false, 8, Some(generation)));
+        },
+        Err(_) => expect(false),
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn terminal_linked_work_releases_reusable_outputs_without_a_main_release_request() {
     expect(policy::reusable_release(true, false, 0, None));
     expect(policy::reusable_release(true, false, 7, None));

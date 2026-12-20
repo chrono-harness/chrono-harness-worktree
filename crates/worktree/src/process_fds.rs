@@ -41,7 +41,7 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 const ENV: &str = "CHRONO_PROCESS_FDS";
 #[cfg(not(verus_keep_ghost))]
-thread_local! {static SCOPES:RefCell<Vec<(u64, Vec<OwnedFd>)>>=const{RefCell::new(Vec::new())};}
+::std::thread_local! {static SCOPES:RefCell<Vec<(u64, Vec<OwnedFd>)>>=const{RefCell::new(Vec::new())};}
 #[cfg(not(verus_keep_ghost))]
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(verus_keep_ghost))]

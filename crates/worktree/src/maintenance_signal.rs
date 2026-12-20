@@ -129,7 +129,7 @@ pub(crate) fn adopted(root: &Path) -> Result<Option<(Policy, Vec<u8>)>, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-thread_local! {static DEPTH:Cell<usize>=const{Cell::new(0)};}
+::std::thread_local! {static DEPTH:Cell<usize>=const{Cell::new(0)};}
 #[cfg(not(verus_keep_ghost))]
 pub(crate) struct RoundGuard;
 #[cfg(not(verus_keep_ghost))]

@@ -13,7 +13,9 @@ pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (acc
 }
 }
 
-// Included by host_service's native backend, which also owns removal and locking.
+#[cfg(not(verus_keep_ghost))]
+use super::*;
+
 #[cfg(not(verus_keep_ghost))]
 fn checked_process(
     cwd: &Path,

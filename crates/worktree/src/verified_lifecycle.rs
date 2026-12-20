@@ -494,6 +494,92 @@ pub enum CleanupStage {
 }
 
 
+/// Never retire a checkout through the age policy of its own coordinator.
+pub fn age_candidate(cache_only: bool, coordinator: bool) -> (eligible: bool)
+    ensures eligible == (!cache_only && !coordinator),
+{
+    !cache_only && !coordinator
+}
+
+/// A settled pass still needs a live attachment check under the original lease.
+pub fn settled_age_candidate(status: &str, cache_pending: Option<bool>,
+    stage: Option<&CleanupStage>, missing_receipt: bool) -> (recheck: bool)
+    ensures recheck == ((status@ == "active"@ || status@ == "retained"@)
+        && cache_pending == Some(false) && !missing_receipt && match stage {
+            Some(s) => *s == CleanupStage::CachesReleased || *s == CleanupStage::Retained,
+            None => false,
+        }),
+{
+    (status == "active" || status == "retained") && matches!(cache_pending, Some(false))
+        && matches!(stage, Some(CleanupStage::CachesReleased | CleanupStage::Retained))
+        && !missing_receipt
+}
+
+/// In kernel mode the lease must belong to this policy. An unowned legacy entry
+/// can only be observed by the legacy policy.
+pub fn enrollment_owner_error(kernel: bool, in_state_directory: Option<bool>)
+    -> (error: Option<&'static str>)
+    ensures error == match in_state_directory {
+        None if kernel => Some("kernel enrollment ownership is missing; preserve legacy/unknown work"),
+        Some(inside) if !kernel || !inside => Some("enrollment ownership policy mismatch"),
+        _ => None,
+    },
+{
+    match in_state_directory {
+        None if kernel => Some("kernel enrollment ownership is missing; preserve legacy/unknown work"),
+        Some(inside) if !kernel || !inside => Some("enrollment ownership policy mismatch"),
+        _ => None,
+    }
+}
+
+/// Matching HEAD alone cannot authorize the main cache of another clone.
+pub fn same_main_checkout(same_root: bool, same_common: bool, observed: &str, expected: &str)
+    -> (bound: bool)
+    ensures bound == (same_root && same_common && observed@ == expected@),
+{
+    same_root && same_common && observed == expected
+}
+
+/// A policy adoption may change the registered set, never the uniqueness requirement.
+pub fn valid_main_ownership(count: usize, unique: usize, adopted: bool, exact: bool)
+    -> (valid: bool)
+    ensures valid == (count == unique && (adopted || exact)),
+{
+    count == unique && (adopted || exact)
+}
+
+/// Reuse the coordinator's immutable registry only for the same commit and entry.
+pub fn same_registry_snapshot(head: &str, source: &str, entry: &str, registered: &str)
+    -> (reuse: bool)
+    ensures reuse == (head@ == source@ && entry@ == registered@),
+{
+    head == source && entry == registered
+}
+
+pub fn release_generation(schema: Option<&str>, same_path: bool, same_attachment: bool,
+    generation: Option<u64>) -> (out: Result<u64, &'static str>)
+    ensures out == if !same_path || !same_attachment || (match schema {
+        Some(s) => s@ != "chrono-main-cache-release/v1"@, None => true,
+    }) {
+        Err("main cache release does not bind this enrollment")
+    } else {
+        match generation {
+            Some(n) => Ok(n),
+            None => Err("main cache release generation missing"),
+        }
+    },
+{
+    if !matches!(schema, Some(s) if s == "chrono-main-cache-release/v1")
+        || !same_path || !same_attachment {
+        Err("main cache release does not bind this enrollment")
+    } else {
+        match generation {
+            Some(n) => Ok(n),
+            None => Err("main cache release generation missing"),
+        }
+    }
+}
+
 /// History belongs to a finished checkout after all local responsibilities leave.
 pub fn terminal_history_ready(uses: usize, pending_report: bool, cache_only: bool,
     artifacts_only: bool, cache_pending: Option<bool>) -> (ready: bool)
