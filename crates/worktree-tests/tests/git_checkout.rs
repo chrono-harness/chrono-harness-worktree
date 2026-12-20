@@ -26,6 +26,56 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn handed_artifacts_only_release_the_exact_recorded_generation() {
+    use chrono_worktree::{artifact_generation, dispose_generations};
+    use serde_json::json;
+    use std::{collections::BTreeMap, fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let names: Vec<String> = ["ready/", "rebuilt/", "edited/", "new/"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let paths: Vec<_> = names
+        .iter()
+        .map(|s| root.join(s.trim_end_matches('/')))
+        .collect();
+    let create = |p: &std::path::Path| {
+        fs::create_dir(p).unwrap();
+        fs::write(p.join("handed.bin"), vec![7; 327680]).unwrap();
+    };
+    let mut before = BTreeMap::new();
+    for (name, path) in names.iter().zip(&paths).take(3) {
+        create(path);
+        before.insert(name.clone(), artifact_generation(path).unwrap());
+    }
+    fs::rename(&paths[1], root.join("old")).unwrap();
+    create(&paths[1]);
+    fs::write(paths[2].join("handed.bin"), vec![2; 327680]).unwrap();
+    create(&paths[3]);
+    let run = || {
+        let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+        dispose_generations(&root, &names, &paths, &mut report, Some(&before), || Ok(())).unwrap();
+        report
+    };
+    let first = run();
+    assert_eq!(first["artifact_disposals"][0]["bytes_before"], 327680);
+    assert_eq!(first["artifact_disposals"][0]["bytes_after"], 0);
+    assert!(!paths[0].exists());
+    create(&paths[0]);
+    let second = run();
+    for (i, path) in paths.iter().enumerate() {
+        assert!(path.join("handed.bin").exists());
+        assert_eq!(second["artifact_disposals"][i]["status"], "preserved");
+    }
+    symlink(&paths[0], paths[1].join("foreign")).unwrap();
+    assert!(artifact_generation(&paths[1]).is_err());
+    fs::create_dir(paths[2].join(".git")).unwrap();
+    assert!(artifact_generation(&paths[2]).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
     use chrono_worktree::{read_index, snapshot};
     let dir = tempfile::tempdir().unwrap();

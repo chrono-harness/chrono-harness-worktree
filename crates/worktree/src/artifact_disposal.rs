@@ -296,11 +296,66 @@ pub(crate) fn source_safe(r: &mut Runner, root: &Path, relative: &str) -> Result
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn artifact_generation(root: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let top = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if !top.is_dir() {
+        return Err("artifact root must be a physical directory".into());
+    }
+    let mut pending = vec![root.to_owned()];
+    let mut digest = Sha256::new();
+    while let Some(path) = pending.pop() {
+        let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if m.dev() != top.dev() || (!m.is_dir() && !m.is_file()) || path.ends_with(".git") {
+            return Err(format!("unverified artifact member {}", path.display()));
+        }
+        let name = path.as_os_str().as_bytes();
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        for n in [
+            m.dev(),
+            m.ino(),
+            m.mode() as u64,
+            m.len(),
+            m.mtime() as u64,
+            m.mtime_nsec() as u64,
+            m.ctime() as u64,
+            m.ctime_nsec() as u64,
+        ] {
+            digest.update(n.to_le_bytes());
+        }
+        if m.is_dir() {
+            let mut entries = fs::read_dir(&path)
+                .map_err(|e| e.to_string())?
+                .map(|e| e.map(|v| v.path()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            entries.sort_unstable();
+            pending.extend(entries);
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispose(
     target: &Path,
     names: &[String],
     paths: &[PathBuf],
     report: &mut Value,
+    before_effect: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    dispose_generations(target, names, paths, report, None, before_effect)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn dispose_generations(
+    target: &Path,
+    names: &[String],
+    paths: &[PathBuf],
+    report: &mut Value,
+    handed: Option<&std::collections::BTreeMap<String, String>>,
     mut before_effect: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let state = |path: &Path, name: &str| match fs::symlink_metadata(path) {
@@ -358,6 +413,25 @@ pub(crate) fn dispose(
         };
         if let Some(retention) = &_retention {
             retention.stable()?;
+        }
+        if let Some(expected) = handed {
+            no_symlink_parents(target, name.trim_end_matches('/'))?;
+            let unchanged = match expected.get(name) {
+                Some(bound) => artifact_generation(path).map(|actual| &actual == bound),
+                None => Ok(false),
+            };
+            if unchanged != Ok(true) {
+                let effect = report["artifact_disposals"]
+                    .as_array_mut()
+                    .unwrap()
+                    .last_mut()
+                    .unwrap();
+                effect["status"] = json!("preserved");
+                effect["reason"] = json!(unchanged.err().unwrap_or_else(|| {
+                    "artifact absent at handoff or generation changed".into()
+                }));
+                continue;
+            }
         }
         // Internal links are unlinked; their external targets are never traversed.
         if let Err(error) = fs::remove_dir_all(path) {

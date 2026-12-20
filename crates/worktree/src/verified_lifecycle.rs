@@ -618,6 +618,14 @@ pub fn active_cache(status: &str, pending: bool) -> (active: bool)
     status == "active" && pending
 }
 
+/// Only a terminal handoff bound to specific outputs can run before checkout expiry.
+pub fn prompt_artifacts(status: &str, artifacts_only: bool, evidence: bool,
+    bound: bool, exclusive: bool) -> (ready: bool)
+    ensures ready == (status@ == "terminal"@ && artifacts_only && !evidence && bound && exclusive),
+{
+    status == "terminal" && artifacts_only && !evidence && bound && exclusive
+}
+
 pub fn select_cleanup(status: &str, cache_pending: bool, maintenance: bool, artifacts_only: bool) -> (selected: bool)
     ensures selected <==> (status@ == "terminal"@
         || (status@ == "active"@ && cache_pending)

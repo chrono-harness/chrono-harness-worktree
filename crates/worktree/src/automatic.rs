@@ -643,6 +643,8 @@ struct Terminal {
     retained_commit: String,
     dispose_evidence: bool,
     artifacts_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_generations: Option<BTreeMap<String, String>>,
     receipt: Receipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     established: Option<String>,
@@ -717,11 +719,15 @@ struct Entry {
 #[cfg(not(verus_keep_ghost))]
 impl Entry {
     fn terminal_facts(&self, terminal: &Terminal) -> Value {
-        value!({"schema":"chrono-worktree-terminal-handoff/v1",
+        let mut facts = value!({"schema":"chrono-worktree-terminal-handoff/v1",
             "path":self.path,"attachment":self.attachment,
             "head":terminal.head,"retained_commit":terminal.retained_commit,
             "dispose_evidence":terminal.dispose_evidence,"artifacts_only":terminal.artifacts_only,
-            "source":terminal.receipt})
+            "source":terminal.receipt});
+        if let Some(generations) = &terminal.artifact_generations {
+            facts["artifact_generations"] = value!(generations);
+        }
+        facts
     }
     /// Source addresses are provenance after this durable transfer. They do
     /// not promise the temporary original remains available to a new reader.
@@ -4160,10 +4166,38 @@ impl Manager {
                 return Err("verified landing pin differs from retained reference".into());
             }
         }
+        let artifact_generations =
+            if artifacts_only && !dispose_evidence && self.idle_mode(&e) && _lease.is_some() {
+                let mut generations = BTreeMap::new();
+                let config: crate::Config = decode(&self.inputs.config_bytes)?;
+                for artifact in &self.inputs.policy.artifacts {
+                    let name = &artifact.path;
+                    if !select_artifact(&artifact.disposition, true, false)
+                        || config.report_directory.starts_with(name)
+                        || name.starts_with(&config.report_directory)
+                    {
+                        continue;
+                    }
+                    let path = no_symlink_parents(&target, name.trim_end_matches('/'))?;
+                    if retirement::absent(&path)? {
+                        continue;
+                    }
+                    match artifact_disposal::artifact_generation(&path) {
+                        Ok(generation) => {
+                            generations.insert(name.clone(), generation);
+                        }
+                        Err(error) => report["preserved_artifacts"][name] = value!(error),
+                    }
+                }
+                Some(generations)
+            } else {
+                None
+            };
         let receipt=self.immutable(&format!("terminal-{token}.json"),&value!({
             "schema":"chrono-worktree-terminal/v1","path":target,"branch":e.current_branch(),"head":head,"attachment":e.attachment,
             "policy_sha256":self.policy_binding(&e)?.policy_sha256,"retained_ref":self.inputs.policy.retained_ref,"retained_commit":retained_commit,
             "dispose_evidence":dispose_evidence,"artifacts_only":artifacts_only,
+            "artifact_generations":artifact_generations,
             "handoff":"caller-joined-owned-jobs-and-established-completion","report_path":report["report_path"]
         }))?;
         self.stable(r)?;
@@ -4184,6 +4218,7 @@ impl Manager {
             retained_commit,
             dispose_evidence,
             artifacts_only,
+            artifact_generations,
             receipt: receipt.clone(),
             established: None,
         };
@@ -4223,7 +4258,7 @@ impl Manager {
             let cache_pending = e.ownership.as_ref().is_some_and(|o| o.cache_pending);
             let cache = crate::verified_lifecycle::active_cache(&e.status, cache_pending);
             let idle = self.idle_mode(&e);
-            let age = if idle {
+            let mut age = if idle {
                 e.enrollment["age_retirement"].is_null()
             } else if matches!(e.status.as_str(), "active" | "terminal" | "retained")
                 && e.enrollment["age_retirement"].is_null()
@@ -4413,7 +4448,20 @@ impl Manager {
                     .as_ref()
                     .ok_or_else(|| "idle observation requires exclusive lease".to_string())
                     .and_then(|lease| self.observe_idle(r, i, lease));
-                if result != Ok(true) {
+                if result == Ok(false)
+                    && e.terminal.as_ref().is_some_and(|t| {
+                        crate::verified_lifecycle::prompt_artifacts(
+                            &e.status,
+                            t.artifacts_only,
+                            t.dispose_evidence,
+                            t.established.is_some() && t.artifact_generations.is_some(),
+                            _lease.is_some(),
+                        )
+                    })
+                {
+                    // The idle clock continues. The terminal path can only release the bound generation.
+                    age = false;
+                } else if result != Ok(true) {
                     let reason = match result {
                         Err(error) => {
                             self.reset_idle(i)?;
@@ -5165,10 +5213,17 @@ impl Manager {
                 )?;
                 manager.check_entry(r, &e, &t.head, Some(token))?;
                 let paths = artifact_disposal::paths(r, &e.path, &t.head, &names)?;
-                artifact_disposal::dispose(&e.path, &names, &paths, report, || {
-                    manager.check_entry(r, &e, &t.head, Some(token))?;
-                    manager.pinned_retention(r, &t)
-                })?;
+                artifact_disposal::dispose_generations(
+                    &e.path,
+                    &names,
+                    &paths,
+                    report,
+                    t.artifact_generations.as_ref(),
+                    || {
+                        manager.check_entry(r, &e, &t.head, Some(token))?;
+                        manager.pinned_retention(r, &t)
+                    },
+                )?;
                 manager.check_entry(r, &e, &t.head, Some(token))?;
                 manager.pinned_retention(r, &t)?;
                 start::unlock(

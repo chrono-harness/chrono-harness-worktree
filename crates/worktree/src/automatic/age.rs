@@ -837,6 +837,7 @@ impl Manager {
                     retained_commit: head,
                     dispose_evidence: false,
                     artifacts_only: false,
+                    artifact_generations: None,
                     receipt: intent,
                     established: None,
                 });
