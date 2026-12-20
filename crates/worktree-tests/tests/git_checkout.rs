@@ -26,6 +26,77 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn checkout_stops_before_later_paths_and_untrusted_leases() {
+    use policy::{attachment_matches, canonical_step, check_owner};
+    let kernel = "chrono-worktree-automatic-cleanup/v2";
+    let legacy = "chrono-worktree-automatic-cleanup/v1";
+    for outcome in [Err("io"), Ok(false)] {
+        assert_eq!(canonical_step(outcome, || panic!("later path")), outcome);
+    }
+    assert_eq!(canonical_step(Ok(true), || Err("top")), Err("top"));
+    assert_eq!(canonical_step::<&str, _>(Ok(true), || Ok(false)), Ok(false));
+    type Read = fn() -> Result<String, String>;
+    assert!(check_owner::<Read>(kernel, None).is_err());
+    assert!(check_owner::<Read>(legacy, None).is_ok());
+    for (schema, inside) in [(legacy, true), (kernel, false)] {
+        let result = check_owner(
+            schema,
+            Some((inside, "dev:1", || panic!("accessed untrusted owner"))),
+        );
+        assert_eq!(result.unwrap_err(), "enrollment ownership policy mismatch");
+    }
+    let io = check_owner(kernel, Some((true, "d:1", || Err("io".into()))));
+    assert_eq!(io.unwrap_err(), "io");
+    let stale = check_owner(kernel, Some((true, "d:1", || Ok("d:2".into()))));
+    assert_eq!(stale.unwrap_err(), "enrollment lease identity changed");
+    assert!(check_owner(kernel, Some((true, "d:1", || Ok("d:1".into())))).is_ok());
+    assert!(attachment_matches(
+        true, "sha", "id", "meta", "sha", "id", "meta"
+    ));
+    for (path, sha, id, meta) in [
+        (false, "sha", "id", "meta"),
+        (true, "x", "id", "meta"),
+        (true, "sha", "x", "meta"),
+        (true, "sha", "id", "x"),
+    ] {
+        assert!(!attachment_matches(
+            path, sha, id, meta, "sha", "id", "meta"
+        ));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn a_missing_terminal_is_not_a_changed_binding() {
+    use policy::{terminal_handoff, terminal_payload};
+    let unbound = terminal_payload(None, || -> i32 { panic!("unbound serialization") });
+    for missing in [None, Some(unbound)] {
+        assert_eq!(
+            terminal_handoff(missing, true, |_| panic!("unexpected digest")),
+            Ok(None)
+        );
+    }
+    let known = Some(terminal_payload(Some("exact"), || 7));
+    let retired = terminal_handoff(known, true, |_| panic!("retired digest"));
+    let changed = terminal_handoff(known, false, |_| Ok("exact ".into()));
+    assert_eq!(
+        retired,
+        Err("terminal handoff binding changed; preserve originals".into())
+    );
+    assert_eq!(changed, retired);
+    assert_eq!(
+        terminal_handoff(known, false, |_| Err("io".into())),
+        Err("io".into())
+    );
+    let handed = terminal_handoff(known, false, |value| {
+        assert_eq!(*value, 7);
+        Ok("exact".into())
+    });
+    assert_eq!(handed, Ok(Some((7, "exact"))));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn cleanup_short_circuits_before_opening_or_removing_foreign_state() {
     use policy::{after_check, birth_admission, current_enrollment, ledger_snapshot, release_gate};
     assert_eq!(

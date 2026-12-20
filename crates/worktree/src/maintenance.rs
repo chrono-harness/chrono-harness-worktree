@@ -863,6 +863,7 @@ pub(crate) fn matches_checkout_reference(row: &BTreeMap<String, String>, referen
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 54933fff9ce825c54bb957b5e2eb6aa5b99f38df9f0ed6c78512ebcddf4ccf38 Read Git rows and canonical OS paths for maintenance_target, recovery_inventory_matches, canonical_step and physical_checkout, forwarding the accepted checkout.
 pub(crate) fn identity(
     r: &mut Runner,
     root: &Path,
@@ -872,7 +873,9 @@ pub(crate) fn identity(
     lock: Option<&str>,
 ) -> Result<start::CheckoutIdentity, String> {
     let inventory = r.inventory(root)?;
-    use crate::verified_lifecycle::{inventory_path, maintenance_target};
+    use crate::verified_lifecycle::{
+        canonical_step, inventory_path, maintenance_target, physical_checkout, require_match,
+    };
     let paths = inventory
         .iter()
         .map(|row| {
@@ -888,32 +891,39 @@ pub(crate) fn identity(
         .collect::<Vec<_>>();
     let row = &inventory[maintenance_target(target == root, &paths)?];
     let branch = checkout_reference(branch);
-    if !recovery_inventory_matches(
-        row.get("HEAD").map(String::as_str),
-        head,
-        matches_checkout_reference(row, &branch),
-        row.get("locked").map(String::as_str),
-        lock,
-        row.contains_key("prunable"),
-    ) {
-        return Err("worktree identity or ownership lock mismatch".into());
-    }
+    require_match(
+        recovery_inventory_matches(
+            row.get("HEAD").map(String::as_str),
+            head,
+            matches_checkout_reference(row, &branch),
+            row.get("locked").map(String::as_str),
+            lock,
+            row.contains_key("prunable"),
+        ),
+        "worktree identity or ownership lock mismatch",
+    )?;
     let observed = r.checkout_identity(target)?;
     let canonical = fs::canonicalize(target).map_err(|e| e.to_string())? == target;
-    let top = canonical && fs::canonicalize(&observed.top).map_err(|e| e.to_string())? == target;
-    let common_root =
-        top && fs::canonicalize(&observed.common).map_err(|e| e.to_string())? == common(r, root)?;
-    if !crate::verified_lifecycle::physical_checkout(
-        canonical,
-        top,
-        common_root,
-        &observed.head,
-        head,
-        &observed.branch,
-        &branch,
-    ) {
-        return Err("checkout identity or common repository mismatch".into());
-    }
+    let top = canonical_step(Ok(canonical), || {
+        fs::canonicalize(&observed.top)
+            .map(|path| path == target)
+            .map_err(|e| e.to_string())
+    })?;
+    let common_root = canonical_step(Ok(top), || -> Result<bool, String> {
+        Ok(fs::canonicalize(&observed.common).map_err(|e| e.to_string())? == common(r, root)?)
+    })?;
+    require_match(
+        physical_checkout(
+            canonical,
+            top,
+            common_root,
+            &observed.head,
+            head,
+            &observed.branch,
+            &branch,
+        ),
+        "checkout identity or common repository mismatch",
+    )?;
     Ok(observed)
 }
 #[cfg(not(verus_keep_ghost))]

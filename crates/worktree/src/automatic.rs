@@ -732,23 +732,22 @@ impl Entry {
     }
     /// Source addresses are provenance after this durable transfer. They do
     /// not promise the temporary original remains available to a new reader.
+    // verus-boundary 21d322c5ccf10eca3aa316ab19b449e50b5e7134c6c6bac024af01e148d1b17c Project optional ledger values into terminal_payload and terminal_handoff, supply the JSON digest and serialize the verified binding.
     fn terminal_handoff(&self) -> Result<Option<Value>, String> {
-        let Some(terminal) = &self.terminal else {
-            return Ok(None);
-        };
-        let Some(established) = &terminal.established else {
-            return Ok(None);
-        };
-        let mut facts = self.terminal_facts(terminal);
-        if !crate::verified_lifecycle::handoff_matches(
+        let terminal = self.terminal.as_ref().map(|t| {
+            crate::verified_lifecycle::terminal_payload(t.established.as_deref(), || {
+                self.terminal_facts(t)
+            })
+        });
+        let payload = crate::verified_lifecycle::terminal_handoff(
+            terminal,
             !self.enrollment["age_retirement"].is_null(),
-            established,
-            || crate::document::digest(&facts),
-        )? {
-            return Err("terminal handoff binding changed; preserve originals".into());
-        }
-        facts["established"] = value!(established);
-        Ok(Some(facts))
+            crate::document::digest,
+        )?;
+        Ok(payload.map(|(mut facts, established)| {
+            facts["established"] = value!(established);
+            facts
+        }))
     }
     // verus-boundary ecde7a2a3fa6c08a2ef10b72fccc231627320eed25ea0a905ae6a89a5518c9f6 Project optional deserialized binding and migration history into policy_state_present.
     fn has_adopted_policy(&self) -> bool {
@@ -2823,47 +2822,62 @@ impl Manager {
                 crate::retention::consumer_read_guard(root, &terminal.receipt.path, &role)?;
             let bytes = self.receipt(&terminal.receipt)?;
             let original = json(&bytes)?;
-            if original["schema"] == "chrono-worktree-absent-adoption-receipt/v1" {
-                if e.status != "disposed"
-                    || e.enrollment["absent_adoption"] != value!(terminal.receipt)
-                    || original["binding"] != Self::birth_binding(e)
-                    || original["head"] != terminal.head
-                    || terminal.head != terminal.retained_commit
-                    || terminal.dispose_evidence
-                    || terminal.artifacts_only
-                    || original["observed_worktree"] != "already-absent"
-                    || original["original_outcomes"] != "unchanged"
-                    || original["task_completion"] != "not-claimed"
-                {
-                    return Err("original absence adoption does not bind this enrollment".into());
+            use crate::verified_lifecycle::{
+                TerminalOriginal, absence_original, completion_original, established_publication,
+                require_match, terminal_original,
+            };
+            let changed = "terminal original does not establish this attachment's handoff";
+            match terminal_original(original["schema"].as_str()) {
+                TerminalOriginal::Absent => {
+                    require_match(
+                        absence_original(
+                            &e.status,
+                            e.enrollment["absent_adoption"] == value!(terminal.receipt),
+                            original["binding"] == Self::birth_binding(e),
+                            original["head"].as_str(),
+                            &terminal.head,
+                            &terminal.retained_commit,
+                            terminal.dispose_evidence,
+                            terminal.artifacts_only,
+                            original["observed_worktree"].as_str(),
+                            original["original_outcomes"].as_str(),
+                            original["task_completion"].as_str(),
+                        ),
+                        "original absence adoption does not bind this enrollment",
+                    )?;
+                    // Keep history without turning an absence observation into a handoff.
+                    continue;
                 }
-                // This historical observation supplies no finish or cleanup result.
-                // Keep its original binding available for explicit history retirement.
-                continue;
-            }
-            if original["schema"] != "chrono-worktree-terminal/v1"
-                || original["path"] != value!(e.path)
-                || original["attachment"] != value!(e.attachment)
-                || original["head"] != terminal.head
-                || original["retained_commit"] != terminal.retained_commit
-                || original["dispose_evidence"] != terminal.dispose_evidence
-                || original["artifacts_only"] != terminal.artifacts_only
-                || original["handoff"] != "caller-joined-owned-jobs-and-established-completion"
-            {
-                return Err(
-                    "terminal original does not establish this attachment's handoff".into(),
-                );
+                TerminalOriginal::Unknown => return Err(changed.into()),
+                TerminalOriginal::Completion => require_match(
+                    completion_original(
+                        original["path"] == value!(e.path),
+                        original["attachment"] == value!(e.attachment),
+                        original["head"].as_str(),
+                        &terminal.head,
+                        original["retained_commit"].as_str(),
+                        &terminal.retained_commit,
+                        original["dispose_evidence"].as_bool(),
+                        terminal.dispose_evidence,
+                        original["artifacts_only"].as_bool(),
+                        terminal.artifacts_only,
+                        original["handoff"].as_str(),
+                    ),
+                    changed,
+                )?,
             }
             if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-                if !inventory.published_original(
+                let published = inventory.published_original(
                     &terminal.receipt.path,
                     &terminal.receipt.sha256,
                     bytes.len() as u64,
-                )? && (terminal_input.is_some()
-                    || !self.cleanup_consumed_terminal(e, terminal, &bytes, &inventory, &role)?)
-                {
-                    return Err("terminal original publication is not established".into());
-                }
+                )?;
+                require_match(
+                    established_publication(published, terminal_input.is_some(), || {
+                        self.cleanup_consumed_terminal(e, terminal, &bytes, &inventory, &role)
+                    })?,
+                    "terminal original publication is not established",
+                )?;
             }
             let binding = crate::document::digest(&e.terminal_facts(terminal))?;
             self.ledger.entries[i]
@@ -3308,6 +3322,7 @@ impl Manager {
         }
         Ok(())
     }
+    // verus-boundary 2d41a86922402cb5641bca5c69a0ba12b48c352a715caf63dcf84e839a7de479 Supply lease metadata to check_owner, dispatch attachment_check to native Git and OS observations, and compare fields with attachment_matches before checking locks.
     fn check_attachment(
         &self,
         r: &mut Runner,
@@ -3315,23 +3330,36 @@ impl Manager {
         head: &str,
         lock: Option<&str>,
     ) -> Result<(), String> {
-        let kernel = self.inputs.policy.schema == "chrono-worktree-automatic-cleanup/v2";
-        if let Some(error) = crate::verified_lifecycle::enrollment_owner_error(
-            kernel,
-            e.ownership
-                .as_ref()
-                .map(|owner| owner.path.starts_with(&self.inputs.policy.state_directory)),
-        ) {
-            return Err(error.into());
-        }
-        if let Some(owner) = &e.ownership {
-            let path = no_symlink_parents(&self.inputs.policy.coordinator_root, &owner.path)?;
-            if crate::ownership::identity(&path)? != owner.id {
-                return Err("enrollment lease identity changed".into());
-            }
-        }
+        use crate::verified_lifecycle::{
+            AttachmentCheck, attachment_check, attachment_matches, check_owner, require_match,
+        };
+        let policy = &self.inputs.policy;
+        check_owner(
+            &policy.schema,
+            e.ownership.as_ref().map(|owner| {
+                (
+                    owner.path.starts_with(&policy.state_directory),
+                    owner.id.as_str(),
+                    move || {
+                        let path = no_symlink_parents(&policy.coordinator_root, &owner.path)?;
+                        crate::ownership::identity(&path)
+                    },
+                )
+            }),
+        )?;
         absolute(&e.path, false)?;
-        use crate::verified_lifecycle::{AttachmentCheck, attachment_check, require_match};
+        let matches = |actual: Attachment| {
+            let expected = &e.attachment;
+            attachment_matches(
+                actual.metadata == expected.metadata,
+                &actual.gitfile_sha256,
+                &actual.gitfile_id,
+                &actual.metadata_id,
+                &expected.gitfile_sha256,
+                &expected.gitfile_id,
+                &expected.metadata_id,
+            )
+        };
         let main_branch = match attachment_check(
             e.cache_only,
             self.inputs.policy.main_cache_only,
@@ -3353,7 +3381,7 @@ impl Manager {
                     changed,
                 )?;
                 require_match(
-                    main_attachment(&e.path, &observed.metadata)? == e.attachment,
+                    matches(main_attachment(&e.path, &observed.metadata)?),
                     changed,
                 )?;
                 Some(observed.branch)
@@ -3368,7 +3396,7 @@ impl Manager {
                     lock,
                 )?;
                 require_match(
-                    attachment_at(&e.path, &observed.metadata)? == e.attachment,
+                    matches(attachment_at(&e.path, &observed.metadata)?),
                     "enrolled checkout attachment changed",
                 )?;
                 None
