@@ -385,6 +385,181 @@ pub use host_cleanup::{
 };
 
 verus! {
+pub enum TerminalOriginal { Absent, Completion, Unknown }
+
+pub(crate) fn terminal_original(schema: Option<&str>) -> (kind: TerminalOriginal)
+    ensures
+        (kind is Absent) == facts::names(schema, "chrono-worktree-absent-adoption-receipt/v1"@),
+        (kind is Completion) == facts::names(schema, "chrono-worktree-terminal/v1"@),
+        (kind is Unknown) == (!facts::names(schema, "chrono-worktree-absent-adoption-receipt/v1"@)
+            && !facts::names(schema, "chrono-worktree-terminal/v1"@)),
+{
+    if facts::identity_text(schema, "chrono-worktree-absent-adoption-receipt/v1") {
+        TerminalOriginal::Absent
+    } else if facts::identity_text(schema, "chrono-worktree-terminal/v1") {
+        TerminalOriginal::Completion
+    } else { TerminalOriginal::Unknown }
+}
+
+/// An absence observation can retain history but never authorizes a new handoff.
+pub(crate) fn absence_original(status: &str, receipt: bool, binding: bool, original_head: Option<&str>,
+    head: &str, retained: &str, disposal: bool, artifacts: bool,
+    observation: Option<&str>, outcomes: Option<&str>, completion: Option<&str>) -> (valid: bool)
+    ensures valid == (status@ == "disposed"@ && receipt && binding && facts::names(original_head, head@)
+        && head@ == retained@ && !disposal && !artifacts
+        && facts::names(observation, "already-absent"@) && facts::names(outcomes, "unchanged"@)
+        && facts::names(completion, "not-claimed"@)),
+{
+    status == "disposed" && receipt && binding && facts::identity_text(original_head, head)
+        && head == retained && !disposal && !artifacts
+        && facts::identity_text(observation, "already-absent") && facts::identity_text(outcomes, "unchanged")
+        && facts::identity_text(completion, "not-claimed")
+}
+
+pub(crate) fn completion_original(path: bool, attachment: bool, original_head: Option<&str>, head: &str,
+    original_retained: Option<&str>, retained: &str, disposal: Option<bool>, dispose: bool,
+    artifacts: Option<bool>, artifacts_only: bool, handoff: Option<&str>) -> (valid: bool)
+    ensures valid == (path && attachment && facts::names(original_head, head@)
+        && facts::names(original_retained, retained@) && disposal == Some(dispose)
+        && artifacts == Some(artifacts_only)
+        && facts::names(handoff, "caller-joined-owned-jobs-and-established-completion"@)),
+{
+    path && attachment && facts::identity_text(original_head, head)
+        && facts::identity_text(original_retained, retained) && disposal == Some(dispose)
+        && artifacts == Some(artifacts_only)
+        && facts::identity_text(handoff, "caller-joined-owned-jobs-and-established-completion")
+}
+
+/// A held source guard precludes substitution by an earlier cleanup result.
+pub fn established_publication<E, F: FnOnce() -> Result<bool, E>>(
+    published: bool, guarded: bool, consumed: F,
+) -> (result: Result<bool, E>)
+    requires !published && !guarded ==> consumed.requires(()),
+    ensures
+        published ==> result == Ok(true),
+        !published && guarded ==> result == Ok(false),
+        !published && !guarded ==> consumed.ensures((), result),
+{
+    if published { Ok(true) } else if guarded { Ok(false) } else { consumed() }
+}
+
+/// Only serialize facts for terminals with a recorded binding.
+pub fn terminal_payload<'a, T, F: FnOnce() -> T>(binding: Option<&'a str>, build: F)
+    -> (result: Option<(T, &'a str)>)
+    requires binding.is_some() ==> build.requires(()),
+    ensures match binding {
+        None => result.is_none(),
+        Some(digest) => result.is_some() && result.unwrap().1 == digest
+            && build.ensures((), result.unwrap().0),
+    },
+{
+    match binding { None => None, Some(digest) => Some((build(), digest)) }
+}
+
+/// Missing handoff evidence is different from a changed durable binding.
+pub fn terminal_handoff<'a, T, F>(
+    terminal: Option<Option<(T, &'a str)>>, retired: bool, digest: F,
+) -> (out: Result<Option<(T, &'a str)>, String>)
+    where F: FnOnce(&T) -> Result<String, String>,
+    requires match terminal {
+        Some(Some((record, _))) if !retired => digest.requires((&record,)),
+        _ => true,
+    },
+    ensures match terminal {
+        None | Some(None) => out == Ok(None),
+        Some(Some((record, binding))) =>
+            if retired {
+                out.is_err() && out->Err_0@ == "terminal handoff binding changed; preserve originals"@
+            } else { match out {
+                Ok(payload) => payload == Some((record, binding)) &&
+                    exists|value:String| #[trigger] digest.ensures((&record,), Ok(value)) && value@ == binding@,
+                Err(e) => digest.ensures((&record,), Err(e)) ||
+                    (e@ == "terminal handoff binding changed; preserve originals"@ &&
+                    exists|value:String| #[trigger] digest.ensures((&record,), Ok(value)) && value@ != binding@),
+            } },
+    },
+{
+    let (record, binding) = match terminal {
+        Some(Some((record, binding))) => (record, binding),
+        _ => return Ok(None),
+    };
+    match handoff_matches(retired, binding, || -> (r:Result<String,String>)
+        requires !retired,
+        ensures digest.ensures((&record,), r),
+    { digest(&record) }) {
+        Err(e) => Err(e),
+        Ok(true) => Ok(Some((record, binding))),
+        Ok(false) => Err("terminal handoff binding changed; preserve originals".to_string()),
+    }
+}
+
+/// A path mismatch must not be hidden by a later I/O failure.
+pub fn canonical_step<E, F: FnOnce() -> Result<bool, E>>(
+    prior: Result<bool, E>, inspect: F,
+) -> (out: Result<bool, E>)
+    requires prior == Ok(true) ==> inspect.requires(()),
+    ensures
+        prior == Ok(true) ==> inspect.ensures((), out),
+        prior != Ok(true) ==> out == prior,
+        out == Ok(true) ==> prior == Ok(true),
+{
+    match prior {
+        Ok(true) => inspect(),
+        _ => prior,
+    }
+}
+
+/// The ownership file can be opened only after the policy and namespace agree.
+pub fn check_owner<F: FnOnce() -> Result<String, String>>(
+    schema: &str, owner: Option<(bool, &str, F)>,
+) -> (result: Result<(), String>)
+    requires match owner {
+        Some((true, _, read)) if schema@ == "chrono-worktree-automatic-cleanup/v2"@ => read.requires(()),
+        _ => true,
+    },
+    ensures match owner {
+        None => if schema@ == "chrono-worktree-automatic-cleanup/v2"@ {
+            result.is_err() && result.unwrap_err()@ ==
+                "kernel enrollment ownership is missing; preserve legacy/unknown work"@
+        } else { result == Ok(()) },
+        Some((inside, expected, read)) =>
+            if !inside || schema@ != "chrono-worktree-automatic-cleanup/v2"@ {
+                result.is_err() && result.unwrap_err()@ == "enrollment ownership policy mismatch"@
+            } else { match result {
+                Ok(()) => exists|id:String| #[trigger] read.ensures((), Ok(id)) && id@ == expected@,
+                Err(e) => read.ensures((), Err(e)) || (e@ == "enrollment lease identity changed"@
+                    && exists|id:String| #[trigger] read.ensures((), Ok(id)) && id@ != expected@),
+            } },
+    },
+{
+    let kernel = schema == "chrono-worktree-automatic-cleanup/v2";
+    let scope = match &owner { None => None, Some((inside, _, _)) => Some(*inside) };
+    if let Some(error) = enrollment_owner_error(kernel, scope) {
+        return Err(error.to_string());
+    }
+    match owner {
+        None => Ok(()),
+        Some((_, expected, read)) => match read() {
+            Err(e) => Err(e),
+            Ok(id) => {
+                assert(read.ensures((), Ok(id)));
+                if id.as_str() == expected { Ok(()) }
+                else { Err("enrollment lease identity changed".to_string()) }
+            },
+        },
+    }
+}
+
+/// Attachment equality includes both inode identities, the Git file contents,
+/// and the platform's comparison of the metadata paths.
+pub fn attachment_matches(path: bool, gitfile: &str, git_id: &str, metadata_id: &str,
+    original_file: &str, original_git: &str, original_metadata: &str) -> (same: bool)
+    ensures same == (path && gitfile@ == original_file@ && git_id@ == original_git@
+        && metadata_id@ == original_metadata@),
+{
+    path && gitfile == original_file && git_id == original_git && metadata_id == original_metadata
+}
+
 pub enum AttachmentCheck { Main, Linked, Reject }
 
 pub fn attachment_check(cache_only: bool, main_adopted: bool, coordinator: bool)

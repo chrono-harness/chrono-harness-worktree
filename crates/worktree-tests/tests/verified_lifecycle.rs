@@ -99,6 +99,57 @@ mod process_boundaries;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn invalid_paths_and_unowned_checkouts_cannot_reach_later_probes() {
+    use policy::{canonical_step, check_owner, attachment_matches};
+    let io = canonical_step(Err(9u8), || -> (r: Result<bool,u8>) requires false { Ok(true) });
+    let mismatch = canonical_step(Ok(false), || -> (r: Result<bool,u8>) requires false { Ok(true) });
+    assert(io == Err(9u8) && mismatch == Ok(false));
+    let foreign = check_owner("chrono-worktree-automatic-cleanup/v2",
+        Some((false,"id",|| -> (r:Result<String,String>) requires false { Ok(String::new()) })));
+    let legacy = check_owner("legacy",
+        Some((true,"id",|| -> (r:Result<String,String>) requires false { Ok(String::new()) })));
+    assert(foreign.is_err() && legacy.is_err());
+    let wrong = attachment_matches(true,"hash","git","changed","hash","git","meta");
+    assert(!wrong);
+}
+
+#[cfg(verus_keep_ghost)]
+fn missing_or_retired_evidence_never_dispatches_an_unnecessary_read() {
+    let absent = policy::terminal_payload(None, || -> (r:u8) requires false { 1 });
+    assert(absent.is_none());
+    let unbound = policy::terminal_handoff(Some(absent), false,
+        |id:&u8| -> (r:Result<String,String>) requires false { Ok(String::new()) });
+    let retired = policy::terminal_handoff(Some(Some((7u8, "binding"))), true,
+        |id:&u8| -> (r:Result<String,String>) requires false { Ok(String::new()) });
+    let guarded = policy::established_publication(false,true,
+        || -> (r:Result<bool,u8>) requires false { Ok(true) });
+    let published = policy::established_publication(true,false,
+        || -> (r:Result<bool,u8>) requires false { Ok(false) });
+    let failed = policy::established_publication(false,false,
+        || -> (r:Result<bool,u8>) ensures r == Err(7u8) { Err(7) });
+    assert(unbound == Ok(None) && retired.is_err());
+    assert(guarded == Ok(false) && published == Ok(true) && failed == Err(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn absence_is_not_completion() {
+    use policy::{terminal_original, absence_original, completion_original};
+    let history = terminal_original(Some("chrono-worktree-absent-adoption-receipt/v1"));
+    let terminal = terminal_original(Some("chrono-worktree-terminal/v1"));
+    let missing = terminal_original(None);
+    assert(history is Absent && terminal is Completion && missing is Unknown);
+    let observed = absence_original("disposed", true, true, Some("h"), "h", "h", false, false,
+        Some("already-absent"), Some("unchanged"), Some("not-claimed"));
+    let claimed = absence_original("disposed", true, true, Some("h"), "h", "h", false, false,
+        Some("already-absent"), Some("unchanged"), Some("claimed"));
+    let missing_flag = completion_original(true,true,Some("h"),"h",Some("r"),"r",None,false,
+        Some(true),true,Some("caller-joined-owned-jobs-and-established-completion"));
+    let finished = completion_original(true,true,Some("h"),"h",Some("r"),"r",Some(false),false,
+        Some(true),true,Some("caller-joined-owned-jobs-and-established-completion"));
+    assert(observed && !claimed && !missing_flag && finished);
+}
+
+#[cfg(verus_keep_ghost)]
 fn recovery_cannot_claim_an_established_creation() {
     use policy::{AdoptedBirth, BirthSource, birth_source, birth_guard_field, sealed_birth, recovered_birth};
     let forged = birth_source(Some("import"), true, false, false);
