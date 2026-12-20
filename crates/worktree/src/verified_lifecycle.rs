@@ -448,6 +448,19 @@ pub fn ordinary_admission(operation: &str) -> (selected: bool)
         || operation == "bootstrap"
 }
 
+/// Finish consumes a prior enrollment. Only owner deployment excludes other addresses.
+pub enum EnrollmentAccess { Existing, Shared, Exclusive }
+
+pub fn enrollment_access(operation: &str) -> (access: EnrollmentAccess)
+    ensures access == if operation@ == "finish"@ { EnrollmentAccess::Existing }
+        else if operation@ == "deploy-owner"@ { EnrollmentAccess::Exclusive }
+        else { EnrollmentAccess::Shared },
+{
+    if operation == "finish" { EnrollmentAccess::Existing }
+    else if operation == "deploy-owner" { EnrollmentAccess::Exclusive }
+    else { EnrollmentAccess::Shared }
+}
+
 /// An address left by failed admission has no checkout policy consumer.
 pub fn enrolled_policy_required(entries: usize) -> (required: bool)
     ensures required <==> entries > 0,

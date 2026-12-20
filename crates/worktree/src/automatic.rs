@@ -336,7 +336,7 @@ pub(crate) mod retirement;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod retirement;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_lifecycle::{Disposition, select_artifact};
+use crate::verified_lifecycle::{Disposition, EnrollmentAccess, select_artifact};
 // Explicit file custody uses these same admission/enrollment capabilities, without
 // draining unrelated entries or migrating a historical checkout's policy.
 #[derive(Deserialize)]
@@ -918,6 +918,22 @@ fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> 
         directory,
         &format!("enrollments/{}", sha256(address.as_bytes())),
     )
+}
+#[cfg(not(verus_keep_ghost))]
+pub fn prepare_enrollment_directory(
+    directory: &Path,
+    target: &Path,
+    access: &EnrollmentAccess,
+) -> Result<PathBuf, String> {
+    let record = record_directory(directory, target)?;
+    if matches!(access, EnrollmentAccess::Existing) {
+        if !record.try_exists().map_err(|e| e.to_string())? {
+            return Err("worktree is not enrolled; use exact import for existing work".into());
+        }
+    } else {
+        fs::create_dir_all(&record).map_err(|e| e.to_string())?;
+    }
+    Ok(record)
 }
 #[cfg(not(verus_keep_ghost))]
 fn absolute(path: &Path, absent: bool) -> Result<PathBuf, String> {
@@ -2169,7 +2185,11 @@ impl Manager {
             inputs,
             token,
             scope,
-            exclusive_namespace,
+            if exclusive_namespace {
+                EnrollmentAccess::Exclusive
+            } else {
+                EnrollmentAccess::Shared
+            },
             wait,
             true,
             recover_published_results,
@@ -2181,7 +2201,7 @@ impl Manager {
         inputs: PolicyInputs,
         token: &str,
         scope: &Path,
-        exclusive_namespace: bool,
+        access: EnrollmentAccess,
         wait: bool,
         protect: bool,
         recover_published_results: bool,
@@ -2198,11 +2218,11 @@ impl Manager {
         let namespace = open_namespace(
             &inputs,
             &directory,
-            exclusive_namespace,
+            matches!(access, EnrollmentAccess::Exclusive),
             wait.then_some(std::time::Duration::from_secs(r.config.timeout_seconds)),
         )?;
-        let record_directory = record_directory(&directory, &scope)?;
-        fs::create_dir_all(&record_directory).map_err(|e| e.to_string())?;
+        let record_directory = prepare_enrollment_directory(&directory, &scope, &access)?;
+        let initialize = !matches!(access, EnrollmentAccess::Existing);
         let kernel = policy.schema == "chrono-worktree-automatic-cleanup/v2";
         let directory_lease = if kernel {
             Some(
@@ -2221,6 +2241,11 @@ impl Manager {
         }
         let ledger_path = no_symlink_parents(&record_directory, "ledger.json")?;
         let marker = no_symlink_parents(&record_directory, "owner.json")?;
+        // Recheck under the directory lease. A partial or retired address cannot
+        // authorize finish to publish a replacement owner or metadata lease.
+        if !initialize && !marker.try_exists().map_err(|e| e.to_string())? {
+            return Err("enrollment owner missing; preserve its records".into());
+        }
         let gate_path = record_directory.join("gate.lock");
         let gate = if kernel {
             if gate_path.exists() {
@@ -2243,7 +2268,7 @@ impl Manager {
             let lease = Lease::acquire(
                 &path,
                 expected,
-                expected.is_none(),
+                initialize && expected.is_none(),
                 true,
                 wait.then_some(std::time::Duration::from_secs(r.config.timeout_seconds)),
             )?
@@ -2293,7 +2318,9 @@ impl Manager {
         };
         let ledger: Ledger = match fs::read(&ledger_path) {
             Ok(b) => decode(&b)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !marker.exists() => {
+            Err(e)
+                if initialize && e.kind() == std::io::ErrorKind::NotFound && !marker.exists() =>
+            {
                 let ledger = Ledger {
                     schema: schema.into(),
                     coordinator_root: anchor.clone(),
@@ -2323,7 +2350,7 @@ impl Manager {
                 "cleanup ledger/ownership identity mismatch; preserve legacy records".into(),
             );
         }
-        if kernel && !marker.exists() && ledger.entries.is_empty() {
+        if initialize && kernel && !marker.exists() && ledger.entries.is_empty() {
             write_json(&marker, &expected_owner, true)?;
         }
         if json(&fs::read(&marker).map_err(|e| e.to_string())?)? != expected_owner {
@@ -6180,7 +6207,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                 inputs,
                 token,
                 target.as_deref().unwrap_or(&invoking),
-                operation == "deploy-owner",
+                crate::verified_lifecycle::enrollment_access(operation),
                 true,
                 !handoff,
                 false,
