@@ -12,6 +12,27 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recorded_agents_and_environment_share_exact_limits() {
+    use policy::agent_pending::agent_record;
+    let id = "é".repeat(128);
+    let name = "_".repeat(128);
+    assert!(agent_record(id.as_bytes(), name.as_bytes()));
+    assert!(!agent_record(format!("{id}x").as_bytes(), b"ID"));
+    assert!(!agent_record(b"x", format!("{name}0").as_bytes()));
+    for code in 0..=0x100 {
+        let c = char::from_u32(code).unwrap();
+        assert_eq!(
+            agent_record(format!("a{c}").as_bytes(), b"USER_1"),
+            !c.is_control()
+        );
+    }
+    for name in ["", "a-b", "x y", "VAR=1"] {
+        assert!(!agent_record(b"session", name.as_bytes()));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn attribution_keeps_the_original_scope_and_token_grammar() {
     use policy::agent_pending::{valid_id, valid_selector};
     let longest = format!("{}:{}", "a".repeat(32), "B".repeat(160));
@@ -33,6 +54,20 @@ fn attribution_keeps_the_original_scope_and_token_grammar() {
 }
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn unknown_agent_never_reads_a_claimed_identity() {
+    use policy::agent_pending::{reported_agent, agent_input};
+    let unknown = reported_agent(Some("unknown"), || -> (r:Result<(u8,bool),u8>)
+        requires false { Err(7) }, 1);
+    let invalid = reported_agent(Some("known"), || -> (r:Result<(u8,bool),u8>)
+        ensures r == Ok((3u8,false)) { Ok((3,false)) }, 1);
+    let accepted = reported_agent(Some("known"), || -> (r:Result<(u8,bool),u8>)
+        ensures r == Ok((3u8,true)) { Ok((3,true)) }, 1);
+    assert(unknown == Ok(None) && invalid == Err(1u8) && accepted == Ok(Some(3u8)));
+    let missing = agent_input(None);
+    assert(missing is Unconfigured);
+}
+
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn snapshot_protocol_requires_the_matching_admission_contract() {

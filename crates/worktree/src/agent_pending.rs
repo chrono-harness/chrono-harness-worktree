@@ -3,8 +3,93 @@
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub enum AgentInput<'a> { Unconfigured, InvalidName, Read(&'a str) }
+pub fn agent_input(name: Option<&str>) -> (action: AgentInput<'_>)
+    ensures match name {
+        None => action is Unconfigured,
+        Some(s) => if s.spec_bytes().len() <= 128 && valid_field(IdentityField::Environment, s.spec_bytes()) {
+            action == AgentInput::Read(s)
+        } else { action is InvalidName },
+    },
+{
+    match name {
+        None => AgentInput::Unconfigured,
+        Some(s) if agent_environment(s.as_bytes()) => AgentInput::Read(s),
+        Some(_) => AgentInput::InvalidName,
+    }
+}
+
+/// Only a known report may introduce a recorded agent, and malformed known
+/// identities must fail rather than being silently demoted to unknown.
+pub fn reported_agent<T, E, F: FnOnce() -> Result<(T, bool), E>>(
+    status: Option<&str>, decode: F, invalid: E) -> (out: Result<Option<T>, E>)
+    requires (match status { Some(s) => s@ == "known"@, None => false }) ==> decode.requires(()),
+    ensures
+        match status {
+            Some(s) if s@ == "known"@ => match out {
+                Ok(Some(agent)) => decode.ensures((), Ok((agent, true))),
+                Ok(None) => false,
+                Err(e) => decode.ensures((), Err(e)) || (e == invalid &&
+                    exists|agent:T| #[trigger] decode.ensures((), Ok((agent, false)))),
+            },
+            _ => out == Ok(None),
+        },
+{
+    match status {
+        Some(s) if s == "known" => match decode() {
+            Err(e) => Err(e),
+            Ok((agent, true)) => Ok(Some(agent)),
+            Ok((agent, false)) => {
+                assert(decode.ensures((), Ok((agent, false))));
+                Err(invalid)
+            },
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn agent_environment(name: &[u8]) -> (ok: bool)
+    ensures ok == (name.len() <= 128 && valid_field(IdentityField::Environment, name@)),
+{
+    name.len() <= 128 && identity_field(IdentityField::Environment, name)
+}
+
+/// On UTF-8 strings the control code points are C0, DEL and C1 (C2 80..9F).
+pub open spec fn control_at(id: Seq<u8>, i: int) -> bool {
+    id[i] <= 31 || id[i] == 127 || (i > 0 && id[i-1] == 194 && 128 <= id[i] <= 159)
+}
+
+pub fn agent_identifier(id: &[u8]) -> (ok: bool)
+    ensures ok == (1 <= id.len() <= 256 && forall|i:int| 0 <= i < id.len() ==> !control_at(id@,i)),
+{
+    if id.len() == 0 || id.len() > 256 { return false; }
+    let mut i = 0;
+    while i < id.len()
+        invariant i <= id.len(), 1 <= id.len() <= 256,
+            forall|j:int| 0 <= j < i ==> !control_at(id@,j),
+        decreases id.len() - i,
+    {
+        let b = id[i];
+        if b < 32 || b == 127 || (i != 0 && id[i-1] == 194 && b >= 128 && b < 160) {
+            assert(control_at(id@, i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn agent_record(id: &[u8], name: &[u8]) -> (ok: bool)
+    ensures ok == (1 <= id.len() <= 256 && (forall|i:int| 0 <= i < id.len() ==> !control_at(id@,i))
+        && name.len() <= 128 && valid_field(IdentityField::Environment, name@)),
+{
+    agent_identifier(id) && agent_environment(name)
+}
+
 pub enum IdentityField { Environment, Scope, Token }
 
 pub open spec fn allowed_byte(kind: IdentityField, first: bool, b: u8) -> bool {

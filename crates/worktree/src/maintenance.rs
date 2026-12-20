@@ -851,20 +851,15 @@ fn common(r: &mut Runner, root: &Path) -> Result<PathBuf, String> {
 }
 // HEAD is Git's reserved detached checkout spelling, never a local branch name.
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn checkout_reference(branch: &str) -> String {
-    if branch == "HEAD" {
-        "HEAD".into()
-    } else {
-        format!("refs/heads/{branch}")
-    }
-}
+pub(crate) use crate::verified_lifecycle::checkout_reference;
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 00d52c54371a44946cd1b102c5a61e60052816260b43bb7dcc20729fbbb052d0 Expose the detached key and optional branch value from the Git map to checkout_reference_matches.
 pub(crate) fn matches_checkout_reference(row: &BTreeMap<String, String>, reference: &str) -> bool {
-    if reference == "HEAD" {
-        row.contains_key("detached") && !row.contains_key("branch")
-    } else {
-        !row.contains_key("detached") && row.get("branch").map(String::as_str) == Some(reference)
-    }
+    crate::verified_lifecycle::checkout_reference_matches(
+        row.contains_key("detached"),
+        row.get("branch").map(String::as_str),
+        reference,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -877,29 +872,21 @@ pub(crate) fn identity(
     lock: Option<&str>,
 ) -> Result<start::CheckoutIdentity, String> {
     let inventory = r.inventory(root)?;
-    if target == root
-        || inventory
-            .first()
-            .is_some_and(|x| x.get("worktree").is_some_and(|p| Path::new(p) == target))
-    {
-        return Err("cannot maintain the source or main worktree".into());
-    }
-    for row in &inventory {
-        let path = Path::new(
-            row.get("worktree")
-                .ok_or("worktree inventory has no path")?,
-        );
-        if path != target && (path.starts_with(target) || target.starts_with(path)) {
-            return Err("nested or overlapping worktree must be preserved".into());
-        }
-    }
-    let rows: Vec<_> = inventory
+    use crate::verified_lifecycle::{inventory_path, maintenance_target};
+    let paths = inventory
         .iter()
-        .filter(|x| x.get("worktree").is_some_and(|p| Path::new(p) == target))
-        .collect();
-    let [row] = rows.as_slice() else {
-        return Err("worktree identity or ownership lock mismatch".into());
-    };
+        .map(|row| {
+            inventory_path(row.get("worktree").map(|p| {
+                let path = Path::new(p);
+                (
+                    path == target,
+                    path.starts_with(target),
+                    target.starts_with(path),
+                )
+            }))
+        })
+        .collect::<Vec<_>>();
+    let row = &inventory[maintenance_target(target == root, &paths)?];
     let branch = checkout_reference(branch);
     if !recovery_inventory_matches(
         row.get("HEAD").map(String::as_str),
@@ -912,12 +899,19 @@ pub(crate) fn identity(
         return Err("worktree identity or ownership lock mismatch".into());
     }
     let observed = r.checkout_identity(target)?;
-    if fs::canonicalize(target).map_err(|e| e.to_string())? != target
-        || fs::canonicalize(&observed.top).map_err(|e| e.to_string())? != target
-        || fs::canonicalize(&observed.common).map_err(|e| e.to_string())? != common(r, root)?
-        || !identity_text(Some(&observed.head), head)
-        || !identity_text(Some(&observed.branch), &branch)
-    {
+    let canonical = fs::canonicalize(target).map_err(|e| e.to_string())? == target;
+    let top = canonical && fs::canonicalize(&observed.top).map_err(|e| e.to_string())? == target;
+    let common_root =
+        top && fs::canonicalize(&observed.common).map_err(|e| e.to_string())? == common(r, root)?;
+    if !crate::verified_lifecycle::physical_checkout(
+        canonical,
+        top,
+        common_root,
+        &observed.head,
+        head,
+        &observed.branch,
+        &branch,
+    ) {
         return Err("checkout identity or common repository mismatch".into());
     }
     Ok(observed)

@@ -39,6 +39,8 @@ pub(crate) mod evidence_retirement;
 #[cfg(verus_keep_ghost)]
 #[path = "facts.rs"]
 pub(crate) mod facts;
+#[cfg(not(verus_keep_ghost))]
+use crate::facts;
 #[cfg(verus_keep_ghost)]
 #[path = "fetch_recovery.rs"]
 pub(crate) mod fetch_recovery;
@@ -383,6 +385,453 @@ pub use host_cleanup::{
 };
 
 verus! {
+pub enum AttachmentCheck { Main, Linked, Reject }
+
+pub fn attachment_check(cache_only: bool, main_adopted: bool, coordinator: bool)
+    -> (action: AttachmentCheck)
+    ensures
+        (action is Linked) == !cache_only,
+        (action is Main) == (cache_only && main_adopted && coordinator),
+        (action is Reject) == (cache_only && (!main_adopted || !coordinator)),
+{
+    if !cache_only { AttachmentCheck::Linked }
+    else if main_adopted && coordinator { AttachmentCheck::Main }
+    else { AttachmentCheck::Reject }
+}
+
+/// The filesystem may report absence, a conflicting object, or an I/O error.
+/// Only the first case authorizes inspection of the next lock.
+pub fn inspect_locks<E, F: Fn(usize) -> Option<E>>(count: usize, inspect: F)
+    -> (result: Result<(), (usize,E)>)
+    requires forall|i:usize| i < count ==> inspect.requires((i,)),
+    ensures match result {
+        Ok(()) => forall|i:usize| i < count ==> #[trigger] inspect.ensures((i,), None),
+        Err((i,e)) => i < count && inspect.ensures((i,), Some(e))
+            && forall|j:usize| j < i ==> #[trigger] inspect.ensures((j,), None),
+    },
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count, forall|k:usize| k < count ==> inspect.requires((k,)),
+            forall|j:usize| j < i ==> #[trigger] inspect.ensures((j,), None),
+        decreases count - i,
+    {
+        if let Some(e) = inspect(i) {
+            return Err((i,e));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn require_match<E>(observed: bool, mismatch: E) -> (out: Result<(), E>)
+    ensures out == if observed { Ok(()) } else { Err(mismatch) },
+{
+    if observed { Ok(()) } else { Err(mismatch) }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, serde::Serialize, serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub enum AdoptedBirth {
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "established"))]
+    Established,
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "interrupted-not-established"))]
+    InterruptedNotEstablished,
+}
+
+pub enum BirthSource { Invalid, Imported, Adopted, Recovered, Sealed }
+
+pub(crate) fn birth_source(kind: Option<&str>, adopted: bool, sealed: bool, recovered: bool)
+    -> (source: BirthSource)
+    ensures
+        (source is Invalid) == (!facts::names(kind, "birth"@) && adopted),
+        (source is Imported) == (!facts::names(kind, "birth"@) && !adopted),
+        (source is Adopted) == (facts::names(kind, "birth"@) && adopted),
+        (source is Recovered) == (facts::names(kind, "birth"@) && !adopted && !sealed && recovered),
+        (source is Sealed) == (facts::names(kind, "birth"@) && !adopted && (sealed || !recovered)),
+{
+    if !facts::identity_text(kind, "birth") {
+        if adopted { BirthSource::Invalid } else { BirthSource::Imported }
+    } else if adopted { BirthSource::Adopted }
+    else if !sealed && recovered { BirthSource::Recovered }
+    else { BirthSource::Sealed }
+}
+
+/// Before adoption protect the original address, even when its bytes are missing.
+pub(crate) fn birth_guard_field(kind: Option<&str>, adopted: bool, sealed: bool)
+    -> (field: Option<&'static str>)
+    ensures field == if !facts::names(kind, "birth"@) || adopted { None }
+        else if sealed { Some("sealed_receipt") } else { Some("recovered_receipt") },
+{
+    if !facts::identity_text(kind, "birth") || adopted { None }
+    else if sealed { Some("sealed_receipt") } else { Some("recovered_receipt") }
+}
+
+pub(crate) fn recovered_birth(schema: Option<&str>, bound: bool, outcome: Option<&str>, terminal: Option<&str>)
+    -> (fact: Result<Option<AdoptedBirth>, &'static str>)
+    ensures fact == if facts::names(schema, "chrono-worktree-interrupted-birth/v2"@) && bound
+        && facts::names(outcome, "not-established"@) && facts::names(terminal, "not-claimed"@) {
+        Ok(Some(AdoptedBirth::InterruptedNotEstablished))
+    } else { Err("recovered birth receipt does not establish this enrollment") },
+{
+    if facts::identity_text(schema, "chrono-worktree-interrupted-birth/v2") && bound
+        && facts::identity_text(outcome, "not-established") && facts::identity_text(terminal, "not-claimed") {
+        Ok(Some(AdoptedBirth::InterruptedNotEstablished))
+    } else { Err("recovered birth receipt does not establish this enrollment") }
+}
+
+pub(crate) fn sealed_birth(status: Option<&str>, destination: bool, reference: Option<&str>, branch: &str)
+    -> (fact: Result<Option<AdoptedBirth>, &'static str>)
+    ensures fact == if (facts::names(status, "created"@) || facts::names(status, "reconstructed"@))
+        && destination && facts::names(reference, branch@) { Ok(Some(AdoptedBirth::Established)) }
+        else { Err("birth receipt does not establish this enrollment") },
+{
+    if (facts::identity_text(status, "created") || facts::identity_text(status, "reconstructed"))
+        && destination && facts::identity_text(reference, branch) {
+        Ok(Some(AdoptedBirth::Established))
+    } else { Err("birth receipt does not establish this enrollment") }
+}
+
+pub fn ledger_snapshot<E>(observed: Result<Vec<u8>, E>, expected: &[u8], changed: E)
+    -> (result: Result<(), E>)
+    ensures result == match observed {
+        Err(e) => Err(e),
+        Ok(bytes) => if bytes@ == expected@ { Ok(()) } else { Err(changed) },
+    },
+{
+    match observed {
+        Err(e) => Err(e),
+        Ok(bytes) if facts::equal_bytes(bytes.as_slice(), expected) => Ok(()),
+        Ok(_) => Err(changed),
+    }
+}
+
+pub fn enrollment_available(index: Option<usize>) -> (result: Result<(), &'static str>)
+    ensures result == if index.is_some() {
+        Err("path is already enrolled; preserve its original state")
+    } else { Ok(()) },
+{
+    match index {
+        Some(_) => Err("path is already enrolled; preserve its original state"),
+        None => Ok(()),
+    }
+}
+
+pub fn checkout_reference(branch: &str) -> (reference: String)
+    ensures reference@ == if branch@ == "HEAD"@ { branch@ } else { "refs/heads/"@ + branch@ },
+{
+    if branch == "HEAD" { return branch.to_string(); }
+    let mut reference = "refs/heads/".to_string();
+    reference.push_str(branch);
+    reference
+}
+
+/// A reported main reference is already qualified. A detached main checkout
+/// must never borrow a branch from the linked enrollment.
+pub fn branch_lock(main: Option<&str>, branch: &str) -> (reference: Option<String>)
+    ensures match main {
+        Some(name) => if name@ == "HEAD"@ { reference.is_none() }
+            else { reference.is_some() && reference.unwrap()@ == name@ },
+        None => if branch@ == "HEAD"@ { reference.is_none() }
+            else { reference.is_some() && reference.unwrap()@ == "refs/heads/"@ + branch@ },
+    },
+{
+    match main {
+        Some(name) if name != "HEAD" => Some(name.to_string()),
+        None if branch != "HEAD" => Some(checkout_reference(branch)),
+        _ => None,
+    }
+}
+
+pub fn inventory_path(observation: Option<(bool,bool,bool)>) -> (row: InventoryPath)
+    ensures match observation {
+        None => row is Missing,
+        Some((equal, child, parent)) => if equal { row is Target }
+            else if child || parent { row is Overlap } else { row is Other },
+    },
+{
+    match observation {
+        None => InventoryPath::Missing,
+        Some((true, _, _)) => InventoryPath::Target,
+        Some((_, child, parent)) if child || parent => InventoryPath::Overlap,
+        _ => InventoryPath::Other,
+    }
+}
+
+pub fn attached_destination<F: Fn(usize) -> bool>(count: usize, attached: F) -> (found: bool)
+    requires forall|i:usize| i < count ==> attached.requires((i,)),
+    ensures
+        found ==> exists|i:usize| i < count && #[trigger] attached.ensures((i,), true),
+        !found ==> forall|i:usize| i < count ==> #[trigger] attached.ensures((i,), false),
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count, forall|k:usize| k < count ==> attached.requires((k,)),
+            forall|j:usize| j < i ==> #[trigger] attached.ensures((j,), false),
+        decreases count - i,
+    {
+        if attached(i) {
+            assert(attached.ensures((i,), true));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The next capability is consulted only if every prior check succeeded.
+pub fn after_check<T, E, F: FnOnce() -> Result<T, E>>(prior: Result<(), E>, next: F)
+    -> (out: Result<T, E>)
+    requires prior.is_ok() ==> next.requires(()),
+    ensures
+        prior.is_ok() ==> next.ensures((), out),
+        prior.is_err() ==> out == Err(prior.unwrap_err()),
+        out.is_ok() ==> prior.is_ok(),
+{
+    match prior { Err(e) => Err(e), Ok(()) => next() }
+}
+
+pub fn optional_check<E, F: FnOnce() -> Result<(), E>>(check: Option<F>) -> (out: Result<(), E>)
+    requires check.is_some() ==> check.unwrap().requires(()),
+    ensures match check { None => out == Ok(()), Some(f) => f.ensures((), out) },
+{
+    match check { None => Ok(()), Some(f) => f() }
+}
+
+pub fn release_gate<R,D>(leased: bool, token: &[u8], read: R, remove: D) -> (removed: bool)
+    where R: FnOnce() -> Option<Vec<u8>>, D: FnOnce() -> bool,
+    requires
+        !leased ==> read.requires(()),
+        !leased && (exists|v:Vec<u8>| #[trigger] read.ensures((),Some(v)) && v@ == token@)
+            ==> remove.requires(()),
+    ensures
+        leased ==> !removed,
+        !leased ==> exists|observed:Option<Vec<u8>>| #[trigger] read.ensures((), observed)
+            && match observed {
+                Some(v) if v@ == token@ => remove.ensures((), removed),
+                _ => !removed,
+            },
+{
+    if leased { return false; }
+    let observed = read();
+    assert(read.ensures((), observed));
+    match observed {
+        Some(v) if facts::equal_bytes(v.as_slice(), token) => {
+            assert(read.ensures((), Some(v)));
+            remove()
+        },
+        _ => false,
+    }
+}
+
+pub fn birth_admission<E, F: FnOnce() -> Result<bool, E>>(destination: Result<bool, E>, registered: F,
+    occupied: E, attached: E) -> (out: Result<(), E>)
+    requires destination == Ok(false) ==> registered.requires(()),
+    ensures match destination {
+        Err(error) => out == Err(error),
+        Ok(true) => out == Err(occupied),
+        Ok(false) => match out {
+            Ok(()) => registered.ensures((), Ok(false)),
+            Err(error) => registered.ensures((), Err(error))
+                || (error == attached && registered.ensures((), Ok(true))),
+        },
+    },
+{
+    match destination {
+        Err(error) => Err(error),
+        Ok(true) => Err(occupied),
+        Ok(false) => match registered() {
+            Err(error) => Err(error),
+            Ok(true) => Err(attached),
+            Ok(false) => Ok(()),
+        },
+    }
+}
+
+pub fn checkout_branch<'a>(current: Option<&'a str>, original: &'a str) -> (out: &'a str)
+    ensures out == match current { Some(name) => name, None => original },
+{
+    match current { Some(name) => name, None => original }
+}
+
+/// A present non-array cannot establish completion, even without a row count.
+pub fn pending_handoff(uses_null: bool, uses: Option<usize>, releases_null: bool,
+    releases: Option<usize>) -> (pending: bool)
+    ensures !pending == ((uses_null || uses == Some(0usize))
+        && (releases_null || releases == Some(0usize))),
+{
+    (!uses_null && uses != Some(0)) || (!releases_null && releases != Some(0))
+}
+
+pub enum AgentCheck { Invalid, ImportedCreator, CheckReceipt, Accept }
+pub fn agent_check(creator: Option<bool>, custodian: Option<bool>, birth: bool)
+    -> (check: AgentCheck)
+    ensures
+        (check is Invalid) == (creator == Some(false) || custodian == Some(false)),
+        (check is CheckReceipt) == (birth && creator != Some(false) && custodian != Some(false)),
+        (check is ImportedCreator) == (!birth && creator == Some(true) && custodian != Some(false)),
+        (check is Accept) == (!birth && creator.is_none() && custodian != Some(false)),
+{
+    match (creator, custodian) {
+        (Some(false), _) | (_, Some(false)) => AgentCheck::Invalid,
+        _ if birth => AgentCheck::CheckReceipt,
+        (Some(true), _) => AgentCheck::ImportedCreator,
+        _ => AgentCheck::Accept,
+    }
+}
+
+pub fn creator_matches(current: Option<(&str,&str)>, recorded: Option<(&str,&str)>) -> (same: bool)
+    ensures same == match (current, recorded) {
+        (Some((a,b)), Some((c,d))) => a@ == c@ && b@ == d@,
+        (None,None) => true,
+        _ => false,
+    },
+{
+    match (current,recorded) {
+        (Some((a,b)),Some((c,d))) => a == c && b == d,
+        (None,None) => true,
+        _ => false,
+    }
+}
+
+pub fn handoff_matches<E, D>(retired: bool, established: &str, digest: D)
+    -> (out: Result<bool, E>)
+    where D: FnOnce() -> Result<String, E>,
+    requires !retired ==> digest.requires(()),
+    ensures retired ==> out == Ok(false),
+        !retired ==> match out {
+            Err(e) => digest.ensures((), Err(e)),
+            Ok(same) => exists|value:String| #[trigger] digest.ensures((), Ok(value))
+                && same == (value@ == established@),
+        },
+{
+    if retired { return Ok(false); }
+    match digest() {
+        Err(e) => Err(e),
+        Ok(value) => {
+            assert(digest.ensures((), Ok(value)));
+            Ok(value.as_str() == established)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn skipped_enrollment<'a, F: Fn(usize) -> (bool, &'a str)>(row: F, j: usize) -> bool {
+    exists|state: (bool, &'a str)| #[trigger] row.ensures((j,), state)
+        && (!state.0 || state.1@ == "disposed"@)
+}
+
+/// Only the first live enrollment is authoritative for the addressed path.
+pub fn current_enrollment<'a, F: Fn(usize) -> (bool, &'a str)>(count: usize, row: F) -> (out: Option<usize>)
+    requires forall|i: usize| i < count ==> row.requires((i,)),
+    ensures
+        out.is_some() ==> out.unwrap() < count && exists|state: (bool, &'a str)|
+            #[trigger] row.ensures((out.unwrap(),), state) && state.0 && state.1@ != "disposed"@,
+        forall|j: usize| j < count && (out.is_none() || j < out.unwrap()) ==> #[trigger] skipped_enrollment(row, j),
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count, forall|k:usize| k < count ==> row.requires((k,)),
+            forall|j:usize| j < i ==> #[trigger] skipped_enrollment(row, j),
+        decreases count - i,
+    {
+        let state = row(i);
+        assert(row.ensures((i,), state));
+        if state.0 && state.1 != "disposed" {
+            assert(exists|hit: (bool, &'a str)| #[trigger] row.ensures((i,), hit)
+                && hit.0 && hit.1@ != "disposed"@);
+            return Some(i);
+        }
+        assert(skipped_enrollment(row, i));
+        i += 1;
+    }
+    None
+}
+
+/// The OS supplies path equality and component overlap. A missing path is
+/// distinct from an unrelated row. The first row is the primary checkout.
+pub enum InventoryPath { Missing, Target, Overlap, Other }
+
+pub open spec fn unrelated(rows: &[InventoryPath], end: int) -> bool {
+    forall|j:int| 0 <= j < end ==> rows@[j] is Other
+}
+
+pub open spec fn unique_target(rows: &[InventoryPath], end: int, k: int) -> bool {
+    0 <= k < end && rows@[k] is Target
+        && forall|j:int| 0 <= j < end && j != k ==> rows@[j] is Other
+}
+
+pub fn maintenance_target(source: bool, rows: &[InventoryPath]) -> (selected: Result<usize, &'static str>)
+    ensures
+        selected.is_ok() ==> !source && selected.unwrap() > 0
+            && unique_target(rows, rows.len() as int, selected.unwrap() as int),
+        forall|k:int| !source && k > 0 && #[trigger] unique_target(rows, rows.len() as int, k)
+            ==> selected == Ok(k as usize),
+        source || (rows.len() > 0 && rows@[0] is Target)
+            ==> selected == Err("cannot maintain the source or main worktree"),
+{
+    if source || (rows.len() > 0 && matches!(rows[0], InventoryPath::Target)) {
+        return Err("cannot maintain the source or main worktree");
+    }
+    let mut selected: Option<usize> = None;
+    let mut duplicate = false;
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            selected.is_none() ==> unrelated(rows, i as int),
+            selected.is_some() ==> 0 < selected.unwrap() < i && rows@[selected.unwrap() as int] is Target,
+            !duplicate && selected.is_some() ==> unique_target(rows, i as int, selected.unwrap() as int),
+            duplicate ==> forall|k:int| !unique_target(rows, rows.len() as int, k),
+            !source, rows.len() > 0 ==> !(rows@[0] is Target),
+        decreases rows.len() - i,
+    {
+        match rows[i] {
+            InventoryPath::Missing | InventoryPath::Overlap => {
+                assert forall|k:int| !unique_target(rows, rows.len() as int, k) by {
+                    if k != i { assert(!(rows@[i as int] is Other)); }
+                }
+                if matches!(rows[i], InventoryPath::Missing) {
+                    return Err("worktree inventory has no path");
+                }
+                return Err("nested or overlapping worktree must be preserved");
+            },
+            InventoryPath::Target => {
+                if let Some(previous) = selected {
+                    assert forall|k:int| !unique_target(rows, rows.len() as int, k) by {
+                        if k != i { assert(!(rows@[i as int] is Other)); }
+                        else { assert(!(rows@[previous as int] is Other)); }
+                    }
+                    duplicate = true;
+                } else {
+                    selected = Some(i);
+                }
+            },
+            InventoryPath::Other => (),
+        }
+        i += 1;
+    }
+    match selected {
+        Some(k) if !duplicate => Ok(k),
+        _ => Err("worktree identity or ownership lock mismatch"),
+    }
+}
+
+pub fn checkout_reference_matches(detached: bool, recorded: Option<&str>, reference: &str)
+    -> (matches: bool)
+    ensures matches == (if reference@ == "HEAD"@ { detached && recorded.is_none() }
+        else { !detached && match recorded { None => false, Some(name) => name@ == reference@ } }),
+{
+    if reference == "HEAD" { detached && recorded.is_none() }
+    else { !detached && match recorded { None => false, Some(name) => name == reference } }
+}
+
+pub fn physical_checkout(canonical: bool, top: bool, common: bool, actual_head: &str,
+    head: &str, actual_branch: &str, branch: &str) -> (same: bool)
+    ensures same == (canonical && top && common && actual_head@ == head@ && actual_branch@ == branch@),
+{
+    canonical && top && common && actual_head == head && actual_branch == branch
+}
+
 /// Classify one Git index row against the commit whose checkout is being cleaned.
 pub fn index_entry_changed(stage: &str, mode: &str, oid: &str, expected: Option<(&str, &str)>)
     -> (out: Result<bool, &'static str>)

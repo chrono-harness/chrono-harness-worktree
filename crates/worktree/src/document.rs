@@ -201,6 +201,6 @@ pub(crate) fn file_identity(path: &Path) -> Result<(String, u64), String> {
 }
 
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
-std::thread_local! {
+::std::thread_local! {
     pub(crate) static IDENTITY_READS: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
