@@ -480,6 +480,311 @@ fn finish_checks_pins_and_excludes_report_paths_without_probing_them() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn retention_requires_an_explicitly_missing_policy_or_an_enabled_session() {
+    assert_eq!(
+        policy::retention_inventory(Err((true, "absent".into())), || -> Result<u8, _> {
+            panic!("opened absent policy")
+        }),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::retention_inventory(Err((false, "denied".into())), || -> Result<u8, _> {
+            panic!("opened inaccessible policy")
+        }),
+        Err("denied".into())
+    );
+    assert_eq!(policy::retention_inventory(Ok(()), || Ok(7)), Ok(Some(7)));
+    assert_eq!(
+        policy::retention_inventory(Ok(()), || Err::<u8, _>("connect".into())),
+        Err("connect".into())
+    );
+    use std::cell::Cell;
+    for stop in ["cache", "open", "enable", "ok"] {
+        let last = Cell::new("start");
+        let result = policy::retention_session(
+            (stop == "cache").then_some(9),
+            || {
+                assert_eq!(last.replace("open"), "start");
+                if stop == "open" {
+                    Err("open".into())
+                } else {
+                    Ok(2)
+                }
+            },
+            |s| {
+                assert_eq!(s, 2);
+                assert_eq!(last.replace("enable"), "open");
+                if stop == "enable" {
+                    Err("enable".into())
+                } else {
+                    Ok(3)
+                }
+            },
+            |s| {
+                assert_eq!(s, 3);
+                assert_eq!(last.replace("register"), "enable");
+                4
+            },
+        );
+        match stop {
+            "cache" => {
+                assert_eq!(result, Ok(9));
+                assert_eq!(last.get(), "start");
+            }
+            "ok" => {
+                assert_eq!(result, Ok(4));
+                assert_eq!(last.get(), "register");
+            }
+            _ => {
+                assert_eq!(result.unwrap_err(), stop);
+                assert_eq!(last.get(), stop);
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn held_read_and_reference_guards_preserve_owner_and_token() {
+    use policy::RetentionScope;
+    for input in [Ok(None), Err("inventory".to_string())] {
+        assert_eq!(
+            policy::held_original(
+                input.clone(),
+                |_| panic!("acquire"),
+                |_: u8, _| -> u8 { panic!("bind") }
+            ),
+            input
+        );
+    }
+    for token in [
+        Ok(Some(0)),
+        Ok(Some(u64::MAX)),
+        Ok(None),
+        Err("read".to_string()),
+    ] {
+        let result = policy::held_original(
+            Ok(Some(19)),
+            |owner| {
+                assert_eq!(*owner, 19);
+                token.clone()
+            },
+            |owner, token| (owner, token),
+        );
+        assert_eq!(result, token.map(|t| t.map(|id| (19, id))));
+    }
+    assert_eq!(policy::scope_fields(RetentionScope::Inputs), (None, true));
+    assert_eq!(
+        policy::scope_fields(RetentionScope::Output("out")),
+        (Some("out"), false)
+    );
+    assert_eq!(
+        policy::scope_fields(RetentionScope::Publication("pub")),
+        (Some("pub"), true)
+    );
+    assert_eq!(
+        policy::report_role("slot", |s| {
+            assert_eq!(s, "slot");
+            "digest".into()
+        }),
+        "current-report:digest"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn output_paths_keep_directory_boundaries_and_distinct_diagnostics() {
+    assert_eq!(
+        policy::relative_output(None, |_| panic!("outside")).unwrap_err(),
+        "output outside adopted host"
+    );
+    assert_eq!(
+        policy::relative_output(Some(None), |_| panic!("encoding")).unwrap_err(),
+        "output path UTF8"
+    );
+    assert_eq!(
+        policy::relative_output(Some(Some("../entry")), |s| {
+            assert_eq!(s, "../entry");
+            Err("traversal".into())
+        }),
+        Err("traversal".into())
+    );
+    let relative = policy::relative_output(Some(Some("bundle/out")), |_| Ok(())).unwrap();
+    let prefix = policy::publication_prefix("bundle");
+    assert_eq!(
+        policy::publication_member(relative.strip_prefix(&prefix)).unwrap(),
+        "out"
+    );
+    for other in ["bundle", "bundle-old/out", "other/bundle/out"] {
+        assert_eq!(
+            policy::publication_member(other.strip_prefix(&prefix)).unwrap_err(),
+            "member outside publication"
+        );
+    }
+    assert_eq!(policy::output_address(b"", b""), Ok(()));
+    assert_eq!(policy::output_address(b"log-", b".json"), Ok(()));
+    for (prefix, suffix) in [("a/b", ""), ("", "/"), ("/", "file"), ("a", "x/")] {
+        assert_eq!(
+            policy::output_address(prefix.as_bytes(), suffix.as_bytes()).unwrap_err(),
+            "output address prefix/suffix"
+        );
+    }
+    assert_eq!(
+        policy::replacement_address(Err("parent".into()), "a", || -> Result<u8, _> {
+            panic!("reserve")
+        }),
+        Err("parent".into())
+    );
+    assert_eq!(
+        policy::replacement_address(Ok("a/b".into()), "a", || -> Result<u8, _> {
+            panic!("reserve")
+        })
+        .unwrap_err(),
+        "replacement outside publication"
+    );
+    assert_eq!(
+        policy::replacement_address(Ok("a".into()), "a", || Ok(7)),
+        Ok(7)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_output_never_retries_an_owner_decision_as_a_plain_write() {
+    use std::cell::Cell;
+    for directory in [false, true] {
+        for answer in [Ok(Some(7)), Ok(None), Err("owner".to_string())] {
+            let result = policy::create_output(
+                Ok(Some(11)),
+                directory,
+                |i, d| {
+                    assert_eq!((i, d), (11, directory));
+                    answer.clone()
+                },
+                || panic!("mkdir"),
+                || panic!("file"),
+            );
+            assert_eq!(result, answer);
+        }
+        let used = Cell::new(None);
+        let result = policy::create_output(
+            Ok(None),
+            directory,
+            |_: u8, _| -> Result<Option<u8>, _> { panic!("owner") },
+            || {
+                assert_eq!(used.replace(Some(true)), None);
+                Ok(())
+            },
+            || {
+                assert_eq!(used.replace(Some(false)), None);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(None));
+        assert_eq!(used.get(), Some(directory));
+    }
+    assert_eq!(
+        policy::create_output(
+            Err("inventory".into()),
+            false,
+            |_: u8, _| -> Result<Option<u8>, _> { panic!("owner") },
+            || panic!("mkdir"),
+            || panic!("file")
+        ),
+        Err("inventory".into())
+    );
+    assert_eq!(
+        policy::selected_publication(Err("resume".into()), || -> u8 { panic!("created") }),
+        Err("resume".into())
+    );
+    assert_eq!(
+        policy::selected_publication(Ok(false), || -> u8 { panic!("created") }),
+        Ok(None)
+    );
+    assert_eq!(policy::selected_publication(Ok(true), || 8), Ok(Some(8)));
+    assert_eq!(
+        policy::copy_original(
+            Some(3),
+            |i| {
+                assert_eq!(i, 3);
+                Err("copy".into())
+            },
+            || panic!("fallback")
+        ),
+        Err("copy".into())
+    );
+    assert_eq!(
+        policy::copy_original(None, |_: u8| panic!("owner"), || Ok(())),
+        Ok(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_writes_observe_reservation_bytes_and_first_error() {
+    use std::cell::Cell;
+    for stop in ["reserve", "open", "write", "sync", "ok"] {
+        let last = Cell::new("start");
+        let step = |from, to: &'static str| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let result = policy::write_admitted(
+            step("start", "reserve").map(|()| "owner/path"),
+            b"data",
+            |path| {
+                assert_eq!(path, "owner/path");
+                step("reserve", "open")?;
+                Ok(3)
+            },
+            |f, bytes| {
+                assert_eq!(f, 3);
+                assert_eq!(bytes, b"data");
+                step("open", "write")?;
+                Ok(5)
+            },
+            |f| {
+                assert_eq!(f, 5);
+                step("write", "sync")
+            },
+        );
+        if stop == "ok" {
+            assert_eq!(result, Ok(()));
+            assert_eq!(last.get(), "sync");
+        } else {
+            assert_eq!(result.unwrap_err(), stop);
+            assert_eq!(last.get(), stop);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn completion_errors_do_not_close_the_publication_twice() {
+    for reply in [Ok(()), Err("complete".to_string())] {
+        let mut open = true;
+        assert_eq!(
+            policy::finish_publication(&mut open, || reply.clone()),
+            reply
+        );
+        assert!(!open);
+        assert_eq!(
+            policy::close_unfinished(open, || panic!("closed twice")),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        policy::close_unfinished(true, || Err("close".into())),
+        Err("close".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recovery_stops_at_failed_save_and_keeps_the_read_capability() {
     use std::cell::Cell;
     struct Guard<'a>(&'a Cell<bool>);
