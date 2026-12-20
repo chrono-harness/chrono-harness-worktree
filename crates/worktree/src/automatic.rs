@@ -2763,74 +2763,75 @@ impl Manager {
         inventory: &crate::retention::Inventory,
         role: &str,
     ) -> Result<bool, String> {
-        if !crate::verified_lifecycle::artifacts_only_terminal(
-            &entry.status,
-            terminal.artifacts_only,
-            terminal.dispose_evidence,
-        ) {
-            return Ok(false);
-        }
-        let Some(attempt) = entry.attempts.last() else {
-            return Ok(false);
-        };
-        let Some(receipt) = &attempt.receipt else {
-            return Ok(false);
-        };
-        let config: crate::Config = decode(&self.inputs.anchor_config_bytes)?;
-        if receipt.path != attempt.path
-            || attempt.path != format!("{}{}.json", config.report_directory, attempt.token)
-        {
-            return Ok(false);
-        }
-        let root = &self.inputs.policy.coordinator_root;
-        let _cleanup = crate::retention::consumer_read_guard(root, &receipt.path, role)?;
-        let bytes = self.receipt(receipt)?;
-        if !inventory.published_original(&receipt.path, &receipt.sha256, bytes.len() as u64)? {
-            return Ok(false);
-        }
-        let source = inventory.producer_status("lifecycle-original", &receipt.path)?;
-        let result = json(&bytes)?;
-        let released_and_sealed = source["records"].as_array().is_some_and(|records|
-            matches!(records.as_slice(), [r] if r["phase"] == "released" && r["sealed"] == true));
-        Ok(
-            crate::verified_lifecycle::preserved_cleanup_consumed_terminal(
-                &self.cleanup_receipt_identity(&result, attempt),
-                released_and_sealed,
-                result["destination"] == value!(entry.path),
-                result["head"] == terminal.head,
-                result["status"].as_str().unwrap_or(""),
-                result["worktree_removal"].as_str().unwrap_or(""),
-                result["terminal_receipt"] == value!(terminal.receipt),
-                result["terminal_input"]
-                    == self.retained_input(&terminal.receipt.path, terminal_bytes, "receipt"),
+        use crate::verified_lifecycle as policy;
+        let candidate = policy::cleanup_candidate(
+            policy::artifacts_only_terminal(
+                &entry.status,
+                terminal.artifacts_only,
+                terminal.dispose_evidence,
             ),
-        )
+            entry.attempts.last().map(|a| (a, a.receipt.as_ref())),
+            |attempt, receipt| {
+                let config: crate::Config = decode(&self.inputs.anchor_config_bytes)?;
+                Ok::<_, String>(policy::cleanup_path(
+                    &receipt.path,
+                    &attempt.path,
+                    &format!("{}{}.json", config.report_directory, attempt.token),
+                ))
+            },
+        )?;
+        policy::with_pending(candidate, false, |(attempt, receipt)| {
+            let root = &self.inputs.policy.coordinator_root;
+            let _cleanup = crate::retention::consumer_read_guard(root, &receipt.path, role)?;
+            let bytes = self.receipt(receipt)?;
+            let published =
+                inventory.published_original(&receipt.path, &receipt.sha256, bytes.len() as u64);
+            policy::canonical_step(published, || {
+                let source = inventory.producer_status("lifecycle-original", &receipt.path)?;
+                let result = json(&bytes)?;
+                let records = &source["records"];
+                let released = policy::released_record(
+                    records.as_array().map_or(0, Vec::len),
+                    records[0]["phase"].as_str(),
+                    records[0]["sealed"].as_bool(),
+                );
+                Ok(policy::preserved_cleanup_consumed_terminal(
+                    &self.cleanup_receipt_identity(&result, attempt),
+                    released,
+                    result["destination"] == value!(entry.path),
+                    result["head"] == terminal.head,
+                    result["status"].as_str().unwrap_or(""),
+                    result["worktree_removal"].as_str().unwrap_or(""),
+                    result["terminal_receipt"] == value!(terminal.receipt),
+                    result["terminal_input"]
+                        == self.retained_input(&terminal.receipt.path, terminal_bytes, "receipt"),
+                ))
+            })
+        })
     }
 
     fn reconcile_terminal_handoffs(&mut self) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         let role = self.original_role()?;
-        let root = &self.inputs.policy.coordinator_root;
-        for i in 0..self.ledger.entries.len() {
-            let e = &self.ledger.entries[i];
-            if e.terminal_handoff()?.is_some() || !e.enrollment["age_retirement"].is_null() {
-                continue;
-            }
-            let Some(terminal) = &e.terminal else {
-                continue;
-            };
-            let terminal_input =
-                crate::retention::consumer_read_guard(root, &terminal.receipt.path, &role)?;
-            let bytes = self.receipt(&terminal.receipt)?;
-            let original = json(&bytes)?;
-            use crate::verified_lifecycle::{
-                TerminalOriginal, absence_original, completion_original, established_publication,
-                require_match, terminal_original,
-            };
-            let changed = "terminal original does not establish this attachment's handoff";
-            match terminal_original(original["schema"].as_str()) {
-                TerminalOriginal::Absent => {
-                    require_match(
-                        absence_original(
+        let count = self.ledger.entries.len();
+        policy::recover_entries(self, count, |manager, i| {
+            let root = &manager.inputs.policy.coordinator_root;
+            let e = &manager.ledger.entries[i];
+            let pending = policy::pending_terminal(
+                e.terminal_handoff(),
+                !e.enrollment["age_retirement"].is_null(),
+                e.terminal.as_ref(),
+            )?;
+            let transfer = policy::with_pending(pending, None, |terminal| {
+                let manager = &*manager;
+                let guard =
+                    crate::retention::consumer_read_guard(root, &terminal.receipt.path, &role)?;
+                let bytes = manager.receipt(&terminal.receipt)?;
+                let original = json(&bytes)?;
+                let completed = policy::recover_original(
+                    policy::terminal_original(original["schema"].as_str()),
+                    || {
+                        policy::absence_original(
                             &e.status,
                             e.enrollment["absent_adoption"] == value!(terminal.receipt),
                             original["binding"] == Self::birth_binding(e),
@@ -2842,54 +2843,60 @@ impl Manager {
                             original["observed_worktree"].as_str(),
                             original["original_outcomes"].as_str(),
                             original["task_completion"].as_str(),
-                        ),
-                        "original absence adoption does not bind this enrollment",
-                    )?;
-                    // Keep history without turning an absence observation into a handoff.
-                    continue;
-                }
-                TerminalOriginal::Unknown => return Err(changed.into()),
-                TerminalOriginal::Completion => require_match(
-                    completion_original(
-                        original["path"] == value!(e.path),
-                        original["attachment"] == value!(e.attachment),
-                        original["head"].as_str(),
-                        &terminal.head,
-                        original["retained_commit"].as_str(),
-                        &terminal.retained_commit,
-                        original["dispose_evidence"].as_bool(),
-                        terminal.dispose_evidence,
-                        original["artifacts_only"].as_bool(),
-                        terminal.artifacts_only,
-                        original["handoff"].as_str(),
-                    ),
-                    changed,
-                )?,
-            }
-            if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-                let published = inventory.published_original(
-                    &terminal.receipt.path,
-                    &terminal.receipt.sha256,
-                    bytes.len() as u64,
+                        )
+                    },
+                    || {
+                        policy::completion_original(
+                            original["path"] == value!(e.path),
+                            original["attachment"] == value!(e.attachment),
+                            original["head"].as_str(),
+                            &terminal.head,
+                            original["retained_commit"].as_str(),
+                            &terminal.retained_commit,
+                            original["dispose_evidence"].as_bool(),
+                            terminal.dispose_evidence,
+                            original["artifacts_only"].as_bool(),
+                            terminal.artifacts_only,
+                            original["handoff"].as_str(),
+                        )
+                    },
                 )?;
-                require_match(
-                    established_publication(published, terminal_input.is_some(), || {
-                        self.cleanup_consumed_terminal(e, terminal, &bytes, &inventory, &role)
-                    })?,
-                    "terminal original publication is not established",
-                )?;
-            }
-            let binding = crate::document::digest(&e.terminal_facts(terminal))?;
-            self.ledger.entries[i]
-                .terminal
-                .as_mut()
-                .unwrap()
-                .established = Some(binding);
-            // Keep the read capability and the old domain role until the
-            // smaller ledger is durable. A later open prunes stale members.
-            self.save_result_handoff()?;
-        }
-        Ok(())
+                let guarded = guard.is_some();
+                policy::completion_binding(completed, guard, || {
+                    let inventory = crate::retention::Inventory::adopted(root)?;
+                    policy::optional_check(inventory.as_ref().map(|owner| {
+                        let role = &role;
+                        let bytes = &bytes;
+                        move || {
+                            let published = owner.published_original(
+                                &terminal.receipt.path,
+                                &terminal.receipt.sha256,
+                                bytes.len() as u64,
+                            )?;
+                            let accepted =
+                                policy::established_publication(published, guarded, || {
+                                    manager
+                                        .cleanup_consumed_terminal(e, terminal, bytes, owner, role)
+                                })?;
+                            policy::require_match(
+                                accepted,
+                                "terminal original publication is not established".to_string(),
+                            )
+                        }
+                    }))?;
+                    crate::document::digest(&e.terminal_facts(terminal))
+                })
+            })?;
+            policy::persist_handoff(manager, transfer, |state, binding| {
+                state.ledger.entries[i]
+                    .terminal
+                    .as_mut()
+                    .unwrap()
+                    .established = Some(binding);
+                state.save_result_handoff()?;
+                Ok(state)
+            })
+        })
     }
 
     fn adopt_live_policy(&mut self, r: &mut Runner) -> Result<(), String> {
@@ -3147,20 +3154,23 @@ impl Manager {
         self._gate.stable()?;
         no_symlink_parents(&self.record_directory, "ledger.json")
     }
+    // verus-boundary 90303a344ca41b567a3bb6587fa067252b16f51546a17b62a60e9ccc7299445a Read the prior ledger and supply the native path-set inclusion result and write callback to require_match and after_check.
     fn save_result_handoff(&self) -> Result<(), String> {
         let path = self.update_path()?;
         let previous: Ledger = decode(&fs::read(&path).map_err(|e| e.to_string())?)?;
-        if !self
+        let preserved = self
             .original_paths(&self.ledger)?
-            .is_subset(&self.original_paths(&previous)?)
-        {
-            return Err("result handoff cannot introduce recovery inputs".into());
-        }
+            .is_subset(&self.original_paths(&previous)?);
         // The existing role is deliberately unchanged on either side of this
         // write. A failed or interrupted write preserves the old recovery roots;
         // the next open prunes only what the durable ledger no longer consumes.
-        write_json(&path, &self.ledger, false)?;
-        Ok(())
+        crate::verified_lifecycle::after_check(
+            crate::verified_lifecycle::require_match(
+                preserved,
+                "result handoff cannot introduce recovery inputs".to_string(),
+            ),
+            || write_json(&path, &self.ledger, false).map(|_| ()),
+        )
     }
     fn save(&self) -> Result<(), String> {
         let path = self.update_path()?;
@@ -3958,17 +3968,17 @@ impl Manager {
             Err(e) => Err(e.to_string()),
         }
     }
+    // verus-boundary e54f6f229ac5b6580fe5b74a95d70853941a6ec1d4e329dc8ef35ea0aa85dfff Supply retained bytes, observed SHA-256 and the JSON input verifier to lifecycle_bytes.
     fn receipt(&self, receipt: &Receipt) -> Result<Vec<u8>, String> {
         let b = crate::recovery::state_bytes_for_consumer(
             &self.inputs.policy.coordinator_root,
             &receipt.path,
             Some(&self.original_role()?),
         )?;
-        if sha256(&b) != receipt.sha256 {
-            return Err("original lifecycle receipt changed".into());
-        }
-        self.verify_inputs(&json(&b)?)?;
-        Ok(b)
+        let actual = sha256(&b);
+        crate::verified_lifecycle::lifecycle_bytes(b, &actual, &receipt.sha256, |bytes| {
+            self.verify_inputs(&json(bytes)?)
+        })
     }
     fn retained_input(&self, path: &str, bytes: &[u8], format: &str) -> Value {
         crate::recovery::retained_input(&self.inputs.policy.coordinator_root, path, bytes, format)

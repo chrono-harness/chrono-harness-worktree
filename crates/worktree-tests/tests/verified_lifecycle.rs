@@ -132,6 +132,48 @@ fn missing_or_retired_evidence_never_dispatches_an_unnecessary_read() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn recovery_short_circuits_history_and_stale_bindings() {
+    let handed = policy::pending_terminal(Ok::<_,u8>(Some(4u8)), false, Some(1u8));
+    let retired = policy::pending_terminal(Ok::<_,u8>(None::<u8>), true, Some(1u8));
+    let bad = policy::pending_terminal(Err::<Option<u8>,_>(7u8), true, Some(1u8));
+    assert(handed == Ok(None) && retired == Ok(None) && bad == Err(7u8));
+    let history = policy::recover_original(policy::TerminalOriginal::Absent,
+        || -> (r:bool) ensures r { true },
+        || -> (r:bool) requires false { false });
+    assert(history == Ok(false));
+    let missing = policy::recover_original(policy::TerminalOriginal::Unknown,
+        || -> (r:bool) requires false { true }, || -> (r:bool) requires false { true });
+    assert(missing.is_err());
+    let pending = policy::completion_binding(history.unwrap(), 9u8,
+        || -> (r:Result<String,u8>) requires false { Err(1u8) });
+    assert(pending == Ok(None));
+    let saved = policy::persist_handoff(2u8, pending.unwrap(),
+        |s:u8, d:String| -> (r:Result<u8,u8>) requires false { Err(7u8) });
+    assert(saved == Ok(2u8));
+    let failed = policy::completion_binding(true, 3u8,
+        || -> (r:Result<String,u8>) ensures r == Err(8u8) { Err(8u8) });
+    assert(failed == Err(8u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn cleanup_requires_a_bound_last_receipt_and_one_sealed_producer() {
+    let skipped = policy::cleanup_candidate(false,Some((1u8,Some(2u8))),
+        |a:&u8,r:&u8| -> (v:Result<bool,u8>) requires false { Ok(true) });
+    let absent = policy::cleanup_candidate(true,Some((1u8,None::<u8>)),
+        |a:&u8,r:&u8| -> (v:Result<bool,u8>) requires false { Ok(true) });
+    assert(skipped == Ok(None) && absent == Ok(None));
+    let denied = policy::with_pending(absent.unwrap(), false,
+        |p:(u8,u8)| -> (v:Result<bool,u8>) requires false { Ok(true) });
+    assert(denied == Ok(false));
+    let valid = policy::cleanup_path("r","r","r");
+    let wrong = policy::cleanup_path("r","r","x");
+    let single = policy::released_record(1,Some("released"),Some(true));
+    let multiple = policy::released_record(2,Some("released"),Some(true));
+    let incomplete = policy::released_record(1,Some("released"),None);
+    assert(valid && !wrong && single && !multiple && !incomplete);
+}
+
+#[cfg(verus_keep_ghost)]
 fn absence_is_not_completion() {
     use policy::{terminal_original, absence_original, completion_original};
     let history = terminal_original(Some("chrono-worktree-absent-adoption-receipt/v1"));
