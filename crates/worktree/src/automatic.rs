@@ -3793,7 +3793,7 @@ impl Manager {
             || lease.stable(),
         )
     }
-    // verus-boundary 15e17140a1bbb19e3a80bc43e950b7c99b62ea3dfcb51695256124fa5a69cec8 Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
+    // verus-boundary 298f8a6042640e2e2cf2c332c6a56e13e51ed60fbb0f9a80b3374ade22e4d1cb Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
     fn reconcile_birth(&mut self, r: &mut Runner, i: usize, lease: &Lease) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let e = self.ledger.entries[i].clone();
@@ -3888,7 +3888,7 @@ impl Manager {
                 manager.ledger.entries[i].enrollment["recovered_receipt"] = value!(receipt);
                 manager.ledger.entries[i].adopted_birth =
                     Some(AdoptedBirth::InterruptedNotEstablished);
-                Ok(manager)
+                Ok::<_, String>(manager)
             },
             |manager| {
                 manager.save()?;
@@ -4276,7 +4276,7 @@ impl Manager {
             manager.check_entry(r, &e, &head, None)
         })
     }
-    // verus-boundary 3bb644bd0e85b0ccafe740ad2286896f6b20d59ed07b0c5efc0d1cafcd35c7be Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
+    // verus-boundary e9f885a6a8702451944de7514c43dc792f58005b9eb8b862775a1db232acd912 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
     fn finish(
         &mut self,
         r: &mut Runner,
@@ -4344,7 +4344,7 @@ impl Manager {
                     owner.generation = generation;
                     owner.cache_pending = true;
 
-                    Ok((manager, report))
+                    Ok::<_, String>((manager, report))
                 },
                 |(manager, report)| {
                     manager.save()?;
@@ -4452,7 +4452,7 @@ impl Manager {
                     "terminal handoff recorded; cleanup not completed",
                     report,
                 )?;
-                Ok((manager, report))
+                Ok::<_, String>((manager, report))
             },
             |(manager, report)| {
                 manager.save()?;
