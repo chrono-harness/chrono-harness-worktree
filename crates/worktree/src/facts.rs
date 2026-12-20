@@ -19,6 +19,18 @@ pub(crate) fn equal_bytes(left: &[u8], right: &[u8]) -> (equal: bool)
     true
 }
 
+/// The case-sensitive FILEMAP sibling glob allows an empty wildcard.
+fn filemap_sibling_name(name: &[u8]) -> (matched: bool)
+    ensures matched == (name.len() >= 13 && name@.take(8) == "filemap.".spec_bytes()
+        && name@.skip(name.len() as int - 5) == ".json".spec_bytes()),
+{
+    proof { reveal_strlit("filemap."); reveal_strlit(".json"); }
+    if name.len() < 13 { return false; }
+    let (prefix, _) = name.split_at(8);
+    let (_, suffix) = name.split_at(name.len() - 5);
+    equal_bytes(prefix, "filemap.".as_bytes()) && equal_bytes(suffix, ".json".as_bytes())
+}
+
 /// Exit status for two successfully observed physical Git common directories.
 pub fn common_dir_exit(actual: &[u8], expected: &[u8]) -> (status: u8)
     ensures status == if actual@ == expected@ { 0u8 } else { 1u8 },
@@ -179,6 +191,26 @@ pub struct Entry {
 }
 #[cfg(not(verus_keep_ghost))]
 pub type Tree = BTreeMap<String, Entry>;
+
+/// Use the selected registry's exact Git directory and bytewise path order.
+#[cfg(not(verus_keep_ghost))]
+pub fn filemap_siblings(root: &str, tree: &Tree) -> Result<Vec<String>, String> {
+    let directory = root.rsplit_once('/').map(|(dir, _)| dir);
+    let mut paths = Vec::new();
+    for (path, entry) in tree {
+        let (parent, name) = path
+            .rsplit_once('/')
+            .map_or((None, path.as_str()), |(dir, name)| (Some(dir), name));
+        if parent == directory && path != root && filemap_sibling_name(name.as_bytes()) {
+            if entry.kind != "blob" || !matches!(entry.mode.as_str(), "100644" | "100755") {
+                return Err(format!("FILEMAP sibling is not a regular file: {path}"));
+            }
+            paths.push(path.clone());
+        }
+    }
+    Ok(paths)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
     if raw.last().is_some_and(|c| *c != 0) {

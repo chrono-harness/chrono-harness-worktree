@@ -1301,6 +1301,7 @@ pub(crate) fn registrations(
 ) -> Result<(Registrations, String), String> {
     let resolved = crate::host_config::read(config_path, |path| r.blob(root, head, path))?;
     let mut values = resolved.values;
+    let client = r.registration()?;
     let mut pending = Vec::new();
     for role in ["judges", "projects", "filemap", "workflow"] {
         let path = values[&resolved.selected]["registries"][role]
@@ -1311,17 +1312,24 @@ pub(crate) fn registrations(
             pending.push(path.to_owned());
         }
     }
+    if matches!(client.as_ref(), crate::registration::Client::Registered(_)) {
+        let filemap = values[&resolved.selected]["registries"]["filemap"]
+            .as_str()
+            .ok_or("missing filemap registry")?;
+        let tree = r.tree(root, head)?;
+        let mut siblings = facts::filemap_siblings(filemap, &tree)?;
+        siblings.retain(|path| !values.contains_key(path) && !pending.contains(path));
+        pending.extend(siblings);
+    }
     for (path, raw) in r.registry_blobs(root, head, &pending)? {
-        values.insert(path, crate::document::json(&raw)?);
+        let document = crate::document::json(&raw).map_err(|error| format!("{path}: {error}"))?;
+        values.insert(path, document);
     }
     let digest = crate::document::digest(&values)?;
-    let registrations = Registrations::load(
-        r.registration()?,
-        values,
-        config_path,
-        &resolved.selected,
-        || r.tree(root, head),
-    )?;
+    let registrations =
+        Registrations::load(client, values, config_path, &resolved.selected, || {
+            r.tree(root, head)
+        })?;
     Ok((registrations, digest))
 }
 
