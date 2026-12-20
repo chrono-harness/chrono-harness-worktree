@@ -454,6 +454,65 @@ fn registered_path_reply_belongs_to_the_exact_query() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn fixed_filemap_siblings_are_direct_regular_blobs_in_git_order() {
+    use chrono_worktree::facts::{filemap_siblings, parse_tree};
+    let oid = "1".repeat(40);
+    let tree = |entries: &[(&str, &str)]| {
+        let mut raw = String::new();
+        for (mode, path) in entries {
+            raw.push_str(&format!("{mode} {oid}\t{path}\0"));
+        }
+        parse_tree(raw.as_bytes()).unwrap()
+    };
+    let root = "config/filemap.root.json";
+    let entries = tree(&[
+        ("100644 blob", root),
+        ("100755 blob", "config/filemap.z.json"),
+        ("100644 blob", "config/filemap.a.b.json"),
+        ("100644 blob", "config/filemap..json"),
+        ("100644 blob", "config/filemap.json"),
+        ("100644 blob", "config/FILEMAP.x.json"),
+        ("100644 blob", "config/filemap.x.json.bak"),
+        ("120000 blob", "config/nested/filemap.x.json"),
+        ("100644 blob", "filemap.other.json"),
+    ]);
+    assert_eq!(
+        filemap_siblings(root, &entries).unwrap(),
+        [
+            "config/filemap..json",
+            "config/filemap.a.b.json",
+            "config/filemap.z.json"
+        ]
+    );
+    assert_eq!(
+        filemap_siblings("FILEMAP.json", &entries).unwrap(),
+        ["filemap.other.json"]
+    );
+    let mut documents = std::collections::BTreeMap::from([
+        (
+            "cfg".into(),
+            serde_json::json!({"registries":{"filemap":root}}),
+        ),
+        (root.into(), serde_json::json!({"files":[]})),
+    ]);
+    for name in filemap_siblings(root, &entries).unwrap() {
+        documents.insert(name, serde_json::json!({"files":[{"path":"owned"}]}));
+    }
+    let request = chrono_worktree::registered_snapshot_request("cfg", "cfg", &documents, || {
+        panic!("fragments without reservations require no mode projection")
+    })
+    .unwrap();
+    assert_eq!(request["documents"], serde_json::json!(documents));
+    assert!(request.get("tree").is_none());
+    for mode in ["120000 blob", "160000 commit"] {
+        let path = "config/filemap.bad.json";
+        let error = filemap_siblings(root, &tree(&[(mode, path)])).unwrap_err();
+        assert!(error.contains(path));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn registration_snapshot_uses_fixed_modes_only_for_the_selected_reservations() {
     use chrono_worktree::{facts::parse_tree, registered_snapshot_request};
     use serde_json::json;
