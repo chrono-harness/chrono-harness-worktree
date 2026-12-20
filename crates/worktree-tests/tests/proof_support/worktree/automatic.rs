@@ -75,6 +75,25 @@ fn handoff_trace_step(trace: Vec<u8>, stage: u8, result: Result<(), String>)
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn finish_only_opens_existing_enrollments() {
+    use absence_policy::{EnrollmentAccess, enrollment_access};
+    broadcast use vstd::string::group_string_axioms;
+    proof {
+        reveal_strlit("finish"); reveal_strlit("deploy-owner");
+        reveal_strlit("import"); reveal_strlit("use");
+        assert("finish"@.len() == 6);
+        assert("import"@.len() == 6);
+        assert("finish"@[0] != "import"@[0]);
+        assert("use"@.len() == 3);
+        assert("deploy-owner"@.len() == 12);
+    }
+    require_absence_expectation(matches!(enrollment_access("finish"), EnrollmentAccess::Existing));
+    require_absence_expectation(matches!(enrollment_access("import"), EnrollmentAccess::Shared));
+    require_absence_expectation(matches!(enrollment_access("use"), EnrollmentAccess::Shared));
+    require_absence_expectation(matches!(enrollment_access("deploy-owner"), EnrollmentAccess::Exclusive));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn ordinary_admission_selects_only_complete_registered_operation_names() {
     broadcast use vstd::string::group_string_axioms;
     proof {
