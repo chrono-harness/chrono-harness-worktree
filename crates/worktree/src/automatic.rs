@@ -336,7 +336,9 @@ pub(crate) mod retirement;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod retirement;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_lifecycle::{Disposition, EnrollmentAccess, select_artifact};
+use crate::verified_lifecycle::{
+    Disposition, EnrollmentAccess, enrollment_initialization, select_artifact,
+};
 // Explicit file custody uses these same admission/enrollment capabilities, without
 // draining unrelated entries or migrating a historical checkout's policy.
 #[derive(Deserialize)]
@@ -920,17 +922,18 @@ fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> 
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7ff1fd2cefee1fc235362c48b387d745b46a975521119410e8c9f77110844f7b Supply native directory observations to enrollment_initialization and perform its requested directory creation.
 pub fn prepare_enrollment_directory(
     directory: &Path,
     target: &Path,
     access: &EnrollmentAccess,
 ) -> Result<PathBuf, String> {
     let record = record_directory(directory, target)?;
-    if matches!(access, EnrollmentAccess::Existing) {
-        if !record.try_exists().map_err(|e| e.to_string())? {
-            return Err("worktree is not enrolled; use exact import for existing work".into());
-        }
-    } else {
+    if enrollment_initialization(
+        access,
+        || record.try_exists().map_err(|e| e.to_string()),
+        "worktree is not enrolled; use exact import for existing work",
+    )? {
         fs::create_dir_all(&record).map_err(|e| e.to_string())?;
     }
     Ok(record)
@@ -2222,7 +2225,6 @@ impl Manager {
             wait.then_some(std::time::Duration::from_secs(r.config.timeout_seconds)),
         )?;
         let record_directory = prepare_enrollment_directory(&directory, &scope, &access)?;
-        let initialize = !matches!(access, EnrollmentAccess::Existing);
         let kernel = policy.schema == "chrono-worktree-automatic-cleanup/v2";
         let directory_lease = if kernel {
             Some(
@@ -2243,9 +2245,11 @@ impl Manager {
         let marker = no_symlink_parents(&record_directory, "owner.json")?;
         // Recheck under the directory lease. A partial or retired address cannot
         // authorize finish to publish a replacement owner or metadata lease.
-        if !initialize && !marker.try_exists().map_err(|e| e.to_string())? {
-            return Err("enrollment owner missing; preserve its records".into());
-        }
+        let initialize = enrollment_initialization(
+            &access,
+            || marker.try_exists().map_err(|e| e.to_string()),
+            "enrollment owner missing; preserve its records",
+        )?;
         let gate_path = record_directory.join("gate.lock");
         let gate = if kernel {
             if gate_path.exists() {

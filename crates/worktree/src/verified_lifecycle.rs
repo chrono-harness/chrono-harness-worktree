@@ -451,6 +451,26 @@ pub fn ordinary_admission(operation: &str) -> (selected: bool)
 /// Finish consumes a prior enrollment. Only owner deployment excludes other addresses.
 pub enum EnrollmentAccess { Existing, Shared, Exclusive }
 
+/// Only existing-only callers need a probe. A successful probe never
+/// authorizes creating a replacement directory or publishing a new owner.
+pub fn enrollment_initialization<F: FnOnce() -> Result<bool, String>>(
+    access: &EnrollmentAccess, probe: F, missing: &str,
+) -> (out: Result<bool, String>)
+    requires matches!(access, EnrollmentAccess::Existing) ==> probe.requires(()),
+    ensures
+        out == Ok::<bool, String>(true) <==> !matches!(access, EnrollmentAccess::Existing),
+        matches!(access, EnrollmentAccess::Existing) ==> match out {
+            Ok(_) => probe.ensures((), Ok(true)),
+            Err(error) => probe.ensures((), Err(error))
+                || (probe.ensures((), Ok(false)) && error@ == missing@),
+        },
+{
+    if !matches!(access, EnrollmentAccess::Existing) {
+        return Ok(true);
+    }
+    if probe()? { Ok(false) } else { Err(missing.to_string()) }
+}
+
 pub fn enrollment_access(operation: &str) -> (access: EnrollmentAccess)
     ensures access == if operation@ == "finish"@ { EnrollmentAccess::Existing }
         else if operation@ == "deploy-owner"@ { EnrollmentAccess::Exclusive }
