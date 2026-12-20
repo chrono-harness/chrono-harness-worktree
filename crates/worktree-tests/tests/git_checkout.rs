@@ -158,6 +158,213 @@ fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn artifact_filter_preserves_order_multiplicity_and_directory_boundaries() {
+    for part in ["", ".", "..", ".git"] {
+        assert!(!policy::artifact_component(part));
+    }
+    assert!(policy::artifact_component(".github"));
+    assert!(policy::artifact_directory(None, |_| panic!("missing")).is_err());
+    assert!(policy::artifact_directory(Some("file"), |s| s.strip_suffix('/')).is_err());
+    let (prefix, physical) =
+        policy::artifact_directory(Some("a/"), |s| s.strip_suffix('/')).unwrap();
+    assert_eq!(physical, "a");
+    let mut dirs = vec![];
+    for (tracked, parts) in [(Some(true), true), (None, true), (Some(false), false)] {
+        assert!(policy::register_directory(&mut dirs, prefix, Ok(()), tracked, parts).is_err());
+        assert!(dirs.is_empty());
+    }
+    policy::register_directory(&mut dirs, prefix, Ok(()), Some(false), true).unwrap();
+    assert_eq!(
+        policy::register_directory(&mut dirs, prefix, Ok(()), Some(false), true).unwrap_err(),
+        "duplicate worktree artifact directory: a/"
+    );
+    assert_eq!(dirs, ["a/"]);
+    let paths = ["a/one", "ab", "x", "x", "a/two", "other"].map(str::to_owned);
+    let filtered = policy::standalone_paths(&paths, &dirs, |path, prefix| path.starts_with(prefix));
+    assert_eq!(filtered, ["ab", "x", "x", "other"]);
+    assert_eq!(
+        policy::checked_batch(&paths, Ok(filtered.clone())).unwrap(),
+        filtered
+    );
+    for reply in [vec!["x", "x", "x"], vec!["other", "ab"], vec!["foreign"]] {
+        assert!(
+            policy::checked_batch(&paths, Ok(reply.into_iter().map(str::to_owned).collect()))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_registry_reads_bind_policy_and_stop_on_the_first_missing_document() {
+    for stop in ["different", "config", "projects", "workflow", "ok"] {
+        let mut calls = vec![];
+        let result = policy::load_registries(
+            &mut calls,
+            "a",
+            if stop == "different" { "b" } else { "a" },
+            |calls, selected| {
+                assert_eq!(selected, "a");
+                calls.push("config");
+                (stop != "config").then_some((calls, 0u8))
+            },
+            |calls, config, field| {
+                assert_eq!(*config, 0);
+                calls.push(field);
+                let v = policy::registry_document(field, Some(field), |p| {
+                    (stop != p).then_some(calls.len() as u8)
+                })?;
+                Ok((calls, v))
+            },
+        );
+        let expected = match stop {
+            "different" => vec![],
+            "config" => vec!["config"],
+            "projects" => vec!["config", "projects"],
+            _ => vec!["config", "projects", "workflow"],
+        };
+        assert_eq!(calls, expected);
+        if stop == "ok" {
+            assert_eq!(result.unwrap(), (0, 2, 3));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    assert_eq!(
+        policy::registry_document("projects", None, |_| -> Option<u8> { panic!("no path") })
+            .unwrap_err(),
+        "missing validated registry path"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registration_budgets_only_expand_for_snapshots_and_capture_errors_win() {
+    for (len, tree, limit, expected) in [
+        (0, false, 999, 256),
+        (8, true, 1, 264),
+        (8, true, 1024, 1024),
+        (usize::MAX - 256, false, 1, usize::MAX),
+    ] {
+        assert_eq!(policy::registration_bound(len, tree, limit), Ok(expected));
+    }
+    assert_eq!(
+        policy::registration_bound(usize::MAX - 255, true, usize::MAX).unwrap_err(),
+        "registration response bound overflow"
+    );
+    for (failure, code, expected) in [
+        (Some("truncated".to_owned()), 9, Err("truncated".to_owned())),
+        (None, 9, Err("exit 9".to_owned())),
+        (None, 0, Ok(42)),
+    ] {
+        let reply = policy::command_response(
+            failure,
+            code,
+            b"raw",
+            |n| {
+                assert_eq!(expected, Err("exit 9".to_owned()));
+                format!("exit {n}")
+            },
+            |bytes| {
+                assert_eq!(bytes, b"raw");
+                assert_eq!(code, 0);
+                Ok(42)
+            },
+        );
+        assert_eq!(reply, expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn local_admission_and_prepared_original_fallback_are_fail_closed() {
+    let schema = "chrono-check-input-request/v1";
+    for (kind, source, absolute, native, prepared) in [
+        ("bad", "local", true, false, false),
+        (schema, "remote", true, false, false),
+        (schema, "local", false, false, false),
+        (schema, "local", true, true, false),
+        (schema, "local", true, false, true),
+    ] {
+        assert!(
+            policy::prepare_request(kind, source, absolute, native, prepared, || panic!(
+                "sent invalid input"
+            ))
+            .is_err()
+        );
+    }
+    assert_eq!(
+        policy::prepare_request(schema, "local", true, false, false, || Err("runner".into())),
+        Err("runner".into())
+    );
+    assert_eq!(
+        policy::prepared_path(Err("relative".into()), false),
+        Err("relative".into())
+    );
+    assert!(policy::prepared_path(Ok(()), false).is_err());
+    assert!(policy::prepared_path(Ok(()), true).is_ok());
+    for (published, expected) in [
+        (Ok(true), Ok("path".to_owned())),
+        (Err("owner".to_owned()), Err("owner".to_owned())),
+    ] {
+        assert_eq!(
+            policy::retain_prepared("path", published, || panic!("unexpected local write")),
+            expected
+        );
+    }
+    assert_eq!(
+        policy::retain_prepared("path", Ok(false), || Err("sync".into())),
+        Err("sync".into())
+    );
+    assert_eq!(
+        policy::retain_prepared("path", Ok(false), || Ok(())),
+        Ok("path".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn standalone_registration_requires_v3_without_an_explicit_program() {
+    assert_eq!(
+        policy::registration_program(None),
+        "chrono-judge-registration"
+    );
+    assert_eq!(policy::registration_program(Some("fixed")), "fixed");
+    let v3 = "chrono-worktree-config/v3";
+    assert_eq!(
+        policy::bind_registration(v3, false, 1, || panic!("bound")),
+        Ok(1)
+    );
+    for (kind, configured) in [(v3, true), ("unknown", false), ("unknown", true)] {
+        assert_eq!(
+            policy::bind_registration(kind, configured, 1, || Err("identity".into())),
+            Err("identity".into())
+        );
+    }
+    assert_eq!(
+        policy::registration_route(None::<u8>, || Ok(1), |_| panic!("query")),
+        Ok(1)
+    );
+    assert_eq!(
+        policy::registration_route(Some(8), || panic!("fallback"), |r| Ok(r)),
+        Ok(8)
+    );
+    assert_eq!(
+        policy::snapshot_tree(false, || -> Result<(), String> { panic!("tree") }),
+        Ok(None)
+    );
+    assert_eq!(policy::snapshot_tree(true, || Ok(3)), Ok(Some(3)));
+    assert!(policy::custody_path("map", Some("map")).is_ok());
+    for other in [None, Some("other")] {
+        assert!(policy::custody_path("map", other).is_err());
+    }
+    for valid in [None, Some(false), Some(true)] {
+        assert_eq!(policy::custody_reply(valid).is_ok(), valid == Some(true));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn interrupted_fetch_binds_the_configuration_and_original_report_address() {
     let schema = "chrono-worktree-fetch-intent/v1";
     let check = |kind, op, root, hash, registration, remote| {

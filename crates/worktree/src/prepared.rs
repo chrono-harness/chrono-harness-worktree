@@ -32,6 +32,8 @@ pub(crate) fn selected_profile<'a>(
 #[cfg(not(verus_keep_ghost))]
 use crate::document::{decode, file_identity, no_symlink_parents, relative_path, sha256};
 #[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle as policy;
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
@@ -120,15 +122,15 @@ pub(crate) struct InputRequest {
     pub(crate) prepared: Option<Value>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f61dd8c0ac3f15be8b71a2efb02c97479b9442491fd120e76bce3303c578e55 Supply relative_path and the state-directory prefix observation to prepared_path.
 pub(crate) fn artifact_path(path: &str) -> Result<(), String> {
-    relative_path(path)?;
-    if path.starts_with(".chrono-harness/state/") {
-        Ok(())
-    } else {
-        Err("check artifact must be in .chrono-harness/state/".into())
-    }
+    policy::prepared_path(
+        relative_path(path),
+        path.starts_with(".chrono-harness/state/"),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 495af32fd5bdfe14233f3f3bdd64980d013d2ac19d9f2eadaef61d47e802a534 Resolve and identify the runner, forward custody and supply native command results and JSON decoding to command_response.
 fn query<T: serde::de::DeserializeOwned>(
     root: &Path,
     request: Value,
@@ -157,39 +159,43 @@ fn query<T: serde::de::DeserializeOwned>(
         &serde_json::to_vec(&request).map_err(|e| e.to_string())?,
         &digest,
     )?;
-    if let Some(error) = result.failure {
-        return Err(error);
-    }
-    if result.exit_code != 0 {
-        return Err(format!(
-            "check-invocation-v1 exited {}: {}",
-            result.exit_code,
-            result.stderr.trim_end()
-        ));
-    }
-    decode(&result.stdout_bytes)
+    policy::command_response(
+        result.failure,
+        result.exit_code,
+        &result.stdout_bytes,
+        |code| {
+            format!(
+                "check-invocation-v1 exited {}: {}",
+                code,
+                result.stderr.trim_end()
+            )
+        },
+        decode,
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 impl InputRequest {
+    // verus-boundary 668f7d4c588b988b42112b0f5e9e68794c792beb9bba6a1f6273e0b12626b9a2 Supply decoded request fields and the native environment and runner invocation to prepare_request.
     pub(crate) fn validate(&self, config: &crate::Config) -> Result<(), String> {
-        if !accepts_local_request(
+        policy::prepare_request(
             &self.schema,
             &self.source,
             self.host_root.is_absolute(),
             self.native_artifacts.is_some(),
             self.prepared.is_some(),
-        ) {
-            return Err("expected a local unprepared worktree request".into());
-        }
-        let (_, environment) = crate::start::environment(config)?;
-        query(
-            &self.host_root,
-            json!({"mode":"local-preparation","request":self}),
-            config.timeout_seconds,
-            config.output_limit_bytes,
-            environment,
+            || {
+                let (_, environment) = crate::start::environment(config)?;
+                query(
+                    &self.host_root,
+                    json!({"mode":"local-preparation","request":self}),
+                    config.timeout_seconds,
+                    config.output_limit_bytes,
+                    environment,
+                )
+            },
         )
     }
+    // verus-boundary 0ce17190005b53a2493741ef593c8949506ea7f2e545c4ade32b3c8076bea9c7 Borrow the optional native profile and selection for selected_profile.
     pub(crate) fn profile_for(&self, initial: bool) -> Result<&str, String> {
         selected_profile(
             &self.profile,
@@ -212,6 +218,7 @@ pub(crate) struct Action {
     pub(crate) argv: Vec<String>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92e99a67aea1889845707180ad1f41b1e03a9540b2a51a20e4514ef3bb4ee8d8 Serialize the participation mode and forward the configured limits and environment to query.
 pub(crate) fn participation(
     root: &Path,
     config: &Value,
@@ -226,6 +233,7 @@ pub(crate) fn participation(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c44d4195f4c81fedf64323e60e21cc6c63cc1538a5867a0dfdd24b4afc3e0736 Read the original file identity through artifact_path and no_symlink_parents and package its digest.
 pub(crate) fn original(root: &Path, path: &str) -> Result<Original, String> {
     artifact_path(path)?;
     let digest = file_identity(&no_symlink_parents(root, path)?)?.0;
@@ -235,6 +243,7 @@ pub(crate) fn original(root: &Path, path: &str) -> Result<Original, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0698c4d58280ff2098194ca49268efe6838bbce181f77b15b9307d09c6e2a7f5 Prepare the native publication address and owner result for retain_prepared, with create-new, write and sync operations for write_admitted.
 pub(crate) fn retain(root: &Path, prefix: &str, value: &Value) -> Result<String, String> {
     let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     let outcome = json!({"kind":"preparation-original","sha256":sha256(&raw),"length":raw.len()});
@@ -249,13 +258,18 @@ pub(crate) fn retain(root: &Path, prefix: &str, value: &Value) -> Result<String,
         .ok_or("original path not UTF-8")?;
     // The input producer owns a publication read scope until it hands the
     // context to its report. Its output capability covers this publication.
-    if crate::retention::publish_owned_original(&root, "check-original", relative, &raw, outcome)? {
-        return Ok(relative.into());
-    }
-    let mut output = fs::File::create_new(&file).map_err(|e| e.to_string())?;
-    output
-        .write_all(&raw)
-        .and_then(|()| output.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(relative.into())
+    let published =
+        crate::retention::publish_owned_original(&root, "check-original", relative, &raw, outcome);
+    policy::retain_prepared(relative, published, || {
+        policy::write_admitted(
+            Ok(&file),
+            &raw,
+            |path| fs::File::create_new(path).map_err(|e| e.to_string()),
+            |mut output, bytes| {
+                output.write_all(bytes).map_err(|e| e.to_string())?;
+                Ok(output)
+            },
+            |output| output.sync_all().map_err(|e| e.to_string()),
+        )
+    })
 }
