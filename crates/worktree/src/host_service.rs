@@ -22,7 +22,7 @@ pub fn service_record_matches(manager: bool, target: bool, paths: bool) -> (acce
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[path = "."]
+#[path = ""]
 mod native {
     use crate::document::{no_symlink_parents, sha256};
     use crate::ownership::Lease;

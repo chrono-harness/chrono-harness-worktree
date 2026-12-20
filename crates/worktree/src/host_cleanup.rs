@@ -105,7 +105,7 @@ pub(crate) use native::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-#[path = "."]
+#[path = ""]
 mod native {
     use crate::allocation::Policy;
     use crate::ownership::Lease;
