@@ -2562,95 +2562,96 @@ impl Manager {
             |inventory, role, paths| inventory.reference_paths(role, paths),
         )
     }
+    // verus-boundary d1f2f142124bd4f73129b6453ae536023fd77a501ab4b906c0bedfb51d4aa15a Read the native receipt, guarded file and JSON fields and supply the inventory and dependency APIs to result_document, result_report_matches and bind_published_result.
+    fn published_result(
+        &self,
+        receipt: &Receipt,
+        binding: &str,
+        role: &str,
+    ) -> Result<
+        Option<(
+            Option<crate::retention::Guard>,
+            Option<crate::retention::Guard>,
+        )>,
+        String,
+    > {
+        use crate::verified_lifecycle as policy;
+        let root = &self.inputs.policy.coordinator_root;
+        let receipt_guard = crate::retention::consumer_read_guard(root, &receipt.path, role)?;
+        let original = json(&self.receipt(receipt)?)?;
+        policy::with_pending(original["report_path"].as_str(), None, |path| {
+            let physical = no_symlink_parents(root, path)?;
+            let report_guard = crate::retention::consumer_read_guard(root, path, role)?;
+            let read = fs::read(physical)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+            let document = policy::result_document(read, |bytes| json(bytes))?;
+            policy::with_pending(document, None, |(bytes, report)| {
+                let accepted = policy::bind_published_result(
+                    policy::result_report_matches(
+                        report["schema"].as_str(),
+                        report["report_path"] == path,
+                        report["status"].as_str(),
+                        report[binding] == value!(receipt),
+                    ),
+                    || crate::retention::Inventory::adopted(root),
+                    |inventory| {
+                        inventory.published_original(path, &sha256(&bytes), bytes.len() as u64)
+                    },
+                    || crate::recovery::bind_report_inputs_for_consumer(root, &report, Some(role)),
+                );
+                policy::guarded_result(accepted, (report_guard, receipt_guard))
+            })
+        })
+    }
+
     /// These are pending report handoffs, not an additional command history.
     /// A full original accepting this receipt ends only its interim ledger
     /// reference. The report's own consumers and dependency edges remain.
+    // verus-boundary 17ad8a812c96dca78787a855ee0893a98403ddafb7c049dd26b50198b1d67d2e Supply ledger rows, typed pending lists and native JSON updates to recover_entries, result_fields and finish_pending_result with both read guards.
     fn reconcile_published_results(&mut self) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         let role = self.original_role()?;
-        for i in 0..self.ledger.entries.len() {
-            for (field, binding) in [
-                ("completed_uses", "managed_use_receipt"),
-                ("main_cache_releases", "main_cache_release"),
-            ] {
-                if self.ledger.entries[i].enrollment[field].is_null() {
-                    continue;
-                }
-                let receipts: Vec<Receipt> =
-                    serde_json::from_value(self.ledger.entries[i].enrollment[field].clone())
+        let count = self.ledger.entries.len();
+        policy::recover_entries(&mut *self, count, |manager, i| {
+            policy::recover_entries(&mut *manager, policy::RESULT_KINDS, |state, kind| {
+                let (field, binding) = policy::result_fields(kind);
+                let receipts: Option<Vec<Receipt>> =
+                    serde_json::from_value(state.ledger.entries[i].enrollment[field].clone())
                         .map_err(|e| format!("invalid pending result handoff: {e}"))?;
-                for receipt in receipts {
-                    let _receipt_input = crate::retention::consumer_read_guard(
-                        &self.inputs.policy.coordinator_root,
-                        &receipt.path,
-                        &role,
-                    )?;
-                    let original = json(&self.receipt(&receipt)?)?;
-                    if let Some(path) = original["report_path"].as_str() {
-                        let physical =
-                            no_symlink_parents(&self.inputs.policy.coordinator_root, path)?;
-                        let _input = crate::retention::consumer_read_guard(
-                            &self.inputs.policy.coordinator_root,
-                            path,
-                            &role,
-                        )?;
-                        match fs::read(physical) {
-                            Ok(bytes) => {
-                                if let Ok(report) = json(&bytes) {
-                                    let mut matches = report["schema"]
-                                        == "chrono-worktree-report/v1"
-                                        && report["report_path"] == path
-                                        && matches!(
-                                            report["status"].as_str(),
-                                            Some("used" | "finished" | "failed")
-                                        )
-                                        && report[binding] == value!(receipt);
-                                    if matches {
-                                        if let Some(inventory) =
-                                            crate::retention::Inventory::adopted(
-                                                &self.inputs.policy.coordinator_root,
-                                            )?
-                                        {
-                                            matches = inventory.published_original(
-                                                path,
-                                                &sha256(&bytes),
-                                                bytes.len() as u64,
-                                            )?;
-                                        }
-                                    }
-                                    if matches {
-                                        crate::recovery::bind_report_inputs_for_consumer(
-                                            &self.inputs.policy.coordinator_root,
-                                            &report,
-                                            Some(&role),
-                                        )?;
-                                        let pending = self.ledger.entries[i].enrollment[field]
-                                            .as_array_mut()
-                                            .ok_or("pending result handoffs")?;
-                                        pending.retain(|value| *value != value!(receipt));
-                                        if pending.is_empty() {
-                                            self.ledger.entries[i]
-                                                .enrollment
-                                                .as_object_mut()
-                                                .ok_or("enrollment object")?
-                                                .remove(field);
-                                        }
-                                        // Keep both read capabilities through the atomic
-                                        // handoff. No existing role member is released
-                                        // before the smaller ledger is durable.
-                                        self.save_result_handoff()?;
-                                    }
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                            Err(e) => return Err(e.to_string()),
-                        };
-                    }
-                }
-            }
-        }
-        self.reconcile_terminal_handoffs()?;
-        self.reconcile_cleanup_results()?;
-        Ok(())
+                let receipts = receipts.unwrap_or_default();
+                policy::recover_entries(&mut *state, receipts.len(), |entry, j| {
+                    let receipt = &receipts[j];
+                    let transfer = entry.published_result(receipt, binding, &role)?;
+                    policy::finish_pending_result(
+                        entry,
+                        transfer,
+                        |owner| {
+                            let pending = owner.ledger.entries[i].enrollment[field]
+                                .as_array_mut()
+                                .ok_or("pending result handoffs")?;
+                            let exact = value!(receipt);
+                            pending.retain(|value| policy::keep_pending_result(*value == exact));
+                            let empty = pending.is_empty();
+                            Ok((owner, empty))
+                        },
+                        |owner| {
+                            owner.ledger.entries[i]
+                                .enrollment
+                                .as_object_mut()
+                                .ok_or("enrollment object")?
+                                .remove(field);
+                            Ok(owner)
+                        },
+                        |owner| owner.save_result_handoff(),
+                    )
+                })?;
+                Ok::<_, String>(state)
+            })?;
+            Ok::<_, String>(manager)
+        })?;
+        policy::after_check(self.reconcile_terminal_handoffs(), || {
+            self.reconcile_cleanup_results()
+        })
     }
 
     // verus-boundary 70c9db728439595020050d377a4d2ca6785c8656f1fa074c8670a4b9bfbf711a Project serde_json fields and native host path, configuration and attempt identifiers into AutomaticCleanupReceipt.

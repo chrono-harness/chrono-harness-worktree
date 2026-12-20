@@ -146,6 +146,225 @@ fn cleanup_consumption_stops_at_first_failure_and_uses_the_published_bytes() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn final_reports_only_discharge_their_exact_pending_result() {
+    assert_eq!(
+        policy::result_fields(0),
+        ("completed_uses", "managed_use_receipt")
+    );
+    assert_eq!(
+        policy::result_fields(1),
+        ("main_cache_releases", "main_cache_release")
+    );
+    let schema = Some("chrono-worktree-report/v1");
+    for status in [Some("used"), Some("finished"), Some("failed")] {
+        assert!(policy::result_report_matches(schema, true, status, true));
+        assert!(!policy::result_report_matches(None, true, status, true));
+        assert!(!policy::result_report_matches(schema, false, status, true));
+        assert!(!policy::result_report_matches(schema, true, status, false));
+    }
+    for status in [None, Some("created"), Some("used\0")] {
+        assert!(!policy::result_report_matches(schema, true, status, true));
+    }
+    for schema in [
+        "chrono-worktree-managed-use-result/v1",
+        "chrono-main-cache-release/v1",
+    ] {
+        assert_eq!(
+            policy::result_back_reference(Some(schema), Some("final")),
+            Some("final")
+        );
+    }
+    assert_eq!(policy::result_back_reference(schema, Some("final")), None);
+    for missing in [false, true] {
+        let outcome =
+            policy::result_document(Err((missing, "io".into())), |_| -> Result<u8, String> {
+                panic!("decode missing report")
+            });
+        assert_eq!(outcome, if missing { Ok(None) } else { Err("io".into()) });
+    }
+    assert_eq!(
+        policy::result_document(Ok(vec![0]), |_| Err::<u8, _>("bad JSON".into())),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::result_document(Ok(vec![7]), |bytes| Ok(bytes[0])),
+        Ok(Some((vec![7], 7)))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unconfirmed_publication_cannot_bind_or_consume_a_pending_result() {
+    assert_eq!(
+        policy::bind_published_result(
+            false,
+            || -> Result<Option<()>, String> { panic!("open") },
+            |_| panic!("query"),
+            || panic!("bind")
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::bind_published_result(
+            true,
+            || Err::<Option<()>, _>("open".into()),
+            |_| panic!("query"),
+            || panic!("bind")
+        ),
+        Err("open".into())
+    );
+    assert_eq!(
+        policy::bind_published_result(
+            true,
+            || Ok(Some(7)),
+            |owner| {
+                assert_eq!(*owner, 7);
+                Ok(false)
+            },
+            || panic!("bind")
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::bind_published_result(
+            true,
+            || Ok(Some(7)),
+            |_| Err("publish".into()),
+            || panic!("bind")
+        ),
+        Err("publish".into())
+    );
+    assert_eq!(
+        policy::bind_published_result(true, || Ok(None::<()>), |_| panic!("query"), || Ok(())),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::bind_published_result(true, || Ok(Some(7)), |_| Ok(true), || Err("bind".into())),
+        Err("bind".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn report_edges_require_verified_bytes_and_same_destination() {
+    assert_eq!(
+        policy::bind_result_dependencies(None, |_| panic!("forward"), || panic!("reverse"))
+            .unwrap_err(),
+        "lifecycle result path"
+    );
+    assert_eq!(
+        policy::bind_result_dependencies(
+            Some("target"),
+            |p| {
+                assert_eq!(p, "target");
+                Err("forward".into())
+            },
+            || panic!("reverse")
+        )
+        .unwrap_err(),
+        "forward"
+    );
+    let changed = policy::bind_result_original(
+        false,
+        || -> Result<u8, String> { panic!("decode") },
+        |_| panic!("path"),
+        |_| panic!("attach"),
+    );
+    assert_eq!(
+        changed.unwrap_err(),
+        "pending report handoff original changed"
+    );
+    let different = policy::bind_result_original(
+        true,
+        || Ok("other"),
+        |p| *p == "target",
+        |_| panic!("attach"),
+    );
+    assert_eq!(
+        different.unwrap_err(),
+        "pending result names another final report"
+    );
+    let failure = policy::bind_result_dependencies(
+        Some("target"),
+        |_| Ok(()),
+        || {
+            policy::bind_result_original(
+                true,
+                || Ok("target"),
+                |p| *p == "target",
+                |p| {
+                    assert_eq!(*p, "target");
+                    Err("dependency".into())
+                },
+            )
+        },
+    );
+    assert_eq!(failure.unwrap_err(), "dependency");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn both_guards_survive_trimming_and_a_failed_atomic_save() {
+    use std::cell::Cell;
+    struct Guard<'a>(&'a Cell<bool>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    for (before, expected, empty) in [(vec![7, 9, 7], vec![9], false), (vec![7], vec![], true)] {
+        let report = Cell::new(true);
+        let receipt = Cell::new(true);
+        let cleared = Cell::new(false);
+        let pending = policy::guarded_result(Ok(true), (Guard(&report), Guard(&receipt))).unwrap();
+        let result = policy::finish_pending_result(
+            before,
+            pending,
+            |mut rows| {
+                rows.retain(|r| policy::keep_pending_result(*r == 7));
+                let is_empty = rows.is_empty();
+                Ok((rows, is_empty))
+            },
+            |rows| {
+                assert!(rows.is_empty());
+                cleared.set(true);
+                Ok(rows)
+            },
+            |rows| {
+                assert!(report.get() && receipt.get());
+                assert_eq!(*rows, expected);
+                assert_eq!(cleared.get(), empty);
+                Err("write")
+            },
+        );
+        assert_eq!(result, Err("write"));
+        assert!(!report.get() && !receipt.get());
+    }
+    let pending = policy::guarded_result(Ok(false), ()).unwrap();
+    assert_eq!(
+        policy::finish_pending_result(
+            7,
+            pending,
+            |_| panic!("trim"),
+            |_| panic!("clear"),
+            |_| panic!("write")
+        ),
+        Ok::<_, ()>(7)
+    );
+    assert_eq!(
+        policy::finish_pending_result(
+            7,
+            Some(()),
+            |_| Ok((8, true)),
+            |_| Err("clear"),
+            |_| panic!("write")
+        ),
+        Err("clear")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn only_an_unguarded_unpublished_terminal_can_consume_cleanup() {
     for (inventory, guarded, published, fallback, expected) in [
         (None, true, false, false, Ok("binding")),
