@@ -4339,3 +4339,96 @@ locked = "true"
     assert_eq!(fs::read_to_string(&paths[0]).unwrap(), unit);
     assert_eq!(remove().exit_code, 0);
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ledger_path_stops_before_untrusted_or_foreign_entries() {
+    let schema = "chrono-worktree-automatic-cleanup/v2";
+    let missing: Result<(), String> = policy::ledger_update_path(
+        schema,
+        false,
+        1,
+        |_| panic!("walk"),
+        || panic!("namespace"),
+        || panic!("gate"),
+        || panic!("resolve"),
+    );
+    assert_eq!(
+        missing.unwrap_err(),
+        "enrollment update requires its current admission capability"
+    );
+    let foreign: Result<(), String> = policy::ledger_update_path(
+        schema,
+        true,
+        3,
+        |i| {
+            assert!(i <= 1);
+            i == 0
+        },
+        || panic!("namespace"),
+        || panic!("gate"),
+        || panic!("resolve"),
+    );
+    assert_eq!(
+        foreign.unwrap_err(),
+        "enrollment update cannot write another worktree"
+    );
+    let stale: Result<(), String> = policy::ledger_update_path(
+        schema,
+        true,
+        0,
+        |_| panic!("empty"),
+        || Err("stale".into()),
+        || panic!("gate"),
+        || panic!("resolve"),
+    );
+    assert_eq!(stale.unwrap_err(), "stale");
+    let lost: Result<(), String> = policy::ledger_update_path(
+        schema,
+        true,
+        1,
+        |_| true,
+        || Ok(()),
+        || Err("lost".into()),
+        || panic!("resolve"),
+    );
+    assert_eq!(lost.unwrap_err(), "lost");
+    assert_eq!(
+        policy::ledger_update_path(
+            "legacy",
+            false,
+            0,
+            |_| panic!("empty"),
+            || Ok(()),
+            || Ok(()),
+            || Ok(42)
+        ),
+        Ok(42)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn failed_inventory_open_cannot_fall_back_to_plain_writes() {
+    let failed = policy::save_enrollment(
+        Err::<Option<u8>, _>("open".into()),
+        || panic!("write"),
+        |_, _| panic!("retain"),
+    );
+    assert_eq!(failed.unwrap_err(), "open");
+    let plain = policy::save_enrollment(
+        Ok(None::<u8>),
+        || Err("write".into()),
+        |_, _| panic!("retain"),
+    );
+    assert_eq!(plain.unwrap_err(), "write");
+    let retained = policy::save_enrollment(
+        Ok(Some(7)),
+        || panic!("early write"),
+        |i, _| {
+            assert_eq!(i, 7);
+            Err("prepare".into())
+        },
+    );
+    assert_eq!(retained.unwrap_err(), "prepare");
+}

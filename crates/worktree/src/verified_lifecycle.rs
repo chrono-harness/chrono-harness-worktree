@@ -992,6 +992,70 @@ pub fn ledger_snapshot<E>(observed: Result<Vec<u8>, E>, expected: &[u8], changed
     }
 }
 
+/// Require the v2 admission lease before inspecting any entry. Foreign
+/// paths stop the scan before either namespace or gate can be trusted.
+pub fn ledger_update_path<P,F,N,G,R>(
+    schema: &str, leased: bool, count: usize, local: F, namespace: N, gate: G, resolve: R,
+) -> (out: Result<P,String>)
+    where F: Fn(usize) -> bool, N: FnOnce() -> Result<(),String>,
+        G: FnOnce() -> Result<(),String>, R: FnOnce() -> Result<P,String>,
+    requires forall|i:usize| i < count ==> local.requires((i,)),
+        namespace.requires(()), gate.requires(()), resolve.requires(()),
+    ensures
+        schema@ == "chrono-worktree-automatic-cleanup/v2"@ && !leased ==>
+            out.is_err() && out->Err_0@ == "enrollment update requires its current admission capability"@,
+        schema@ != "chrono-worktree-automatic-cleanup/v2"@ || leased ==>
+            (out.is_err() && out->Err_0@ == "enrollment update cannot write another worktree"@
+                && exists|j:usize| j < count && #[trigger] local.ensures((j,),false)
+                    && forall|i:usize| i < j ==> #[trigger] local.ensures((i,),true)) ||
+            ((forall|i:usize| i < count ==> #[trigger] local.ensures((i,),true)) &&
+                ((out.is_err() && namespace.ensures((),Err(out->Err_0))) ||
+                    (namespace.ensures((),Ok(())) &&
+                        ((out.is_err() && gate.ensures((),Err(out->Err_0))) ||
+                            (gate.ensures((),Ok(())) && resolve.ensures((),out)))))),
+{
+    if schema == "chrono-worktree-automatic-cleanup/v2" && !leased {
+        return Err("enrollment update requires its current admission capability".to_string());
+    }
+    let mut j = 0;
+    while j < count
+        invariant j <= count,
+            schema@ != "chrono-worktree-automatic-cleanup/v2"@ || leased,
+            namespace.requires(()), gate.requires(()), resolve.requires(()),
+            forall|i:usize| i < count ==> local.requires((i,)),
+            forall|i:usize| i < j ==> #[trigger] local.ensures((i,),true),
+        decreases count - j,
+    {
+        if !local(j) {
+            return Err("enrollment update cannot write another worktree".to_string());
+        }
+        j += 1;
+    }
+    namespace()?;
+    gate()?;
+    resolve()
+}
+
+/// Failure to open a configured inventory cannot select the untracked
+/// writer. A genuinely absent inventory requires no prior ledger read.
+pub fn save_enrollment<I,W,F>(
+    inventory: Result<Option<I>,String>, write: W, retained: F,
+) -> (out: Result<(),String>)
+    where W: FnOnce() -> Result<(),String>, F: FnOnce(I,W) -> Result<(),String>,
+    requires match inventory {
+        Err(_) => true,
+        Ok(None) => write.requires(()),
+        Ok(Some(i)) => retained.requires((i,write)),
+    },
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(None) => write.ensures((),out),
+        Ok(Some(i)) => retained.ensures((i,write),out),
+    },
+{
+    match inventory? { None => write(), Some(i) => retained(i,write) }
+}
+
 pub fn enrollment_available(index: Option<usize>) -> (result: Result<(), &'static str>)
     ensures result == if index.is_some() {
         Err("path is already enrolled; preserve its original state")
