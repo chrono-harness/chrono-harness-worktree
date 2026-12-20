@@ -21,6 +21,17 @@ fn idle_requires_a_known_quiet_window_including_the_last_write() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn only_bound_terminal_outputs_bypass_idle_wait() {
+    expect(policy::prompt_artifacts("terminal", true, false, true, true));
+    expect(!policy::prompt_artifacts("active", true, false, true, true));
+    expect(!policy::prompt_artifacts("retained", true, false, true, true));
+    expect(!policy::prompt_artifacts("terminal", false, false, true, true));
+    expect(!policy::prompt_artifacts("terminal", true, true, true, true));
+    expect(!policy::prompt_artifacts("terminal", true, false, false, true));
+    expect(!policy::prompt_artifacts("terminal", true, false, true, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn age_preservation_is_skipped_only_without_disposal_and_with_retained_file() {
     expect(!policy::age_preservation_required(false, true));
     expect(policy::age_preservation_required(false, false));

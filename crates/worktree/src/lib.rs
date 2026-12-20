@@ -66,6 +66,8 @@ pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
 mod artifact_disposal;
 #[cfg(not(verus_keep_ghost))]
 pub use artifact_disposal::{ArtifactFootprint, artifact_footprint};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+pub use artifact_disposal::{artifact_generation, dispose_generations};
 #[cfg(not(verus_keep_ghost))]
 mod automatic;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
