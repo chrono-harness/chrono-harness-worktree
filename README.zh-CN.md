@@ -17,6 +17,8 @@
 
 宿主在任务开始和收尾时调用 `chrono-worktree sync-default --host-root ROOT`，确认默认分支推送或合并落地后也可立即调用。`ROOT` 可以是主检出或关联工作树的根目录。命令读取主检出已提交的 `.chrono-harness/worktree.json`。同步默认启用。在该文件顶层设置并提交 `"sync_default_branch": false` 后，`sync-default` 不访问网络。
 
+`chrono-worktree finish` 完成收尾后，先释放租约，再触发同步。同步失败会单独记入 `default_branch_sync`，收尾结果仍为 `finished`。`finish --artifacts-only` 跳过同步。
+
 启用时，每次调用都核对登记远端的 HEAD。主检出的分支和提交都已相符时无需抓取。否则，只有抓取的分支名和完整提交 ID 均与远端 HEAD 相符，才允许切换或快进。`start`、`reconstruct` 和基于远端分支的分配（如 `allocate --base origin/trunk`）成功后，复用本次抓取结果做同一判断。使用固定提交或本地基线时跳过同步。
 
 只有主检出干净、空闲且位于具名分支时，程序才会切回已有的本地默认分支。原分支和关联工作树保持不变。程序不会强制切换、重置或自动暂存改动。操作后会回读分支和提交。

@@ -38,7 +38,7 @@
     {
       "id": "worktree/sync-default-branch",
       "title": "Return the main checkout to the registered remote's default branch",
-      "behavior": "Hosts call chrono-worktree sync-default --host-root ROOT at task start and finish and may call it after a confirmed push or merge to the default branch. Successful start, reconstruct and allocate from a registered remote branch reuse their fetch for the same decision. Pinned commits and local baselines skip synchronization.",
+      "behavior": "Hosts call chrono-worktree sync-default --host-root ROOT at task start and finish and may call it after a confirmed push or merge to the default branch. Successful start, reconstruct and allocate from a registered remote branch reuse their fetch for the same decision. Pinned commits and local baselines skip synchronization. On successful finish, release leases before synchronizing and preserve the finished result on sync failure. Skip synchronization for finish --artifacts-only.",
       "acceptance": [
         "Synchronize only if both branch and commit advertised by remote HEAD match this fetch. When the main checkout uses that branch, fast-forward its index and files too.",
         "Skip synchronization when explicitly disabled. Protect local-only history, uncommitted work, other worktrees and ongoing Git operations. Report synchronization separately in the receipt.",

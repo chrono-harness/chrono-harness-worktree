@@ -33,6 +33,7 @@
   {"requirement":"worktree/sync-default-branch","criterion":"05b92ac9024816c58ce9a5106ea1bdf75aeff753","kind":"rule","rule":"delta.candidate-judge","repository":"chrono-harness/chrono-harness-instructions","sha256":"3dbf930795154f2162cdb3544856de96bdd510cb2d66bf2a436d3aed8dcd68d5"},
 
   {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"source","path":"crates/worktree/src/default_branch.rs","owner":"worktree"},
+  {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
   {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
   {"requirement":"worktree/sync-default-branch","criterion":"a6c6efb9f1f1b0fff0d76475b55aa4e1fddfade8","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"f632ce486893b590a310dbff5fa9e3f7e8a9211b6d62b9483540778e14eb511d"},
 

@@ -22,6 +22,8 @@ New repositories can set `"initial_remote_default": true` in the template's `.ch
 
 The host runs `chrono-worktree sync-default --host-root ROOT` at task start and finish. It can also run it immediately after confirming a push or merge to the default branch. `ROOT` can be the root of the main checkout or a linked worktree. The command reads the main checkout's committed `.chrono-harness/worktree.json`. Synchronization is enabled by default. Commit `"sync_default_branch": false` at the top level to disable it and avoid network calls from `sync-default`.
 
+When `chrono-worktree finish` reports `finished`, it runs this synchronization after releasing its leases. A sync failure appears separately in `default_branch_sync` and leaves the `finished` result intact. `finish --artifacts-only` skips synchronization.
+
 Each enabled call checks the registered remote's HEAD. If the main checkout already matches both branch and commit, no fetch is needed. Otherwise, the fetched branch and full commit ID must match remote HEAD before any switch or fast-forward. Successful `start`, `reconstruct` and remote branch allocations such as `allocate --base origin/trunk` reuse their fetch for the same decision. Pinned commits and local baselines skip synchronization.
 
 Only a clean, idle main checkout can switch from a named branch to the existing local default branch. The previous branch and linked worktrees are preserved. The command never forces a switch, resets or stashes changes. It verifies the resulting branch and commit.
