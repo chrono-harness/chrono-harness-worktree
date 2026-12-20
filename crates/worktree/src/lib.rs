@@ -317,49 +317,47 @@ pub(crate) struct AgentIdentity {
 }
 #[cfg(not(verus_keep_ghost))]
 impl AgentIdentity {
+    // verus-boundary ed4b01534688cc24e9bcd5366fe8bee11db89d898fb270f0d2c0001b32df3933 Borrow the serialized identity strings as UTF-8 bytes for agent_record.
     fn valid(&self) -> bool {
-        !self.id.is_empty()
-            && self.id.len() <= 256
-            && !self.id.chars().any(char::is_control)
-            && !self.environment.is_empty()
-            && self.environment.len() <= 128
-            && self
-                .environment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        verified_attention::agent_pending::agent_record(
+            self.id.as_bytes(),
+            self.environment.as_bytes(),
+        )
     }
+    // verus-boundary 6db879ef5c476cc11fabf0f84161f8d966dbc9767bbb2d25aca6d0998753cbc7 Read the environment variable selected by agent_input and serialize agent_identifier acceptance or unknown reasons.
     fn context(config: &Config) -> serde_json::Value {
         use serde_json::json;
-        let Some(name) = &config.agent_identity_env else {
-            return json!({"status":"unknown","reason":"agent identity input is not configured"});
+        use verified_attention::agent_pending::{AgentInput, agent_input};
+        let name = match agent_input(config.agent_identity_env.as_deref()) {
+            AgentInput::Unconfigured => {
+                return json!({"status":"unknown","reason":"agent identity input is not configured"});
+            }
+            AgentInput::InvalidName => {
+                return json!({"status":"unknown","reason":"configured agent environment name is invalid"});
+            }
+            AgentInput::Read(name) => name,
         };
-        if name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return json!({"status":"unknown","reason":"configured agent environment name is invalid"});
-        }
         match std::env::var(name) {
-            Ok(id) if !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control) => {
-                json!({"status":"known","identity":Self {id,environment:name.clone()}})
+            Ok(id) if verified_attention::agent_pending::agent_identifier(id.as_bytes()) => {
+                json!({"status":"known","identity":Self {id,environment:name.to_owned()}})
             }
             _ => {
                 json!({"status":"unknown","reason":"configured agent identity is missing or invalid","environment":name})
             }
         }
     }
+    // verus-boundary 17b4d06abb19c02a14870cf8825605e8420a083739f2b487a1e409c12b2f1158 Decode JSON only on request from reported_agent and return the record with its agent_record verdict.
     pub(crate) fn from_report(report: &serde_json::Value) -> Result<Option<Self>, String> {
-        if report["agent"]["status"] != "known" {
-            return Ok(None);
-        }
-        let identity: Self = serde_json::from_value(report["agent"]["identity"].clone())
-            .map_err(|error| format!("invalid current agent identity: {error}"))?;
-        if !identity.valid() {
-            return Err("current agent identity is invalid".into());
-        }
-        Ok(Some(identity))
+        verified_attention::agent_pending::reported_agent(
+            report["agent"]["status"].as_str(),
+            || {
+                let identity: Self = serde_json::from_value(report["agent"]["identity"].clone())
+                    .map_err(|error| format!("invalid current agent identity: {error}"))?;
+                let valid = identity.valid();
+                Ok((identity, valid))
+            },
+            "current agent identity is invalid".into(),
+        )
     }
 }
 #[cfg(not(verus_keep_ghost))]

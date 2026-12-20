@@ -26,6 +26,113 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cleanup_short_circuits_before_opening_or_removing_foreign_state() {
+    use policy::{after_check, birth_admission, current_enrollment, ledger_snapshot, release_gate};
+    assert_eq!(
+        after_check::<(), _, _>(Err("lease"), || panic!("read after loss")),
+        Err("lease")
+    );
+    assert_eq!(
+        ledger_snapshot(Ok(vec![1, 3]), &[1, 2], "changed"),
+        Err("changed")
+    );
+    assert_eq!(ledger_snapshot(Err("io"), &[1], "changed"), Err("io"));
+    assert!(!release_gate(
+        true,
+        b"id",
+        || panic!("owner read"),
+        || panic!("removed")
+    ));
+    for bytes in [None, Some(b"i".to_vec()), Some(b"id\n".to_vec())] {
+        assert!(!release_gate(
+            false,
+            b"id",
+            || bytes,
+            || panic!("removed foreign gate")
+        ));
+    }
+    let mut calls = 0;
+    assert!(release_gate(
+        false,
+        b"id",
+        || Some(b"id".to_vec()),
+        || {
+            calls += 1;
+            true
+        }
+    ));
+    assert_eq!(calls, 1);
+    let rows = [(true, "disposed"), (false, "active"), (true, "retained")];
+    assert_eq!(current_enrollment(4, |i| rows[i]), Some(2));
+    assert_eq!(current_enrollment(2, |i| rows[i]), None);
+    for (path, error) in [(Err("io"), "io"), (Ok(true), "taken")] {
+        assert_eq!(
+            birth_admission(path, || panic!("called Git"), "taken", "attached"),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        birth_admission(Ok(false), || Err("git"), "taken", "attached"),
+        Err("git")
+    );
+    assert_eq!(
+        birth_admission(Ok(false), || Ok(true), "taken", "attached"),
+        Err("attached")
+    );
+    assert!(birth_admission(Ok(false), || Ok(false), "taken", "attached").is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn detached_and_ambiguous_checkouts_do_not_gain_branch_authority() {
+    use policy::{AttachmentCheck, attachment_check, inspect_locks};
+    assert!(matches!(
+        attachment_check(true, true, false),
+        AttachmentCheck::Reject
+    ));
+    assert!(matches!(
+        attachment_check(true, false, true),
+        AttachmentCheck::Reject
+    ));
+    assert!(matches!(
+        attachment_check(false, false, true),
+        AttachmentCheck::Linked
+    ));
+    assert!(matches!(
+        attachment_check(true, true, true),
+        AttachmentCheck::Main
+    ));
+    let locks = [None, None, Some("locked")];
+    assert_eq!(inspect_locks(4, |i| locks[i]), Err((2, "locked")));
+    assert!(inspect_locks(2, |i| locks[i]).is_ok());
+    use policy::{InventoryPath::*, branch_lock, checkout_reference_matches, maintenance_target};
+    assert_eq!(branch_lock(Some("HEAD"), "dev"), None);
+    assert_eq!(branch_lock(None, "HEAD"), None);
+    assert_eq!(branch_lock(None, "dev").as_deref(), Some("refs/heads/dev"));
+    assert_eq!(
+        branch_lock(Some("refs/heads/x"), "dev").as_deref(),
+        Some("refs/heads/x")
+    );
+    assert!(!checkout_reference_matches(false, None, "HEAD"));
+    assert!(!checkout_reference_matches(
+        true,
+        Some("refs/heads/x"),
+        "refs/heads/x"
+    ));
+    assert_eq!(maintenance_target(false, &[Other, Target, Other]), Ok(1));
+    for rows in [
+        vec![],
+        vec![Target],
+        vec![Other, Target, Target],
+        vec![Other, Target, Overlap],
+        vec![Other, Missing, Target],
+    ] {
+        assert!(maintenance_target(false, &rows).is_err());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn handed_artifacts_only_release_the_exact_recorded_generation() {
     use chrono_worktree::{artifact_generation, dispose_generations};
     use serde_json::json;

@@ -98,6 +98,73 @@ mod git_checkout_boundaries;
 mod process_boundaries;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn recovery_cannot_claim_an_established_creation() {
+    use policy::{AdoptedBirth, BirthSource, birth_source, birth_guard_field, sealed_birth, recovered_birth};
+    let forged = birth_source(Some("import"), true, false, false);
+    let both = birth_source(Some("birth"), false, true, true);
+    let recovery = birth_source(Some("birth"), false, false, true);
+    let protected = birth_guard_field(Some("birth"), false, false);
+    assert(forged is Invalid && both is Sealed && recovery is Recovered);
+    assert(protected == Some("recovered_receipt"));
+    let partial = recovered_birth(Some("chrono-worktree-interrupted-birth/v2"), true,
+        Some("not-established"), Some("not-claimed"));
+    let claimed = recovered_birth(Some("chrono-worktree-interrupted-birth/v2"), true,
+        Some("created"), Some("not-claimed"));
+    let wrong = sealed_birth(Some("created"), true, Some("x"), "y");
+    let reconstructed = sealed_birth(Some("reconstructed"), true, Some("x"), "x");
+    assert(partial == Ok(Some(AdoptedBirth::InterruptedNotEstablished)));
+    assert(claimed.is_err() && wrong.is_err());
+    assert(reconstructed == Ok(Some(AdoptedBirth::Established)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn maintenance_checks_the_exact_target_and_reference() {
+    use policy::{InventoryPath::*,maintenance_target,checkout_reference_matches,physical_checkout};
+    let main = maintenance_target(false, &[Target,Other]);
+    let source = maintenance_target(true, &[Other,Target]);
+    let twice = maintenance_target(false, &[Other,Target,Target]);
+    let nested = maintenance_target(false, &[Other,Target,Overlap]);
+    let missing = maintenance_target(false, &[Other,Missing]);
+    let rows = [Other,Target,Other];
+    let slice: &[policy::InventoryPath] = &rows;
+    let eligible = maintenance_target(false, slice);
+    assert(policy::unique_target(slice, slice.len() as int, 1)) by {
+        assert forall|i:int| 0 <= i < 3 && i != 1 implies rows@[i] is Other by {
+            assert(i == 0 || i == 2);
+        }
+    }
+    assert(main.is_err() && source.is_err() && twice.is_err() && nested.is_err() && missing.is_err());
+    assert(eligible == Ok(1usize));
+    let detached = checkout_reference_matches(true, None, "HEAD");
+    let ambiguous = checkout_reference_matches(true, Some("refs/heads/dev"), "HEAD");
+    let moved = physical_checkout(true,true,true,"a","b","HEAD","HEAD");
+    assert(detached && !ambiguous && !moved);
+}
+
+#[cfg(verus_keep_ghost)]
+fn handoffs_and_birth_fail_closed() {
+    use policy::{AgentCheck,agent_check,creator_matches,after_check,pending_handoff,birth_admission};
+    let imported = agent_check(Some(true), None, false);
+    let invalid = agent_check(Some(true),Some(false),true);
+    let check = agent_check(None,None,true);
+    let changed = creator_matches(Some(("id","caller")),Some(("id","other")));
+    assert(imported is ImportedCreator && invalid is Invalid && check is CheckReceipt && !changed);
+    let malformed = pending_handoff(false,None,true,None);
+    let released = pending_handoff(false,Some(0),true,None);
+    assert(malformed && !released);
+    let denied = after_check(Err(4u8), || -> (r: Result<(),u8>) requires false { Ok(()) });
+    let occupied = birth_admission(Ok(true), || -> (r:Result<bool,u8>) requires false { Ok(false) }, 1, 2);
+    let attached = birth_admission(Ok(false), || -> (r:Result<bool,u8>) ensures r == Ok(true) { Ok(true) }, 1, 2);
+    assert(denied == Err(4u8) && occupied == Err(1u8) && attached == Err(2u8));
+    let retained = policy::release_gate(true,&[7u8],
+        || -> (v:Option<Vec<u8>>) requires false { None },
+        || -> (v:bool) requires false { true });
+    let retired = policy::handoff_matches(true,"id",
+        || -> (r:Result<String,u8>) requires false { Err(2u8) });
+    assert(!retained && retired == Ok(false));
+}
+
 
 #[cfg(verus_keep_ghost)]
 fn managed_use_and_finish_boundaries(original: &str, handoff: &str, exit: i32)
