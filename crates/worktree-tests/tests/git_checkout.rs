@@ -96,6 +96,114 @@ fn recovered_cleanup_rejects_missing_wrong_and_unsealed_receipts() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn interrupted_attempt_checks_owner_then_binding_then_path() {
+    for (retired, last) in [
+        (true, Some((1, false))),
+        (false, None),
+        (false, Some((1, true))),
+    ] {
+        let skipped = policy::pending_cleanup(
+            retired,
+            last,
+            None::<u8>,
+            || -> Result<Option<u8>, String> { panic!("unexpected binding lookup") },
+            |_| panic!("unexpected path lookup"),
+        );
+        assert_eq!(skipped, Ok(None));
+    }
+    let last = Some((7, false));
+    let missing = policy::pending_cleanup(
+        false,
+        last,
+        None::<u8>,
+        || -> Result<Option<u8>, String> { panic!("missing owner") },
+        |_| panic!("path"),
+    );
+    assert_eq!(missing.unwrap_err(), "cleanup result has no terminal owner");
+    for (handoff, error) in [
+        (Err("lookup".to_string()), "lookup"),
+        (
+            Ok(None::<u8>),
+            "cleanup result terminal facts not established",
+        ),
+    ] {
+        let result = policy::pending_cleanup(false, last, Some(8), || handoff, |_| panic!("path"));
+        assert_eq!(result.unwrap_err(), error);
+    }
+    let mismatch = policy::pending_cleanup(false, last, Some(8), || Ok(Some(9)), |_| false);
+    assert_eq!(
+        mismatch.unwrap_err(),
+        "cleanup result path differs from its recorded invocation"
+    );
+    assert_eq!(
+        policy::pending_cleanup(false, last, Some(8), || Ok(Some(9)), |a| *a == 7),
+        Ok(Some((7, 8, 9)))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn interrupted_report_skips_only_a_single_known_unfinished_producer() {
+    for (count, sealed) in [(0, Some(false)), (2, Some(false)), (1, None)] {
+        assert!(!policy::defer_cleanup(count, sealed, true, true, false));
+    }
+    assert!(policy::defer_cleanup(1, Some(false), false, false, true));
+    assert!(policy::defer_cleanup(1, Some(true), true, true, false));
+    assert!(!policy::defer_cleanup(1, Some(true), true, true, true));
+    let skipped = policy::read_cleanup_result(
+        true,
+        || -> Result<(), String> { panic!("lock") },
+        || panic!("read"),
+        |_| -> Result<u8, String> { panic!("decode") },
+        |_, _| panic!("check"),
+        |_| panic!("hash"),
+    );
+    assert_eq!(skipped, Ok(None));
+    for (bound, published, expected) in [
+        (
+            false,
+            true,
+            "cleanup result does not bind this terminal attempt",
+        ),
+        (true, false, "cleanup result publication is not established"),
+        (true, true, "inputs"),
+    ] {
+        let refused = policy::read_cleanup_result(
+            false,
+            || Ok(1),
+            || Ok(vec![2]),
+            |b| Ok(b[0]),
+            |b, v| {
+                assert_eq!(b, &[*v]);
+                policy::confirm_cleanup(
+                    bound,
+                    || {
+                        assert!(bound);
+                        Ok(published)
+                    },
+                    || {
+                        assert!(published);
+                        Err("inputs".into())
+                    },
+                )
+            },
+            |_| panic!("hashed rejected input"),
+        );
+        assert_eq!(refused.unwrap_err(), expected);
+    }
+    let accepted = policy::read_cleanup_result(
+        false,
+        || Ok(5),
+        || Ok(vec![9]),
+        |b| Ok(b[0]),
+        |_, v| policy::confirm_cleanup(*v == 9, || Ok(true), || Ok(())),
+        |b| b[0].to_string(),
+    );
+    assert_eq!(accepted, Ok(Some((5, "9".into()))));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn checkout_stops_before_later_paths_and_untrusted_leases() {
     use policy::{attachment_matches, canonical_step, check_owner};
     let kernel = "chrono-worktree-automatic-cleanup/v2";

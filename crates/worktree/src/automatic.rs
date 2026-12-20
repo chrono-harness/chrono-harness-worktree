@@ -2683,73 +2683,92 @@ impl Manager {
     /// A sealed producer can outlive its caller's ledger update. Recover only
     /// the original result reference; cleanup effects still require their own
     /// identity, ownership and Git checks in the normal execution path.
+    // verus-boundary 4217ca5eb70380fe9461d909d4f41fe24a1e82afc656edced7923a85de260473 Supply typed ledger fields, producer JSON, guarded receipt I/O and native storage to pending_cleanup, defer_cleanup, read_cleanup_result, confirm_cleanup and persist_handoff.
     fn reconcile_cleanup_results(&mut self) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         let root = self.inputs.policy.coordinator_root.clone();
-        let Some(inventory) = crate::retention::Inventory::adopted(&root)? else {
-            return Ok(());
-        };
-        let role = self.original_role()?;
-        let config: crate::Config = decode(&self.inputs.anchor_config_bytes)?;
-        for i in 0..self.ledger.entries.len() {
-            let e = self.ledger.entries[i].clone();
-            // Age retirement and cache generations have distinct recovery
-            // contracts. This handoff consumes only a terminal cleanup result.
-            if !e.enrollment["age_retirement"].is_null() {
-                continue;
-            }
-            let Some(attempt) = e.attempts.last().filter(|a| a.receipt.is_none()) else {
-                continue;
-            };
-            let terminal = e
-                .terminal
-                .as_ref()
-                .ok_or("cleanup result has no terminal owner")?;
-            let handoff = e
-                .terminal_handoff()?
-                .ok_or("cleanup result terminal facts not established")?;
-            if attempt.path != format!("{}{}.json", config.report_directory, attempt.token) {
-                return Err("cleanup result path differs from its recorded invocation".into());
-            }
-            // A producer may have been interrupted after reserving the
-            // address but before sealing its report. The next cleanup checks
-            // that intent and the actual Git state under the worktree lease.
-            let source = inventory.producer_status("lifecycle-original", &attempt.path)?;
-            if source["records"].as_array().is_some_and(|records| {
-                matches!(records.as_slice(), [record] if record["sealed"].as_bool().is_some_and(|sealed|
-                    unfinished_cleanup_publication(sealed,
-                        record["outcome"]["publication"] == "interrupted",
-                        record["outcome"]["completion"] == "not-established",
-                        !record["observed_return"].is_null())))
-            }) {
-                continue;
-            }
-            let _input = crate::retention::consumer_read_guard(&root, &attempt.path, &role)?;
-            let bytes =
-                crate::recovery::state_bytes_for_consumer(&root, &attempt.path, Some(&role))?;
-            let report = json(&bytes)?;
-            if !crate::verified_lifecycle::published_cleanup_receipt(
-                &self.cleanup_receipt_identity(&report, attempt),
-                report["status"].as_str().unwrap_or(""),
-                report
-                    .get("terminal_handoff")
-                    .map(|facts| facts == &handoff),
-                report["terminal_receipt"] == value!(terminal.receipt),
-            ) {
-                return Err("cleanup result does not bind this terminal attempt".into());
-            }
-            if !inventory.published_original(&attempt.path, &sha256(&bytes), bytes.len() as u64)? {
-                return Err("cleanup result publication is not established".into());
-            }
-            self.verify_inputs(&report)?;
-            self.ledger.entries[i].attempts.last_mut().unwrap().receipt = Some(Receipt {
-                path: attempt.path.clone(),
-                sha256: sha256(&bytes),
-            });
-            // The path was already a durable member. Preserve that capability
-            // across the atomic update without admitting a new expired reader.
-            self.save_result_handoff()?;
-        }
-        Ok(())
+        policy::with_pending(
+            crate::retention::Inventory::adopted(&root)?,
+            (),
+            |inventory| {
+                let role = self.original_role()?;
+                let config: crate::Config = decode(&self.inputs.anchor_config_bytes)?;
+                let count = self.ledger.entries.len();
+                policy::recover_entries(self, count, |state, i| {
+                    let e = &state.ledger.entries[i];
+                    let pending = policy::pending_cleanup(
+                        !e.enrollment["age_retirement"].is_null(),
+                        e.attempts.last().map(|a| (a, a.receipt.is_some())),
+                        e.terminal.as_ref(),
+                        || e.terminal_handoff(),
+                        |a| a.path == format!("{}{}.json", config.report_directory, a.token),
+                    )?;
+                    let transfer =
+                        policy::with_pending(pending, None, |(attempt, terminal, handoff)| {
+                            let source =
+                                inventory.producer_status("lifecycle-original", &attempt.path)?;
+                            let records = &source["records"];
+                            let record = &records[0];
+                            let defer = policy::defer_cleanup(
+                                records.as_array().map_or(0, Vec::len),
+                                record["sealed"].as_bool(),
+                                record["outcome"]["publication"] == "interrupted",
+                                record["outcome"]["completion"] == "not-established",
+                                !record["observed_return"].is_null(),
+                            );
+                            policy::read_cleanup_result(
+                                defer,
+                                || {
+                                    crate::retention::consumer_read_guard(
+                                        &root,
+                                        &attempt.path,
+                                        &role,
+                                    )
+                                },
+                                || {
+                                    crate::recovery::state_bytes_for_consumer(
+                                        &root,
+                                        &attempt.path,
+                                        Some(&role),
+                                    )
+                                },
+                                |bytes| json(bytes),
+                                |bytes, report| {
+                                    policy::confirm_cleanup(
+                                        policy::published_cleanup_receipt(
+                                            &state.cleanup_receipt_identity(report, attempt),
+                                            report["status"].as_str().unwrap_or(""),
+                                            report
+                                                .get("terminal_handoff")
+                                                .map(|facts| facts == &handoff),
+                                            report["terminal_receipt"] == value!(terminal.receipt),
+                                        ),
+                                        || {
+                                            inventory.published_original(
+                                                &attempt.path,
+                                                &sha256(bytes),
+                                                bytes.len() as u64,
+                                            )
+                                        },
+                                        || state.verify_inputs(report),
+                                    )
+                                },
+                                |bytes| sha256(bytes),
+                            )
+                        })?;
+                    policy::persist_handoff(state, transfer, |manager, sha256| {
+                        let attempt = manager.ledger.entries[i].attempts.last_mut().unwrap();
+                        attempt.receipt = Some(Receipt {
+                            path: attempt.path.clone(),
+                            sha256,
+                        });
+                        // Keep the existing read capability through the atomic update.
+                        manager.save_result_handoff()?;
+                        Ok(manager)
+                    })
+                })
+            },
+        )
     }
 
     /// Older terminals can predate the retention store. An already published

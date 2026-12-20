@@ -1751,6 +1751,119 @@ pub fn artifacts_only_terminal(status: &str, artifacts_only: bool, disposing_evi
     status == "disposed" && artifacts_only && !disposing_evidence
 }
 
+/// Ignore retired and already reported attempts before consulting the
+/// terminal. Ownership and the durable handoff precede any report access.
+pub fn pending_cleanup<A,T,H,F,P>(
+    retired: bool, last: Option<(A,bool)>, terminal: Option<T>, handoff: F, canonical: P,
+) -> (out: Result<Option<(A,T,H)>,String>)
+    where F: FnOnce() -> Result<Option<H>,String>, P: FnOnce(&A) -> bool,
+    requires match last {
+        Some((a,false)) if !retired && terminal.is_some() =>
+            handoff.requires(()) && canonical.requires((&a,)),
+        _ => true,
+    },
+    ensures match last {
+        Some((a,false)) if !retired => match terminal {
+            None => out.is_err() && out->Err_0@ == "cleanup result has no terminal owner"@,
+            Some(t) => match out {
+                Ok(Some((attempt,owner,binding))) => attempt == a && owner == t
+                    && handoff.ensures((),Ok(Some(binding))) && canonical.ensures((&a,),true),
+                Ok(None) => false,
+                Err(e) => handoff.ensures((),Err(e)) ||
+                    (handoff.ensures((),Ok(None)) && e@ == "cleanup result terminal facts not established"@) ||
+                    ((exists|h:H| #[trigger] handoff.ensures((),Ok(Some(h))))
+                        && canonical.ensures((&a,),false)
+                        && e@ == "cleanup result path differs from its recorded invocation"@),
+            },
+        },
+        _ => out == Ok(None),
+    },
+{
+    if retired { return Ok(None); }
+    let a = match last { Some((a,false)) => a, _ => return Ok(None) };
+    let t = match terminal {
+        Some(t) => t,
+        None => return Err("cleanup result has no terminal owner".to_string()),
+    };
+    let binding = match handoff()? {
+        Some(h) => h,
+        None => return Err("cleanup result terminal facts not established".to_string()),
+    };
+    if !canonical(&a) {
+        return Err("cleanup result path differs from its recorded invocation".to_string());
+    }
+    Ok(Some((a,t,binding)))
+}
+
+/// Only an unambiguous producer record can defer reading an interrupted
+/// report. Missing or malformed records still need the normal read checks.
+pub fn defer_cleanup(count: usize, sealed: Option<bool>, interrupted: bool,
+    unknown: bool, returned: bool) -> (defer: bool)
+    ensures defer == (count == 1 && sealed.is_some() &&
+        (!sealed.unwrap() || (interrupted && unknown && !returned))),
+{
+    if count != 1 { return false; }
+    match sealed {
+        Some(flag) => unfinished_cleanup_publication(flag,interrupted,unknown,returned),
+        None => false,
+    }
+}
+
+/// Publication cannot rescue a mismatched report. The consumer must
+/// validate all retained inputs before the receipt is returned for storage.
+pub fn confirm_cleanup<P,V>(
+    bound: bool, published: P, inputs: V,
+) -> (out: Result<(),String>)
+    where P: FnOnce() -> Result<bool,String>, V: FnOnce() -> Result<(),String>,
+    requires bound ==> published.requires(()) && inputs.requires(()),
+    ensures
+        !bound ==> out.is_err() && out.unwrap_err()@ == "cleanup result does not bind this terminal attempt"@,
+        bound ==> (published.ensures((),Ok(true)) && inputs.ensures((),out)) ||
+            (out.is_err() && (published.ensures((),Err(out.unwrap_err())) ||
+                (published.ensures((),Ok(false))
+                    && out.unwrap_err()@ == "cleanup result publication is not established"@))),
+{
+    if !bound { return Err("cleanup result does not bind this terminal attempt".to_string()); }
+    if !published()? { return Err("cleanup result publication is not established".to_string()); }
+    inputs()
+}
+
+/// Read only after the producer has finished. Return the digest of the
+/// checked bytes together with the capability needed for the ledger save.
+pub fn read_cleanup_result<G,V,L,R,D,C,H>(
+    defer: bool, lock: L, read: R, decode: D, check: C, hash: H,
+) -> (out: Result<Option<(G,String)>,String>)
+    where L: FnOnce() -> Result<G,String>, R: FnOnce() -> Result<Vec<u8>,String>,
+        D: FnOnce(&Vec<u8>) -> Result<V,String>, C: FnOnce(&Vec<u8>,&V) -> Result<(),String>,
+        H: FnOnce(&Vec<u8>) -> String,
+    requires !defer ==> lock.requires(()) && read.requires(())
+        && (forall|b:Vec<u8>| decode.requires((&b,)) && hash.requires((&b,)))
+        && (forall|b:Vec<u8>, v:V| check.requires((&b,&v))),
+    ensures
+        defer ==> out == Ok(None),
+        !defer ==> match out {
+            Ok(None) => false,
+            Ok(Some((g,digest))) => lock.ensures((),Ok(g)) &&
+                exists|b:Vec<u8>| #[trigger] read.ensures((),Ok(b)) && hash.ensures((&b,),digest) &&
+                    exists|v:V| #[trigger] decode.ensures((&b,),Ok(v)) && check.ensures((&b,&v),Ok(())),
+            Err(e) => lock.ensures((),Err(e)) ||
+                ((exists|g:G| #[trigger] lock.ensures((),Ok(g))) && (
+                    read.ensures((),Err(e)) ||
+                    (exists|b:Vec<u8>| #[trigger] read.ensures((),Ok(b)) && (
+                        decode.ensures((&b,),Err(e)) ||
+                        (exists|v:V| #[trigger] decode.ensures((&b,),Ok(v)) && check.ensures((&b,&v),Err(e)))
+                    ))
+                )),
+        },
+{
+    if defer { return Ok(None); }
+    let guard = lock()?;
+    let bytes = read()?;
+    let report = decode(&bytes)?;
+    check(&bytes,&report)?;
+    Ok(Some((guard,hash(&bytes))))
+}
+
 /// Decode the report directory only when the last attempt has a receipt.
 pub fn cleanup_candidate<A,R,E,F>(
     eligible: bool, last: Option<(A,Option<R>)>, matches_path: F,
