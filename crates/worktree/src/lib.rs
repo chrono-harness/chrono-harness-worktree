@@ -206,8 +206,54 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 pub struct Git {
     pub program: String,
-    pub expected_version: Option<String>,
-    pub sha256: Option<String>,
+    #[serde(
+        default,
+        rename = "expected_version",
+        deserialize_with = "no_git_version"
+    )]
+    _version: (),
+    #[serde(default, rename = "sha256", deserialize_with = "no_git_digest")]
+    _digest: (),
+}
+
+// A deployed null is an empty declaration. No value can reach the executor.
+#[cfg(not(verus_keep_ghost))]
+fn no_git_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    <()>::deserialize(input).map_err(|_| {
+        serde::de::Error::custom("remove git.expected_version from worktree configuration")
+    })
+}
+#[cfg(not(verus_keep_ghost))]
+fn no_git_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    <()>::deserialize(input)
+        .map_err(|_| serde::de::Error::custom("remove git.sha256 from worktree configuration"))
+}
+
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+#[doc(hidden)]
+pub fn identity_reads() -> Vec<(PathBuf, u64)> {
+    document::IDENTITY_READS.with(|reads| reads.take())
+}
+
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+#[doc(hidden)]
+pub fn observe_git(
+    root: &Path,
+    program: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    let observed = process::tool(root, program, &["--version".into()], env, 5, 1024)?;
+    serde_json::to_value(observed).map_err(|error| error.to_string())
+}
+
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+#[doc(hidden)]
+pub fn selected_policy(
+    entry: &str,
+    historical: bool,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    host_config::read_policy(entry, historical, read).map(|resolved| resolved.selected)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

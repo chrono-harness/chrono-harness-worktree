@@ -505,10 +505,13 @@ fn prelaunch_inputs(bytes: usize, pinned: &str, actual: &str) {
 #[cfg(verus_keep_ghost)]
 fn selected_host_target(version: Option<u64>) {
     use policy::host_config::direct_target;
-    let nested = direct_target(true, version);
-    let direct = direct_target(false, version);
-    assert(!nested);
-    assert(direct == (version == Some(3u64) || version == Some(4u64)));
+    let nested = direct_target(true, version, false);
+    let nested_history = direct_target(true, version, true);
+    let direct = direct_target(false, version, false);
+    let history = direct_target(false, version, true);
+    assert(!nested && !nested_history);
+    assert(direct == (version == Some(5u64)));
+    assert(history == (version == Some(3u64) || version == Some(4u64) || version == Some(5u64)));
 }
 
 #[cfg(verus_keep_ghost)]

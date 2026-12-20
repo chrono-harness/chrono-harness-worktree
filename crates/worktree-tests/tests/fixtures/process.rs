@@ -24,6 +24,21 @@ fn main() {
         return;
     }
     match args.next().as_deref() {
+        Some("--version") => {
+            assert!(args.next().is_none());
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            assert!(env::var_os("HOME").is_none());
+            if let Ok(path) = env::var("REPLACE_WITH") {
+                std::fs::rename(path, program).unwrap();
+            }
+            match env::var("VERSION") {
+                Ok(version) => println!("{version}"),
+                Err(_) => {
+                    eprintln!("probe failed");
+                    std::process::exit(23);
+                }
+            }
+        }
         Some("initialization") => {
             let lock = std::fs::File::open(args.next().unwrap()).unwrap();
             assert!(matches!(

@@ -4,6 +4,12 @@
 
 Create, manage and clean up task worktrees. From the repository root, install the [selected tools](.config/mise/conf.d/chrono-harness.toml) and run `mise exec -- ./check.sh` for checks affected by the change. The [installation script](.chrono-harness/ci/install.sh) and mise configuration select pinned Verus.
 
+## Migrate Git configuration for 0.2.0
+
+Set `"git":{"program":"git"}` in the worktree configuration and declare PATH or give an explicit path. Omit `sha256` and `expected_version`. Existing null values mean no constraint. Non-null values fail configuration parsing. Select current host policy by platform with `chrono-git-configs/v1` or point directly to a schema 5 document. Upgrade the registration reader and declarations together. Schema 3 and 4 documents are limited to historical inputs and migration. Identity selectors v2 and v3 have no safe platform-only mapping.
+
+The version probe records its actual output. Git commands must supply the capabilities they use. A failed command retains its diagnostic. Each probe and bound command checks the executable before and after running. This catches lasting changes, including during the last command, but cannot establish publisher identity or detect a transient replacement restored between reads. Keep trusted installation and download verification in place.
+
 ## Choose a checkout
 
 Before assigning work, run `chrono-worktree require-common-dir --anchor CHECKOUT --path TARGET` with the checkout holding the entry point as anchor. If you know the physical common directory use `--common-dir DIR`. This only reads Git and filesystem state, even before enrollment. Compare `common_dir` and `expected_common_dir` in stdout JSON. Exit 0 means the same clone, 1 a different clone. Unverifiable arguments or paths exit 2 with `reason` and `detail` in stderr JSON.

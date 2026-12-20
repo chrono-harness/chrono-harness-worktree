@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
+      "id": "worktree/git-admission",
+      "title": "Select registrations by platform and check Git within each operation",
+      "behavior": "Worktree configuration locates Git. Bind the probe and subsequent commands to the executable observed in that operation and retain execution evidence.",
+      "acceptance": [
+        "Reject non-null Git digests and exact version requirements. Admit current schema 5 hosts directly or through the v1 platform selector. Allow earlier documents for baseline reads and migration. Selection reads no Git executable bytes.",
+        "Independent runs accept compatible builds and vendor version suffixes. Preserve failed processes and reject replacements detected between calls or at command completion."
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/424"]
+    },
+    {
       "id": "worktree/cleanup-manifest",
       "title": "Preview or delete temporary files and registered worktrees from a manifest",
       "behavior": "Preserve every input path in order. Preview by default. Explicit deletion reuses identity checks, locking and native removal for registered worktrees. Ordinary files and directories use their own modification times.",
@@ -485,6 +496,13 @@
     }
   ],
   "deliveries": [
+    {
+      "requirement": "worktree/git-admission",
+      "tag": "v0.2.0",
+      "change": "added",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/424"]
+    },
     {
       "requirement": "worktree/cleanup-state",
       "tag": "v0.1.34",

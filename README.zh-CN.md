@@ -4,6 +4,12 @@
 
 创建、管理与清理任务工作树。
 
+## 迁移到 0.2.0 的 Git 配置
+
+在工作树配置中写入 `"git":{"program":"git"}` 并声明 PATH，也可指定路径。省略 `sha256` 和 `expected_version`。原有的 null 表示无约束，非空值会使配置解析失败。用 `chrono-git-configs/v1` 按平台选择当前宿主配置，或直接指向 schema 5 文档。登记读取器和声明须一并升级。schema 3 和 4 仅供历史输入与迁移使用。身份选择器 v2 和 v3 无法安全地按平台确定唯一配置。
+
+版本探测记录实际输出。Git 命令按需使用功能，失败时保留诊断。每次探测和绑定命令都在执行前后核对程序，能发现持续到末次调用结束的替换。两次读取间被替换又恢复的程序可能逃过检测。程序来源仍依赖可信安装与下载验真。
+
 ## 选择检出
 
 分派工作前可以调用 `chrono-worktree require-common-dir --anchor CHECKOUT --path TARGET`，以持有调用入口的检出为锚点。已知物理公共目录时使用 `--common-dir DIR`。检查只读 Git 和文件系统，适用于尚未登记的工作树。退出码 0 表示同一克隆，1 表示不同克隆，两者均在标准输出的 JSON 中给出 `common_dir` 和 `expected_common_dir`。参数或路径无法核实时退出 2，标准错误 JSON 给出 `reason` 和 `detail`。[公共目录协议](spec/catalog.zh-CN.json)
