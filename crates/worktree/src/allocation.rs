@@ -811,7 +811,7 @@ mod native {
                 let [flag, selector] = pair else {
                     return Err("missing allocation identity selector".into());
                 };
-                if flag != "--identity-env" || !agent_pending::valid_selector(selector) {
+                if flag != "--identity-env" || !agent_pending::valid_selector(selector.as_bytes()) {
                     return Err("invalid allocation identity selector".into());
                 }
                 policy.attribution_identity_env.push(selector.clone());

@@ -10,6 +10,26 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn attribution_keeps_the_original_scope_and_token_grammar() {
+    use policy::agent_pending::{valid_id, valid_selector};
+    let longest = format!("{}:{}", "a".repeat(32), "B".repeat(160));
+    assert!(valid_id(longest.as_bytes()));
+    assert!(!valid_id(format!("a{longest}").as_bytes()));
+    assert!(!valid_id(format!("{longest}x").as_bytes()));
+    assert!(valid_id(b"session-2:7._-Z"));
+    for invalid in ["", "a", ":b", "a:", "A:b", "0a:b", "a:b:c", "a:_b", "a:/", "a:b\0"] {
+        assert!(!valid_id(invalid.as_bytes()), "{invalid:?}");
+    }
+    assert!(!valid_id(&[b'a', b':', 0xff]));
+    assert!(valid_selector(b"CODEX_THREAD_ID"));
+    assert!(valid_selector(b"9_NAME=agent-7"));
+    for invalid in ["", "=a", "ID=", "ID=Ab", "ID=0a", "ID=x=y", "ID=x:z", "A-B"] {
+        assert!(!valid_selector(invalid.as_bytes()), "{invalid:?}");
+    }
+}
+
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
