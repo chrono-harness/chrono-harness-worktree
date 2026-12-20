@@ -158,6 +158,240 @@ fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn interrupted_fetch_binds_the_configuration_and_original_report_address() {
+    let schema = "chrono-worktree-fetch-intent/v1";
+    let check = |kind, op, root, hash, registration, remote| {
+        policy::fetch_identity(
+            kind,
+            op,
+            "root",
+            root,
+            "cfg",
+            "cfg",
+            hash,
+            "hash",
+            registration,
+            remote,
+            "origin",
+        )
+    };
+    assert!(check(schema, "start", Some("root"), "hash", "registry", "origin").is_ok());
+    assert!(
+        check(
+            schema,
+            "reconstruct",
+            Some("root"),
+            "hash",
+            "registry",
+            "origin"
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        check(schema, "start", None, "hash", "registry", "origin").unwrap_err(),
+        "source root is not UTF-8"
+    );
+    for failure in [
+        check("bad", "start", None, "hash", "registry", "origin"),
+        check(schema, "finish", None, "hash", "registry", "origin"),
+        check(schema, "start", Some("other"), "hash", "registry", "origin"),
+        check(schema, "start", Some("root"), "bad", "registry", "origin"),
+        check(schema, "start", Some("root"), "hash", "", "origin"),
+        check(schema, "start", Some("root"), "hash", "registry", "other"),
+    ] {
+        assert_eq!(
+            failure.unwrap_err(),
+            "interrupted-fetch/configuration identity mismatch"
+        );
+    }
+    let reference = "refs/chrono-harness/fetch/start-1";
+    let report = "logs/start-1.json";
+    let path = "logs/start-1.json.fetch-intent.json";
+    for (operation, heads, reference, report, path, ok) in [
+        ("start", true, reference, report, path, true),
+        ("reconstruct", true, reference, report, path, false),
+        ("start", false, reference, report, path, false),
+        ("start", true, "other", report, path, false),
+        ("start", true, reference, "other", path, false),
+        ("start", true, reference, report, "other", false),
+    ] {
+        assert_eq!(
+            policy::fetch_addresses(
+                operation,
+                heads,
+                "start-1",
+                |prefix| "start-1".starts_with(prefix),
+                reference,
+                "logs/",
+                report,
+                path
+            )
+            .is_ok(),
+            ok
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn removal_scopes_require_an_owner_grant_and_nonempty_bound_rights() {
+    use std::cell::Cell;
+    for (stop, expected, last) in [
+        ("missing", Ok(None), 0),
+        ("metadata", Err("denied"), 0),
+        ("open", Err("open"), 1),
+        ("refused", Ok(None), 1),
+        ("transfer", Err("transfer"), 2),
+        ("empty", Err("missing removal descriptors"), 2),
+        ("bind", Err("bind"), 3),
+        ("granted", Ok(Some(7)), 3),
+    ] {
+        let phase = Cell::new(0);
+        let metadata = match stop {
+            "missing" => Err((true, "absent".into())),
+            "metadata" => Err((false, "denied".into())),
+            _ => Ok(()),
+        };
+        let out = policy::removal_scope(
+            policy::removal_policy(metadata),
+            || {
+                assert_eq!(phase.replace(1), 0);
+                if stop == "open" {
+                    return Err("open".into());
+                }
+                Ok((42, stop != "refused"))
+            },
+            |session| {
+                assert_eq!((session, phase.replace(2)), (42, 1));
+                if stop == "transfer" {
+                    return Err("transfer".into());
+                }
+                Ok((session, if stop == "empty" { vec![] } else { vec![7] }))
+            },
+            |session, fds| {
+                assert_eq!((session, phase.replace(3)), (42, 2));
+                assert_eq!(fds, [7]);
+                if stop == "bind" {
+                    return Err("bind".into());
+                }
+                Ok(fds[0])
+            },
+        );
+        assert_eq!((out, phase.get()), (expected.map_err(str::to_string), last));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn remote_cleanup_stops_at_each_failed_check_and_retains_attempt_status() {
+    use policy::{RemoteCheck, RemoteSelection};
+    use serde_json::json;
+    let selection = RemoteSelection {
+        remote: "origin",
+        endpoint: "url",
+        branch_ref: "refs/heads/feature/change",
+        retained_ref: "refs/heads/dev",
+        retained: COMMIT,
+        head: COMMIT,
+        retry_absent: false,
+    };
+    let order = [
+        "remote",
+        "saved",
+        "ls-remote",
+        "stable",
+        "saved",
+        "remote",
+        "push",
+        "ls-remote",
+        "saved",
+        "remote",
+        "stable",
+    ];
+    for stop in 0..order.len() {
+        let mut report =
+            json!({"remote_branch_removed":false,"remote_branch_removal":"not-attempted"});
+        let mut calls = Vec::new();
+        let result = selection.run(&mut report, |action| {
+            let step = match action {
+                RemoteCheck::Saved => "saved",
+                RemoteCheck::Stable => "stable",
+                RemoteCheck::Git(args) => args[0],
+            };
+            let index = calls.len();
+            calls.push(step.to_owned());
+            if index == stop {
+                return Err(format!("stop {index}"));
+            }
+            Ok(match step {
+                "remote" => b"url\n".to_vec(),
+                "ls-remote" if index == 2 => {
+                    format!("{COMMIT}\trefs/heads/feature/change\n{COMMIT}\trefs/heads/dev\n")
+                        .into_bytes()
+                }
+                "ls-remote" => format!("{COMMIT}\trefs/heads/dev\n").into_bytes(),
+                _ => vec![],
+            })
+        });
+        assert_eq!(result.unwrap_err(), format!("stop {stop}"));
+        assert_eq!(calls, order[..=stop]);
+        assert_eq!(report["remote_branch_removed"], false);
+        assert_eq!(
+            report["remote_branch_removal"],
+            if stop >= 6 {
+                "attempted-unverified"
+            } else {
+                "not-attempted"
+            }
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn remote_selection_requires_the_registered_distinct_target_and_usable_url() {
+    assert_eq!(
+        policy::remote_target(None).unwrap_err(),
+        "missing workflow target"
+    );
+    let target = policy::remote_target(Some("dev")).unwrap();
+    assert_eq!(target, "refs/heads/dev");
+    for (branch, retained, feature, integration, url, allowed) in [
+        ("topic", "refs/heads/dev", true, false, "repo", true),
+        ("topic", "refs/heads/dev", false, true, "repo", true),
+        ("topic", "refs/heads/dev", false, false, "repo", false),
+        (
+            "refs/heads/dev",
+            "refs/heads/dev",
+            true,
+            true,
+            "repo",
+            false,
+        ),
+        ("topic", "wrong", true, false, "repo", false),
+        ("topic", "refs/heads/dev", true, false, "", false),
+        ("topic", "refs/heads/dev", true, false, "-option", false),
+        ("topic", "refs/heads/dev", true, false, "repo\n", false),
+    ] {
+        assert_eq!(
+            policy::remote_admission(
+                branch,
+                retained,
+                &target,
+                feature,
+                integration,
+                url,
+                url.starts_with('-'),
+                url.contains(['\0', '\r', '\n'])
+            )
+            .is_ok(),
+            allowed
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn descriptor_requests_use_the_exact_offset_and_stop_on_a_short_batch_or_first_error() {
     use std::cell::RefCell;
     for (counts, expected_offsets, total) in [

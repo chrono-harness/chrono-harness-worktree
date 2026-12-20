@@ -69,33 +69,41 @@ pub fn already_absent(observed: Option<&str>, head: &str, retry: bool) -> (out: 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c22eb9a05594d086c843ec9d26fc836b8379d0e6ca1186c3a80d1c31c406e61d Supply native Git lines to advertised_refs and own the resulting borrowed branch OID.
 pub fn read_advertisement(
     text: &str,
     branch: &str,
     target: &str,
     retained: &str,
 ) -> Result<Option<String>, String> {
-    if branch == target {
-        return Err("remote cleanup requires distinct branch and retained references".into());
-    }
-    let mut seen = Advertised {
+    let seen = Advertised {
         branch: None,
         target: None,
     };
-    for line in text.lines() {
-        let (oid, name) = line
-            .split_once('\t')
-            .ok_or("invalid remote ref observation")?;
-        facts::full_oid(oid)?;
-        seen = record_ref(seen, oid, name, branch, target)?;
-    }
-    Ok(retained_branch(seen, retained)?.map(str::to_owned))
+    Ok(
+        policy::advertised_refs(&mut GitLines(text.lines()), seen, branch, target, retained)?
+            .map(str::to_owned),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::facts;
+struct GitLines<'a>(std::str::Lines<'a>);
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a> policy::RefLines<'a> for GitLines<'a> {
+    // verus-boundary a57508357b3b21f195db3a4d96d87d504bd60b2a732f90441aeef5ac41917b7f Read one native line and split on the first tab, supplying the byte-level valid_git_oid result.
+    fn next_ref(&mut self) -> Option<Option<(&'a str, &'a str, bool)>> {
+        self.0.next().map(|line| {
+            line.split_once('\t')
+                .map(|(oid, name)| (oid, name, facts::valid_git_oid(oid.as_bytes())))
+        })
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
+#[cfg(not(verus_keep_ghost))]
+use crate::{facts, verified_lifecycle as policy};
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     maintenance::{Retention, saved_commit},
@@ -119,6 +127,7 @@ pub(crate) struct Cleanup {
 
 #[cfg(not(verus_keep_ghost))]
 impl Cleanup {
+    // verus-boundary b06e0d275b5f767b787404522616d221b0308a27a60fb988832ac138388a5c44 Forward the pinned commit expression, saved head and retention mode to the Git saved-work check.
     fn saved(&self, r: &mut Runner, root: &Path) -> Result<(), String> {
         // The remote target is bound by observed(); only the pinned commit is local.
         saved_commit(
@@ -131,6 +140,7 @@ impl Cleanup {
         )
     }
 
+    // verus-boundary 1ab3cf8790d2fec9dae5bd479162ac7128008d2748dc5a5bdaf1ecfdd02befdd Supply Git ref format results, workflow JSON, prefix and URL observations to remote_target and remote_admission and bind the native dispatcher and report.
     pub(crate) fn execute(
         &self,
         r: &mut Runner,
@@ -141,32 +151,26 @@ impl Cleanup {
     ) -> Result<(), String> {
         report["remote_branch_removed"] = json!(false);
         report["remote_branch_removal"] = json!("not-attempted");
-        let branch_ref = format!("refs/heads/{}", self.branch);
+        let branch_ref = policy::remote_target(Some(&self.branch))?;
         r.git(root, &["check-ref-format", &branch_ref])?;
         r.git(root, &["check-ref-format", &self.retained_ref])?;
         let workflow = registrations.workflow();
-        let target = format!(
-            "refs/heads/{}",
-            workflow["target_branch"]
+        let target = policy::remote_target(workflow["target_branch"].as_str())?;
+        let matches_prefix = |key: &str| {
+            workflow[key]
                 .as_str()
-                .ok_or("missing workflow target")?
-        );
-        if self.retained_ref != target
-            || branch_ref == target
-            || !["feature_prefix", "integration_prefix"].iter().any(|k| {
-                workflow[k]
-                    .as_str()
-                    .is_some_and(|p| self.branch.starts_with(p))
-            })
-        {
-            return Err("remote cleanup requires a registered work branch and the distinct configured target".into());
-        }
-        if self.expected_url.is_empty()
-            || self.expected_url.starts_with('-')
-            || self.expected_url.contains(['\0', '\n', '\r'])
-        {
-            return Err("invalid expected remote push URL".into());
-        }
+                .is_some_and(|p| self.branch.starts_with(p))
+        };
+        policy::remote_admission(
+            &branch_ref,
+            &self.retained_ref,
+            &target,
+            matches_prefix("feature_prefix"),
+            matches_prefix("integration_prefix"),
+            &self.expected_url,
+            self.expected_url.starts_with('-'),
+            self.expected_url.contains(['\0', '\n', '\r']),
+        )?;
         report["remote"] = json!(r.config.remote);
         report["remote_url"] = json!(self.expected_url);
         report["branch_ref"] = json!(self.branch);
@@ -214,6 +218,7 @@ pub struct RemoteSelection<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl RemoteSelection<'_> {
+    // verus-boundary df77424f85d058ab8254d8c01f71e762212bdff37db94e2198e8a6af07515180 Decode Git get-url output and pass its first two lines to remote_endpoint.
     fn endpoint(
         &self,
         run: &mut impl FnMut(RemoteCheck) -> Result<Vec<u8>, String>,
@@ -227,12 +232,10 @@ impl RemoteSelection<'_> {
         ]))?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "Git output is not UTF-8")?;
         let mut lines = text.lines();
-        if !single_endpoint(lines.next(), lines.next(), self.endpoint) {
-            return Err("remote must have exactly the expected push URL".into());
-        }
-        Ok(())
+        policy::remote_endpoint(lines.next(), lines.next(), self.endpoint)
     }
 
+    // verus-boundary 6d2e319d650971bddba93bcf94557f5d8c9b08de6e2e10132fe339f4a2c96740 Request the two named refs at the pinned endpoint and decode Git output for read_advertisement.
     fn observed(
         &self,
         run: &mut impl FnMut(RemoteCheck) -> Result<Vec<u8>, String>,
@@ -249,44 +252,50 @@ impl RemoteSelection<'_> {
         read_advertisement(text, self.branch_ref, self.retained_ref, self.retained)
     }
 
+    // verus-boundary 69a5fabc02ca5bc51d261ed3cad03fdc074d3b5712f071c01d1b479b70808ea5 Bind remote_cleanup steps to native Git and saved-work checks, deletion_args and JSON report writes.
     pub fn run(
         &self,
         report: &mut Value,
         mut run: impl FnMut(RemoteCheck) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
-        self.endpoint(&mut run)?;
-        run(RemoteCheck::Saved)?;
-        let observed = self.observed(&mut run)?;
-        let absent = already_absent(observed.as_deref(), self.head, self.retry_absent)?;
-        run(RemoteCheck::Stable)?;
-        run(RemoteCheck::Saved)?;
-        self.endpoint(&mut run)?;
-        if !absent {
-            report["remote_branch_removal"] = json!("attempted-unverified");
-            // The work branch is leased at its observed OID. The target is rechecked after push.
-            run(RemoteCheck::Git(&[
-                "push",
-                "--porcelain",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                &format!("--force-with-lease={}:{}", self.branch_ref, self.head),
-                "--",
-                self.endpoint,
-                &format!(":{}", self.branch_ref),
-            ]))?;
-        }
-        if self.observed(&mut run)?.is_some() {
-            return Err("remote branch absence was not verified".into());
-        }
-        run(RemoteCheck::Saved)?;
-        self.endpoint(&mut run)?;
-        run(RemoteCheck::Stable)?;
-        report["remote_branch_removed"] = json!(!absent);
-        report["remote_branch_removal"] = json!(if absent {
-            "already-absent"
-        } else {
-            "verified-absent"
-        });
+        use policy::RemoteStep;
+        let (removed, status) = policy::remote_cleanup(
+            (&mut run, &mut *report),
+            self.head,
+            self.retry_absent,
+            |(run, report), step| {
+                match step {
+                    RemoteStep::Endpoint => self.endpoint(run)?,
+                    RemoteStep::Saved => {
+                        run(RemoteCheck::Saved)?;
+                    }
+                    RemoteStep::Stable => {
+                        run(RemoteCheck::Stable)?;
+                    }
+                    RemoteStep::Push(attempt) => {
+                        let (lease, deletion) = policy::deletion_args(self.branch_ref, self.head);
+                        report["remote_branch_removal"] = json!(attempt);
+                        run(RemoteCheck::Git(&[
+                            "push",
+                            "--porcelain",
+                            "--no-follow-tags",
+                            "--recurse-submodules=no",
+                            &lease,
+                            "--",
+                            self.endpoint,
+                            &deletion,
+                        ]))?;
+                    }
+                }
+                Ok((run, report))
+            },
+            |(run, report)| {
+                let observed = self.observed(run)?;
+                Ok(((run, report), observed))
+            },
+        )?;
+        report["remote_branch_removed"] = json!(removed);
+        report["remote_branch_removal"] = json!(status);
         Ok(())
     }
 }
