@@ -8,6 +8,161 @@ pub(crate) fn direct_target(selector_field: bool, schema_version: Option<u64>, h
 {
     !selector_field && (schema_version == Some(5) || (historical && matches!(schema_version, Some(3) | Some(4))))
 }
+
+pub(crate) fn selector_path(path: &str, entry: Option<&str>, relative: Result<(),String>,
+    inside: bool) -> (out: Result<(),String>)
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(()) => if inside && (entry.is_none() || entry.unwrap()@ != path@) { out == Ok(()) }
+            else { out.is_err() && (out->Err_0)@ == "invalid host selector path: "@ + path@ },
+    },
+{
+    relative?;
+    let same = match entry { Some(p) => p == path, None => false };
+    if !inside || same {
+        let mut error = "invalid host selector path: ".to_string();
+        error.push_str(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn selector_schema<F>(schema: Option<Option<&str>>, unsupported: F)
+    -> (out: Result<bool,String>)
+    where F: FnOnce() -> String,
+    requires unsupported.requires(()),
+    ensures match schema {
+        None => out == Ok(false),
+        Some(value) => if value.is_some() && value.unwrap()@ == "chrono-git-configs/v1"@ {
+            out == Ok(true)
+        } else { out.is_err() && unsupported.ensures((),out->Err_0) },
+    },
+{
+    match schema {
+        None => Ok(false),
+        Some(Some(s)) if s == "chrono-git-configs/v1" => Ok(true),
+        _ => Err(unsupported()),
+    }
+}
+
+pub(crate) fn platform_row<F>(name: &str, literal: &str, check: F) -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires check.requires(()),
+    ensures if name@ == ""@ || name@ != literal@ {
+        out.is_err() && (out->Err_0)@ == "Git selector platform must be nonempty and literal"@
+    } else { check.ensures((),out) },
+{
+    if name == "" || name != literal {
+        return Err("Git selector platform must be nonempty and literal".to_string());
+    }
+    check()
+}
+
+pub(crate) trait Platforms {
+    spec fn pending(&self) -> Seq<(String,String)>;
+    fn next_platform(&mut self) -> (row: Option<(String,String)>)
+        ensures match row {
+            None => old(self).pending().len() == 0,
+            Some(v) => old(self).pending().len() > 0 && old(self).pending()[0] == v
+                && final(self).pending() == old(self).pending().drop_first(),
+        };
+}
+
+pub(crate) open spec fn picked(rows: Seq<(String,String)>, platform: &str) -> Option<String>
+    decreases rows.len(),
+{
+    if rows.len() == 0 { None }
+    else if rows.last().0@ == platform@ { Some(rows.last().1) }
+    else { picked(rows.drop_last(),platform) }
+}
+
+/// Validate every platform, even those after the one used on this host.
+pub(crate) fn select_platform<I:Platforms,F>(input: I, platform: &str, check: F)
+    -> (out: Result<Option<String>,String>)
+    where F: Fn(&String,&String) -> Result<(),String>,
+    requires forall|a:String,b:String| check.requires((&a,&b)),
+    ensures
+        (out.is_ok() ==> out.unwrap().is_some()),
+        (exists|i:int| 0 <= i < input.pending().len() && out.is_err() &&
+            #[trigger] check.ensures((&input.pending()[i].0,&input.pending()[i].1),Err(out->Err_0)) &&
+            (forall|k:int| 0 <= k < i ==> #[trigger] check.ensures((&input.pending()[k].0,&input.pending()[k].1),Ok(())))) ||
+        ((forall|k:int| 0 <= k < input.pending().len() ==>
+            #[trigger] check.ensures((&input.pending()[k].0,&input.pending()[k].1),Ok(()))) &&
+            match picked(input.pending(),platform) {
+                None => out.is_err() && (out->Err_0)@ == "no Git policy registered for "@ + platform@,
+                Some(path) => out == Ok(Some(path)),
+            }),
+{
+    let mut rows = input;
+    let mut result = None;
+    let ghost all = input.pending();
+    let ghost mut i: int = 0;
+    assert(all.take(i) =~= Seq::<(String,String)>::empty());
+    assert(all.skip(i) =~= all);
+    loop
+        invariant
+            0 <= i <= all.len(), all == input.pending(), rows.pending() == all.skip(i),
+            result == picked(all.take(i),platform),
+            forall|a:String,b:String| check.requires((&a,&b)),
+            forall|k:int| 0 <= k < i ==> #[trigger] check.ensures((&all[k].0,&all[k].1),Ok(())),
+        decreases all.len() - i,
+    {
+        let (name,path) = match rows.next_platform() {
+            None => {
+                assert(all.take(i) =~= all);
+                if result.is_some() { return Ok(result); }
+                let mut error = "no Git policy registered for ".to_string();
+                error.push_str(platform);
+                return Err(error);
+            },
+            Some(pair) => pair,
+        };
+        assert((name,path) == all[i]);
+        check(&name,&path)?;
+        if platform == name.as_str() { result = Some(path); }
+        proof {
+            assert(all.take(i+1).drop_last() =~= all.take(i));
+            assert(all.take(i+1).last() == all[i]);
+            assert(rows.pending() =~= all.skip(i+1));
+            i = i+1;
+        }
+    }
+}
+
+pub(crate) fn policy_target<T,F>(entry: &str, target: Option<String>, read: F)
+    -> (out: Result<(String,Option<T>),String>)
+    where F: FnOnce(&str) -> Result<T,String>,
+    requires forall|s:&str| read.requires((s,)),
+    ensures match target {
+        None => out.is_ok() && out.unwrap().0@ == entry@ && out.unwrap().1.is_none(),
+        Some(name) => exists|path:&str| #[trigger] path@ == name@ &&
+            match out {
+                Ok((chosen,Some(value))) => chosen == name && read.ensures((path,),Ok(value)),
+                Ok((_,None)) => false,
+                Err(e) => read.ensures((path,),Err(e)),
+            },
+    },
+{
+    match target {
+        None => Ok((entry.to_string(),None)),
+        Some(path) => {
+            let value = read(path.as_str())?;
+            Ok((path,Some(value)))
+        },
+    }
+}
+
+pub(crate) fn direct_policy<F>(selector: bool, version: Option<u64>, historical: bool, diagnostic: F)
+    -> (out: Result<(),String>)
+    where F: FnOnce() -> String,
+    requires diagnostic.requires(()),
+    ensures out.is_ok() == (!selector && (version == Some(5) ||
+            (historical && (version == Some(3) || version == Some(4))))),
+        out.is_err() ==> diagnostic.ensures((),out->Err_0),
+{
+    if direct_target(selector,version,historical) { Ok(()) } else { Err(diagnostic()) }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -26,6 +181,7 @@ pub(crate) struct Resolved {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Resolved {
+    // verus-boundary 6e6da1e3851911b3e90978be28e378ab0fc1901114b88bc324dbdb0b5cc7e1a5 Remove the selected JSON document from the fixed native map.
     pub(crate) fn into_selected(mut self) -> Result<Value, String> {
         self.values
             .remove(&self.selected)
@@ -43,43 +199,50 @@ struct Selector {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 455add892e3538aa0b5a24929a3a1359de1def9fa9047b1efbb5c833bdead640 Supply relative_path and the native host prefix observation to selector_path.
 fn host_path(path: &str, entry: Option<&str>) -> Result<(), String> {
-    relative_path(path)?;
-    if !path.starts_with(".chrono-harness/") || Some(path) == entry {
-        return Err(format!("invalid host selector path: {path}"));
+    selector_path(
+        path,
+        entry,
+        relative_path(path),
+        path.starts_with(".chrono-harness/"),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct PlatformEntries(std::collections::btree_map::IntoIter<String, String>);
+
+#[cfg(not(verus_keep_ghost))]
+impl Platforms for PlatformEntries {
+    // verus-boundary 5f19618bc15af56e52cf3776a000ac1cad98eeee74441a2bbf838a31790e11fc Consume one platform and path pair from the native ordered map iterator.
+    fn next_platform(&mut self) -> Option<(String, String)> {
+        self.0.next()
     }
-    Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c97601044f8c94a27f50d6e6e8b61d501d0104f44da95de180af381749c9ec85 Supply the JSON schema, platform map, OS and architecture, name trimming and path validation to selector_schema, select_platform and platform_row.
 fn select(entry: &str, policy: &Value) -> Result<Option<String>, String> {
-    let Some(schema) = policy.get("schema") else {
+    if !selector_schema(policy.get("schema").map(Value::as_str), || {
+        format!(
+            "{entry}: unsupported schema {}, use chrono-git-configs/v1 with platform paths",
+            policy["schema"]
+        )
+    })? {
         return Ok(None);
-    };
-    if schema != "chrono-git-configs/v1" {
-        return Err(format!(
-            "{entry}: unsupported schema {schema}, use chrono-git-configs/v1 with platform paths"
-        ));
     }
     host_path(entry, None)?;
     let selector: Selector =
         serde_json::from_value(policy.clone()).map_err(|e| format!("{entry}: {e}"))?;
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let mut result = None;
-    for (name, path) in selector.platforms {
-        if name.is_empty() || name.trim() != name {
-            return Err("Git selector platform must be nonempty and literal".into());
-        }
-        host_path(&path, Some(entry))?;
-        if platform == name {
-            result = Some(path);
-        }
-    }
-    result
-        .map(Some)
-        .ok_or_else(|| format!("no Git policy registered for {platform}"))
+    select_platform(
+        PlatformEntries(selector.platforms.into_iter()),
+        &platform,
+        |name, path| platform_row(name, name.trim(), || host_path(path, Some(entry))),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 819d7bd1997231c3027b8280cd9376a8fcd215ab41340abac649489d0ed0aa24 Read and decode the entry and optional policy_target document, store their JSON values and supply the selected schema to direct_policy.
 pub(crate) fn read_policy(
     entry: &str,
     historical: bool,
@@ -90,22 +253,21 @@ pub(crate) fn read_policy(
     let original = document(entry)?;
     let target = select(entry, &original)?;
     let mut values = BTreeMap::from([(entry.to_owned(), original)]);
-    let selected = if let Some(path) = target {
-        values.insert(path.clone(), document(&path)?);
-        path
-    } else {
-        entry.to_owned()
-    };
+    let (selected, extra) = policy_target(entry, target, document)?;
+    if let Some(value) = extra {
+        values.insert(selected.clone(), value);
+    }
     let policy = &values[&selected];
-    if !direct_target(
+    direct_policy(
         policy.get("schema").is_some(),
         policy["schema_version"].as_u64(),
         historical,
-    ) {
-        return Err(format!(
-            "{selected}: expected direct host schema_version 5 (3/4 only as historical data), got {}",
-            policy["schema_version"]
-        ));
-    }
+        || {
+            format!(
+                "{selected}: expected direct host schema_version 5 (3/4 only as historical data), got {}",
+                policy["schema_version"]
+            )
+        },
+    )?;
     Ok(Resolved { selected, values })
 }
