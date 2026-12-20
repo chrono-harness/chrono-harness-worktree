@@ -501,6 +501,89 @@ pub fn age_candidate(cache_only: bool, coordinator: bool) -> (eligible: bool)
     !cache_only && !coordinator
 }
 
+/// Only a linked, non-cache checkout can accumulate continuous idle time.
+pub fn observe_idle_mode(cache_only: bool, coordinator: bool, continuous: bool, status: &str)
+    -> (idle: bool)
+    ensures idle == (!cache_only && !coordinator && continuous
+        && (status@ == "active"@ || status@ == "terminal"@ || status@ == "retained"@)),
+{
+    age_candidate(cache_only, coordinator) && continuous
+        && (status == "active" || status == "terminal" || status == "retained")
+}
+
+/// Git's lock file includes one final newline and must match the original token exactly.
+pub fn original_idle_lock(lock: &[u8], token: &[u8]) -> (ours: bool)
+    ensures ours == (lock@ == token@.push(10u8)),
+{
+    if lock.len() == 0 || lock.len() - 1 != token.len() || lock[lock.len() - 1] != 10u8 {
+        return false;
+    }
+    let mut i = 0;
+    while i < token.len()
+        invariant
+            lock.len() == token.len() + 1,
+            lock@[token.len() as int] == 10u8,
+            0 <= i <= token.len(),
+            forall|j: int| 0 <= j < i ==> lock@[j] == token@[j],
+        decreases token.len() - i,
+    {
+        if lock[i] != token[i] {
+            assert(lock@[i as int] != token@.push(10u8)[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(lock@ =~= token@.push(10u8));
+    true
+}
+
+pub open spec fn continues_observation(attached: bool, old: Option<&str>, head: &str,
+    since: Option<u64>) -> bool {
+    attached && since.is_some() && match old {
+        Some(previous) => previous@ == head@,
+        None => false,
+    }
+}
+
+/// A changed registration or HEAD starts a new window. Even a successful
+/// write only establishes a starting point, never eligibility for this pass.
+pub fn idle_observation<S, E, R, C>(state: S, attached: bool, old: Option<&str>,
+    head: &str, since: Option<u64>, restart: R, check: C)
+    -> (out: Result<bool, E>)
+    where R: FnOnce(S) -> Result<(), E>, C: FnOnce(S) -> Result<bool, E>,
+    requires restart.requires((state,)), check.requires((state,)),
+    ensures
+        continues_observation(attached, old, head, since) ==> check.ensures((state,), out),
+        !continues_observation(attached, old, head, since) ==> match out {
+            Ok(eligible) => !eligible && restart.ensures((state,), Ok(())),
+            Err(error) => restart.ensures((state,), Err(error)),
+        },
+{
+    if attached && since.is_some() && matches!(old, Some(previous) if previous == head) {
+        check(state)
+    } else {
+        restart(state)?;
+        Ok(false)
+    }
+}
+
+pub enum IdleAction<E> { Continue, BoundArtifacts, Preserve, Reset(E) }
+
+pub fn after_idle<E>(observed: Result<bool, E>, prompt: bool) -> (action: IdleAction<E>)
+    ensures action == match observed {
+        Ok(true) => IdleAction::Continue,
+        Ok(false) if prompt => IdleAction::BoundArtifacts,
+        Ok(false) => IdleAction::Preserve,
+        Err(error) => IdleAction::Reset(error),
+    },
+{
+    match observed {
+        Ok(true) => IdleAction::Continue,
+        Ok(false) => if prompt { IdleAction::BoundArtifacts } else { IdleAction::Preserve },
+        Err(error) => IdleAction::Reset(error),
+    }
+}
+
 /// A settled pass still needs a live attachment check under the original lease.
 pub fn settled_age_candidate(status: &str, cache_pending: Option<bool>,
     stage: Option<&CleanupStage>, missing_receipt: bool) -> (recheck: bool)

@@ -4459,27 +4459,29 @@ impl Manager {
                     .as_ref()
                     .ok_or_else(|| "idle observation requires exclusive lease".to_string())
                     .and_then(|lease| self.observe_idle(r, i, lease));
-                if result == Ok(false)
-                    && e.terminal.as_ref().is_some_and(|t| {
-                        crate::verified_lifecycle::prompt_artifacts(
-                            &e.status,
-                            t.artifacts_only,
-                            t.dispose_evidence,
-                            t.established.is_some() && t.artifact_generations.is_some(),
-                            _lease.is_some(),
-                        )
-                    })
-                {
-                    // The idle clock continues. The terminal path can only release the bound generation.
-                    age = false;
-                } else if result != Ok(true) {
-                    let reason = match result {
-                        Err(error) => {
-                            self.reset_idle(i)?;
-                            error
-                        }
-                        Ok(_) => "continuous idle window not established".into(),
-                    };
+                use crate::verified_lifecycle::IdleAction;
+                let prompt = e.terminal.as_ref().is_some_and(|t| {
+                    crate::verified_lifecycle::prompt_artifacts(
+                        &e.status,
+                        t.artifacts_only,
+                        t.dispose_evidence,
+                        t.established.is_some() && t.artifact_generations.is_some(),
+                        _lease.is_some(),
+                    )
+                });
+                let reason = match crate::verified_lifecycle::after_idle(result, prompt) {
+                    IdleAction::Continue => None,
+                    IdleAction::BoundArtifacts => {
+                        age = false;
+                        None
+                    }
+                    IdleAction::Preserve => Some("continuous idle window not established".into()),
+                    IdleAction::Reset(error) => {
+                        self.reset_idle(i)?;
+                        Some(error)
+                    }
+                };
+                if let Some(reason) = reason {
                     report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
                         "status":"preserved","idle_observation":self.ledger.entries[i].enrollment["idle_observation"],
                         "preserved_reason":reason}));

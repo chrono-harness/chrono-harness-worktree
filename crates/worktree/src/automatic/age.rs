@@ -383,10 +383,12 @@ impl Manager {
     }
 
     pub(super) fn idle_mode(&self, e: &Entry) -> bool {
-        !e.cache_only
-            && e.path != self.inputs.policy.coordinator_root
-            && matches!(self.inputs.policy.age_policy, Some(AgePolicy::Idle { .. }))
-            && matches!(e.status.as_str(), "active" | "terminal" | "retained")
+        crate::verified_lifecycle::observe_idle_mode(
+            e.cache_only,
+            e.path == self.inputs.policy.coordinator_root,
+            matches!(self.inputs.policy.age_policy, Some(AgePolicy::Idle { .. })),
+            &e.status,
+        )
     }
 
     pub(super) fn reset_idle(&mut self, i: usize) -> Result<(), String> {
@@ -411,24 +413,30 @@ impl Manager {
             .last()
             .filter(|_| !e.enrollment["age_retirement"].is_null())
             .and_then(|a| {
-                (fs::read(e.attachment.metadata.join("locked"))
-                    .ok()?
-                    .strip_suffix(b"\n")?
-                    == a.token.as_bytes())
-                .then_some(a.token.as_str())
+                let raw = fs::read(e.attachment.metadata.join("locked")).ok()?;
+                crate::verified_lifecycle::original_idle_lock(&raw, a.token.as_bytes())
+                    .then_some(a.token.as_str())
             });
         self.check_entry(r, e, &head, lock)?;
         let observation = &e.enrollment["idle_observation"];
-        if observation["attachment"] != value!(e.attachment)
-            || observation["head"] != head
-            || observation["since_ns"].as_u64().is_none()
-        {
-            let observation = value!({"attachment":e.attachment,"head":head,"since_ns":nanos(SystemTime::now())?});
-            self.ledger.entries[i].enrollment["idle_observation"] = observation;
-            self.save()?;
-            return Ok(false);
-        }
-        self.age_eligible(e, false)
+        let attached = observation["attachment"] == value!(e.attachment);
+        let previous = observation["head"].as_str().map(str::to_owned);
+        let since = observation["since_ns"].as_u64();
+        crate::verified_lifecycle::idle_observation(
+            self,
+            attached,
+            previous.as_deref(),
+            &head,
+            since,
+            |manager| {
+                let entry = &mut manager.ledger.entries[i];
+                entry.enrollment["idle_observation"] = value!({
+                    "attachment":entry.attachment, "head":head, "since_ns":nanos(SystemTime::now())?
+                });
+                manager.save()
+            },
+            |manager| manager.age_eligible(&manager.ledger.entries[i], false),
+        )
     }
 
     // Sufficient evidence that this attempt has no physical effect. Probe only

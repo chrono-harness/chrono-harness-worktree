@@ -951,7 +951,139 @@ fn observed_git_replies_control_dispatch_and_the_final_absence_receipt() {
     assert_eq!(report["remote_branch_removal"], "already-absent");
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_restart_is_not_cleanup_authority() {
+    use policy::{IdleAction, after_idle, idle_observation, observe_idle_mode, original_idle_lock};
+    assert!(observe_idle_mode(false, false, true, "terminal"));
+    assert!(!observe_idle_mode(true, false, true, "active"));
+    assert!(!observe_idle_mode(false, true, true, "active"));
+    assert!(!observe_idle_mode(false, false, true, "disposed"));
+    assert!(original_idle_lock(b"owner\n", b"owner"));
+    for lock in ["", "owner", "other\n", "owner\n\n"] {
+        assert!(!original_idle_lock(lock.as_bytes(), b"owner"));
+    }
+    for (attached, head, since) in [
+        (false, Some("a"), Some(1)),
+        (true, Some("b"), Some(1)),
+        (true, None, Some(1)),
+        (true, Some("a"), None),
+    ] {
+        let mut saved = false;
+        let result = idle_observation(
+            &mut saved,
+            attached,
+            head,
+            "a",
+            since,
+            |record| {
+                *record = true;
+                Ok::<(), &str>(())
+            },
+            |_| panic!("eligibility used an old observation"),
+        );
+        assert!(saved);
+        assert_eq!(result, Ok(false));
+    }
+    assert_eq!(
+        idle_observation(
+            (),
+            true,
+            Some("a"),
+            "b",
+            Some(0),
+            |_| Err("save"),
+            |_| panic!("unpublished restart")
+        ),
+        Err("save")
+    );
+    assert_eq!(
+        idle_observation(
+            (),
+            true,
+            Some("a"),
+            "a",
+            Some(0),
+            |_| panic!("unnecessary restart"),
+            |_| Err("clock")
+        ),
+        Err("clock")
+    );
+    assert!(matches!(
+        after_idle::<()>(Ok(true), false),
+        IdleAction::Continue
+    ));
+    assert!(matches!(
+        after_idle::<()>(Ok(false), true),
+        IdleAction::BoundArtifacts
+    ));
+    assert!(matches!(
+        after_idle::<()>(Ok(false), false),
+        IdleAction::Preserve
+    ));
+    assert!(matches!(
+        after_idle(Err("lease"), true),
+        IdleAction::Reset("lease")
+    ));
+}
+
 verus! {
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn settled_age_requires_a_live_owner_and_completed_receipts() {
+    use policy::CleanupStage::*;
+    use policy::settled_age_candidate as settled;
+    expect(policy::age_candidate(false, false));
+    expect(!policy::age_candidate(true, false));
+    expect(!policy::age_candidate(false, true));
+    expect(settled("active", Some(false), Some(&CachesReleased), false));
+    expect(settled("retained", Some(false), Some(&Retained), false));
+    expect(!settled("disposed", Some(false), Some(&Retained), false));
+    expect(!settled("active", None, Some(&Retained), false));
+    expect(!settled("active", Some(true), Some(&Retained), false));
+    expect(!settled("active", Some(false), None, false));
+    expect(!settled("active", Some(false), Some(&WaitingForConsumers), false));
+    expect(!settled("active", Some(false), Some(&CachesReleased), true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn main_ownership_and_snapshot_identity_are_independent() {
+    use policy::{enrollment_owner_error, valid_main_ownership, same_main_checkout, same_registry_snapshot};
+    expect(enrollment_owner_error(true, None).is_some());
+    expect(enrollment_owner_error(false, None).is_none());
+    expect(enrollment_owner_error(false, Some(true)).is_some());
+    expect(enrollment_owner_error(true, Some(false)).is_some());
+    expect(enrollment_owner_error(true, Some(true)).is_none());
+    expect(valid_main_ownership(1, 1, true, false));
+    expect(valid_main_ownership(1, 1, false, true));
+    expect(!valid_main_ownership(2, 1, true, true));
+    expect(!valid_main_ownership(1, 1, false, false));
+    expect(same_main_checkout(true, true, "ab", "ab"));
+    expect(!same_main_checkout(false, true, "ab", "ab"));
+    expect(!same_main_checkout(true, false, "ab", "ab"));
+    expect(!same_main_checkout(true, true, "ab", "ac"));
+    expect(same_registry_snapshot("ab", "ab", "a", "a"));
+    expect(!same_registry_snapshot("ab", "ac", "a", "a"));
+    expect(!same_registry_snapshot("ab", "ab", "a", "b"));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn release_requires_the_recorded_attachment_and_current_generation() {
+    use policy::release_generation as release;
+    let schema = Some("chrono-main-cache-release/v1");
+    expect(release(None, true, true, Some(7)).is_err());
+    expect(release(Some("chrono-main-cache-release/v10"), true, true, Some(7)).is_err());
+    expect(release(schema, false, true, Some(7)).is_err());
+    expect(release(schema, true, false, Some(7)).is_err());
+    expect(release(schema, true, true, None).is_err());
+    match release(schema, true, true, Some(7)) {
+        Ok(generation) => {
+            expect(policy::reusable_release(false, false, 7, Some(generation)));
+            expect(!policy::reusable_release(false, false, 8, Some(generation)));
+        },
+        Err(_) => expect(false),
+    }
+}
+
 fn expect(value: bool) requires value { if !value { panic!(); } }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
