@@ -205,7 +205,7 @@ Worktree reads Git and checkout state. The installed `chrono-judge-registration 
 
 Standalone `chrono-worktree-config/v3` can omit `registration_program` and read registered business directories, file paths and branches from the fixed Git commit. A configured judge validates the full registration through the same operation. v1/v2 retain existing installation selection. Hosts enable original retention and file logging through retention.json and logging.json respectively.
 
-During tool upgrades, full local checks read both originals from the registered previous local context. When commit, configuration entry and digest match, the collector reuses each endpoint's registered tool files after checking length, declared digest and actual bytes. The current collector generates both snapshots. For toolchains with companion files, Worktree verifies the previous successful full report's context, baseline snapshot and local platform. Current Inputs captures the candidate and reads each retained file on both sides against SHA-256 and size. Without an applicable full report local files still have to match pinned declarations.
+Fresh full and scoped collection runs the installed Inputs program on each checkout. For the historical side, Worktree also passes the absolute candidate root and both commits. The candidate supplies Git facts. The detached baseline supplies tracked data without installing or linking old tools. Reuse of a retained toolchain snapshot still requires a successful full local report matching the original context, commit, configuration, snapshot and platform.
 
 <a id="查询已采用的工作树程序"></a>
 ### Query the adopted executable

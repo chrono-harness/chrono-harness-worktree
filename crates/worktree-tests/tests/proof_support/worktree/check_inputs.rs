@@ -12,6 +12,54 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_the_historical_checkout_needs_a_separate_candidate_root() {
+    for scope in [
+        None,
+        Some(("--unit", "book")),
+        Some(("--scope", "collection")),
+    ] {
+        let cmd = if scope.is_some() {
+            "capture-delta"
+        } else {
+            "capture"
+        };
+        let mut current = vec![
+            cmd,
+            "--host-root",
+            ".",
+            "--config",
+            "cfg",
+            "--commit",
+            "new",
+        ];
+        let mut prior = vec![
+            cmd,
+            "--host-root",
+            ".",
+            "--config",
+            "cfg",
+            "--commit",
+            "old",
+            "--base",
+            "old",
+            "--candidate",
+            "new",
+            "--candidate-root",
+            "/host tree",
+        ];
+        if let Some((option, value)) = scope {
+            current.extend(["--base", "old", "--candidate", "new", option, value]);
+            prior.extend([option, value]);
+        }
+        let args =
+            |old| input_policy::capture_arguments(old, "/host tree", "cfg", "old", "new", scope);
+        assert_eq!(args(false), current);
+        assert_eq!(args(true), prior);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn age_workspace(path: &std::path::Path) {
     use std::{fs, time::SystemTime};
     for entry in fs::read_dir(path).unwrap() {
@@ -257,22 +305,6 @@ fn pair_binds_each_snapshot_to_its_requested_commit_and_configuration() {
         || input_policy::endpoint_matches(Some("a"), None, "a", "bbb") { panic!(); }
 }
 
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn baseline_tool_bytes_and_receipt_match_the_fixed_declaration() {
-    proof {
-        reveal_strlit("a"); reveal_strlit("bb");
-        assert("a"@.len() != "bb"@.len());
-    }
-    if !input_policy::pinned_file_matches("a","a",7,7)
-        || input_policy::pinned_file_matches("a","bb",7,7)
-        || input_policy::pinned_file_matches("a","a",7,8)
-        || !input_policy::retained_tool_matches("a",Some("a"),"a",Some(7),7)
-        || input_policy::retained_tool_matches("a",None,"a",Some(7),7)
-        || input_policy::retained_tool_matches("a",Some("bb"),"a",Some(7),7)
-        || input_policy::retained_tool_matches("a",Some("a"),"bb",Some(7),7)
-        || input_policy::retained_tool_matches("a",Some("a"),"a",None,7)
-        || input_policy::retained_tool_matches("a",Some("a"),"a",Some(8),7) { panic!(); }
-}
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn presence_hash_and_length_must_stay_together() {
