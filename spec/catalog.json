@@ -390,6 +390,7 @@
       "behavior": "With inputs_program registered in check_inputs for a full check, use the same installed collector to pair registered inputs from the checkouts of the fetched target branch and committed candidate. Parentless first inventory and lightweight checks keep their existing entry points.",
       "acceptance": [
         "Use the official worktree start and ordinary check to deliver both commits, configurations and original paths. Recollect against new endpoints when the candidate advances.",
+        "Full and scoped baseline capture pass the absolute candidate root and both commits to Inputs. The baseline checkout remains the data source. Current capture uses its own root.",
         "Concurrent requests for the same inputs bind the same pair. Wrong endpoints, mismatched installation or failed collection cannot be delivered as success.",
         "For local unit and collection requests with execution units, collect against a fixed DELTA projection. Explicit units add their own obligations. Selected units share one context."
       ],

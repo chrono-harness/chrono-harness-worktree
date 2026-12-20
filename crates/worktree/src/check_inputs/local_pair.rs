@@ -13,6 +13,45 @@ pub fn input_capture_scope<'a>(scoped: bool, unit: Option<&'a str>) -> (args: Op
     } }
 }
 
+/// The checkout under observation need not be the producer of current Git facts.
+pub fn capture_arguments<'a>(
+    historical: bool, root: &'a str, profile: &'a str, base: &'a str, candidate: &'a str,
+    selector: Option<(&'a str, &'a str)>,
+) -> (args: Vec<&'a str>)
+    ensures args@ == seq![
+        if selector is Some { "capture-delta" } else { "capture" },
+        "--host-root", ".", "--config", profile, "--commit",
+        if historical { base } else { candidate },
+    ] + (if historical || selector is Some {
+        seq!["--base", base, "--candidate", candidate]
+    } else { seq![] }) + (if historical { seq!["--candidate-root", root] } else { seq![] })
+      + (match selector { Some((flag, value)) => seq![flag, value], None => seq![] }),
+{
+    let mut args = Vec::new();
+    args.push(if selector.is_some() { "capture-delta" } else { "capture" });
+    args.push("--host-root");
+    args.push(".");
+    args.push("--config");
+    args.push(profile);
+    args.push("--commit");
+    args.push(if historical { base } else { candidate });
+    if historical || selector.is_some() {
+        args.push("--base");
+        args.push(base);
+        args.push("--candidate");
+        args.push(candidate);
+    }
+    if historical {
+        args.push("--candidate-root");
+        args.push(root);
+    }
+    if let Some((flag, value)) = selector {
+        args.push(flag);
+        args.push(value);
+    }
+    args
+}
+
 pub fn endpoint_matches(commit: Option<&str>, profile: Option<&str>, oid: &str, entry: &str) -> (accepted: bool)
     ensures accepted == (commit is Some && profile is Some && commit->Some_0@ == oid@ && profile->Some_0@ == entry@),
 {
@@ -581,27 +620,11 @@ mod native {
                     Scope::Collect { .. } => None,
                 }),
             );
-            let args = |oid| {
-                let mut args = vec![
-                    if selector.is_some() {
-                        "capture-delta"
-                    } else {
-                        "capture"
-                    },
-                    "--host-root",
-                    ".",
-                    "--config",
-                    profile,
-                    "--commit",
-                    oid,
-                ];
-                if let Some((option, value)) = selector {
-                    args.extend(["--base", base, "--candidate", candidate, option, value]);
-                }
-                args
+            let args = |historical| {
+                super::capture_arguments(historical, root_arg, profile, base, candidate, selector)
             };
             let _candidate_guard =
-                inputs.produce(root, &args(candidate), &snapshot, token, report)?;
+                inputs.produce(root, &args(false), &snapshot, token, report)?;
             let candidate_snapshot: Value = decode(
                 &fs::read(no_symlink_parents(root, &snapshot)?).map_err(|e| e.to_string())?,
             )?;
@@ -680,7 +703,7 @@ mod native {
                 )?;
                 base_file = BASE_SNAPSHOT.to_owned();
                 base_root = checkout.as_path();
-                _base_guard = inputs.produce(base_root, &args(base), &base_file, token, report)?;
+                _base_guard = inputs.produce(base_root, &args(true), &base_file, token, report)?;
             }
             let mut keys = Vec::new();
             for (cwd, file, oid) in [

@@ -12,6 +12,24 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_the_historical_checkout_needs_a_separate_candidate_root() {
+    for scope in [None, Some(("--unit", "book")), Some(("--scope", "collection"))] {
+        let cmd = if scope.is_some() { "capture-delta" } else { "capture" };
+        let mut current = vec![cmd, "--host-root", ".", "--config", "cfg", "--commit", "new"];
+        let mut prior = vec![cmd, "--host-root", ".", "--config", "cfg", "--commit", "old",
+            "--base", "old", "--candidate", "new", "--candidate-root", "/host tree"];
+        if let Some((option, value)) = scope {
+            current.extend(["--base", "old", "--candidate", "new", option, value]);
+            prior.extend([option, value]);
+        }
+        let args = |old| input_policy::capture_arguments(old, "/host tree", "cfg", "old", "new", scope);
+        assert_eq!(args(false), current);
+        assert_eq!(args(true), prior);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn age_workspace(path: &std::path::Path) {
     use std::{fs, time::SystemTime};
     for entry in fs::read_dir(path).unwrap() {
