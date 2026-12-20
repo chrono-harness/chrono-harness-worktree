@@ -1757,14 +1757,12 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn allocation_syncs_only_the_remote_default_and_preserves_local_work() {
-    use allocation_fixture::{Host, run_child};
-    use serde_json::json;
+    use allocation_fixture::{FETCHED, Host, run_child};
 
     if run_child() {
         return;
     }
     const TEST: &str = "allocation_syncs_only_the_remote_default_and_preserves_local_work";
-    const FETCHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     for (scenario, expected_status) in [
         ("behind", "fast-forwarded"),
         ("current", "up-to-date"),
@@ -1780,42 +1778,10 @@ fn allocation_syncs_only_the_remote_default_and_preserves_local_work() {
         ("ignored-collision", "error"),
         ("unchecked", "fast-forwarded"),
     ] {
-        let host = Host::new(TEST, json!({}));
+        let host = Host::sync_case(TEST, scenario);
         let local = host.common.join("refs/heads/dev");
         let original = fs::read_to_string(&local).unwrap();
-        let source = host.common.parent().unwrap();
-        let policy_path = source.join(".chrono-harness/worktree.json");
-        let mut policy: serde_json::Value =
-            serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
-        policy["remote"] = json!("upstream");
-        if scenario == "disabled" {
-            policy["sync_default_branch"] = json!(false);
-        }
-        let policy = serde_json::to_vec(&policy).unwrap();
-        fs::write(&policy_path, &policy).unwrap();
-        let commits = host.common.join("fixture-commits");
-        fs::write(
-            commits.join(original.trim_end()).join("worktree.json"),
-            &policy,
-        )
-        .unwrap();
-        let (tip, pin) = if scenario == "current" {
-            (original.trim_end(), "one")
-        } else {
-            fs::create_dir(commits.join(FETCHED)).unwrap();
-            fs::write(commits.join(FETCHED).join("pin"), "two").unwrap();
-            (FETCHED, "two")
-        };
-        fs::write(host.common.join("fixture-upstream"), tip).unwrap();
-        fs::write(host.common.join("fixture-sync-case"), scenario).unwrap();
-        if scenario == "unchecked" {
-            fs::write(host.common.join("refs/heads/other"), &original).unwrap();
-            fs::write(host.common.join("HEAD"), "ref: refs/heads/other\n").unwrap();
-        } else if scenario == "dirty" || scenario == "assume-unchanged" {
-            fs::write(source.join("pin"), "local edits").unwrap();
-        } else if scenario == "rebase" {
-            fs::create_dir(host.common.join("rebase-merge")).unwrap();
-        }
+        let pin = if scenario == "current" { "one" } else { "two" };
 
         let topic = host.base.join("topic");
         let report = host.invoke(
@@ -1850,7 +1816,11 @@ fn allocation_syncs_only_the_remote_default_and_preserves_local_work() {
                     fs::read_to_string(host.common.join("refs/heads/other")).unwrap(),
                     original
                 );
-                (FETCHED, "one")
+                assert_eq!(
+                    fs::read_to_string(host.common.join("HEAD")).unwrap(),
+                    "ref: refs/heads/dev\n"
+                );
+                (FETCHED, "two")
             }
             "dirty" | "assume-unchanged" => (original.trim_end(), "local edits"),
             _ => (original.trim_end(), "one"),
@@ -1861,11 +1831,156 @@ fn allocation_syncs_only_the_remote_default_and_preserves_local_work() {
             "{scenario}"
         );
         assert_eq!(
-            fs::read_to_string(source.join("pin")).unwrap(),
+            fs::read_to_string(host.main.join("pin")).unwrap(),
             content,
             "{scenario}"
         );
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sync_default_switches_then_fast_forwards_and_rechecks_without_refetching() {
+    use allocation_fixture::{FETCHED, Host, run_child};
+    if run_child() {
+        return;
+    }
+    const TEST: &str = "sync_default_switches_then_fast_forwards_and_rechecks_without_refetching";
+    fn remote_commands(report: &serde_json::Value) -> Vec<&str> {
+        report["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["argv"][1].as_str())
+            .filter(|cmd| matches!(*cmd, "ls-remote" | "fetch"))
+            .collect()
+    }
+    for (scenario, status, target, pin) in [
+        ("unchecked", "fast-forwarded", FETCHED, "two"),
+        ("matching", "switched", COMMIT, "one"),
+        ("behind", "fast-forwarded", FETCHED, "two"),
+    ] {
+        let host = Host::sync_case(TEST, scenario);
+        let report = host.sync_default(0);
+        let sync = &report["default_branch_sync"];
+        assert_eq!(report["status"], "succeeded", "{scenario}: {report}");
+        assert_eq!(sync["status"], status, "{scenario}: {sync}");
+        assert_eq!(sync["after"], target);
+        assert_eq!(
+            remote_commands(&report),
+            ["ls-remote", "fetch", "ls-remote"]
+        );
+        assert_eq!(
+            fs::read_to_string(host.common.join("HEAD")).unwrap(),
+            "ref: refs/heads/dev\n"
+        );
+        assert_eq!(
+            fs::read_to_string(host.common.join("refs/heads/dev"))
+                .unwrap()
+                .trim_end(),
+            target
+        );
+        assert_eq!(fs::read_to_string(host.main.join("pin")).unwrap(), pin);
+        if scenario != "behind" {
+            assert_eq!(
+                fs::read_to_string(host.common.join("refs/heads/other"))
+                    .unwrap()
+                    .trim_end(),
+                COMMIT
+            );
+        }
+        let repeat = host.sync_default(0);
+        assert_eq!(repeat["default_branch_sync"]["status"], "up-to-date");
+        assert_eq!(repeat["default_branch_sync"]["after"], target);
+        assert_eq!(remote_commands(&repeat), ["ls-remote"]);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sync_default_preserves_protected_checkouts_and_reports_git_errors() {
+    use allocation_fixture::{Host, run_child};
+    if run_child() {
+        return;
+    }
+    const TEST: &str = "sync_default_preserves_protected_checkouts_and_reports_git_errors";
+    for (scenario, expected, exit) in [
+        ("disabled", "disabled", 0),
+        ("dirty-other", "skipped", 0),
+        ("attached", "skipped", 0),
+        ("busy", "skipped", 0),
+        ("detached", "skipped", 0),
+        ("diverged", "skipped", 0),
+        ("renamed-default", "skipped", 0),
+        ("remote-moved", "skipped", 0),
+        ("offline", "error", 2),
+        ("ignored-collision", "error", 2),
+        ("branch-changed", "error", 2),
+        ("commit-changed", "error", 2),
+    ] {
+        let host = Host::sync_case(TEST, scenario);
+        let head = host.common.join("HEAD");
+        let pin = host.main.join("pin");
+        let before = fs::read(&head).unwrap();
+        let content = fs::read(&pin).unwrap();
+        let lease = fs::File::open(&host.main).unwrap();
+        if scenario == "busy" {
+            lease.try_lock().unwrap();
+        }
+        let report = host.sync_default(exit);
+        let sync = &report["default_branch_sync"];
+        assert_eq!(
+            report["status"],
+            if exit == 0 { "succeeded" } else { "failed" },
+            "{scenario}: {report}"
+        );
+        assert_eq!(sync["status"], expected, "{scenario}: {sync}");
+        assert!(!sync["reason"].as_str().unwrap().is_empty());
+        assert_eq!(fs::read(head).unwrap(), before, "{scenario}");
+        assert_eq!(fs::read(pin).unwrap(), content, "{scenario}");
+        assert_eq!(
+            fs::read_to_string(host.common.join("refs/heads/dev"))
+                .unwrap()
+                .trim_end(),
+            COMMIT,
+            "{scenario}"
+        );
+        if scenario == "attached" {
+            assert_eq!(
+                fs::read_to_string(host.base.join("task/pin")).unwrap(),
+                "task edits"
+            );
+            assert_eq!(
+                fs::read_to_string(host.common.join("worktrees/task/HEAD")).unwrap(),
+                "ref: refs/heads/dev\n"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sync_default_preserves_edits_from_a_post_checkout_hook() {
+    use allocation_fixture::{Host, run_child};
+    if run_child() {
+        return;
+    }
+    let host = Host::sync_case(
+        "sync_default_preserves_edits_from_a_post_checkout_hook",
+        "dirty-hook",
+    );
+    let report = host.sync_default(0);
+    assert_eq!(report["default_branch_sync"]["status"], "skipped");
+    assert_eq!(
+        fs::read_to_string(host.main.join("pin")).unwrap(),
+        "local edits"
+    );
+    assert_eq!(
+        fs::read_to_string(host.common.join("refs/heads/dev"))
+            .unwrap()
+            .trim_end(),
+        COMMIT
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]

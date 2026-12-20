@@ -18,7 +18,26 @@ Use `any` to prefer the registered branch, then a clean peer meeting host HEAD a
 
 New repositories can set `"initial_remote_default": true` in the template's `.chrono-harness/worktree.json`. After initial installation, run `chrono-worktree start` at the initial commit to create an integration worktree. Run setup there and commit the generated bindings. Worktree verifies the remote default branch name and full parentless commit OID. Subsequent commits use the registered workflow target.
 
-After successful `start`, `reconstruct` or allocation from a remote branch such as `allocate --base origin/trunk`, the fetched branch and commit must both match remote HEAD before worktree fast-forwards an existing local branch of the same name. A clean main checkout on that branch gets updated files and index. Another task checkout on that branch stays untouched. Read `default_branch_sync` for outcomes such as local ahead, divergence, dirty files or remote advancement. Pinned commits and local baselines skip synchronization. To disable the default, commit top-level `"sync_default_branch": false` in `.chrono-harness/worktree.json`.
+## Sync the main checkout
+
+The host runs `chrono-worktree sync-default --host-root ROOT` at task start and finish. It can also run it immediately after confirming a push or merge to the default branch. `ROOT` can be the root of the main checkout or a linked worktree. The command reads the main checkout's committed `.chrono-harness/worktree.json`. Synchronization is enabled by default. Commit `"sync_default_branch": false` at the top level to disable it and avoid network calls from `sync-default`.
+
+When `chrono-worktree finish` reports `finished`, it runs this synchronization after releasing its leases. A sync failure appears separately in `default_branch_sync` and leaves the `finished` result intact. `finish --artifacts-only` skips synchronization.
+
+Each enabled call checks the registered remote's HEAD. If the main checkout already matches both branch and commit, no fetch is needed. Otherwise, the fetched branch and full commit ID must match remote HEAD before any switch or fast-forward. Successful `start`, `reconstruct` and remote branch allocations such as `allocate --base origin/trunk` reuse their fetch for the same decision. Pinned commits and local baselines skip synchronization.
+
+Only a clean, idle main checkout can switch from a named branch to the existing local default branch. The previous branch and linked worktrees are preserved. The command never forces a switch, resets or stashes changes. It verifies the resulting branch and commit.
+
+Read `default_branch_sync.status` and `default_branch_sync.reason` in the JSON report. For `sync-default`, even a skip or disabled policy returns top-level `status: succeeded` and exits 0. Errors exit 2.
+
+| Sync status | Meaning |
+| --- | --- |
+| `up-to-date` | The main checkout already matched the remote branch and commit. |
+| `switched` | The checkout changed branches. The local default branch already pointed to the target commit. |
+| `fast-forwarded` | The local default branch, index and files advanced, switching branches first if needed. |
+| `skipped` | A safety check prevented synchronization. Examples include a dirty, busy or detached checkout, a missing or occupied target branch, local history ahead or diverged, or a remote that moved after the fetch. |
+| `disabled` | The committed policy disabled synchronization. |
+| `error` | Synchronization failed, for example because the remote was unreachable. |
 
 ## Save and publish work
 
