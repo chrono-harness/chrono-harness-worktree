@@ -70,22 +70,6 @@ pub fn full_local_baseline(context_matches: bool, commit_matches: bool, status: 
         match status { Some(s) => s == "pass" || s == "warn", None => false }
 }
 
-pub fn pinned_file_matches(declared: &str, observed: &str, opened_length: u64, read_length: u64) -> (accepted: bool)
-    ensures accepted == (declared@ == observed@ && opened_length == read_length),
-{
-    declared == observed && opened_length == read_length
-}
-
-pub fn retained_tool_matches(declared: &str, recorded: Option<&str>, observed: &str,
-    recorded_length: Option<u64>, length: u64) -> (accepted: bool)
-    ensures accepted == (recorded is Some && recorded->Some_0@ == declared@
-        && observed@ == declared@ && recorded_length == Some(length)),
-{
-    match (recorded,recorded_length) {
-        (Some(hash), Some(size)) => hash == declared && pinned_file_matches(declared, observed, size, length),
-        _ => false,
-    }
-}
 
 }
 
@@ -109,7 +93,6 @@ mod native {
     use std::{
         collections::BTreeMap,
         fs, io,
-        os::unix::fs::symlink,
         path::{Path, PathBuf},
         time::SystemTime,
     };
@@ -358,127 +341,6 @@ mod native {
         Ok(true)
     }
 
-    fn tool_input<'a>(config: &'a Value, program: &str) -> Option<&'a Value> {
-        config["environment"]["inputs"]
-            .as_array()?
-            .iter()
-            .find(|input| input["location"] == program && input["sha256"].is_string())
-    }
-
-    // A checkout created for an upgrade may have no previous pair. The creation receipt
-    // identifies the source checkout. Its installation is eligible only as fixed file data.
-    fn source_installation(
-        source: &Path,
-        name: &str,
-        declared: &str,
-    ) -> Result<Option<PathBuf>, String> {
-        let link = no_symlink_parents(source, ".chrono-harness/bin")?.join(name);
-        let file = match fs::canonicalize(&link) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(format!(
-                    "read baseline installation {}: {e}",
-                    link.display()
-                ));
-            }
-        };
-        let metadata = fs::metadata(&file).map_err(|e| e.to_string())?;
-        if !metadata.is_file() {
-            return Ok(None);
-        }
-        let (observed, length) = file_identity(&file)?;
-        Ok(super::pinned_file_matches(declared, &observed, metadata.len(), length).then_some(file))
-    }
-
-    /// A retained file is baseline data; capture still invokes the current producers.
-    fn link_installed_tools(
-        runner: &mut Runner,
-        root: &Path,
-        checkout: &Path,
-        source_root: Option<&Path>,
-        baseline: &Value,
-        candidate: &Value,
-        context_path: &str,
-        base: &str,
-        profile: &str,
-    ) -> Result<Option<RetainedEndpoint>, String> {
-        let mut retained = None;
-        let mut source_registered = None;
-        for tool in baseline["tools"]
-            .as_array()
-            .ok_or("missing baseline tools")?
-        {
-            let program = tool["program"].as_str().ok_or("missing tool program")?;
-            let Some(name) = program.strip_prefix(".chrono-harness/bin/") else {
-                continue;
-            };
-            if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
-                return Err(format!("invalid installed tool path: {program}"));
-            }
-            let mut target = root.join(program);
-            if let Some(input) = tool_input(baseline, program).filter(|pinned| {
-                tool_input(candidate, program).and_then(|x| x["sha256"].as_str())
-                    != pinned["sha256"].as_str()
-            }) {
-                let expected = input["sha256"].as_str().unwrap();
-                let id = input["id"].as_str().ok_or("baseline tool input ID")?;
-                if retained.is_none() {
-                    retained = prior_endpoint(root, context_path, base, profile, baseline)?;
-                }
-                if let Some(original) = retained
-                    .as_ref()
-                    .filter(|end| end.snapshot["files"].get(id).is_some())
-                {
-                    let receipt = &original.snapshot["files"][id];
-                    let address = receipt["blob"]
-                        .as_str()
-                        .ok_or_else(|| format!("E_INPUT_IDENTITY: {id}: missing baseline blob"))?;
-                    crate::prepared::artifact_path(address)?;
-                    target = no_symlink_parents(root, address)?;
-                    let (observed, length) = file_identity(&target)
-                        .map_err(|e| format!("E_INPUT_IDENTITY: {id}: {e}"))?;
-                    if !super::retained_tool_matches(
-                        expected,
-                        receipt["sha256"].as_str(),
-                        &observed,
-                        receipt["length"].as_u64(),
-                        length,
-                    ) {
-                        return Err(format!(
-                            "E_INPUT_IDENTITY: {id}: retained baseline blob differs"
-                        ));
-                    }
-                } else if let Some(source) = source_root {
-                    let registered = match source_registered {
-                        Some(known) => known,
-                        None => {
-                            let known = runner
-                                .inventory(root)?
-                                .iter()
-                                .any(|row| row.get("worktree").map(Path::new) == Some(source));
-                            source_registered = Some(known);
-                            known
-                        }
-                    };
-                    if registered {
-                        if let Some(original) = source_installation(source, name, expected)? {
-                            target = original;
-                        }
-                    }
-                }
-            }
-            if !target.try_exists().map_err(|e| e.to_string())? {
-                continue;
-            }
-            let dest = no_symlink_parents(checkout, program)?;
-            fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-            symlink(target.canonicalize().map_err(|e| e.to_string())?, dest)
-                .map_err(|e| format!("bind baseline tool {program}: {e}"))?;
-        }
-        Ok(retained)
-    }
-
     struct Inputs {
         command: CommandSpec,
         digest: String,
@@ -545,7 +407,6 @@ mod native {
     pub(crate) fn capture(
         r: &mut Runner,
         root: &Path,
-        source_root: Option<&Path>,
         profile: &str,
         context_path: &str,
         base: &str,
@@ -623,8 +484,7 @@ mod native {
             let args = |historical| {
                 super::capture_arguments(historical, root_arg, profile, base, candidate, selector)
             };
-            let _candidate_guard =
-                inputs.produce(root, &args(false), &snapshot, token, report)?;
+            let _candidate_guard = inputs.produce(root, &args(false), &snapshot, token, report)?;
             let candidate_snapshot: Value = decode(
                 &fs::read(no_symlink_parents(root, &snapshot)?).map_err(|e| e.to_string())?,
             )?;
@@ -690,17 +550,7 @@ mod native {
                         base,
                     ],
                 )?;
-                let _retained = link_installed_tools(
-                    r,
-                    root,
-                    &checkout,
-                    source_root,
-                    baseline,
-                    config,
-                    context_path,
-                    base,
-                    profile,
-                )?;
+                // Fresh historical capture reads the detached tree, without installed tool links.
                 base_file = BASE_SNAPSHOT.to_owned();
                 base_root = checkout.as_path();
                 _base_guard = inputs.produce(base_root, &args(true), &base_file, token, report)?;

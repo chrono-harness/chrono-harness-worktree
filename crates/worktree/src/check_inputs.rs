@@ -549,7 +549,6 @@ fn produce(
                     let (pair, guard) = local_pair::capture(
                         r,
                         root,
-                        birth["source_root"].as_str().map(Path::new),
                         &req.profile,
                         &p.context_path,
                         &base,
