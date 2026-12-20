@@ -4540,3 +4540,274 @@ fn failed_inventory_open_cannot_fall_back_to_plain_writes() {
     );
     assert_eq!(retained.unwrap_err(), "prepare");
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn enrollment_report_follows_adoption_and_source_authority() {
+    let conflict = policy::enrollment_originals(
+        "import",
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        || panic!("foreign root lookup before validation"),
+        Some("report"),
+        || Err("conflicting policy".into()),
+    );
+    assert_eq!(conflict.unwrap_err(), "conflicting policy");
+    for (kind, adopted, cache, used, pending, implicit, local, expected) in [
+        ("birth", true, false, true, true, true, true, (false, None)),
+        (
+            "birth",
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            (true, Some("report")),
+        ),
+        ("import", true, true, true, true, false, true, (true, None)),
+        (
+            "import",
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            (true, Some("report")),
+        ),
+        (
+            "import",
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            (true, None),
+        ),
+        ("cache", false, true, false, false, true, true, (true, None)),
+        (
+            "cache",
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            (true, Some("report")),
+        ),
+        (
+            "cache",
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            (true, Some("report")),
+        ),
+    ] {
+        let observed = policy::enrollment_originals(
+            kind,
+            adopted,
+            adopted,
+            cache,
+            used,
+            pending,
+            implicit,
+            || {
+                assert!(!implicit);
+                local
+            },
+            Some("report"),
+            || {
+                assert_eq!(kind, "import");
+                assert!(adopted);
+                Ok(())
+            },
+        );
+        assert_eq!(observed.unwrap(), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn adopted_birth_still_keeps_cache_release_and_receipt_lists_stop_on_error() {
+    for birth in [false, true] {
+        let mut fields = Vec::new();
+        let result = policy::recover_entries(&mut fields, policy::ORIGINAL_RECEIPTS, |set, i| {
+            policy::original_receipt_slot(
+                set,
+                i,
+                birth,
+                |s, k| {
+                    s.push((k, false));
+                    Ok(s)
+                },
+                |s, k| {
+                    s.push((k, true));
+                    if birth && k == "completed_uses" {
+                        return Err("bad list");
+                    }
+                    Ok(s)
+                },
+            )
+        });
+        if birth {
+            assert_eq!(result, Err("bad list"));
+            assert_eq!(
+                fields,
+                [
+                    ("sealed_receipt", false),
+                    ("recovered_receipt", false),
+                    ("cache_release", false),
+                    ("interrupted_uses", true),
+                    ("completed_uses", true)
+                ]
+            );
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                fields,
+                [
+                    ("cache_release", false),
+                    ("interrupted_uses", true),
+                    ("completed_uses", true),
+                    ("main_cache_releases", true),
+                    ("terminal_history", true)
+                ]
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn terminal_handoff_does_not_supersede_explicit_removal_inputs() {
+    let absent = policy::terminal_dependency(None::<u8>, || -> Result<Option<u8>, ()> {
+        panic!("no terminal")
+    });
+    assert_eq!(absent, Ok(None));
+    for (handoff, expected) in [
+        (Ok(None), Ok(Some(7))),
+        (Ok(Some(3)), Ok(None)),
+        (Err("changed"), Err("changed")),
+    ] {
+        assert_eq!(policy::terminal_dependency(Some(7), || handoff), expected);
+    }
+    let paths = [
+        Some("cleanup"),
+        Some("intent"),
+        Some("terminal"),
+        Some("pending"),
+    ];
+    let observed =
+        |[a, b, c, d]: [Option<&'static str>; 4]| policy::explicit_originals(true, a, b, c, d);
+    assert_eq!(observed(paths).unwrap(), paths);
+    for i in 0..3 {
+        let mut broken = paths;
+        broken[i] = None;
+        assert_eq!(
+            observed(broken).unwrap_err(),
+            "invalid observed cleanup reference"
+        );
+    }
+    assert_eq!(
+        policy::explicit_originals(false, None, None, None, paths[3]).unwrap(),
+        [None, None, None, paths[3]]
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn pending_attempts_and_disposed_history_have_independent_readers() {
+    use policy::CleanupStage;
+    for (retired, last_pending, expected) in [
+        (false, false, vec![1, 2]),
+        (false, true, vec![0, 1, 2]),
+        (true, false, vec![0, 1, 2]),
+    ] {
+        let retained = (0..3)
+            .filter_map(|i| policy::attempt_dependency(i, retired, i == 1, last_pending, i, 3))
+            .collect::<Vec<_>>();
+        assert_eq!(retained, expected);
+    }
+    assert_eq!(
+        policy::disposed_dependency(Some((&CleanupStage::Disposed, Some("report")))),
+        Some("report")
+    );
+    for stage in [
+        CleanupStage::Failed,
+        CleanupStage::Pending,
+        CleanupStage::CachesReleased,
+    ] {
+        assert_eq!(
+            policy::disposed_dependency(Some((&stage, Some("report")))),
+            None
+        );
+    }
+    assert_eq!(
+        policy::use_dependencies(Err("token"), |_| -> String { panic!("invalid token") }),
+        Err("token")
+    );
+    assert_eq!(
+        policy::use_dependencies(Ok::<_, ()>(()), |prefix| format!("{prefix}abc.json")).unwrap(),
+        ["use-intent-abc.json", "use-abc.json"]
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn original_protection_prunes_before_admission_and_preserves_the_first_error() {
+    use std::cell::Cell;
+    assert_eq!(
+        policy::enrollment_role(None, |_| panic!("hash")).unwrap_err(),
+        "enrollment address UTF-8"
+    );
+    assert_eq!(
+        policy::enrollment_role(Some("path"), |p| p.to_owned()).unwrap(),
+        "worktree-enrollment:path"
+    );
+    for stop in ["absent", "paths", "role", "prune", "admit", "ok"] {
+        let last = Cell::new("start");
+        let step = |from, to| {
+            assert_eq!(last.replace(to), from);
+            if stop == to { Err(to) } else { Ok(()) }
+        };
+        let result = policy::protect_references(
+            Ok((stop != "absent").then_some(3)),
+            || {
+                step("start", "paths")?;
+                Ok(vec![7, 8])
+            },
+            || {
+                step("paths", "role")?;
+                Ok("owner".into())
+            },
+            |owner, role, paths| {
+                assert_eq!(
+                    (*owner, role.as_str(), paths.as_slice()),
+                    (3, "owner", &[7, 8][..])
+                );
+                step("role", "prune")
+            },
+            |owner, role, paths| {
+                assert_eq!(
+                    (*owner, role.as_str(), paths.as_slice()),
+                    (3, "owner", &[7, 8][..])
+                );
+                step("prune", "admit")
+            },
+        );
+        match stop {
+            "absent" => assert_eq!((result, last.get()), (Ok(()), "start")),
+            "ok" => assert_eq!((result, last.get()), (Ok(()), "admit")),
+            _ => assert_eq!(result, Err(stop)),
+        }
+    }
+}

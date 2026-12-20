@@ -2222,6 +2222,202 @@ pub fn imported_policy_required(kind: &str, migrated: bool) -> (required: bool)
     kind == "import" && !migrated
 }
 
+/// The imported policy must validate before its old report can be dropped.
+/// A birth handoff never discharges a cache release.
+pub fn enrollment_originals<'a,F,L>(
+    kind: &str, adopted_birth: bool, adopted_policy: bool, cache_only: bool,
+    in_use: bool, pending: bool, implicit: bool, local: L, report: Option<&'a str>, validate: F,
+) -> (out: Result<(bool,Option<&'a str>),String>)
+    where F: FnOnce() -> Result<(),String>, L: FnOnce() -> bool,
+    requires kind@ == "import"@ && adopted_policy ==> validate.requires(()),
+        !implicit ==> local.requires(()),
+    ensures match out {
+        Err(e) => kind@ == "import"@ && adopted_policy && validate.ensures((),Err(e)),
+        Ok((birth,path)) => birth == (kind@ != "birth"@ || !adopted_birth)
+            && (kind@ == "import"@ && adopted_policy ==> validate.ensures((),Ok(())))
+            && (if (if kind@ == "import"@ { !adopted_policy }
+                else { birth && (!cache_only || in_use || pending) }) {
+                if implicit { path == report } else {
+                    (local.ensures((),true) && path == report)
+                    || (local.ensures((),false) && path == None)
+                }
+            } else { path == None }),
+    },
+{
+    let birth = kind != "birth" || !adopted_birth;
+    let needed = if kind == "import" {
+        if adopted_policy { validate()?; }
+        imported_policy_required(kind,adopted_policy)
+    } else {
+        birth && needs_enrollment_report(cache_only,in_use,pending)
+    };
+    Ok((birth, if needed && (implicit || local()) { report } else { None }))
+}
+
+pub const ORIGINAL_RECEIPTS: usize = 7;
+
+/// Map the seven receipt slots in schema order, including the decoder
+/// required by each slot. Missing birth dependencies skip both decodes.
+pub fn original_receipt_slot<S,E,F,G>(
+    state: S, index: usize, birth: bool, one: F, many: G,
+) -> (out: Result<S,E>)
+    where F: FnOnce(S,&'static str) -> Result<S,E>, G: FnOnce(S,&'static str) -> Result<S,E>,
+    requires index < ORIGINAL_RECEIPTS,
+        forall|s:&'static str| one.requires((state,s)),
+        forall|s:&'static str| many.requires((state,s)),
+    ensures match index {
+        0 => if birth { one.ensures((state,"sealed_receipt"),out) } else { out == Ok(state) },
+        1 => if birth { one.ensures((state,"recovered_receipt"),out) } else { out == Ok(state) },
+        2 => one.ensures((state,"cache_release"),out),
+        3 => many.ensures((state,"interrupted_uses"),out),
+        4 => many.ensures((state,"completed_uses"),out),
+        5 => many.ensures((state,"main_cache_releases"),out),
+        _ => many.ensures((state,"terminal_history"),out),
+    },
+{
+    if index < 2 && !birth { return Ok(state); }
+    match index {
+        0 => one(state,"sealed_receipt"),
+        1 => one(state,"recovered_receipt"),
+        2 => one(state,"cache_release"),
+        3 => many(state,"interrupted_uses"),
+        4 => many(state,"completed_uses"),
+        5 => many(state,"main_cache_releases"),
+        _ => many(state,"terminal_history"),
+    }
+}
+
+pub fn terminal_dependency<T,H,E,F: FnOnce() -> Result<Option<H>,E>>(
+    path: Option<T>, handoff: F,
+) -> (out: Result<Option<T>,E>)
+    requires path.is_some() ==> handoff.requires(()),
+    ensures match path {
+        None => out == Ok(None),
+        Some(p) => match out {
+            Err(e) => handoff.ensures((),Err(e)),
+            Ok(None) => exists|h:H| #[trigger] handoff.ensures((),Ok(Some(h))),
+            Ok(Some(v)) => v == p && handoff.ensures((),Ok(None)),
+        },
+    },
+{
+    if path.is_none() { return Ok(None); }
+    match handoff()? {
+        Some(h) => {
+            assert(handoff.ensures((),Ok(Some(h))));
+            Ok(None)
+        },
+        None => Ok(path),
+    }
+}
+
+/// An observed removal requires all three originals, even after a terminal
+/// handoff. The pending cleanup path remains an independent reference.
+pub fn explicit_originals<'a>(observed: bool, cleanup: Option<&'a str>, intent: Option<&'a str>,
+    terminal: Option<&'a str>, pending: Option<&'a str>,
+) -> (out: Result<[Option<&'a str>;4],String>)
+    ensures
+        out.is_err() == (observed && (cleanup.is_none() || intent.is_none() || terminal.is_none())),
+        out.is_err() ==> out->Err_0@ == "invalid observed cleanup reference"@,
+        out.is_ok() ==> out->Ok_0@ == seq![if observed { cleanup } else { None },
+            if observed { intent } else { None }, if observed { terminal } else { None }, pending],
+{
+    if !observed { return Ok([None,None,None,pending]); }
+    if cleanup.is_none() || intent.is_none() || terminal.is_none() {
+        return Err("invalid observed cleanup reference".to_string());
+    }
+    Ok([cleanup,intent,terminal,pending])
+}
+
+pub fn attempt_dependency<T>(path: T, retired: bool, pending: bool, last_pending: bool,
+    index: usize, count: usize) -> (out: Option<T>)
+    requires index < count,
+    ensures out == if retired || pending || last_pending || index + 1 == count {
+        Some(path)
+    } else { None },
+{
+    if retain_cleanup_attempt(retired,pending || last_pending,index + 1 == count) {
+        Some(path)
+    } else { None }
+}
+
+pub fn disposed_dependency<'a>(cleanup: Option<(&CleanupStage,Option<&'a str>)>)
+    -> (path: Option<&'a str>)
+    ensures path == match cleanup {
+        Some((stage,p)) if *stage is Disposed => p,
+        _ => None,
+    },
+{
+    match cleanup {
+        Some((CleanupStage::Disposed,p)) => p,
+        _ => None,
+    }
+}
+
+pub fn use_dependencies<T,E,F>(valid: Result<(),E>, build: F) -> (out: Result<[T;2],E>)
+    where F: Fn(&'static str) -> T,
+    requires valid.is_ok() ==> build.requires(("use-intent-",)) && build.requires(("use-",)),
+    ensures match valid {
+        Err(e) => out == Err(e),
+        Ok(()) => out.is_ok() && build.ensures(("use-intent-",),out->Ok_0[0])
+            && build.ensures(("use-",),out->Ok_0[1]),
+    },
+{
+    valid?;
+    Ok([build("use-intent-"),build("use-")])
+}
+
+/// Only an address representable as UTF-8 has a stable retention role.
+pub fn enrollment_role<F>(scope: Option<&str>, hash: F) -> (out: Result<String,String>)
+    where F: FnOnce(&str) -> String,
+    requires scope.is_some() ==> hash.requires((scope.unwrap(),)),
+    ensures match scope {
+        None => out.is_err() && out->Err_0@ == "enrollment address UTF-8"@,
+        Some(s) => out.is_ok() && exists|h:String| #[trigger] hash.ensures((s,),h)
+            && out->Ok_0@ == "worktree-enrollment:"@ + h@,
+    },
+{
+    let scope = match scope {
+        Some(s) => s,
+        None => return Err("enrollment address UTF-8".to_string()),
+    };
+    let digest = hash(scope);
+    let mut role = "worktree-enrollment:".to_string();
+    role.push_str(digest.as_str());
+    Ok(role)
+}
+
+/// Stale role members can survive an interrupted write. Reconcile with the
+/// exact same role and paths before admitting any new membership.
+pub fn protect_references<I,P,E,C,R,D,A>(
+    inventory: Result<Option<I>,E>, collect: C, role: R, prune: D, admit: A,
+) -> (out: Result<(),E>)
+    where C: FnOnce() -> Result<P,E>, R: FnOnce() -> Result<String,E>,
+        D: FnOnce(&I,&String,&P) -> Result<(),E>, A: FnOnce(&I,&String,&P) -> Result<(),E>,
+    requires match inventory {
+        Ok(Some(i)) => collect.requires(()) && role.requires(()) &&
+            forall|r:String,p:P| prune.requires((&i,&r,&p)) && admit.requires((&i,&r,&p)),
+        _ => true,
+    },
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(()),
+        Ok(Some(i)) => (out.is_err() && collect.ensures((),Err(out->Err_0))) ||
+            (exists|p:P| #[trigger] collect.ensures((),Ok(p)) && (
+                (out.is_err() && role.ensures((),Err(out->Err_0))) ||
+                (exists|r:String| #[trigger] role.ensures((),Ok(r)) && (
+                    (out.is_err() && prune.ensures((&i,&r,&p),out)) ||
+                    (prune.ensures((&i,&r,&p),Ok(())) && admit.ensures((&i,&r,&p),out))
+                ))
+            )),
+    },
+{
+    let owner = match inventory? { None => return Ok(()), Some(i) => i };
+    let paths = collect()?;
+    let name = role()?;
+    prune(&owner,&name,&paths)?;
+    admit(&owner,&name,&paths)
+}
+
 pub fn restore_present_import(imported: bool, maintenance: bool,
     managed_originals: bool) -> (restore: bool)
     ensures restore <==> (imported && maintenance && managed_originals),
