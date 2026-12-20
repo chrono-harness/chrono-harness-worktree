@@ -26,6 +26,28 @@ fn digest(raw: &[u8]) -> String {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn rejected_finish_leaves_no_address_for_the_next_round() {
+    use chrono_worktree::prepare_enrollment_directory;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let target = base.join("another checkout");
+    fs::create_dir(&target).unwrap();
+    let open = |op| prepare_enrollment_directory(&base, &target, &policy::enrollment_access(op));
+    assert!(open("finish").unwrap_err().contains("not enrolled"));
+    assert!(!base.join("enrollments").try_exists().unwrap());
+
+    let record = open("import").unwrap();
+    assert!(record.is_dir());
+    let unknown = record.join("unknown");
+    fs::write(&unknown, b"preserve").unwrap();
+    assert_eq!(open("finish").unwrap(), record);
+    assert_eq!(fs::read(unknown).unwrap(), b"preserve");
+    assert_eq!(fs::read_dir(record).unwrap().count(), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn overlapping_roots_partition_paths_and_preserve_replaced_entries() {
     use std::{fs, os::unix::fs::MetadataExt};
     let tmp = tempfile::tempdir().unwrap();

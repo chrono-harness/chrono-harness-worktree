@@ -920,6 +920,22 @@ fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> 
     )
 }
 #[cfg(not(verus_keep_ghost))]
+pub fn prepare_enrollment_directory(
+    directory: &Path,
+    target: &Path,
+    access: &EnrollmentAccess,
+) -> Result<PathBuf, String> {
+    let record = record_directory(directory, target)?;
+    if matches!(access, EnrollmentAccess::Existing) {
+        if !record.try_exists().map_err(|e| e.to_string())? {
+            return Err("worktree is not enrolled; use exact import for existing work".into());
+        }
+    } else {
+        fs::create_dir_all(&record).map_err(|e| e.to_string())?;
+    }
+    Ok(record)
+}
+#[cfg(not(verus_keep_ghost))]
 fn absolute(path: &Path, absent: bool) -> Result<PathBuf, String> {
     if !path.is_absolute()
         || path
@@ -2205,13 +2221,8 @@ impl Manager {
             matches!(access, EnrollmentAccess::Exclusive),
             wait.then_some(std::time::Duration::from_secs(r.config.timeout_seconds)),
         )?;
-        let record_directory = record_directory(&directory, &scope)?;
+        let record_directory = prepare_enrollment_directory(&directory, &scope, &access)?;
         let initialize = !matches!(access, EnrollmentAccess::Existing);
-        if initialize {
-            fs::create_dir_all(&record_directory).map_err(|e| e.to_string())?;
-        } else if !record_directory.try_exists().map_err(|e| e.to_string())? {
-            return Err("worktree is not enrolled; use exact import for existing work".into());
-        }
         let kernel = policy.schema == "chrono-worktree-automatic-cleanup/v2";
         let directory_lease = if kernel {
             Some(
@@ -2307,7 +2318,9 @@ impl Manager {
         };
         let ledger: Ledger = match fs::read(&ledger_path) {
             Ok(b) => decode(&b)?,
-            Err(e) if initialize && e.kind() == std::io::ErrorKind::NotFound && !marker.exists() => {
+            Err(e)
+                if initialize && e.kind() == std::io::ErrorKind::NotFound && !marker.exists() =>
+            {
                 let ledger = Ledger {
                     schema: schema.into(),
                     coordinator_root: anchor.clone(),
