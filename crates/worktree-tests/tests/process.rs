@@ -48,6 +48,37 @@ fn rejected_finish_leaves_no_address_for_the_next_round() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn enrollment_keeps_probe_errors_and_never_replaces_a_file() {
+    use chrono_worktree::prepare_enrollment_directory;
+    use policy::{enrollment_access, enrollment_initialization};
+    use std::fs;
+    let finish = enrollment_access("finish");
+    assert_eq!(
+        enrollment_initialization(&finish, || Err("read failure".into()), "missing"),
+        Err("read failure".into())
+    );
+    assert_eq!(
+        enrollment_initialization(&finish, || Ok(false), "owner missing"),
+        Err("owner missing".into())
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let target = base.join("checkout");
+    fs::create_dir(&target).unwrap();
+    let import = enrollment_access("import");
+    let record = prepare_enrollment_directory(&base, &target, &import).unwrap();
+    fs::remove_dir(&record).unwrap();
+    fs::write(&record, b"preserve").unwrap();
+    for op in ["import", "deploy-owner"] {
+        let access = enrollment_access(op);
+        assert!(enrollment_initialization(&access, || panic!("unexpected probe"), "").unwrap());
+        assert!(prepare_enrollment_directory(&base, &target, &access).is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"preserve");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn overlapping_roots_partition_paths_and_preserve_replaced_entries() {
     use std::{fs, os::unix::fs::MetadataExt};
     let tmp = tempfile::tempdir().unwrap();

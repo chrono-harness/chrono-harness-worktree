@@ -76,7 +76,7 @@ fn handoff_trace_step(trace: Vec<u8>, stage: u8, result: Result<(), String>)
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn finish_only_opens_existing_enrollments() {
-    use absence_policy::{EnrollmentAccess, enrollment_access};
+    use absence_policy::{EnrollmentAccess, enrollment_access, enrollment_initialization};
     broadcast use vstd::string::group_string_axioms;
     proof {
         reveal_strlit("finish"); reveal_strlit("deploy-owner");
@@ -91,6 +91,21 @@ fn finish_only_opens_existing_enrollments() {
     require_absence_expectation(matches!(enrollment_access("import"), EnrollmentAccess::Shared));
     require_absence_expectation(matches!(enrollment_access("use"), EnrollmentAccess::Shared));
     require_absence_expectation(matches!(enrollment_access("deploy-owner"), EnrollmentAccess::Exclusive));
+    let finish = enrollment_access("finish");
+    let found = || -> (out: Result<bool, String>)
+        ensures out == Ok::<bool, String>(true),
+        { Ok(true) };
+    let missing = || -> (out: Result<bool, String>)
+        ensures out == Ok::<bool, String>(false),
+        { Ok(false) };
+    let present = enrollment_initialization(&finish, found, "missing");
+    let absent = enrollment_initialization(&finish, missing, "missing");
+    let shared = enrollment_initialization(&enrollment_access("import"), || Ok(false), "missing");
+    let exclusive = enrollment_initialization(&enrollment_access("deploy-owner"), || Ok(false), "missing");
+    require_absence_expectation(matches!(present, Ok(false)));
+    require_absence_expectation(absent.is_err());
+    require_absence_expectation(matches!(shared, Ok(true)));
+    require_absence_expectation(matches!(exclusive, Ok(true)));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
