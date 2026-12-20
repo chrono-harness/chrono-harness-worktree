@@ -39,23 +39,180 @@ fn recovery_stops_at_failed_save_and_keeps_the_read_capability() {
     let result = policy::recover_entries(&mut visits, 4, |state, i| {
         assert!(!held.replace(true));
         state.push(i);
-        let transfer = policy::completion_binding(i != 0, Guard(&held), || {
-            assert_ne!(i, 0);
-            Ok::<_, &str>(format!("receipt-{i}"))
-        })?;
-        policy::persist_handoff(state, transfer, |s, binding| {
-            assert!(held.get());
-            assert_eq!(binding, format!("receipt-{i}"));
-            match i {
-                1 => Ok(s),
-                2 => Err("write failed"),
-                _ => panic!("unexpected save"),
-            }
-        })
+        let transfer = policy::terminal_transfer(
+            Ok(Some((i, Some(Guard(&held)), vec![i as u8]))),
+            |bytes| Ok(bytes[0] as usize),
+            |id, value| {
+                assert_eq!(id, value);
+                Ok(*id != 0)
+            },
+            |id, bytes, guarded| {
+                assert!(guarded && held.get());
+                assert_ne!(*id, 0);
+                assert_eq!(bytes, &[i as u8]);
+                Ok(format!("receipt-{i}"))
+            },
+        );
+        policy::save_transfer(
+            state,
+            transfer,
+            |s, binding| {
+                assert_eq!(binding, format!("receipt-{i}"));
+                s.push(10 + i);
+                s
+            },
+            |s| {
+                assert!(held.get());
+                assert_eq!(s.last(), Some(&(10 + i)));
+                match i {
+                    1 => Ok(()),
+                    2 => Err("write failed".into()),
+                    _ => panic!("unexpected save"),
+                }
+            },
+        )
     });
-    assert_eq!(result, Err("write failed"));
-    assert_eq!(visits, [0, 1, 2]);
+    assert_eq!(result.unwrap_err(), "write failed");
+    assert_eq!(visits, [0, 1, 11, 2, 12]);
     assert!(!held.get());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cleanup_consumption_stops_at_first_failure_and_uses_the_published_bytes() {
+    use std::cell::Cell;
+    for stop in [
+        "lock",
+        "read",
+        "publication",
+        "unpublished",
+        "producer",
+        "decode",
+        "ok",
+    ] {
+        let last = Cell::new("candidate");
+        let step = |previous, current| {
+            assert_eq!(last.replace(current), previous);
+            if stop == current {
+                Err(current)
+            } else {
+                Ok(())
+            }
+        };
+        let original = policy::guarded_receipt(
+            Ok(Some(42)),
+            |id| {
+                assert_eq!(*id, 42);
+                step("candidate", "lock")
+            },
+            |id| {
+                assert_eq!(*id, 42);
+                step("lock", "read")?;
+                Ok(vec![3, 7])
+            },
+        );
+        let result = policy::consume_cleanup(
+            original,
+            |id, len| {
+                assert_eq!((*id, len), (42, 2));
+                step("read", "publication")?;
+                Ok(stop != "unpublished")
+            },
+            |id| {
+                assert_eq!(*id, 42);
+                step("publication", "producer")?;
+                Ok(9)
+            },
+            |bytes| {
+                assert_eq!(bytes, &[3, 7]);
+                step("producer", "decode")?;
+                Ok(bytes[1])
+            },
+            |id, source, report| {
+                assert_eq!(last.replace("ok"), "decode");
+                (*id, *source, *report) == (42, 9, 7)
+            },
+        );
+        match stop {
+            "unpublished" => {
+                assert_eq!(last.get(), "publication");
+                assert_eq!(result, Ok(false));
+            }
+            "ok" => assert_eq!(result, Ok(true)),
+            other => assert_eq!(result, Err(other)),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_an_unguarded_unpublished_terminal_can_consume_cleanup() {
+    for (inventory, guarded, published, fallback, expected) in [
+        (None, true, false, false, Ok("binding")),
+        (Some(7), true, true, false, Ok("binding")),
+        (Some(7), false, false, true, Ok("binding")),
+        (
+            Some(7),
+            false,
+            false,
+            false,
+            Err("terminal original publication is not established"),
+        ),
+        (
+            Some(7),
+            true,
+            false,
+            true,
+            Err("terminal original publication is not established"),
+        ),
+    ] {
+        let result = policy::publication_digest(
+            Ok(inventory),
+            guarded,
+            |i| {
+                assert_eq!(*i, 7);
+                Ok(published)
+            },
+            |i| {
+                assert_eq!(*i, 7);
+                assert!(!guarded && !published);
+                Ok(fallback)
+            },
+            || {
+                assert!(expected.is_ok());
+                Ok("binding".into())
+            },
+        );
+        assert_eq!(result.as_deref().map_err(String::as_str), expected);
+    }
+    use std::cell::Cell;
+    struct Inventory<'a>(&'a Cell<bool>);
+    impl Drop for Inventory<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let live = Cell::new(true);
+    let binding = policy::publication_digest(
+        Ok(Some(Inventory(&live))),
+        true,
+        |_| Ok(true),
+        |_| panic!("unexpected cleanup"),
+        || {
+            assert!(live.get());
+            Ok("binding".into())
+        },
+    );
+    assert_eq!(binding.unwrap(), "binding");
+    assert!(!live.get());
+    let failed = policy::publication_digest(
+        Ok(Some(7)),
+        false,
+        |_| Ok(false),
+        |_| Err("cleanup unavailable".into()),
+        || panic!("hashed after failed cleanup"),
+    );
+    assert_eq!(failed.unwrap_err(), "cleanup unavailable");
 }
 
 #[cfg(not(verus_keep_ghost))]
