@@ -785,6 +785,281 @@ fn completion_errors_do_not_close_the_publication_twice() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn lease_collision_requires_an_unpinned_create_and_a_matching_path() {
+    for (create, pinned, exists, answer) in [
+        (false, true, false, Ok(1)),
+        (true, false, true, Ok(2)),
+        (true, true, true, Err("open".into())),
+        (true, false, false, Err("open".into())),
+    ] {
+        let result = policy::open_ownership(
+            create,
+            pinned,
+            || {
+                assert!(create);
+                Err((exists, "open".into()))
+            },
+            |retry| {
+                assert_eq!(retry, create);
+                if retry {
+                    assert!(exists && !pinned);
+                    Ok(2)
+                } else {
+                    Ok(1)
+                }
+            },
+        );
+        assert_eq!(result, answer);
+    }
+    assert_eq!(
+        policy::open_ownership(true, true, || Ok(7), |_| panic!("reopened")),
+        Ok(7)
+    );
+    let changed = "ownership lease identity changed; preserve work";
+    assert_eq!(
+        policy::lease_binding(Some("other"), "file", || panic!("path")).unwrap_err(),
+        changed
+    );
+    assert_eq!(
+        policy::lease_binding(None, "file", || Ok("replacement".into())).unwrap_err(),
+        changed
+    );
+    assert_eq!(
+        policy::lease_binding(Some("file"), "file", || Err("metadata".into())),
+        Err("metadata".into())
+    );
+    assert_eq!(
+        policy::lease_binding(None, "file", || Ok("file".into())),
+        Ok(())
+    );
+    assert!(policy::stable_ownership(false, false, true, "file", || panic!("inode")).is_err());
+    assert!(policy::stable_ownership(true, false, true, "dir", || "changed".into()).is_err());
+    assert!(policy::stable_ownership(true, false, true, "dir", || "dir".into()).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unstable_ownership_cannot_produce_an_inheritable_capability() {
+    assert_eq!(
+        policy::checked_capability(Err("stale"), || -> Result<u8, _> { panic!("clone") }),
+        Err("stale")
+    );
+    assert_eq!(
+        policy::checked_capability(Ok(()), || Err::<u8, _>("clone")),
+        Err("clone")
+    );
+    assert_eq!(
+        policy::held_lease(7, |v| {
+            assert_eq!(*v, 7);
+            Err("replaced".into())
+        }),
+        Err("replaced".into())
+    );
+    assert_eq!(policy::held_lease(7, |_| Ok(())), Ok(7));
+    assert_eq!(policy::locking_mode(true, || 3, || panic!("shared")), 3);
+    assert_eq!(policy::locking_mode(false, || panic!("exclusive"), || 4), 4);
+    for observed in [Err("inspection".to_string()), Ok(true)] {
+        assert!(policy::machine_lock(observed, || -> Result<u8, _> { panic!("lock") }).is_err());
+    }
+    assert_eq!(policy::machine_lock(Ok(false), || Ok(3)), Ok(3));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn descriptor_copies_avoid_stdio_and_the_reserved_shell_number() {
+    for fd in [-1, 0, 1, 2] {
+        assert_eq!(policy::copy_start(fd, || "alias"), Err("alias"));
+    }
+    assert_eq!(policy::copy_start(3, || "alias"), Ok(202));
+    assert_eq!(
+        policy::copy_capability(Ok((9, 254)), |_| -> Result<_, u8> { panic!("retry") }),
+        Ok(9)
+    );
+    assert_eq!(
+        policy::copy_capability(Ok((9, 255)), |n| {
+            assert_eq!(n, 256);
+            Ok::<_, u8>(10)
+        }),
+        Ok(10)
+    );
+    assert_eq!(
+        policy::copy_capability(Ok((9, 255)), |_| Err("retry")),
+        Err("retry")
+    );
+    assert_eq!(
+        policy::copy_capability(Err("copy"), |_| -> Result<u8, _> { panic!("retry") }),
+        Err("copy")
+    );
+    assert_eq!(policy::descriptor_environment(None), Ok(None));
+    assert!(policy::descriptor_environment(Some(None)).is_err());
+    assert_eq!(
+        policy::descriptor_environment(Some(Some("3,4"))),
+        Ok(Some("3,4"))
+    );
+    assert!(!policy::keep_capability_scope(5, 5));
+    assert!(policy::keep_capability_scope(6, 5));
+    assert!(!policy::directory_identity(5, 1, 6, 1));
+    assert!(!policy::directory_identity(5, 1, 5, 2));
+    assert!(policy::directory_identity(5, 1, 5, 1));
+    assert_eq!(policy::carried_directory(0, |_| panic!("empty")), Ok(false));
+    for stop in [Ok(true), Err("metadata".to_owned())] {
+        let observed = policy::carried_directory(3, |i| match i {
+            0 => Ok(false),
+            1 => stop.clone(),
+            _ => panic!("searched past the first result"),
+        });
+        assert_eq!(observed, stop);
+    }
+    assert!(policy::unbound_descriptors(true).is_err());
+    assert!(policy::unbound_descriptors(false).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn child_flags_hide_every_original_before_exposing_copies_and_stop_on_error() {
+    use std::cell::RefCell;
+    for fail in [0, 1, 2, 3, 4, 5] {
+        let events = RefCell::new(Vec::new());
+        let event = |id| {
+            events.borrow_mut().push(id);
+            if fail == id { Err(id) } else { Ok(()) }
+        };
+        let result = policy::child_flags(2, 3, event, |i| event(i + 2));
+        assert_eq!(result, if fail == 5 { Ok(()) } else { Err(fail) });
+        assert_eq!(
+            events.into_inner(),
+            (0..(fail + 1).min(5)).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        policy::gather_descriptors(
+            Ok(vec![1]),
+            |mut v| {
+                v.push(2);
+                Ok(v)
+            },
+            |mut v| {
+                v.push(3);
+                Ok::<_, u8>(v)
+            }
+        ),
+        Ok(vec![1, 2, 3])
+    );
+    assert_eq!(
+        policy::gather_descriptors(Ok(3), |_| Err("local"), |_| panic!("extra")),
+        Err("local")
+    );
+    let mut installed = true;
+    let none = policy::forward_carrier(
+        &mut installed,
+        Vec::<u8>::new(),
+        |_, _| -> u8 { panic!("empty") },
+        |v| *v = false,
+    );
+    assert!(none.is_none() && !installed);
+    let value = policy::forward_carrier(1, vec![3, 4], |c, v| (c, v), |_| panic!("remove"));
+    assert_eq!(value, Some((1, vec![3, 4])));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_session_requires_matching_length_before_content_and_response() {
+    use std::cell::Cell;
+    for stop in ["send", "ready", "write", "result", "ok"] {
+        let last = Cell::new("start");
+        let phase = |from, to: &'static str| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let reply = policy::session_request(
+            1,
+            |s| {
+                assert_eq!(s, 1);
+                phase("start", "send")?;
+                Ok(2)
+            },
+            |s| {
+                let admitted = policy::stream_ready(
+                    s,
+                    3,
+                    |size| {
+                        assert_eq!(size, 3);
+                        phase("send", "ready").is_ok()
+                    },
+                    || "ready".to_string(),
+                );
+                policy::stream_original(
+                    admitted,
+                    b"abc",
+                    |s, bytes| {
+                        assert_eq!(s, 2);
+                        assert_eq!(bytes, b"abc");
+                        phase("ready", "write")?;
+                        Ok(3)
+                    },
+                    |s| {
+                        assert_eq!(s, 3);
+                        phase("write", "result")?;
+                        Ok(false)
+                    },
+                )
+            },
+        );
+        if stop == "ok" {
+            assert_eq!(reply, Ok(false));
+            assert_eq!(last.get(), "result");
+        } else {
+            assert_eq!(reply.unwrap_err(), stop);
+            assert_eq!(last.get(), stop);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_and_eof_preserve_protocol_error_precedence() {
+    assert_eq!(
+        policy::maintenance_carrier(false, || panic!("policy"), || panic!("context")),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::maintenance_carrier(true, || Err("policy".into()), || panic!("context")),
+        Err("policy".into())
+    );
+    assert_eq!(
+        policy::maintenance_carrier(true, || Ok(true), || panic!("context")),
+        Ok(Some(true))
+    );
+    for context in [false, true] {
+        assert_eq!(
+            policy::maintenance_carrier(true, || Ok(false), || context),
+            Ok(Some(context))
+        );
+    }
+    assert_eq!(
+        policy::session_line(Err("read".into()), "partial".into(), || panic!("wait")),
+        Err("read".into())
+    );
+    assert_eq!(
+        policy::session_line(Ok(2), "ok".into(), || panic!("wait")),
+        Ok("ok".into())
+    );
+    assert_eq!(
+        policy::session_line(Ok(0), String::new(), || Ok("status".into())),
+        Err("status".into())
+    );
+    assert_eq!(
+        policy::session_line(Ok(0), String::new(), || Err("wait".into())),
+        Err("wait".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recovery_stops_at_failed_save_and_keeps_the_read_capability() {
     use std::cell::Cell;
     struct Guard<'a>(&'a Cell<bool>);

@@ -56,6 +56,8 @@ pub(crate) mod child_io;
 #[cfg(verus_keep_ghost)]
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
+#[cfg(not(verus_keep_ghost))]
+use crate::{ownership, process_fds};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;
@@ -1680,6 +1682,320 @@ pub fn output_address(prefix: &[u8], suffix: &[u8]) -> (out: Result<(),String>)
         return Err("output address prefix/suffix".to_string());
     }
     Ok(())
+}
+
+/// A create collision may reopen an existing file only for an unpinned lease.
+pub fn open_ownership<T,C,O>(create: bool, pinned: bool, new_file: C, existing: O)
+    -> (out: Result<T,String>)
+    where C: FnOnce() -> Result<T,(bool,String)>, O: FnOnce(bool) -> Result<T,String>,
+    requires new_file.requires(()), existing.requires((true,)), existing.requires((false,)),
+    ensures if !create { existing.ensures((false,),out) } else {
+        (match out {
+            Ok(f) => new_file.ensures((),Ok(f)),
+            Err(e) => new_file.ensures((),Err((false,e))) ||
+                (pinned && new_file.ensures((),Err((true,e)))),
+        }) || (!pinned && existing.ensures((true,),out) &&
+             exists|e:String| #[trigger] new_file.ensures((),Err((true,e))))
+    },
+{
+    if !create { return existing(false); }
+    match new_file() {
+        Ok(f) => Ok(f),
+        Err((true,_)) if !pinned => existing(true),
+        Err((_,e)) => Err(e),
+    }
+}
+
+pub fn lease_binding<F>(expected: Option<&str>, observed: &str, pathname: F)
+    -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<String,String>,
+    requires pathname.requires(()),
+    ensures if expected.is_some() && expected.unwrap()@ != observed@ {
+        out.is_err() && out->Err_0@ == "ownership lease identity changed; preserve work"@
+    } else {
+        (out.is_err() && pathname.ensures((),Err(out->Err_0))) ||
+        (exists|p:String| #[trigger] pathname.ensures((),Ok(p)) &&
+            if p@ == observed@ { out.is_ok() } else {
+                out.is_err() && out->Err_0@ == "ownership lease identity changed; preserve work"@
+            })
+    },
+{
+    if !ownership::lease_identity(expected,observed) ||
+        !ownership::lease_identity(Some(observed),pathname()?.as_str()) {
+        return Err("ownership lease identity changed; preserve work".to_string());
+    }
+    Ok(())
+}
+
+pub fn stable_ownership<F>(directory: bool, file: bool, dir: bool, expected: &str, inode: F)
+    -> (out: Result<(),String>)
+    where F: FnOnce() -> String,
+    requires inode.requires(()),
+    ensures
+        out.is_err() ==> out->Err_0@ == "held ownership lease identity changed"@,
+        if dir == directory && file != directory {
+            exists|id:String| #[trigger] inode.ensures((),id) && out.is_ok() == (id@ == expected@)
+        } else { out.is_err() },
+{
+    if !ownership::lease_kind(directory,file,dir) ||
+        !ownership::lease_identity(Some(expected),inode().as_str()) {
+        return Err("held ownership lease identity changed".to_string());
+    }
+    Ok(())
+}
+
+pub fn checked_capability<T,E,F>(stable: Result<(),E>, duplicate: F) -> (out: Result<T,E>)
+    where F: FnOnce() -> Result<T,E>,
+    requires stable.is_ok() ==> duplicate.requires(()),
+    ensures match stable { Err(e) => out == Err(e), Ok(()) => duplicate.ensures((),out) },
+{
+    stable?;
+    duplicate()
+}
+
+pub fn held_lease<T,F>(lease: T, validate: F) -> (out: Result<T,String>)
+    where F: FnOnce(&T) -> Result<(),String>,
+    requires validate.requires((&lease,)),
+    ensures match out {
+        Ok(t) => t == lease && validate.ensures((&lease,),Ok(())),
+        Err(e) => validate.ensures((&lease,),Err(e)),
+    },
+{
+    validate(&lease)?;
+    Ok(lease)
+}
+
+pub fn locking_mode<T,X,S>(exclusive: bool, write: X, read: S) -> (out: T)
+    where X: FnOnce() -> T, S: FnOnce() -> T,
+    requires if exclusive { write.requires(()) } else { read.requires(()) },
+    ensures if exclusive { write.ensures((),out) } else { read.ensures((),out) },
+{
+    if exclusive { write() } else { read() }
+}
+
+pub fn machine_lock<T,F>(inherited: Result<bool,String>, lock: F) -> (out: Result<T,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires inherited == Ok(false) ==> lock.requires(()),
+    ensures match inherited {
+        Err(e) => out == Err(e),
+        Ok(true) => out.is_err() && out->Err_0@ == "nested machine cleanup refused; preserve work"@,
+        Ok(false) => lock.ensures((),out),
+    },
+{
+    if inherited? { return Err("nested machine cleanup refused; preserve work".to_string()); }
+    lock()
+}
+
+pub fn copy_start<E,A>(fd: i32, alias: A) -> (out: Result<i32,E>)
+    where A: FnOnce() -> E,
+    requires fd < 3 ==> alias.requires(()),
+    ensures if fd < 3 { out.is_err() && alias.ensures((),out->Err_0) } else { out == Ok(202) },
+{
+    if fd < 3 { Err(alias()) } else { Ok(202) }
+}
+
+pub fn copy_capability<T,E,R>(first: Result<(T,i32),E>, retry: R) -> (out: Result<T,E>)
+    where R: FnOnce(i32) -> Result<T,E>,
+    requires retry.requires((256,)),
+    ensures match first {
+        Err(e) => out == Err(e),
+        Ok((copy,n)) => if n == 255 { retry.ensures((256,),out) } else { out == Ok(copy) },
+    },
+{
+    let (copy,n) = first?;
+    if process_fds::reserved_copy(n) { retry(256) } else { Ok(copy) }
+}
+
+pub fn keep_capability_scope(id: u64, removed: u64) -> (keep: bool)
+    ensures keep == (id != removed),
+{
+    id != removed
+}
+
+pub fn directory_identity(device: u64, inode: u64, target_device: u64, target_inode: u64)
+    -> (same: bool)
+    ensures same == (device == target_device && inode == target_inode),
+{
+    device == target_device && inode == target_inode
+}
+
+pub fn descriptor_environment(text: Option<Option<&str>>) -> (out: Result<Option<&str>,String>)
+    ensures match text {
+        None => out == Ok(None),
+        Some(None) => out.is_err() && out->Err_0@ == "ownership list is not UTF-8"@,
+        Some(Some(list)) => out == Ok(Some(list)),
+    },
+{
+    match text {
+        None => Ok(None),
+        Some(None) => Err("ownership list is not UTF-8".to_string()),
+        Some(Some(list)) => Ok(Some(list)),
+    }
+}
+
+pub fn unbound_descriptors(bound: bool) -> (out: Result<(),String>)
+    ensures out.is_ok() == !bound,
+        out.is_err() ==> out->Err_0@ == "ownership descriptors already bound"@,
+{
+    if bound { Err("ownership descriptors already bound".to_string()) } else { Ok(()) }
+}
+
+/// The child must hide every original before making a duplicate inheritable.
+pub fn child_flags<E,O,C>(originals: usize, copies: usize, hide_original: O, expose_copy: C) -> (out: Result<(),E>)
+    where O: Fn(usize) -> Result<(),E>, C: Fn(usize) -> Result<(),E>,
+    requires forall|i:usize| i < originals ==> hide_original.requires((i,)),
+        forall|i:usize| i < copies ==> expose_copy.requires((i,)),
+    ensures
+        out.is_ok() ==> (forall|i:usize| i < originals ==> hide_original.ensures((i,),Ok(()))) &&
+            (forall|i:usize| i < copies ==> expose_copy.ensures((i,),Ok(()))),
+        out.is_err() ==> (exists|i:usize| i < originals && hide_original.ensures((i,),out) &&
+            (forall|j:usize| j < i ==> hide_original.ensures((j,),Ok(())))) ||
+            ((forall|i:usize| i < originals ==> hide_original.ensures((i,),Ok(()))) &&
+             exists|i:usize| i < copies && expose_copy.ensures((i,),out) &&
+                (forall|j:usize| j < i ==> expose_copy.ensures((j,),Ok(())))),
+{
+    let mut i = 0;
+    while i < originals
+        invariant i <= originals, forall|j:usize| j < originals ==> hide_original.requires((j,)),
+            forall|j:usize| j < i ==> hide_original.ensures((j,),Ok(())),
+        decreases originals - i,
+    {
+        hide_original(i)?;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < copies
+        invariant j <= copies, forall|k:usize| k < copies ==> expose_copy.requires((k,)),
+            forall|k:usize| k < j ==> expose_copy.ensures((k,),Ok(())),
+            forall|k:usize| k < originals ==> hide_original.ensures((k,),Ok(())),
+        decreases copies - j,
+    {
+        expose_copy(j)?;
+        j += 1;
+    }
+    Ok(())
+}
+
+/// A live maintenance round always forwards its capabilities. The
+/// command-line marker additionally requires a policy or an inherited context.
+pub fn maintenance_carrier<P,C>(active: bool, policy: P, context: C)
+    -> (out: Result<Option<bool>,String>)
+    where P: FnOnce() -> Result<bool,String>, C: FnOnce() -> bool,
+    requires active ==> policy.requires(()) && context.requires(()),
+    ensures if !active { out == Ok(None) } else {
+        match out {
+            Err(e) => policy.ensures((),Err(e)),
+            Ok(None) => false,
+            Ok(Some(flag)) => (flag && policy.ensures((),Ok(true))) ||
+                (policy.ensures((),Ok(false)) && context.ensures((),flag)),
+        }
+    },
+{
+    if !active { return Ok(None); }
+    Ok(Some(policy()? || context()))
+}
+
+pub fn session_line<W>(read: Result<usize,String>, line: String, wait: W)
+    -> (out: Result<String,String>)
+    where W: FnOnce() -> Result<String,String>,
+    requires read == Ok(0) ==> wait.requires(()),
+    ensures match read {
+        Err(e) => out == Err(e),
+        Ok(n) => if n == 0 {
+            out.is_err() && (wait.ensures((),Ok(out->Err_0)) || wait.ensures((),Err(out->Err_0)))
+        } else { out == Ok(line) },
+    },
+{
+    if read? == 0 { return Err(wait()?); }
+    Ok(line)
+}
+
+pub fn session_request<S,T,F,R>(state: S, send: F, response: R) -> (out: Result<T,String>)
+    where F: FnOnce(S) -> Result<S,String>, R: FnOnce(S) -> Result<T,String>,
+    requires send.requires((state,)), forall|s:S| response.requires((s,)),
+    ensures (out.is_err() && send.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S| #[trigger] send.ensures((state,),Ok(s)) && response.ensures((s,),out)),
+{
+    let sent = send(state)?;
+    response(sent)
+}
+
+/// The wire decoder reports the original response on a length or shape mismatch.
+pub fn stream_original<'a,S,W,R>(ready: Result<S,String>, bytes: &'a [u8], write: W, response: R)
+    -> (out: Result<bool,String>)
+    where W: FnOnce(S,&'a [u8]) -> Result<S,String>, R: FnOnce(S) -> Result<bool,String>,
+    requires forall|s:S| write.requires((s,bytes)), forall|s:S| response.requires((s,)),
+    ensures match ready {
+        Err(e) => out == Err(e),
+        Ok(s) => (out.is_err() && write.ensures((s,bytes),Err(out->Err_0))) ||
+            (exists|t:S| #[trigger] write.ensures((s,bytes),Ok(t)) && response.ensures((t,),out)),
+    },
+{
+    let sent = write(ready?,bytes)?;
+    response(sent)
+}
+
+pub fn stream_ready<T,M,E>(session: T, length: usize, accepts: M, explain: E)
+    -> (out: Result<T,String>)
+    where M: FnOnce(usize) -> bool, E: FnOnce() -> String,
+    requires accepts.requires((length,)), explain.requires(()),
+    ensures match out {
+        Ok(s) => s == session && accepts.ensures((length,),true),
+        Err(e) => accepts.ensures((length,),false) && explain.ensures((),e),
+    },
+{
+    if accepts(length) { Ok(session) } else { Err(explain()) }
+}
+
+/// Keep the inherited, scoped and caller-supplied file descriptions in
+/// order. No child environment is installed until all copies succeed.
+pub fn gather_descriptors<S,E,L,X>(inherited: Result<S,E>, local: L, extra: X)
+    -> (out: Result<S,E>)
+    where L: FnOnce(S) -> Result<S,E>, X: FnOnce(S) -> Result<S,E>,
+    requires forall|s:S| local.requires((s,)) && extra.requires((s,)),
+    ensures match inherited {
+        Err(e) => out == Err(e),
+        Ok(s) => (out.is_err() && local.ensures((s,),out)) ||
+            (exists|next:S| #[trigger] local.ensures((s,),Ok(next)) && extra.ensures((next,),out)),
+    },
+{
+    let scoped = local(inherited?)?;
+    extra(scoped)
+}
+
+pub fn forward_carrier<C,S,T,F,R>(command: C, copies: Vec<S>, install: F, remove: R) -> (out: Option<T>)
+    where F: FnOnce(C,Vec<S>) -> T, R: FnOnce(C) -> (),
+    requires if copies.len() == 0 { remove.requires((command,)) } else { install.requires((command,copies)) },
+    ensures if copies.len() == 0 { out == None && remove.ensures((command,),()) }
+        else { out.is_some() && install.ensures((command,copies),out.unwrap()) },
+{
+    if copies.is_empty() {
+        remove(command);
+        None
+    } else { Some(install(command,copies)) }
+}
+
+pub fn carried_directory<F>(count: usize, inspect: F) -> (out: Result<bool,String>)
+    where F: Fn(usize) -> Result<bool,String>,
+    requires forall|i:usize| i < count ==> inspect.requires((i,)),
+    ensures if out == Ok(false) {
+        forall|i:usize| i < count ==> inspect.ensures((i,),Ok(false))
+    } else {
+        exists|i:usize| i < count && inspect.ensures((i,),out) &&
+            (forall|j:usize| j < i ==> inspect.ensures((j,),Ok(false)))
+    },
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count,
+            forall|j:usize| j < count ==> inspect.requires((j,)),
+            forall|j:usize| j < i ==> inspect.ensures((j,),Ok(false)),
+        decreases count - i,
+    {
+        if inspect(i)? { return Ok(true); }
+        i += 1;
+    }
+    Ok(false)
 }
 
 /// The two pending ledger lists and their report bindings have a fixed order.
