@@ -26,6 +26,76 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recovery_stops_at_failed_save_and_keeps_the_read_capability() {
+    use std::cell::Cell;
+    struct Guard<'a>(&'a Cell<bool>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let held = Cell::new(false);
+    let mut visits = Vec::new();
+    let result = policy::recover_entries(&mut visits, 4, |state, i| {
+        assert!(!held.replace(true));
+        state.push(i);
+        let transfer = policy::completion_binding(i != 0, Guard(&held), || {
+            assert_ne!(i, 0);
+            Ok::<_, &str>(format!("receipt-{i}"))
+        })?;
+        policy::persist_handoff(state, transfer, |s, binding| {
+            assert!(held.get());
+            assert_eq!(binding, format!("receipt-{i}"));
+            match i {
+                1 => Ok(s),
+                2 => Err("write failed"),
+                _ => panic!("unexpected save"),
+            }
+        })
+    });
+    assert_eq!(result, Err("write failed"));
+    assert_eq!(visits, [0, 1, 2]);
+    assert!(!held.get());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn lifecycle_receipt_checks_identity_before_decoding_the_same_bytes() {
+    let changed = policy::lifecycle_bytes(vec![0], "other", "expected", |_| {
+        panic!("decoded changed bytes")
+    });
+    assert_eq!(changed.unwrap_err(), "original lifecycle receipt changed");
+    let failed = policy::lifecycle_bytes(vec![3], "id", "id", |_| Err("inputs".into()));
+    assert_eq!(failed.unwrap_err(), "inputs");
+    let accepted = policy::lifecycle_bytes(vec![7, 9], "id", "id", |bytes| {
+        assert_eq!(bytes.as_slice(), &[7, 9]);
+        Ok(())
+    });
+    assert_eq!(accepted.unwrap(), [7, 9]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recovered_cleanup_rejects_missing_wrong_and_unsealed_receipts() {
+    let absent = policy::cleanup_candidate(true, Some(("last", None::<&str>)), |_, _| {
+        panic!("decoded a directory without a receipt")
+    });
+    assert_eq!(absent, Ok::<_, &str>(None));
+    let mismatch = policy::cleanup_candidate(true, Some(("last", Some("old"))), |a, r| {
+        Ok::<_, &str>(policy::cleanup_path(r, a, "last"))
+    });
+    assert_eq!(mismatch, Ok(None));
+    let invalid =
+        policy::cleanup_candidate(true, Some(("last", Some("last"))), |_, _| Err("decode"));
+    assert_eq!(invalid, Err("decode"));
+    assert!(!policy::released_record(1, Some("released"), Some(false)));
+    assert!(!policy::released_record(1, Some("pending"), Some(true)));
+    assert!(!policy::released_record(0, None, None));
+    assert!(policy::released_record(1, Some("released"), Some(true)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn checkout_stops_before_later_paths_and_untrusted_leases() {
     use policy::{attachment_matches, canonical_step, check_owner};
     let kernel = "chrono-worktree-automatic-cleanup/v2";

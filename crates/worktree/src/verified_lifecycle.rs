@@ -428,6 +428,149 @@ pub(crate) fn completion_original(path: bool, attachment: bool, original_head: O
         && facts::identity_text(handoff, "caller-joined-owned-jobs-and-established-completion")
 }
 
+/// Each visit receives exactly the state returned by its predecessor. The
+/// first failed read or save ends the pass before any later entry is visited.
+#[verifier::prophetic]
+pub open spec fn visited_prefix<S,E,F: Fn(S, usize) -> Result<S,E>>(
+    initial: S, visit: F, states: Seq<S>, end: usize,
+) -> bool {
+    states.len() == end + 1 && states[0] == initial &&
+        forall|j:usize| j < end ==> #[trigger] visit.ensures(
+            (states[j as int], j), Ok(states[j as int + 1]))
+}
+
+pub fn recover_entries<S,E,F: Fn(S, usize) -> Result<S,E>>(
+    initial: S, count: usize, visit: F,
+) -> (out: Result<(), E>)
+    requires forall|s:S, i:usize| i < count ==> visit.requires((s, i)),
+    ensures match out {
+        Ok(()) => exists|states:Seq<S>| #[trigger] visited_prefix(initial,visit,states,count),
+        Err(e) => exists|states:Seq<S>, i:usize| i < count &&
+            #[trigger] visited_prefix(initial,visit,states,i) &&
+            visit.ensures((states[i as int], i), Err(e)),
+    },
+{
+    let mut i = 0;
+    let ghost mut states = seq![initial];
+    let mut state = initial;
+    while i < count
+        invariant
+            i <= count,
+            forall|s:S, k:usize| k < count ==> visit.requires((s, k)),
+            visited_prefix(initial,visit,states,i),
+            state == states[i as int],
+        decreases count - i,
+    {
+        match visit(state, i) {
+            Err(e) => return Err(e),
+            Ok(next) => {
+                proof {
+                    let prev = states;
+                    states = states.push(next);
+                    assert forall|j:usize| j <= i implies #[trigger] visit.ensures(
+                        (states[j as int], j), Ok(states[j as int + 1])) by {
+                        if j < i {
+                            assert(visit.ensures((prev[j as int], j), Ok(prev[j as int + 1])));
+                        }
+                    }
+                }
+                state = next;
+            },
+        }
+        i += 1;
+    }
+    assert(visited_prefix(initial,visit,states,count));
+    Ok(())
+}
+
+pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, terminal: Option<T>)
+    -> (out: Result<Option<T>,E>)
+    ensures out == match handoff {
+        Err(e) => Err(e),
+        Ok(Some(_)) => Ok(None),
+        Ok(None) => if retired { Ok(None) } else { Ok(terminal) },
+    },
+{
+    if handoff?.is_some() || retired { Ok(None) } else { Ok(terminal) }
+}
+
+/// History can be accepted without ever creating a durable completion.
+pub fn recover_original<A,C>(kind: TerminalOriginal, absence: A, completion: C)
+    -> (out: Result<bool,String>)
+    where A: FnOnce() -> bool, C: FnOnce() -> bool,
+    requires kind is Absent ==> absence.requires(()),
+        kind is Completion ==> completion.requires(()),
+    ensures match kind {
+        TerminalOriginal::Absent => match out {
+            Ok(save) => !save && absence.ensures((), true),
+            Err(e) => absence.ensures((), false)
+                && e@ == "original absence adoption does not bind this enrollment"@,
+        },
+        TerminalOriginal::Completion => match out {
+            Ok(save) => save && completion.ensures((), true),
+            Err(e) => completion.ensures((), false)
+                && e@ == "terminal original does not establish this attachment's handoff"@,
+        },
+        TerminalOriginal::Unknown => out.is_err()
+            && out.unwrap_err()@ == "terminal original does not establish this attachment's handoff"@,
+    },
+{
+    match kind {
+        TerminalOriginal::Absent => {
+            if absence() { return Ok(false); }
+            return Err("original absence adoption does not bind this enrollment".to_string());
+        },
+        TerminalOriginal::Completion => if completion() { return Ok(true); },
+        TerminalOriginal::Unknown => {},
+    }
+    Err("terminal original does not establish this attachment's handoff".to_string())
+}
+
+/// Missing and retired entries do not acquire a read guard. Only an accepted
+/// completion may proceed from the original to publication and binding.
+pub fn with_pending<T,U,E,F: FnOnce(T) -> Result<U,E>>(pending: Option<T>, missing: U, read: F)
+    -> (out: Result<U,E>)
+    requires pending.is_some() ==> read.requires((pending.unwrap(),)),
+    ensures match pending {
+        None => out == Ok(missing),
+        Some(entry) => read.ensures((entry,),out),
+    },
+{
+    match pending { None => Ok(missing), Some(entry) => read(entry) }
+}
+
+pub fn completion_binding<G,E,F: FnOnce() -> Result<String,E>>(
+    completed: bool, guard: G, bind: F,
+) -> (out: Result<Option<(G,String)>,E>)
+    requires completed ==> bind.requires(()),
+    ensures
+        !completed ==> out == Ok(None),
+        completed ==> match out {
+            Ok(Some((held,digest))) => held == guard && bind.ensures((),Ok(digest)),
+            Ok(None) => false,
+            Err(e) => bind.ensures((),Err(e)),
+        },
+{
+    if !completed { return Ok(None); }
+    Ok(Some((guard,bind()?)))
+}
+
+/// Keep the acquired read capability alive until the save has returned.
+pub fn persist_handoff<S,G,E,F>(state: S, pending: Option<(G,String)>, save: F)
+    -> (out: Result<S,E>)
+    where F: FnOnce(S,String) -> Result<S,E>,
+    requires pending.is_some() ==> save.requires((state,pending.unwrap().1)),
+    ensures match pending {
+        None => out == Ok(state),
+        Some((_,binding)) => save.ensures((state,binding),out),
+    },
+{
+    match pending {
+        None => Ok(state),
+        Some((_guard,binding)) => save(state,binding),
+    }
+}
+
 /// A held source guard precludes substitution by an earlier cleanup result.
 pub fn established_publication<E, F: FnOnce() -> Result<bool, E>>(
     published: bool, guarded: bool, consumed: F,
@@ -1565,6 +1708,23 @@ pub struct AutomaticCleanupReceipt {
     pub token_matches: bool,
 }
 
+/// Input verification consumes the very bytes whose identity was checked.
+pub fn lifecycle_bytes<F>(bytes: Vec<u8>, actual: &str, expected: &str, verify: F)
+    -> (out: Result<Vec<u8>,String>)
+    where F: FnOnce(&Vec<u8>) -> Result<(),String>,
+    requires actual@ == expected@ ==> verify.requires((&bytes,)),
+    ensures
+        actual@ != expected@ ==> out.is_err() && out.unwrap_err()@ == "original lifecycle receipt changed"@,
+        actual@ == expected@ ==> match out {
+            Ok(accepted) => accepted == bytes && verify.ensures((&bytes,),Ok(())),
+            Err(e) => verify.ensures((&bytes,),Err(e)),
+        },
+{
+    if actual != expected { return Err("original lifecycle receipt changed".to_string()); }
+    verify(&bytes)?;
+    Ok(bytes)
+}
+
 /// The report owner, invocation and policy all identify the same automatic cleanup.
 pub fn automatic_receipt_matches(r: &AutomaticCleanupReceipt) -> (matches: bool)
     ensures matches == (r.schema_matches && r.cleanup_operation && r.automatic && r.host_matches
@@ -1589,6 +1749,47 @@ pub fn artifacts_only_terminal(status: &str, artifacts_only: bool, disposing_evi
     ensures applies == (status@ == "disposed"@ && artifacts_only && !disposing_evidence),
 {
     status == "disposed" && artifacts_only && !disposing_evidence
+}
+
+/// Decode the report directory only when the last attempt has a receipt.
+pub fn cleanup_candidate<A,R,E,F>(
+    eligible: bool, last: Option<(A,Option<R>)>, matches_path: F,
+) -> (out: Result<Option<(A,R)>,E>)
+    where F: FnOnce(&A,&R) -> Result<bool,E>,
+    requires match last {
+        Some((a,Some(r))) if eligible => matches_path.requires((&a,&r)),
+        _ => true,
+    },
+    ensures match last {
+        Some((a,Some(r))) if eligible => match out {
+            Ok(Some(pair)) => pair == (a,r) && matches_path.ensures((&a,&r),Ok(true)),
+            Ok(None) => matches_path.ensures((&a,&r),Ok(false)),
+            Err(e) => matches_path.ensures((&a,&r),Err(e)),
+        },
+        _ => out == Ok(None),
+    },
+{
+    if !eligible { return Ok(None); }
+    match last {
+        Some((attempt,Some(receipt))) => {
+            if matches_path(&attempt,&receipt)? { Ok(Some((attempt,receipt))) }
+            else { Ok(None) }
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn cleanup_path(receipt: &str, attempt: &str, expected: &str) -> (valid: bool)
+    ensures valid == (receipt@ == attempt@ && attempt@ == expected@),
+{
+    receipt == attempt && attempt == expected
+}
+
+pub fn released_record(count: usize, phase: Option<&str>, sealed: Option<bool>) -> (valid: bool)
+    ensures valid == (count == 1 && phase.is_some() && phase.unwrap()@ == "released"@
+        && sealed == Some(true)),
+{
+    count == 1 && facts::identity_text(phase,"released") && sealed == Some(true)
 }
 
 pub fn preserved_cleanup_consumed_terminal(r: &AutomaticCleanupReceipt, released_and_sealed: bool,
