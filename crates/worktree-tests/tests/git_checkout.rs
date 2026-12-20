@@ -26,6 +26,460 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recovery_preserves_errors_and_never_replaces_a_rejected_original() {
+    for missing in [false, true] {
+        let result = policy::reconcile_file(
+            Err((missing, "read".into())),
+            |_| panic!("decoded absent file"),
+            || {
+                assert!(missing);
+                Ok(7)
+            },
+        );
+        assert_eq!(result, if missing { Ok(7) } else { Err("read".into()) });
+    }
+    let rejected = policy::reconcile_file(
+        Ok(vec![1]),
+        |bytes| {
+            assert_eq!(bytes, [1]);
+            Err::<u8, _>("decode".into())
+        },
+        || panic!("replaced malformed receipt"),
+    );
+    assert_eq!(rejected, Err("decode".into()));
+    assert_eq!(
+        policy::lifecycle_result(
+            "a",
+            Some(("b", 1)),
+            |_| panic!("foreign receipt"),
+            || -> Result<u8, _> { panic!("fallback") }
+        )
+        .unwrap_err(),
+        "original lifecycle result path changed"
+    );
+    assert_eq!(
+        policy::lifecycle_result("a", Some(("a", 3)), |r| Ok(r), || panic!("fallback")),
+        Ok(3)
+    );
+    assert_eq!(
+        policy::lifecycle_result("a", None::<(&str, u8)>, |_| panic!("receipt"), || Ok(5)),
+        Ok(5)
+    );
+    for same in [Ok(true), Ok(false), Err("reader".to_owned())] {
+        let result = policy::reuse_original(true, || true, || same.clone(), || panic!("rewrite"));
+        assert_eq!(
+            result,
+            same.and_then(|valid| if valid {
+                Ok(())
+            } else {
+                Err("retained lifecycle input changed".into())
+            })
+        );
+    }
+    assert_eq!(
+        policy::reuse_original(
+            false,
+            || panic!("stat"),
+            || panic!("reader"),
+            || Err("publish".into())
+        ),
+        Err("publish".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
+    use std::cell::Cell;
+    for stop in [
+        "open", "accept", "deps", "create", "write", "bind", "complete", "ok", "plain", "declined",
+    ] {
+        let last = Cell::new("start");
+        let step = |from, to: &'static str| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let owner = policy::original_owner(
+            step("start", "open").map(|()| (stop != "plain").then_some(9)),
+            |i| {
+                assert_eq!(*i, 9);
+                step("open", "accept")?;
+                Ok(stop != "declined")
+            },
+        );
+        let result = policy::publish_automatic(
+            owner,
+            || {
+                step("accept", "deps")?;
+                Ok(vec![1, 2])
+            },
+            |i| {
+                assert_eq!(i, 9);
+                step("deps", "create")?;
+                Ok(13)
+            },
+            |p| {
+                assert_eq!(*p, 13);
+                step("create", "write")
+            },
+            |deps| {
+                assert_eq!(deps, [1, 2]);
+                step("write", "bind")
+            },
+            |p| {
+                assert_eq!(p, 13);
+                step("bind", "complete")
+            },
+            || {
+                assert!(matches!(stop, "plain" | "declined"));
+                step(if stop == "plain" { "open" } else { "accept" }, "file")
+            },
+        );
+        match stop {
+            "ok" => {
+                assert_eq!(result, Ok(()));
+                assert_eq!(last.get(), "complete");
+            }
+            "plain" | "declined" => {
+                assert_eq!(result, Ok(()));
+                assert_eq!(last.get(), "file");
+            }
+            _ => {
+                assert_eq!(result.unwrap_err(), stop);
+                assert_eq!(last.get(), stop);
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recovery_records_before_release_and_keeps_the_first_error() {
+    use std::cell::Cell;
+    for stop in [1, 2, 3, 4] {
+        let last = Cell::new(0);
+        let step = |state| {
+            assert_eq!(last.replace(state), state - 1);
+            if state == stop {
+                Err(state)
+            } else {
+                Ok(state + 1)
+            }
+        };
+        let result = policy::record_recovery(
+            1,
+            "original",
+            |s, r| {
+                assert_eq!(r, "original");
+                step(s)
+            },
+            step,
+            step,
+        );
+        assert_eq!(result, if stop == 4 { Ok(4) } else { Err(stop) });
+        assert_eq!(last.get(), stop.min(3));
+    }
+    for (path, attached, owner, error) in [
+        (
+            false,
+            true,
+            None,
+            "interrupted use intent binding changed; preserve record",
+        ),
+        (
+            true,
+            false,
+            None,
+            "interrupted use intent binding changed; preserve record",
+        ),
+        (true, true, None, "missing use ownership"),
+        (
+            true,
+            true,
+            Some((true, false)),
+            "interrupted use intent binding changed; preserve record",
+        ),
+        (
+            true,
+            true,
+            Some((false, true)),
+            "interrupted use intent binding changed; preserve record",
+        ),
+    ] {
+        assert_eq!(
+            policy::interrupted_use_binding(path, attached, owner).unwrap_err(),
+            error
+        );
+    }
+    assert_eq!(
+        policy::interrupted_use_binding(true, true, Some((true, true))),
+        Ok(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn interrupted_birth_requires_the_exact_enrollment_and_two_stable_observations() {
+    use policy::AdoptedBirth::{Established, InterruptedNotEstablished};
+    use std::cell::Cell;
+    assert_eq!(
+        policy::birth_recovery_needed(false, Some("birth"), false, false, || panic!("unsealed")),
+        Ok(true)
+    );
+    for (adopted, kind, sealed, recovered) in [
+        (true, "birth", false, false),
+        (false, "import", false, false),
+        (false, "birth", true, false),
+        (false, "birth", false, true),
+    ] {
+        assert_eq!(
+            policy::birth_recovery_needed(adopted, Some(kind), sealed, recovered, || Err(
+                "not ready".into()
+            )),
+            Err("not ready".into())
+        );
+    }
+    for (status, kind, report) in [
+        ("terminal", "birth", true),
+        ("active", "other", true),
+        ("active", "birth", false),
+    ] {
+        assert_eq!(
+            policy::seal_enrollment(status, Some(kind), report).unwrap_err(),
+            "birth enrollment changed before receipt publication"
+        );
+    }
+    assert_eq!(
+        policy::seal_enrollment("active", Some("birth"), true),
+        Ok(())
+    );
+    assert_eq!(
+        policy::birth_report_source(false, None).unwrap_err(),
+        "birth original report is outside registered lifecycle evidence"
+    );
+    assert_eq!(
+        policy::birth_report_source(true, None).unwrap_err(),
+        "birth original source root"
+    );
+    let schema = "chrono-worktree-interrupted-birth/v2";
+    for (s, b) in [("other", true), (schema, false)] {
+        assert_eq!(
+            policy::reconciled_birth(Some(s), b, || panic!("verify")).unwrap_err(),
+            "interrupted birth reconciliation binding changed"
+        );
+    }
+    assert_eq!(
+        policy::reconciled_birth(Some(schema), true, || Err("changed".into())),
+        Err("changed".into())
+    );
+    for fact in [None, Some(Established)] {
+        assert_eq!(
+            policy::release_interrupted_birth(
+                fact,
+                None,
+                None,
+                || panic!("lease"),
+                |_| panic!("path"),
+                |_, _| panic!("release"),
+                || panic!("recheck")
+            ),
+            Ok(())
+        );
+    }
+    for stop in ["before", "path", "release", "after", "ok"] {
+        let last = Cell::new("start");
+        let step = |from, to: &'static str| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let result = policy::release_interrupted_birth(
+            Some(InterruptedNotEstablished),
+            Some("root"),
+            Some("report"),
+            || step("start", "before"),
+            |p| {
+                assert_eq!(p, "report");
+                step("before", "path")
+            },
+            |s, p| {
+                assert_eq!((s, p), ("root", "report"));
+                step("path", "release")
+            },
+            || step("release", "after"),
+        );
+        if stop == "ok" {
+            assert_eq!(result, Ok(()));
+            assert_eq!(last.get(), "after");
+        } else {
+            assert_eq!(result.unwrap_err(), stop);
+            assert_eq!(last.get(), stop);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn finish_holds_the_lease_across_use_and_birth_recovery() {
+    use std::cell::Cell;
+    for (gate, inside) in [(true, false), (false, true)] {
+        assert_eq!(
+            policy::managed_lease(Some((&5, inside)), gate, |_| -> Result<Option<u8>, _> {
+                panic!("acquire")
+            })
+            .unwrap_err(),
+            "enrollment lease policy mismatch"
+        );
+    }
+    assert_eq!(
+        policy::managed_lease(None::<(&u8, bool)>, false, |_| -> Result<Option<u8>, _> {
+            panic!("acquire")
+        })
+        .unwrap_err(),
+        "enrollment has no kernel ownership; preserve legacy state"
+    );
+    for stop in ["legacy", "open", "busy", "uses", "birth", "ok"] {
+        let last = Cell::new("start");
+        let result = policy::finish_recovery(
+            stop != "legacy",
+            5,
+            |s| {
+                assert_eq!(last.replace("open"), "start");
+                policy::managed_lease(Some((s, true)), true, |id| match stop {
+                    "open" => Err("open".into()),
+                    "busy" => Ok(None),
+                    _ => Ok(Some(*id + 1)),
+                })
+            },
+            |s, l| {
+                assert_eq!((s, *l), (5, 6));
+                assert_eq!(last.replace("uses"), "open");
+                if stop == "uses" {
+                    Err("uses".into())
+                } else {
+                    Ok(7)
+                }
+            },
+            |s, l| {
+                assert_eq!((s, *l), (7, 6));
+                assert_eq!(last.replace("birth"), "uses");
+                if stop == "birth" {
+                    Err("birth".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        match stop {
+            "legacy" => {
+                assert_eq!(result, Ok(None));
+                assert_eq!(last.get(), "start");
+            }
+            "busy" => {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "worktree has live registered consumers; preserve it"
+                );
+                assert_eq!(last.get(), "open");
+            }
+            "ok" => {
+                assert_eq!(result, Ok(Some(6)));
+                assert_eq!(last.get(), "birth");
+            }
+            _ => {
+                assert_eq!(result.unwrap_err(), stop);
+                assert_eq!(last.get(), stop);
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn finish_checks_pins_and_excludes_report_paths_without_probing_them() {
+    assert_eq!(
+        policy::finish_route(true, Some("denied")),
+        Err("denied".into())
+    );
+    assert_eq!(policy::finish_route(false, None), Ok(false));
+    assert_eq!(policy::finish_route(true, None), Ok(true));
+    assert_eq!(
+        policy::landing_pin(None, "head", |_| panic!("no pin")),
+        Ok(())
+    );
+    assert_eq!(
+        policy::landing_pin(Some("bad"), "head", |_| Err("oid".into())),
+        Err("oid".into())
+    );
+    assert_eq!(
+        policy::landing_pin(Some("other"), "head", |_| Ok(())).unwrap_err(),
+        "verified landing pin differs from retained reference"
+    );
+    assert_eq!(
+        policy::landing_pin(Some("head"), "head", |_| Ok(())),
+        Ok(())
+    );
+    assert!(policy::snapshot_artifacts(true, false, true, true));
+    assert!(!policy::snapshot_artifacts(true, true, true, true));
+    assert!(!policy::snapshot_artifacts(true, false, true, false));
+    for (eligible, parent, child) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        assert_eq!(
+            policy::finish_artifact(
+                eligible,
+                parent,
+                child,
+                || -> Result<Option<u8>, String> { panic!("probe") },
+                |_| panic!("read")
+            ),
+            Ok(None)
+        );
+    }
+    assert_eq!(
+        policy::finish_artifact(
+            true,
+            false,
+            false,
+            || Err("unsafe".into()),
+            |_: u8| panic!("read")
+        ),
+        Err("unsafe".into())
+    );
+    assert_eq!(
+        policy::finish_artifact(true, false, false, || Ok(None), |_: u8| panic!("absent")),
+        Ok(None)
+    );
+    for result in [Ok("v1".to_string()), Err("unreadable".to_string())] {
+        assert_eq!(
+            policy::finish_artifact(
+                true,
+                false,
+                false,
+                || Ok(Some(3)),
+                |p| {
+                    assert_eq!(p, 3);
+                    result.clone()
+                }
+            ),
+            Ok(Some(result))
+        );
+    }
+    assert_eq!(policy::previous_terminal(Some((9, true))), None);
+    assert_eq!(policy::previous_terminal(Some((9, false))), Some(9));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recovery_stops_at_failed_save_and_keeps_the_read_capability() {
     use std::cell::Cell;
     struct Guard<'a>(&'a Cell<bool>);

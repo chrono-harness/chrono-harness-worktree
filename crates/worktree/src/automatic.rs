@@ -3773,43 +3773,38 @@ impl Manager {
             }
         }
     }
+    // verus-boundary 6cd2744b942a9d93e409ff8822245876af78bd10f189151feee9009f769cf34a Read adopted birth and receipt JSON and provide both native lease checks and inventory access to release_interrupted_birth.
     fn release_birth_recovery(&self, i: usize, lease: &Lease) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         let e = &self.ledger.entries[i];
-        if !matches!(
+        policy::release_interrupted_birth(
             e.adopted_birth,
-            Some(AdoptedBirth::InterruptedNotEstablished)
-        ) {
-            return Ok(());
-        }
-        // The original producer and its registered descendants have been
-        // excluded. The durable fact preserves its unknown outcome; releasing
-        // this recovery role does not manufacture a creation or task result.
-        lease.stable()?;
-        let source = Path::new(
-            e.enrollment["receipt"]["source_root"]
-                .as_str()
-                .ok_or("birth original source root")?,
-        );
-        let report = e.enrollment["receipt"]["report_path"]
-            .as_str()
-            .ok_or("birth original report path")?;
-        relative_path(report)?;
-        if let Some(inventory) = crate::retention::Inventory::adopted(source)? {
-            inventory.reference_paths(&format!("recovery:{report}"), &[])?;
-        }
-        lease.stable()
+            e.enrollment["receipt"]["source_root"].as_str(),
+            e.enrollment["receipt"]["report_path"].as_str(),
+            || lease.stable(),
+            relative_path,
+            |source, report| {
+                policy::with_pending(
+                    crate::retention::Inventory::adopted(Path::new(source))?,
+                    (),
+                    |inventory| inventory.reference_paths(&format!("recovery:{report}"), &[]),
+                )
+            },
+            || lease.stable(),
+        )
     }
+    // verus-boundary 298f8a6042640e2e2cf2c332c6a56e13e51ed60fbb0f9a80b3374ade22e4d1cb Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
     fn reconcile_birth(&mut self, r: &mut Runner, i: usize, lease: &Lease) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         let e = self.ledger.entries[i].clone();
-        if e.adopted_birth.is_some() {
-            self.birth_ready(&e)?;
+        if !policy::birth_recovery_needed(
+            e.adopted_birth.is_some(),
+            e.enrollment["kind"].as_str(),
+            !e.enrollment["sealed_receipt"].is_null(),
+            !e.enrollment["recovered_receipt"].is_null(),
+            || self.birth_ready(&e),
+        )? {
             return self.release_birth_recovery(i, lease);
-        }
-        if e.enrollment["kind"] != "birth"
-            || !e.enrollment["sealed_receipt"].is_null()
-            || !e.enrollment["recovered_receipt"].is_null()
-        {
-            return self.birth_ready(&e);
         }
         lease.stable()?;
         let head = r.oid(&e.path, "HEAD")?;
@@ -3820,9 +3815,10 @@ impl Manager {
         let inputs: BTreeMap<String, Option<String>> =
             serde_json::from_value(e.enrollment["policy_inputs"].clone())
                 .map_err(|_| "birth original policy inputs")?;
-        if self.target_policy_inputs(r, &e.path, original_head)? != inputs {
-            return Err("birth original policy bindings changed; preserve enrollment".into());
-        }
+        policy::require_match(
+            self.target_policy_inputs(r, &e.path, original_head)? == inputs,
+            "birth original policy bindings changed; preserve enrollment".to_owned(),
+        )?;
         let report_path = e.enrollment["receipt"]["report_path"]
             .as_str()
             .ok_or("birth original report path")?;
@@ -3835,69 +3831,77 @@ impl Manager {
         // Reuse an already-published reconciliation on repeated interruption.
         // Its original missing/partial outcome is immutable, even if another
         // report becomes available later.
-        let receipt = match fs::read(&physical) {
-            Ok(bytes) => {
+        let receipt = policy::reconcile_file(
+            fs::read(&physical)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+            |bytes| {
                 let original = json(&bytes)?;
-                if original["schema"] != "chrono-worktree-interrupted-birth/v2"
-                    || original["binding"] != binding
-                {
-                    return Err("interrupted birth reconciliation binding changed".into());
-                }
-                self.verify_inputs(&original)?;
-                Receipt {
+                policy::reconciled_birth(
+                    original["schema"].as_str(),
+                    original["binding"] == binding,
+                    || self.verify_inputs(&original),
+                )?;
+                Ok(Receipt {
                     path: format!("{}{name}", self.inputs.policy.state_directory),
                     sha256: sha256(&bytes),
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                })
+            },
+            || {
                 relative_path(report_path)?;
-                if !report_path.starts_with(&r.config.report_directory) {
-                    return Err(
-                        "birth original report is outside registered lifecycle evidence".into(),
-                    );
-                }
-                let source = Path::new(
-                    e.enrollment["receipt"]["source_root"]
-                        .as_str()
-                        .ok_or("birth original source root")?,
-                );
+                let source = Path::new(policy::birth_report_source(
+                    report_path.starts_with(&r.config.report_directory),
+                    e.enrollment["receipt"]["source_root"].as_str(),
+                )?);
                 let original_path = no_symlink_parents(source, report_path)?;
-                let original_result = match fs::read(&original_path) {
-                    Ok(bytes) => {
-                        value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?})
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        value!({"presence":"absent"})
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                let token = e.enrollment["receipt"]["token"].as_str();
-                if let Some(token) = token {
-                    relative_path(token)?;
-                }
-                let sealed_original = token
-                    .map(|t| {
+                let original_result = policy::reconcile_file(
+                    fs::read(&original_path)
+                        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+                    |bytes| {
+                        Ok(
+                            value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?}),
+                        )
+                    },
+                    || Ok(value!({"presence":"absent"})),
+                )?;
+                let sealed_original =
+                    policy::with_pending(e.enrollment["receipt"]["token"].as_str(), None, |t| {
+                        relative_path(t)?;
                         self.result_input(
                             &format!("{}birth-{t}.json", self.inputs.policy.state_directory),
                             None,
                         )
-                    })
-                    .transpose()?;
+                        .map(Some)
+                    })?;
                 self.immutable(&name, &value!({"schema":"chrono-worktree-interrupted-birth/v2","binding":binding,
                     "original_report":{"source_root":source,"path":report_path,"result":original_result},
                     "unreferenced_original_receipt":sealed_original,"original_outcome":"not-established",
-                    "state":"registered-consumers-quiescent","terminal_handoff":"not-claimed","task_completion":"not-claimed"}))?
-            }
-            Err(error) => return Err(error.to_string()),
-        };
+                    "state":"registered-consumers-quiescent","terminal_handoff":"not-claimed","task_completion":"not-claimed"}))
+            },
+        )?;
         // Publication and ledger attachment can themselves be interrupted.
         self.check_entry(r, &e, &head, None)?;
         lease.stable()?;
-        self.ledger.entries[i].enrollment["recovered_receipt"] = value!(receipt);
-        self.ledger.entries[i].adopted_birth = Some(AdoptedBirth::InterruptedNotEstablished);
-        self.save()?;
-        self.release_birth_recovery(i, lease)
+        policy::record_recovery(
+            self,
+            receipt,
+            |manager, receipt| {
+                manager.ledger.entries[i].enrollment["recovered_receipt"] = value!(receipt);
+                manager.ledger.entries[i].adopted_birth =
+                    Some(AdoptedBirth::InterruptedNotEstablished);
+                Ok::<_, String>(manager)
+            },
+            |manager| {
+                manager.save()?;
+                Ok(manager)
+            },
+            |manager| {
+                manager.release_birth_recovery(i, lease)?;
+                Ok(manager)
+            },
+        )?;
+        Ok(())
     }
+    // verus-boundary e13b146420611fc375e1169da31a0383764ce9af8aa91b1971d24e8bb9141780 Serialize one native JSON original with its newline and derive the receipt hash from the same published bytes.
     fn immutable(&self, name: &str, v: &Value) -> Result<Receipt, String> {
         relative_path(name)?;
         let path = format!("{}{name}", self.inputs.policy.state_directory);
@@ -3909,6 +3913,7 @@ impl Manager {
             sha256: sha256(&b),
         })
     }
+    // verus-boundary 9b1c7bcf1f2b9f85eff5c49db39a90b02116c250af30c46e26abad97086ea689 Supply namespace and gate guards, inventory operations, target and bytes to reuse_original, original_owner and publish_automatic.
     fn publish_original(
         &self,
         path: &str,
@@ -3916,71 +3921,83 @@ impl Manager {
         receipt: Option<&Value>,
         reuse: bool,
     ) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         self._namespace.stable()?;
-        if let Some(lease) = &self._gate.lease {
-            lease.stable()?;
-        }
+        policy::with_pending(self._gate.lease.as_ref(), (), |lease| lease.stable())?;
         let root = &self.inputs.policy.coordinator_root;
         let target = no_symlink_parents(root, path)?;
-        if reuse && target.exists() {
-            if crate::recovery::state_bytes(root, path)? != bytes {
-                return Err("retained lifecycle input changed".into());
-            }
-            return Ok(());
-        }
-        let inventory = match crate::retention::Inventory::adopted(root)? {
-            Some(owner) if owner.accepts("lifecycle-original", path)? => Some(owner),
-            _ => None,
-        };
-        if let Some(inventory) = inventory {
-            let dependencies = receipt
-                .map(|v| crate::recovery::original_paths(root, v))
-                .transpose()?
-                .unwrap_or_default();
-            let publication = inventory.create_referenced(
-                "lifecycle-original",
-                path,
-                &self.original_role()?,
-                value!({"kind":"automatic-original","completion":"not-established"}),
-            )?;
-            publication.replace_file(&target, bytes)?;
-            crate::retention::Inventory::adopted(root)?
-                .ok_or("automatic original retention disappeared")?
-                .dependencies_paths(path, &dependencies)?;
-            publication.complete(value!({"kind":"automatic-original","publication":"complete"}))?;
-        } else {
-            write_bytes(&target, bytes, true)?;
-        }
-        Ok(())
+        policy::reuse_original(
+            reuse,
+            || target.exists(),
+            || Ok(crate::recovery::state_bytes(root, path)? == bytes),
+            || {
+                let owner = policy::original_owner(
+                    crate::retention::Inventory::adopted(root),
+                    |inventory| inventory.accepts("lifecycle-original", path),
+                );
+                policy::publish_automatic(
+                    owner,
+                    || {
+                        policy::with_pending(receipt, Vec::new(), |v| {
+                            crate::recovery::original_paths(root, v)
+                        })
+                    },
+                    |inventory| {
+                        inventory.create_referenced(
+                            "lifecycle-original",
+                            path,
+                            &self.original_role()?,
+                            value!({"kind":"automatic-original","completion":"not-established"}),
+                        )
+                    },
+                    |publication| publication.replace_file(&target, bytes),
+                    |dependencies| {
+                        crate::retention::Inventory::adopted(root)?
+                            .ok_or("automatic original retention disappeared")?
+                            .dependencies_paths(path, &dependencies)
+                    },
+                    |publication| {
+                        publication.complete(
+                            value!({"kind":"automatic-original","publication":"complete"}),
+                        )
+                    },
+                    || write_bytes(&target, bytes, true),
+                )
+            },
+        )
     }
+    // verus-boundary e62aaa6dc67b356ce53c396237cf8cafd0fd92cf5f618a90bb31595fdf93ff02 Hold the native reader while reconcile_file selects validated JSON reuse and dependency binding or exclusive publication.
     fn immutable_reconciled(&self, name: &str, value: &Value) -> Result<Receipt, String> {
+        use crate::verified_lifecycle as policy;
         let path = format!("{}{name}", self.inputs.policy.state_directory);
-        let physical = no_symlink_parents(&self.inputs.policy.coordinator_root, &path)?;
-        let _input = crate::retention::read_guard(&self.inputs.policy.coordinator_root, &path)?;
-        match fs::read(&physical) {
-            Ok(bytes) => {
-                if json(&bytes)? != *value {
-                    return Err("interrupted use reconciliation receipt changed".into());
-                }
-                if let Some(inventory) =
-                    crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root)?
-                {
-                    inventory.dependencies_paths(
-                        &path,
-                        &crate::recovery::original_paths(
-                            &self.inputs.policy.coordinator_root,
-                            value,
-                        )?,
-                    )?;
-                }
+        let root = &self.inputs.policy.coordinator_root;
+        let physical = no_symlink_parents(root, &path)?;
+        let _input = crate::retention::read_guard(root, &path)?;
+        policy::reconcile_file(
+            fs::read(&physical)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+            |bytes| {
+                policy::require_match(
+                    json(&bytes)? == *value,
+                    "interrupted use reconciliation receipt changed".to_owned(),
+                )?;
+                policy::with_pending(
+                    crate::retention::Inventory::adopted(root)?,
+                    (),
+                    |inventory| {
+                        inventory.dependencies_paths(
+                            &path,
+                            &crate::recovery::original_paths(root, value)?,
+                        )
+                    },
+                )?;
                 Ok(Receipt {
                     path,
                     sha256: sha256(&bytes),
                 })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.immutable(name, value),
-            Err(e) => Err(e.to_string()),
-        }
+            },
+            || self.immutable(name, value),
+        )
     }
     // verus-boundary e54f6f229ac5b6580fe5b74a95d70853941a6ec1d4e329dc8ef35ea0aa85dfff Supply retained bytes, observed SHA-256 and the JSON input verifier to lifecycle_bytes.
     fn receipt(&self, receipt: &Receipt) -> Result<Vec<u8>, String> {
@@ -3999,6 +4016,7 @@ impl Manager {
         crate::recovery::retained_input(&self.inputs.policy.coordinator_root, path, bytes, format)
     }
     /// Preserve partial/unsealed bytes independently of their mutable source.
+    // verus-boundary b2475cd0ecb86df913eae735fdead1ec87b944825e633ea847e30d77519fdf60 Derive the native content address, publish reusable bytes and serialize their retained input descriptor.
     fn retain_bytes(&self, bytes: &[u8]) -> Result<Value, String> {
         let path = format!(
             "{}input-{}.bin",
@@ -4008,6 +4026,7 @@ impl Manager {
         self.publish_original(&path, bytes, None, true)?;
         Ok(self.retained_input(&path, bytes, "bytes"))
     }
+    // verus-boundary d39d631fc95269069e9cb45deae85c350d709ce7be0b9eb306e257785cac76b6 Supply the coordinator root and exact original role to the nested input verifier.
     fn verify_inputs(&self, report: &Value) -> Result<(), String> {
         crate::recovery::verify_inputs_for_consumer(
             &self.inputs.policy.coordinator_root,
@@ -4015,89 +4034,117 @@ impl Manager {
             Some(&self.original_role()?),
         )
     }
+    // verus-boundary edc7a538db7144a7e48f875d96ed5b27119b720711019a77f701ee1589813e67 Supply native owner paths, kernel identity and acquisition options to managed_lease.
     fn lease(&self, e: &Entry, exclusive: bool) -> Result<Option<Lease>, String> {
-        let owner = e
-            .ownership
-            .as_ref()
-            .ok_or("enrollment has no kernel ownership; preserve legacy state")?;
-        if self._gate.lease.is_none()
-            || !owner.path.starts_with(&self.inputs.policy.state_directory)
-        {
-            return Err("enrollment lease policy mismatch".into());
-        }
-        let path = no_symlink_parents(&self.inputs.policy.coordinator_root, &owner.path)?;
-        Lease::acquire(&path, Some(&owner.id), false, exclusive, None)
+        crate::verified_lifecycle::managed_lease(
+            e.ownership.as_ref().map(|owner| {
+                (
+                    owner,
+                    owner.path.starts_with(&self.inputs.policy.state_directory),
+                )
+            }),
+            self._gate.lease.is_some(),
+            |owner| {
+                let path = no_symlink_parents(&self.inputs.policy.coordinator_root, &owner.path)?;
+                Lease::acquire(&path, Some(&owner.id), false, exclusive, None)
+            },
+        )
     }
+    // verus-boundary 8c267e960c42318f5116671209c2eb261ea1337134e9fb4d467505081bdd835b Supply native use tokens, intent fields, retained receipt, history writes and process release to recover_entries, interrupted_use_binding and record_recovery.
     fn reconcile_uses(&mut self, i: usize, lease: &Lease) -> Result<(), String> {
+        use crate::verified_lifecycle as policy;
         lease.stable()?;
         let e = self.ledger.entries[i].clone();
-        for token in &e.uses {
+        policy::recover_entries(self, e.uses.len(), |manager, index| {
+            let token = &e.uses[index];
             relative_path(token)?;
             let intent_path = format!(
                 "{}use-intent-{token}.json",
-                self.inputs.policy.state_directory
+                manager.inputs.policy.state_directory
             );
-            let intent_bytes =
-                crate::recovery::state_bytes(&self.inputs.policy.coordinator_root, &intent_path)?;
+            let intent_bytes = crate::recovery::state_bytes(
+                &manager.inputs.policy.coordinator_root,
+                &intent_path,
+            )?;
             let intent = json(&intent_bytes)?;
-            if intent["path"] != value!(e.path)
-                || intent["attachment"] != value!(e.attachment)
-                || intent["lease_path"]
-                    != value!(e.ownership.as_ref().ok_or("missing use ownership")?.path)
-                || intent["lease_id"] != value!(e.ownership.as_ref().unwrap().id)
-            {
-                return Err("interrupted use intent binding changed; preserve record".into());
-            }
-            let path = format!("{}use-{token}.json", self.inputs.policy.state_directory);
-            let original = self.result_input(&path, None)?;
-            let receipt = self.immutable_reconciled(&format!("interrupted-use-{token}.json"), &value!({
+            policy::interrupted_use_binding(
+                intent["path"] == value!(e.path),
+                intent["attachment"] == value!(e.attachment),
+                e.ownership.as_ref().map(|o| {
+                    (
+                        intent["lease_path"] == value!(o.path),
+                        intent["lease_id"] == value!(o.id),
+                    )
+                }),
+            )?;
+            let path = format!("{}use-{token}.json", manager.inputs.policy.state_directory);
+            let original = manager.result_input(&path, None)?;
+            let receipt = manager.immutable_reconciled(&format!("interrupted-use-{token}.json"), &value!({
                 "schema":"chrono-worktree-interrupted-use/v2", "path":e.path, "token":token,
                 "intent":{"path":intent_path,"sha256":sha256(&intent_bytes)}, "original_result":original,
                 "state":"registered-consumers-quiescent", "command_outcome":"result-unavailable-unless-original-proves-it",
                 "task_completion":"not-claimed", "terminal_handoff":"not-claimed"
             }))?;
-            let history = self.ledger.entries[i]
-                .enrollment
-                .as_object_mut()
-                .ok_or("enrollment object")?
-                .entry("interrupted_uses")
-                .or_insert(value!([]));
-            history
-                .as_array_mut()
-                .ok_or("interrupted use history")?
-                .push(value!(receipt));
-            self.ledger.entries[i].uses.retain(|s| s != token);
-            self.save()?;
-            // The exclusive original lease excludes every registered consumer.
-            // The recovery receipt owns the intent and process directory;
-            // releasing publication recovery makes no completion claim.
-            crate::recovery::release_managed_process_original(
-                &self.inputs.policy.coordinator_root,
-                &intent,
-            )?;
-        }
-        Ok(())
+            policy::record_recovery(
+                manager,
+                receipt,
+                |manager, receipt| {
+                    let entry = &mut manager.ledger.entries[i];
+                    let history = entry
+                        .enrollment
+                        .as_object_mut()
+                        .ok_or("enrollment object")?
+                        .entry("interrupted_uses")
+                        .or_insert(value!([]));
+                    history
+                        .as_array_mut()
+                        .ok_or("interrupted use history")?
+                        .push(value!(receipt));
+                    entry
+                        .uses
+                        .retain(|s| policy::keep_pending_result(s == token));
+                    Ok(manager)
+                },
+                |manager| {
+                    manager.save()?;
+                    Ok(manager)
+                },
+                |manager| {
+                    crate::recovery::release_managed_process_original(
+                        &manager.inputs.policy.coordinator_root,
+                        &intent,
+                    )?;
+                    Ok(manager)
+                },
+            )
+        })
     }
+    // verus-boundary 502c557a5023525992efbe8d581051ff198852aa07d53c0d1787870af22b4bb8 Serialize sealed or unsealed native inputs chosen by lifecycle_result and reconcile_file, preserving unknown unsealed outcomes.
     fn result_input(&self, path: &str, receipt: Option<&Receipt>) -> Result<Value, String> {
-        if let Some(receipt) = receipt {
-            if receipt.path != path {
-                return Err("original lifecycle result path changed".into());
-            }
-            let bytes = self.receipt(receipt)?;
-            return Ok(
-                value!({"presence":"present","sha256":sha256(&bytes),"input":self.retained_input(path, &bytes, "receipt"),"receipt":receipt}),
-            );
-        }
-        let physical = no_symlink_parents(&self.inputs.policy.coordinator_root, path)?;
-        match fs::read(physical) {
-            Ok(bytes) => Ok(
-                value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?,"original_outcome":"unknown"}),
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok(value!({"presence":"absent","original_outcome":"unknown"}))
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        use crate::verified_lifecycle as policy;
+        policy::lifecycle_result(
+            path,
+            receipt.map(|r| (r.path.as_str(), r)),
+            |r| {
+                let bytes = self.receipt(r)?;
+                Ok(
+                    value!({"presence":"present","sha256":sha256(&bytes),"input":self.retained_input(path, &bytes, "receipt"),"receipt":r}),
+                )
+            },
+            || {
+                let physical = no_symlink_parents(&self.inputs.policy.coordinator_root, path)?;
+                policy::reconcile_file(
+                    fs::read(physical)
+                        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+                    |bytes| {
+                        Ok(
+                            value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?,"original_outcome":"unknown"}),
+                        )
+                    },
+                    || Ok(value!({"presence":"absent","original_outcome":"unknown"})),
+                )
+            },
+        )
     }
     fn execute_cache(
         &mut self,
@@ -4229,6 +4276,7 @@ impl Manager {
             manager.check_entry(r, &e, &head, None)
         })
     }
+    // verus-boundary e9f885a6a8702451944de7514c43dc792f58005b9eb8b862775a1db232acd912 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
     fn finish(
         &mut self,
         r: &mut Runner,
@@ -4243,28 +4291,27 @@ impl Manager {
         let i = self
             .current_entry(&target)
             .ok_or("worktree is not enrolled; use exact import for existing work")?;
-        let _lease = if self.ledger.entries[i].ownership.is_some() {
-            let lease = self
-                .lease(&self.ledger.entries[i], true)?
-                .ok_or("worktree has live registered consumers; preserve it")?;
-            self.reconcile_uses(i, &lease)?;
-            self.reconcile_birth(r, i, &lease)?;
-            Some(lease)
-        } else {
-            None
-        };
+        let _lease = crate::verified_lifecycle::finish_recovery(
+            self.ledger.entries[i].ownership.is_some(),
+            &mut *self,
+            |manager| manager.lease(&manager.ledger.entries[i], true),
+            |manager, lease| {
+                manager.reconcile_uses(i, lease)?;
+                Ok(manager)
+            },
+            |manager, lease| manager.reconcile_birth(r, i, lease),
+        )?;
         let e = self.ledger.entries[i].clone();
-        if let Some(error) = finish_error(
+        use crate::verified_lifecycle as policy;
+        let denied = finish_error(
             e.cache_only,
             dispose_evidence,
             pin.is_some(),
             &e.status,
             e.uses.len(),
             self.inputs.policy.allow_evidence_disposal,
-        ) {
-            return Err(error.into());
-        }
-        if e.cache_only {
+        );
+        if policy::finish_route(e.cache_only, denied)? {
             let head = r.oid(&target, "HEAD")?;
             self.check_entry(r, &e, &head, None)?;
             let owner = e.ownership.as_ref().ok_or("main cache ownership missing")?;
@@ -4278,23 +4325,40 @@ impl Manager {
                     "worktree_removal":"not-authorized","task_completion":"not-claimed"
                 }),
             )?;
-            report["main_cache_release"] = value!(receipt);
-            self.ledger.entries[i]
-                .enrollment
-                .as_object_mut()
-                .ok_or("enrollment object")?
-                .entry("main_cache_releases")
-                .or_insert(value!([]))
-                .as_array_mut()
-                .ok_or("main cache release history")?
-                .push(value!(receipt));
-            self.ledger.entries[i].enrollment["cache_release"] = value!(receipt);
-            let owner = self.ledger.entries[i].ownership.as_mut().unwrap();
-            owner.generation = generation;
-            owner.cache_pending = true;
-            self.save()?;
-            crate::recovery::bind_report_inputs(&self.inputs.policy.coordinator_root, report)?;
-            report["worktree_removal"] = value!("preserved");
+            policy::record_recovery(
+                (&mut *self, &mut *report),
+                receipt,
+                |(manager, report), receipt| {
+                    report["main_cache_release"] = value!(receipt);
+                    manager.ledger.entries[i]
+                        .enrollment
+                        .as_object_mut()
+                        .ok_or("enrollment object")?
+                        .entry("main_cache_releases")
+                        .or_insert(value!([]))
+                        .as_array_mut()
+                        .ok_or("main cache release history")?
+                        .push(value!(receipt));
+                    manager.ledger.entries[i].enrollment["cache_release"] = value!(receipt);
+                    let owner = manager.ledger.entries[i].ownership.as_mut().unwrap();
+                    owner.generation = generation;
+                    owner.cache_pending = true;
+
+                    Ok::<_, String>((manager, report))
+                },
+                |(manager, report)| {
+                    manager.save()?;
+                    Ok((manager, report))
+                },
+                |(manager, report)| {
+                    crate::recovery::bind_report_inputs(
+                        &manager.inputs.policy.coordinator_root,
+                        report,
+                    )?;
+                    report["worktree_removal"] = value!("preserved");
+                    Ok((manager, report))
+                },
+            )?;
             return Ok(());
         }
         self.birth_ready(&e)?;
@@ -4304,39 +4368,46 @@ impl Manager {
             &self.inputs.policy.coordinator_root,
             &self.inputs.policy.retained_ref,
         )?;
-        if let Some(pin) = pin {
-            facts::full_oid(pin)?;
-            if pin != retained_commit {
-                return Err("verified landing pin differs from retained reference".into());
-            }
-        }
-        let artifact_generations =
-            if artifacts_only && !dispose_evidence && self.idle_mode(&e) && _lease.is_some() {
-                let mut generations = BTreeMap::new();
-                let config: crate::Config = decode(&self.inputs.config_bytes)?;
-                for artifact in &self.inputs.policy.artifacts {
+        policy::landing_pin(pin, &retained_commit, facts::full_oid)?;
+        let artifact_generations = if policy::snapshot_artifacts(
+            artifacts_only,
+            dispose_evidence,
+            self.idle_mode(&e),
+            _lease.is_some(),
+        ) {
+            let mut generations = BTreeMap::new();
+            let config: crate::Config = decode(&self.inputs.config_bytes)?;
+            let artifacts = &self.inputs.policy.artifacts;
+            policy::recover_entries(
+                (&mut generations, &mut *report),
+                artifacts.len(),
+                |(saved, result), n| {
+                    let artifact = &artifacts[n];
                     let name = &artifact.path;
-                    if !select_artifact(&artifact.disposition, true, false)
-                        || config.report_directory.starts_with(name)
-                        || name.starts_with(&config.report_directory)
-                    {
-                        continue;
-                    }
-                    let path = no_symlink_parents(&target, name.trim_end_matches('/'))?;
-                    if retirement::absent(&path)? {
-                        continue;
-                    }
-                    match artifact_disposal::artifact_generation(&path) {
-                        Ok(generation) => {
-                            generations.insert(name.clone(), generation);
+                    let observation = policy::finish_artifact(
+                        select_artifact(&artifact.disposition, true, false),
+                        config.report_directory.starts_with(name),
+                        name.starts_with(&config.report_directory),
+                        || {
+                            let path = no_symlink_parents(&target, name.trim_end_matches('/'))?;
+                            Ok((!retirement::absent(&path)?).then_some(path))
+                        },
+                        |path| artifact_disposal::artifact_generation(&path),
+                    )?;
+                    match observation {
+                        Some(Ok(generation)) => {
+                            saved.insert(name.clone(), generation);
                         }
-                        Err(error) => report["preserved_artifacts"][name] = value!(error),
+                        Some(Err(error)) => result["preserved_artifacts"][name] = value!(error),
+                        None => (),
                     }
-                }
-                Some(generations)
-            } else {
-                None
-            };
+                    Ok::<_, String>((saved, result))
+                },
+            )?;
+            Some(generations)
+        } else {
+            None
+        };
         let receipt=self.immutable(&format!("terminal-{token}.json"),&value!({
             "schema":"chrono-worktree-terminal/v1","path":target,"branch":e.current_branch(),"head":head,"attachment":e.attachment,
             "policy_sha256":self.policy_binding(&e)?.policy_sha256,"retained_ref":self.inputs.policy.retained_ref,"retained_commit":retained_commit,
@@ -4345,7 +4416,9 @@ impl Manager {
             "handoff":"caller-joined-owned-jobs-and-established-completion","report_path":report["report_path"]
         }))?;
         self.stable(r)?;
-        if let Some(old) = e.terminal.as_ref().filter(|old| old.established.is_none()) {
+        if let Some(old) =
+            policy::previous_terminal(e.terminal.as_ref().map(|t| (t, t.established.is_some())))
+        {
             let history = self.ledger.entries[i]
                 .enrollment
                 .as_object_mut()
@@ -4367,16 +4440,29 @@ impl Manager {
             established: None,
         };
         terminal.established = Some(crate::document::digest(&e.terminal_facts(&terminal))?);
-        self.ledger.entries[i].terminal = Some(terminal);
-        self.ledger.entries[i].status = "terminal".into();
-        self.progress(
-            i,
-            crate::verified_lifecycle::CleanupStage::Pending,
-            "terminal handoff recorded; cleanup not completed",
-            report,
+        policy::record_recovery(
+            (&mut *self, &mut *report),
+            terminal,
+            |(manager, report), terminal| {
+                manager.ledger.entries[i].terminal = Some(terminal);
+                manager.ledger.entries[i].status = "terminal".into();
+                manager.progress(
+                    i,
+                    policy::CleanupStage::Pending,
+                    "terminal handoff recorded; cleanup not completed",
+                    report,
+                )?;
+                Ok::<_, String>((manager, report))
+            },
+            |(manager, report)| {
+                manager.save()?;
+                Ok((manager, report))
+            },
+            |(manager, report)| {
+                report["terminal_receipt"] = value!(receipt);
+                Ok((manager, report))
+            },
         )?;
-        self.save()?;
-        report["terminal_receipt"] = value!(receipt);
         Ok(())
     }
     fn drain_entries(
@@ -6108,6 +6194,7 @@ fn verify_explicit_git_removal(
 
 /// Preserve the original producer report at the surviving anchor before admitting use/finish.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f9f6ca98fcc033e7404bf335d87420e86cc53c389d496a74053f7763ade46253 Supply native manager, enrollment and report fields to with_pending, seal_enrollment and sealed_birth and persist the resulting receipt.
 pub(crate) fn seal_birth(
     r: &mut Runner,
     root: &Path,
@@ -6117,29 +6204,32 @@ pub(crate) fn seal_birth(
 ) -> Result<(), String> {
     let token = report["lock_reason"].as_str().ok_or("birth token")?;
     let target = Path::new(report["destination"].as_str().ok_or("birth destination")?);
-    let Some(mut manager) = Manager::open(r, root, config_path, bytes, token, target, false, true)?
-    else {
-        return Ok(());
-    };
-    let i = manager
-        .current_entry(target)
-        .ok_or("birth enrollment missing")?;
-    if manager.ledger.entries[i].status != "active"
-        || manager.ledger.entries[i].enrollment["kind"] != "birth"
-        || manager.ledger.entries[i].enrollment["receipt"]["report_path"] != report["report_path"]
-    {
-        return Err("birth enrollment changed before receipt publication".into());
-    }
-    if !matches!(report["status"].as_str(), Some("created" | "reconstructed"))
-        || report["destination"] != value!(target)
-        || report["branch_ref"] != manager.ledger.entries[i].branch
-    {
-        return Err("birth receipt does not establish this enrollment".into());
-    }
-    let receipt = manager.immutable(&format!("birth-{token}.json"), report)?;
-    manager.ledger.entries[i].enrollment["sealed_receipt"] = value!(receipt);
-    manager.ledger.entries[i].adopted_birth = Some(AdoptedBirth::Established);
-    manager.save()
+    use crate::verified_lifecycle as policy;
+    policy::with_pending(
+        Manager::open(r, root, config_path, bytes, token, target, false, true)?,
+        (),
+        |mut manager| {
+            let i = manager
+                .current_entry(target)
+                .ok_or("birth enrollment missing")?;
+            let entry = &manager.ledger.entries[i];
+            policy::seal_enrollment(
+                &entry.status,
+                entry.enrollment["kind"].as_str(),
+                entry.enrollment["receipt"]["report_path"] == report["report_path"],
+            )?;
+            let fact = policy::sealed_birth(
+                report["status"].as_str(),
+                report["destination"] == value!(target),
+                report["branch_ref"].as_str(),
+                &entry.branch,
+            )?;
+            let receipt = manager.immutable(&format!("birth-{token}.json"), report)?;
+            manager.ledger.entries[i].enrollment["sealed_receipt"] = value!(receipt);
+            manager.ledger.entries[i].adopted_birth = fact;
+            manager.save()
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
