@@ -25,9 +25,9 @@ pub(crate) fn unresolved_fetch_report(
 #[cfg(not(verus_keep_ghost))]
 use crate::document::decode;
 #[cfg(not(verus_keep_ghost))]
-use crate::facts;
-#[cfg(not(verus_keep_ghost))]
 use crate::recovery::{self, Evidence, ExpectedResult};
+#[cfg(not(verus_keep_ghost))]
+use crate::{facts, verified_lifecycle as policy};
 #[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
@@ -54,6 +54,7 @@ struct Intent {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 36b2471e355207207fcfb0bd2eaa98d6a0b25dab78e43ac42446eb9d192473e9 Forward the fetch wire schema, field list and file suffix to the original publisher.
 pub(crate) fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
     recovery::publish_fields(
         root,
@@ -78,6 +79,7 @@ pub(crate) fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 01825cd474a70a35846169f36ff8de0862e8d592d7802b63b25900235ee81c94 Decode the intent and config, supply native path, digest and prefix observations to fetch_identity and fetch_addresses, then check the Git OID and observe the result.
 pub(crate) fn inspect(
     root: &Path,
     config_path: &str,
@@ -90,23 +92,29 @@ pub(crate) fn inspect(
     let (bytes, descriptor) = recovery::read_intent(root, path, digest, report)?;
     let intent: Intent = decode(&bytes)?;
     let config: crate::Config = decode(config_bytes)?;
-    if intent.schema != "chrono-worktree-fetch-intent/v1"
-        || !matches!(intent.operation.as_str(), "start" | "reconstruct")
-        || intent.source_root != root.to_str().ok_or("source root is not UTF-8")?
-        || intent.config_path != config_path
-        || intent.config_sha256 != crate::document::sha256(config_bytes)
-        || intent.source_registry_digest.is_empty()
-        || intent.remote != config.remote
-        || !intent.target_ref.starts_with("refs/heads/")
-        || !intent
-            .lock_reason
-            .starts_with(&format!("{}-", intent.operation))
-        || intent.fetch_ref != format!("refs/chrono-harness/fetch/{}", intent.lock_reason)
-        || intent.report_path != format!("{}{}.json", config.report_directory, intent.lock_reason)
-        || path != format!("{}.fetch-intent.json", intent.report_path)
-    {
-        return Err("interrupted-fetch/configuration identity mismatch".into());
-    }
+    policy::fetch_identity(
+        &intent.schema,
+        &intent.operation,
+        &intent.source_root,
+        root.to_str(),
+        &intent.config_path,
+        config_path,
+        &intent.config_sha256,
+        &crate::document::sha256(config_bytes),
+        &intent.source_registry_digest,
+        &intent.remote,
+        &config.remote,
+    )?;
+    policy::fetch_addresses(
+        &intent.operation,
+        intent.target_ref.starts_with("refs/heads/"),
+        &intent.lock_reason,
+        |prefix| intent.lock_reason.starts_with(prefix),
+        &intent.fetch_ref,
+        &config.report_directory,
+        &intent.report_path,
+        path,
+    )?;
     facts::full_oid(&intent.source_commit)?;
     recovery::observe_result(
         root,

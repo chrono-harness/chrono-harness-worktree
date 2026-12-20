@@ -57,7 +57,7 @@ pub(crate) mod child_io;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 #[cfg(not(verus_keep_ghost))]
-use crate::{ownership, process_fds, retention_session};
+use crate::{ownership, process_fds, removal, retention_session};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;
@@ -2373,6 +2373,333 @@ pub fn collect_rights<T,S,Q,R>(initial: S, query: Q, receive: R)
         }
         state = next;
         received = all;
+    }
+}
+
+/// A missing policy is optional. Other metadata errors retain their diagnostic.
+pub fn removal_policy(metadata: Result<(),(bool,String)>) -> (out: Result<bool,String>)
+    ensures out == match metadata {
+        Ok(()) => Ok(true),
+        Err((missing,e)) => if missing { Ok(false) } else { Err(e) },
+    },
+{
+    match metadata {
+        Ok(()) => Ok(true),
+        Err((true,_)) => Ok(false),
+        Err((false,e)) => Err(e),
+    }
+}
+
+pub fn removal_scope<S,D,T,O,R,B>(policy: Result<bool,String>, open: O, read: R, bind: B)
+    -> (out: Result<Option<T>,String>)
+    where O: FnOnce() -> Result<(S,bool),String>, R: FnOnce(S) -> Result<(S,Vec<D>),String>,
+        B: FnOnce(S,Vec<D>) -> Result<T,String>,
+    requires open.requires(()), forall|s:S| read.requires((s,)),
+        forall|s:S,v:Vec<D>| v.len() > 0 ==> bind.requires((s,v)),
+    ensures match policy {
+        Err(e) => out == Err(e),
+        Ok(false) => out == Ok(None),
+        Ok(true) => (out.is_err() && open.ensures((),Err(out->Err_0))) ||
+            (exists|s:S,granted:bool| #[trigger] open.ensures((),Ok((s,granted))) &&
+                if !granted { out == Ok(None) }
+                else {
+                    (out.is_err() && read.ensures((s,),Err(out->Err_0))) ||
+                    (exists|t:S,fds:Vec<D>| #[trigger] read.ensures((s,),Ok((t,fds))) &&
+                        if fds.len() == 0 {
+                            out.is_err() && (out->Err_0)@ == "missing removal descriptors"@
+                        } else { match out {
+                            Ok(Some(v)) => bind.ensures((t,fds),Ok(v)),
+                            Ok(None) => false,
+                            Err(e) => bind.ensures((t,fds),Err(e)),
+                        } })
+                }),
+    },
+{
+    if !policy? { return Ok(None); }
+    let (s,granted) = open()?;
+    if !granted { return Ok(None); }
+    let (session,fds) = read(s)?;
+    match removal::require_descriptors(fds.len()) {
+        Err(e) => return Err(e.to_string()),
+        Ok(()) => (),
+    }
+    Ok(Some(bind(session,fds)?))
+}
+
+pub fn fetch_identity(schema: &str, operation: &str, source: &str, root: Option<&str>,
+    config: &str, expected_config: &str, hash: &str, expected_hash: &str, registry: &str,
+    remote: &str, expected_remote: &str) -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (schema@ == "chrono-worktree-fetch-intent/v1"@ &&
+            (operation@ == "start"@ || operation@ == "reconstruct"@) &&
+            root.is_some() && source@ == root.unwrap()@ && config@ == expected_config@ &&
+            hash@ == expected_hash@ && registry@ != ""@ && remote@ == expected_remote@),
+        out.is_err() ==> (out->Err_0)@ == if schema@ == "chrono-worktree-fetch-intent/v1"@ &&
+            (operation@ == "start"@ || operation@ == "reconstruct"@) && root.is_none() {
+                "source root is not UTF-8"@
+            } else { "interrupted-fetch/configuration identity mismatch"@ },
+{
+    if schema == "chrono-worktree-fetch-intent/v1" && (operation == "start" || operation == "reconstruct") {
+        let r = match root {
+            Some(r) => r,
+            None => return Err("source root is not UTF-8".to_string()),
+        };
+        if source == r && config == expected_config && hash == expected_hash
+            && registry != "" && remote == expected_remote { return Ok(()); }
+    }
+    Err("interrupted-fetch/configuration identity mismatch".to_string())
+}
+
+pub fn fetch_addresses<F>(operation: &str, heads: bool, reason: &str, prefix: F,
+    reference: &str, directory: &str, report: &str, path: &str) -> (out: Result<(),String>)
+    where F: FnOnce(&str) -> bool,
+    requires forall|s:&str| prefix.requires((s,)),
+    ensures
+        out.is_err() ==> (out->Err_0)@ == "interrupted-fetch/configuration identity mismatch"@,
+        !heads ==> out.is_err(),
+        heads ==> exists|s:&str,accepted:bool| #[trigger] prefix.ensures((s,),accepted)
+            && s@ == operation@ + "-"@ && out.is_ok() == (accepted &&
+                reference@ == "refs/chrono-harness/fetch/"@ + reason@ &&
+                report@ == directory@ + reason@ + ".json"@ &&
+                path@ == report@ + ".fetch-intent.json"@),
+{
+    if heads {
+        let mut start = operation.to_string();
+        start.push_str("-");
+        if prefix(start.as_str()) {
+            let mut expected_ref = "refs/chrono-harness/fetch/".to_string();
+            expected_ref.push_str(reason);
+            let mut expected = directory.to_string();
+            expected.push_str(reason);
+            expected.push_str(".json");
+            if reference == expected_ref.as_str() && report == expected.as_str() {
+                expected.push_str(".fetch-intent.json");
+                if path == expected.as_str() { return Ok(()); }
+            }
+        }
+    }
+    Err("interrupted-fetch/configuration identity mismatch".to_string())
+}
+
+pub fn remote_admission(branch: &str, retained: &str, target: &str,
+    feature: bool, integration: bool, endpoint: &str, option: bool, controls: bool)
+    -> (out: Result<(),String>)
+    ensures
+        if retained@ != target@ || branch@ == target@ || !(feature || integration) {
+            out.is_err() && (out->Err_0)@ ==
+                "remote cleanup requires a registered work branch and the distinct configured target"@
+        } else if endpoint@ == ""@ || option || controls {
+            out.is_err() && (out->Err_0)@ == "invalid expected remote push URL"@
+        } else { out == Ok(()) },
+{
+    if retained != target || branch == target || (!feature && !integration) {
+        return Err("remote cleanup requires a registered work branch and the distinct configured target".to_string());
+    }
+    if endpoint == "" || option || controls {
+        return Err("invalid expected remote push URL".to_string());
+    }
+    Ok(())
+}
+
+pub fn remote_endpoint(first: Option<&str>, second: Option<&str>, url: &str)
+    -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (first.is_some() && first.unwrap()@ == url@ && second.is_none()),
+        out.is_err() ==> (out->Err_0)@ == "remote must have exactly the expected push URL"@,
+{
+    if !single_endpoint(first,second,url) {
+        return Err("remote must have exactly the expected push URL".to_string());
+    }
+    Ok(())
+}
+
+pub enum RemoteStep { Endpoint, Saved, Stable, Push(&'static str) }
+
+/// Keep the native dispatcher as state, so each callback consumes the result
+/// of its predecessor. An explicit retry may omit push but never the checks.
+#[verifier::prophetic]
+pub open spec fn dispatch_result<S,F>(state: S, absent: bool, run: F, out: Result<S,String>) -> bool
+    where F: Fn(S,RemoteStep) -> Result<S,String>,
+{
+    (out.is_err() && run.ensures((state,RemoteStep::Stable),out)) ||
+        (exists|a:S| #[trigger] run.ensures((state,RemoteStep::Stable),Ok(a)) &&
+            ((out.is_err() && run.ensures((a,RemoteStep::Saved),out)) ||
+            (exists|b:S| #[trigger] run.ensures((a,RemoteStep::Saved),Ok(b)) &&
+                ((out.is_err() && run.ensures((b,RemoteStep::Endpoint),out)) ||
+                (exists|c:S| #[trigger] run.ensures((b,RemoteStep::Endpoint),Ok(c)) &&
+                    if absent { out == Ok(c) } else {
+                        run.ensures((c,RemoteStep::Push("attempted-unverified")),out)
+                    })))))
+}
+
+pub fn remote_dispatch<S,F>(state: S, absent: bool, run: &F) -> (out: Result<S,String>)
+    where F: Fn(S,RemoteStep) -> Result<S,String>,
+    requires forall|s:S,a:RemoteStep| run.requires((s,a)),
+    ensures dispatch_result(state,absent,*run,out),
+{
+    let stable = run(state,RemoteStep::Stable)?;
+    let saved = run(stable,RemoteStep::Saved)?;
+    let checked = run(saved,RemoteStep::Endpoint)?;
+    if absent { Ok(checked) } else { run(checked,RemoteStep::Push("attempted-unverified")) }
+}
+
+#[verifier::prophetic]
+pub open spec fn final_result<S,F>(state: S, present: bool, run: F, out: Result<S,String>) -> bool
+    where F: Fn(S,RemoteStep) -> Result<S,String>,
+{
+    if present {
+        out.is_err() && (out->Err_0)@ == "remote branch absence was not verified"@
+    } else {
+        (out.is_err() && run.ensures((state,RemoteStep::Saved),out)) ||
+        (exists|a:S| #[trigger] run.ensures((state,RemoteStep::Saved),Ok(a)) &&
+            ((out.is_err() && run.ensures((a,RemoteStep::Endpoint),out)) ||
+            (exists|b:S| #[trigger] run.ensures((a,RemoteStep::Endpoint),Ok(b)) &&
+                run.ensures((b,RemoteStep::Stable),out))))
+    }
+}
+
+pub fn remote_final<S,F>(state: S, present: bool, run: &F) -> (out: Result<S,String>)
+    where F: Fn(S,RemoteStep) -> Result<S,String>,
+    requires forall|s:S,a:RemoteStep| run.requires((s,a)),
+    ensures final_result(state,present,*run,out),
+{
+    if present { return Err("remote branch absence was not verified".to_string()); }
+    let saved = run(state,RemoteStep::Saved)?;
+    let checked = run(saved,RemoteStep::Endpoint)?;
+    run(checked,RemoteStep::Stable)
+}
+
+#[verifier::prophetic]
+pub open spec fn remote_result<S,F,O>(state: S, absent: bool, run: F, observe: O,
+    out: Result<(bool,&'static str),String>) -> bool
+    where F: Fn(S,RemoteStep) -> Result<S,String>, O: Fn(S) -> Result<(S,Option<String>),String>,
+{
+    (out.is_err() && dispatch_result(state,absent,run,Err(out->Err_0))) ||
+    (exists|a:S| #[trigger] dispatch_result(state,absent,run,Ok(a)) &&
+        ((out.is_err() && observe.ensures((a,),Err(out->Err_0))) ||
+        (exists|b:S,seen:Option<String>| #[trigger] observe.ensures((a,),Ok((b,seen))) &&
+            ((out.is_err() && final_result(b,seen.is_some(),run,Err(out->Err_0))) ||
+            (exists|c:S| #[trigger] final_result(b,seen.is_some(),run,Ok(c)) &&
+                out == Ok((!absent,if absent { "already-absent" } else { "verified-absent" })))))))
+}
+
+pub fn remote_complete<S,F,O>(state: S, absent: bool, run: &F, observe: &O)
+    -> (out: Result<(bool,&'static str),String>)
+    where F: Fn(S,RemoteStep) -> Result<S,String>, O: Fn(S) -> Result<(S,Option<String>),String>,
+    requires forall|s:S,a:RemoteStep| run.requires((s,a)), forall|s:S| observe.requires((s,)),
+    ensures remote_result(state,absent,*run,*observe,out),
+{
+    let checked = remote_dispatch(state,absent,run)?;
+    let (s,seen) = observe(checked)?;
+    let _last = remote_final(s,seen.is_some(),run)?;
+    Ok((!absent,if absent { "already-absent" } else { "verified-absent" }))
+}
+
+pub fn remote_cleanup<S,F,O>(initial: S, head: &str, retry: bool, run: F, observe: O)
+    -> (out: Result<(bool,&'static str),String>)
+    where F: Fn(S,RemoteStep) -> Result<S,String>, O: Fn(S) -> Result<(S,Option<String>),String>,
+    requires forall|s:S,a:RemoteStep| run.requires((s,a)), forall|s:S| observe.requires((s,)),
+    ensures
+        (out.is_err() && run.ensures((initial,RemoteStep::Endpoint),Err(out->Err_0))) ||
+        (exists|a:S| #[trigger] run.ensures((initial,RemoteStep::Endpoint),Ok(a)) &&
+            ((out.is_err() && run.ensures((a,RemoteStep::Saved),Err(out->Err_0))) ||
+            (exists|b:S| #[trigger] run.ensures((a,RemoteStep::Saved),Ok(b)) &&
+                ((out.is_err() && observe.ensures((b,),Err(out->Err_0))) ||
+                (exists|s:S,seen:Option<String>| #[trigger] observe.ensures((b,),Ok((s,seen))) &&
+                    if (seen.is_none() && retry) || (seen.is_some() && seen.unwrap()@ == head@) {
+                        remote_result(s,seen.is_none(),run,observe,out)
+                    } else { out.is_err() && (out->Err_0)@ ==
+                        "remote branch changed or absent without an explicit retry plan"@ }))))),
+{
+    let checked = run(initial,RemoteStep::Endpoint)?;
+    let saved = run(checked,RemoteStep::Saved)?;
+    let (state,seen) = observe(saved)?;
+    let observed = match &seen { Some(oid) => Some(oid.as_str()), None => None };
+    let absent = match already_absent(observed,head,retry) {
+        Ok(skip) => skip,
+        Err(e) => return Err(e.to_string()),
+    };
+    remote_complete(state,absent,&run,&observe)
+}
+
+/// Split one native UTF-8 line at a time. The flag comes from valid_git_oid.
+pub trait RefLines<'a> {
+    spec fn pending(&self) -> Seq<Option<(&'a str,&'a str,bool)>>;
+    fn next_ref(&mut self) -> (row: Option<Option<(&'a str,&'a str,bool)>>)
+        ensures match row {
+            None => old(self).pending().len() == 0,
+            Some(v) => old(self).pending().len() > 0 && old(self).pending()[0] == v
+                && final(self).pending() == old(self).pending().drop_first(),
+        };
+}
+
+pub open spec fn advertised_result<'a>(lines: Seq<Option<(&'a str,&'a str,bool)>>,
+    seen: Advertised<'a>, branch: &str, target: &str, retained: &str)
+    -> Result<Option<&'a str>,&'static str>
+    decreases lines.len(),
+{
+    if branch@ == target@ {
+        Err("remote cleanup requires distinct branch and retained references")
+    } else if lines.len() == 0 {
+        if seen.target.is_some() && seen.target.unwrap()@ == retained@ { Ok(seen.branch) }
+        else { Err("remote target does not match retained commit") }
+    } else { match lines[0] {
+        None => Err("invalid remote ref observation"),
+        Some((oid,name,valid)) => if !valid { Err("expected full nonzero lowercase commit OID") }
+            else if name@ == branch@ && seen.branch.is_none() {
+                advertised_result(lines.drop_first(),Advertised { branch: Some(oid), target: seen.target },branch,target,retained)
+            } else if name@ == target@ && seen.target.is_none() {
+                advertised_result(lines.drop_first(),Advertised { branch: seen.branch, target: Some(oid) },branch,target,retained)
+            } else { Err("unexpected or duplicate remote ref observation") },
+    } }
+}
+
+/// At most two distinct refs can be admitted. A third row always fails.
+pub fn advertised_refs<'a,I: RefLines<'a>>(rows: &mut I, seen: Advertised<'a>,
+    branch: &str, target: &str, retained: &str) -> (out: Result<Option<&'a str>,&'static str>)
+    ensures out == advertised_result(old(rows).pending(),seen,branch,target,retained),
+    decreases rows.pending().len(),
+{
+    if branch == target {
+        return Err("remote cleanup requires distinct branch and retained references");
+    }
+    let (oid,name,valid) = match rows.next_ref() {
+        None => return retained_branch(seen,retained),
+        Some(None) => return Err("invalid remote ref observation"),
+        Some(Some(row)) => row,
+    };
+    if !valid { return Err("expected full nonzero lowercase commit OID"); }
+    let next = record_ref(seen,oid,name,branch,target)?;
+    advertised_refs(rows,next,branch,target,retained)
+}
+
+pub fn deletion_args(branch: &str, head: &str) -> (args: (String,String))
+    ensures
+        args.0@ == "--force-with-lease="@ + branch@ + ":"@ + head@,
+        args.1@ == ":"@ + branch@,
+{
+    let mut lease = "--force-with-lease=".to_string();
+    lease.push_str(branch);
+    lease.push_str(":");
+    lease.push_str(head);
+    let mut deletion = ":".to_string();
+    deletion.push_str(branch);
+    (lease,deletion)
+}
+
+pub fn remote_target(target: Option<&str>) -> (out: Result<String,String>)
+    ensures match target {
+        None => out.is_err() && (out->Err_0)@ == "missing workflow target"@,
+        Some(name) => out.is_ok() && (out->Ok_0)@ == "refs/heads/"@ + name@,
+    },
+{
+    match target {
+        None => Err("missing workflow target".to_string()),
+        Some(name) => {
+            let mut reference = "refs/heads/".to_string();
+            reference.push_str(name);
+            Ok(reference)
+        },
     }
 }
 
