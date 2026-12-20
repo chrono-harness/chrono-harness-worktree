@@ -494,6 +494,583 @@ pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, term
     if handoff?.is_some() || retired { Ok(None) } else { Ok(terminal) }
 }
 
+/// A report can only refer to lifecycle inputs through these schema fields.
+/// Keep their error order independent of the JSON object's iteration order.
+pub fn retained_pointers() -> (fields: [&'static str;12])
+    ensures fields@ == seq![
+        "/terminal_input","/prior_report/input","/prior_cache_attempt/intent_input",
+        "/prior_cache_attempt/result/input","/original_report/result/input",
+        "/unreferenced_original_receipt/input","/original_result/input","/declaration_input",
+        "/age_retirement_input","/prior_age_result/input","/age_reuse/input","/prior_terminal_input",
+    ],
+{
+    ["/terminal_input","/prior_report/input","/prior_cache_attempt/intent_input",
+        "/prior_cache_attempt/result/input","/original_report/result/input",
+        "/unreferenced_original_receipt/input","/original_result/input","/declaration_input",
+        "/age_retirement_input","/prior_age_result/input","/age_reuse/input","/prior_terminal_input"]
+}
+
+pub fn recovery_bindings() -> (fields: [&'static str;9])
+    ensures fields@ == seq![
+        "recovery_intent","fetch_intent","cache_intent","main_cache_release","managed_use_receipt",
+        "managed_use_intent","managed_process_original","intent","terminal_receipt",
+    ],
+{
+    ["recovery_intent","fetch_intent","cache_intent","main_cache_release","managed_use_receipt",
+        "managed_use_intent","managed_process_original","intent","terminal_receipt"]
+}
+
+pub fn recovery_pointers() -> (fields: [&'static str;3])
+    ensures fields@ == seq!["/owner_deployment/receipt/path","/owner_deployment/stage_result",
+        "/policy_migration/receipt/path"],
+{
+    ["/owner_deployment/receipt/path","/owner_deployment/stage_result","/policy_migration/receipt/path"]
+}
+
+pub fn drain_sources() -> (rows: [(bool,&'static str);4])
+    ensures rows@ == seq![(false,"drain"),(false,"producer_drains"),(true,"drain"),(true,"producer_drains")],
+{
+    [(false,"drain"),(false,"producer_drains"),(true,"drain"),(true,"producer_drains")]
+}
+
+pub fn owner_stage<'a>(schema: Option<&str>, stage: Option<&'a str>) -> (out: Result<Option<&'a str>,String>)
+    ensures if !required_text(schema,"chrono-worktree-owner-adoption/v1") { out == Ok(None) } else { match stage {
+        Some(p) => out == Ok(Some(p)),
+        None => out.is_err() && out->Err_0@ == "owner adoption stage path"@,
+    }},
+{
+    if !facts::identity_text(schema,"chrono-worktree-owner-adoption/v1") { return Ok(None); }
+    match stage {
+        None => Err("owner adoption stage path".to_string()),
+        Some(p) => Ok(Some(p)),
+    }
+}
+
+/// Validate the root before using the receipt as either a path or nested input.
+pub fn retained_binding(schema: &str, local: bool, format: &str) -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (schema@ == "chrono-worktree-retained-input/v1"@ && local &&
+            (format@ == "bytes"@ || format@ == "receipt"@)),
+        out.is_err() ==> out->Err_0@ == "invalid retained lifecycle input binding"@,
+{
+    if schema != "chrono-worktree-retained-input/v1" || !local
+        || (format != "bytes" && format != "receipt") {
+        return Err("invalid retained lifecycle input binding".to_string());
+    }
+    Ok(())
+}
+
+pub fn retained_content<F>(bytes: Vec<u8>, length: usize, matches_hash: F)
+    -> (out: Result<Vec<u8>,String>)
+    where F: FnOnce(&Vec<u8>) -> bool,
+    requires bytes.len() == length ==> matches_hash.requires((&bytes,)),
+    ensures match out {
+        Ok(value) => value == bytes && bytes.len() == length && matches_hash.ensures((&bytes,),true),
+        Err(e) => e@ == "original lifecycle receipt changed: retained input mismatch"@
+            && (bytes.len() != length || matches_hash.ensures((&bytes,),false)),
+    },
+{
+    if bytes.len() != length || !matches_hash(&bytes) {
+        return Err("original lifecycle receipt changed: retained input mismatch".to_string());
+    }
+    Ok(bytes)
+}
+
+/// A role-bound reader may not retry a failed acquisition as an ordinary reader.
+pub fn recovery_read<'a,G,T,E,C,O,R>(consumer: Option<&'a str>, scoped: C, ordinary: O, read: R)
+    -> (out: Result<T,E>)
+    where C: FnOnce(&'a str) -> Result<G,E>, O: FnOnce() -> Result<G,E>, R: FnOnce() -> Result<T,E>,
+    requires read.requires(()), match consumer {
+        Some(c) => scoped.requires((c,)), None => ordinary.requires(()),
+    },
+    ensures match consumer {
+        Some(c) => (out.is_err() && scoped.ensures((c,),Err(out->Err_0)))
+            || ((exists|g:G| #[trigger] scoped.ensures((c,),Ok(g))) && read.ensures((),out)),
+        None => (out.is_err() && ordinary.ensures((),Err(out->Err_0)))
+            || ((exists|g:G| #[trigger] ordinary.ensures((),Ok(g))) && read.ensures((),out)),
+    },
+{
+    let _held = match consumer { Some(c) => scoped(c)?, None => ordinary()? };
+    read()
+}
+
+pub fn original_file<T,F>(metadata: Result<bool,(bool,String)>, read: F)
+    -> (out: Result<Option<T>,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires metadata == Ok(true) ==> read.requires(()),
+    ensures match metadata {
+        Err((missing,e)) => out == if missing { Ok(None) } else { Err(e) },
+        Ok(false) => out.is_err() && out->Err_0@ == "original result is not a regular file"@,
+        Ok(true) => match out {
+            Ok(Some(t)) => read.ensures((),Ok(t)),
+            Ok(None) => false,
+            Err(e) => read.ensures((),Err(e)),
+        },
+    },
+{
+    match metadata {
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+        Ok(false) => Err("original result is not a regular file".to_string()),
+        Ok(true) => Ok(Some(read()?)),
+    }
+}
+
+pub fn validated_state_path<T,F>(relative: Result<(),String>, in_state: bool, resolve: F)
+    -> (out: Result<T,String>)
+    where F: FnOnce() -> Result<T,String>,
+    requires relative.is_ok() && in_state ==> resolve.requires(()),
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(()) => if in_state { resolve.ensures((),out) } else {
+            out.is_err() && out->Err_0@ == "maintenance inputs must be under .chrono-harness/state"@
+        },
+    },
+{
+    relative?;
+    if !in_state { return Err("maintenance inputs must be under .chrono-harness/state".to_string()); }
+    resolve()
+}
+
+/// The first inline drain or mismatched identity field stops the scan.
+pub fn all_recovery_rows<F: Fn(usize) -> bool>(count: usize, test: F) -> (valid: bool)
+    requires forall|i:usize| i < count ==> test.requires((i,)),
+    ensures
+        valid ==> forall|i:usize| i < count ==> test.ensures((i,),true),
+        !valid ==> exists|i:usize| i < count && test.ensures((i,),false)
+            && (forall|j:usize| j < i ==> test.ensures((j,),true)),
+{
+    let mut i = 0;
+    while i < count
+        invariant
+            i <= count,
+            forall|j:usize| j < count ==> test.requires((j,)),
+            forall|j:usize| j < i ==> test.ensures((j,),true),
+        decreases count - i,
+    {
+        if !test(i) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn reject_inline_prior(report: bool, bytes: bool) -> (out: Result<(),String>)
+    ensures out.is_err() == (report || bytes),
+        out.is_err() ==> out->Err_0@ == "inline lifecycle prior reports are not the current contract"@,
+{
+    if report || bytes { Err("inline lifecycle prior reports are not the current contract".to_string()) }
+    else { Ok(()) }
+}
+
+/// Decode fields before rejecting an inline drain. A malformed input
+/// retains its original diagnostic even if another row has an inline report.
+pub fn collect_report_inputs<S,P,M,D,H>(
+    initial: S, prior: Result<(),String>, pointers: P, migrations: M, drain: D, inline: H,
+) -> (out: Result<(),String>)
+    where P: FnOnce(S) -> Result<S,String>, M: FnOnce(S) -> Result<S,String>,
+        D: FnOnce(S) -> Result<(),String>, H: FnOnce() -> bool,
+    requires prior.is_ok() ==> pointers.requires((initial,)) && inline.requires(())
+        && (forall|s:S| migrations.requires((s,)) && drain.requires((s,))),
+    ensures match prior {
+        Err(e) => out == Err(e),
+        Ok(()) => (out.is_err() && pointers.ensures((initial,),Err(out->Err_0))) ||
+            (exists|p:S| #[trigger] pointers.ensures((initial,),Ok(p)) && (
+                (out.is_err() && migrations.ensures((p,),Err(out->Err_0))) ||
+                (exists|m:S| #[trigger] migrations.ensures((p,),Ok(m)) && (
+                    (out.is_err() && drain.ensures((m,),out)) ||
+                    (drain.ensures((m,),Ok(())) && match out {
+                        Ok(()) => inline.ensures((),false),
+                        Err(e) => inline.ensures((),true) &&
+                            e@ == "inline lifecycle drain reports are not the current contract"@,
+                    })
+                ))
+            )),
+    },
+{
+    prior?;
+    let p = pointers(initial)?;
+    let m = migrations(p)?;
+    drain(m)?;
+    if inline() { return Err("inline lifecycle drain reports are not the current contract".to_string()); }
+    Ok(())
+}
+
+/// Only validated receipt inputs are decoded after a successful read.
+pub fn visit_retained<V,F,G>(format: &str, read: F, expand: G)
+    -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<V,String>, G: FnOnce(V) -> Result<(),String>,
+    requires read.requires(()), format@ == "receipt"@ ==> forall|v:V| expand.requires((v,)),
+    ensures (out.is_err() && read.ensures((),Err(out->Err_0))) ||
+        (exists|v:V| #[trigger] read.ensures((),Ok(v))
+            && if format@ == "receipt"@ { expand.ensures((v,),out) } else { out == Ok(()) }),
+{
+    let bytes = read()?;
+    if format == "receipt" { expand(bytes) } else { Ok(()) }
+}
+
+/// A caller receives its publication root only after retention has accepted it.
+pub fn protect_consumer<'a,T,V,F>(consumer: Option<&'a str>, publication: Option<T>, protect: F)
+    -> (out: Result<Option<(&'a str,V)>,String>)
+    where F: FnOnce(T,&'a str) -> Result<V,String>,
+    requires consumer.is_some() && publication.is_some() ==>
+        protect.requires((publication.unwrap(),consumer.unwrap())),
+    ensures match consumer {
+        None => out == Ok(None),
+        Some(c) => match publication {
+            None => out.is_err() && out->Err_0@ == "report consumer requires adopted lifecycle retention"@,
+            Some(p) => match out {
+                Err(e) => protect.ensures((p,c),Err(e)),
+                Ok(None) => false,
+                Ok(Some((id,v))) => id == c && protect.ensures((p,c),Ok(v)),
+            },
+        },
+    },
+{
+    let c = match consumer { None => return Ok(None), Some(c) => c };
+    let p = match publication {
+        None => return Err("report consumer requires adopted lifecycle retention".to_string()),
+        Some(p) => p,
+    };
+    Ok(Some((c,protect(p,c)?)))
+}
+
+/// The failed rebind is a live resume root. Record every failure first;
+/// release a managed process only if the report confirms it was joined.
+pub fn settle_recovery_roles<E,J,D,R>(
+    joined: bool, status: Option<&str>, operation: Option<&str>, release_process: J, diagnostic: D, release_report: R,
+) -> (out: Result<(),E>)
+    where J: FnOnce() -> Result<(),E>, D: FnOnce() -> Result<(),E>, R: FnOnce() -> Result<(),E>,
+    requires joined ==> release_process.requires(()),
+        required_text(status,"failed") ==> diagnostic.requires(()),
+        !(required_text(status,"failed") && required_text(operation,"rebind")) ==> release_report.requires(()),
+    ensures (joined && out.is_err() && release_process.ensures((),out)) ||
+        ((!joined || release_process.ensures((),Ok(()))) &&
+            ((required_text(status,"failed") && out.is_err() && diagnostic.ensures((),out)) ||
+                ((!required_text(status,"failed") || diagnostic.ensures((),Ok(()))) &&
+                    if required_text(status,"failed") && required_text(operation,"rebind") {
+                        out == Ok(())
+                    } else { release_report.ensures((),out) }))),
+{
+    let failed = facts::identity_text(status,"failed");
+    let rebind = facts::identity_text(operation,"rebind");
+    if joined { release_process()?; }
+    if failed { diagnostic()?; }
+    if failed && rebind { return Ok(()); }
+    release_report()
+}
+
+/// Publish the full set of dependencies before dropping the inventory
+/// role, then install the reverse bindings before releasing result roles.
+pub fn settle_dependencies<'a,P,C,W,U,B,F>(path: Option<&'a str>, collect: C, publish: W,
+    release_inventory: U, reverse: B, finish: F) -> (out: Result<(),String>)
+    where C: FnOnce() -> Result<P,String>, W: FnOnce(&'a str,&P) -> Result<(),String>,
+        U: FnOnce() -> Result<(),String>, B: FnOnce() -> Result<(),String>,
+        F: FnOnce(&'a str) -> Result<(),String>,
+    requires match path {
+        None => true,
+        Some(p) => collect.requires(()) && release_inventory.requires(()) &&
+            reverse.requires(()) && finish.requires((p,)) &&
+            forall|deps:P| publish.requires((p,&deps)),
+    },
+    ensures match path {
+        None => out.is_err() && out->Err_0@ == "lifecycle result path"@,
+        Some(p) => (out.is_err() && collect.ensures((),Err(out->Err_0))) ||
+            (exists|deps:P| #[trigger] collect.ensures((),Ok(deps)) && (
+                (out.is_err() && publish.ensures((p,&deps),out)) ||
+                (publish.ensures((p,&deps),Ok(())) && (
+                    (out.is_err() && release_inventory.ensures((),out)) ||
+                    (release_inventory.ensures((),Ok(())) && (
+                        (out.is_err() && reverse.ensures((),out)) ||
+                        (reverse.ensures((),Ok(())) && finish.ensures((p,),out))
+                    ))
+                ))
+            )),
+    },
+{
+    let p = match path {
+        None => return Err("lifecycle result path".to_string()),
+        Some(p) => p,
+    };
+    let deps = collect()?;
+    publish(p,&deps)?;
+    release_inventory()?;
+    reverse()?;
+    finish(p)
+}
+
+pub fn expected_original<'a,F>(expected: Option<&str>, actual: Option<&'a [u8]>, digest: F)
+    -> (out: Result<(),String>)
+    where F: FnOnce(&'a [u8]) -> String,
+    requires expected.is_some() && actual.is_some() ==> digest.requires((actual.unwrap(),)),
+    ensures
+        out.is_err() ==> out->Err_0@ == "original result presence or digest mismatch"@,
+        match (expected,actual) {
+            (None,None) => out.is_ok(),
+            (Some(d),Some(b)) => exists|h:String| #[trigger] digest.ensures((b,),h) && out.is_ok() == (h@ == d@),
+            _ => out.is_err(),
+        },
+{
+    let valid = match (expected,actual) {
+        (None,None) => true,
+        (Some(d),Some(b)) => digest(b).as_str() == d,
+        _ => false,
+    };
+    require_match(valid,"original result presence or digest mismatch".to_string())
+}
+
+pub fn failed_rebind_fields() -> (keys: [&'static str;11])
+    ensures keys@ == seq!["source_root","source_commit","config_path","config_sha256",
+        "registry_digest","report_path","lock_reason","destination","branch_ref","head","index_tree"],
+{
+    ["source_root","source_commit","config_path","config_sha256","registry_digest",
+        "report_path","lock_reason","destination","branch_ref","head","index_tree"]
+}
+
+/// A failed rebind has a resume consumer only for the same intent.
+/// Unknown bytes cannot upgrade an unknown outcome to a failure.
+pub fn observed_outcome<F>(result: Option<RecoveryResult>, previously_failed: bool, matches: F)
+    -> (out: Result<&'static str,String>)
+    where F: FnOnce() -> bool,
+    requires match result { Some(RecoveryResult::FailedRebind) => matches.requires(()), _ => true },
+    ensures match result {
+        Some(RecoveryResult::Terminal) => out.is_err() &&
+            out->Err_0@ == "original result declares a terminal outcome; use its ordinary maintenance contract"@,
+        Some(RecoveryResult::FailedRebind) => match out {
+            Ok(s) => s@ == "failed"@ && matches.ensures((),true),
+            Err(e) => e@ == "original failed rebind differs from retained intent"@ && matches.ensures((),false),
+        },
+        _ => out.is_ok() && out->Ok_0@ == if previously_failed { "failed"@ } else { "unknown"@ },
+    },
+{
+    match result {
+        Some(RecoveryResult::Terminal) =>
+            Err("original result declares a terminal outcome; use its ordinary maintenance contract".to_string()),
+        Some(RecoveryResult::FailedRebind) => if matches() { Ok("failed") }
+            else { Err("original failed rebind differs from retained intent".to_string()) },
+        _ => if previously_failed { Ok("failed") } else { Ok("unknown") },
+    }
+}
+
+pub fn recovery_guards<'a,G,E,F>(intent: &'a str, result: &'a str, acquire: F)
+    -> (out: Result<(Option<G>,Option<G>),E>)
+    where F: Fn(&'a str) -> Result<Option<G>,E>,
+    requires acquire.requires((intent,)), acquire.requires((result,)),
+    ensures match out {
+        Ok((i,r)) => acquire.ensures((intent,),Ok(i)) && acquire.ensures((result,),Ok(r)),
+        Err(e) => acquire.ensures((intent,),Err(e)) ||
+            ((exists|i:Option<G>| #[trigger] acquire.ensures((intent,),Ok(i))) &&
+                acquire.ensures((result,),Err(e))),
+    },
+{
+    let i = acquire(intent)?;
+    Ok((i,acquire(result)?))
+}
+
+pub fn outcome_error<T,F>(present: bool, original: F) -> (out: Option<T>)
+    where F: FnOnce() -> T,
+    requires present ==> original.requires(()),
+    ensures if present { out.is_some() && original.ensures((),out.unwrap()) } else { out == None },
+{
+    if present { Some(original()) } else { None }
+}
+
+pub fn intent_fields() -> (keys: [&'static str;11])
+    ensures keys@ == seq!["operation","source_root","source_commit","config_path","config_sha256",
+        "registry_digest","base","destination","branch_ref","lock_reason","report_path"],
+{
+    ["operation","source_root","source_commit","config_path","config_sha256",
+        "registry_digest","base","destination","branch_ref","lock_reason","report_path"]
+}
+
+pub fn intent_text(text: Option<&str>) -> (field: Option<&str>)
+    ensures field == match text {
+        Some(t) if t@.len() > 0 => Some(t),
+        _ => None,
+    },
+{
+    match text {
+        Some(t) if !t.is_empty() => Some(t),
+        _ => None,
+    }
+}
+
+pub fn intent_creator<T,E,F>(schema: &str, operation: Option<&str>, load: F)
+    -> (out: Result<Option<T>,E>)
+    where F: FnOnce() -> Result<T,E>,
+    requires load.requires(()),
+    ensures if schema@ == "chrono-worktree-recovery-intent/v1"@ && operation.is_some()
+        && (operation.unwrap()@ == "start"@ || operation.unwrap()@ == "reconstruct"@) {
+        match out {
+            Err(e) => load.ensures((),Err(e)),
+            Ok(Some(t)) => load.ensures((),Ok(t)),
+            Ok(None) => false,
+        }
+    } else { out == Ok(None) },
+{
+    if schema == "chrono-worktree-recovery-intent/v1" &&
+        (facts::identity_text(operation,"start") || facts::identity_text(operation,"reconstruct")) {
+        return Ok(Some(load()?));
+    }
+    Ok(None)
+}
+
+/// Only an explicit unowned result selects the no-clobber file writer.
+pub fn publish_intent<E,O,W>(owned: Result<bool,E>, register: O, write: W) -> (out: Result<(),E>)
+    where O: FnOnce() -> Result<(),E>, W: FnOnce() -> Result<(),E>,
+    requires owned == Ok(true) ==> register.requires(()),
+        owned == Ok(false) ==> write.requires(()),
+    ensures match owned {
+        Err(e) => out == Err(e),
+        Ok(true) => register.ensures((),out),
+        Ok(false) => write.ensures((),out),
+    },
+{
+    if owned? { register() } else { write() }
+}
+
+pub fn interrupted_identity(schema: &str, valid_agent: bool, operation: &str,
+    root: Option<&str>, expected_root: &str, config: bool, digest: bool,
+    report: bool, path: bool, token: bool, registry: bool, branch: bool, absolute: bool)
+    -> (out: Result<(),String>)
+    ensures
+        out.is_ok() == (schema@ == "chrono-worktree-recovery-intent/v1"@ && valid_agent
+            && (operation@ == "start"@ || operation@ == "reconstruct"@ || operation@ == "cleanup"@)
+            && root.is_some() && root.unwrap()@ == expected_root@ && config && digest
+            && report && path && token && registry && branch && absolute),
+        out.is_err() ==> out->Err_0@ == if schema@ == "chrono-worktree-recovery-intent/v1"@ && valid_agent
+            && (operation@ == "start"@ || operation@ == "reconstruct"@ || operation@ == "cleanup"@)
+            && root.is_none() { "source root is not UTF-8"@ } else {
+                "interrupted-operation/configuration identity mismatch"@
+            },
+{
+    if schema == "chrono-worktree-recovery-intent/v1" && valid_agent
+        && (operation == "start" || operation == "reconstruct" || operation == "cleanup") {
+        let root = match root {
+            None => return Err("source root is not UTF-8".to_string()),
+            Some(p) => p,
+        };
+        if root == expected_root && config && digest && report && path && token
+            && registry && branch && absolute { return Ok(()); }
+    }
+    Err("interrupted-operation/configuration identity mismatch".to_string())
+}
+
+#[verifier::prophetic]
+pub open spec fn expanded_inputs<T,V>(items: Seq<T>, visit: V, out: Result<Vec<T>,String>) -> bool
+    where V: Fn(&T,Vec<T>) -> Result<Vec<T>,String>,
+{
+    exists|r:Vec<T>| r@ == items.drop_last() && #[trigger] visit.ensures((&items.last(),r),out)
+}
+
+proof fn show_expansion<T,V>(items: Seq<T>, rest: Vec<T>, visit: V, out: Result<Vec<T>,String>)
+    where V: Fn(&T,Vec<T>) -> Result<Vec<T>,String>,
+    requires items.len() > 0, rest@ == items.drop_last(), visit.ensures((&items.last(),rest),out),
+    ensures expanded_inputs(items,visit,out),
+{
+    assert(exists|r:Vec<T>| r@ == items.drop_last() && #[trigger] visit.ensures((&items.last(),r),out));
+}
+
+/// A successful step consumes the last item. Only a newly inserted
+/// identity may append the inputs decoded from that item.
+#[verifier::prophetic]
+pub open spec fn input_step<T,S,M,V>(before: (S,Vec<T>), mark: M, visit: V,
+    outcome: Result<(S,Vec<T>),String>) -> bool
+    where M: Fn(S,&T) -> Result<(S,bool),String>,
+        V: Fn(&T,Vec<T>) -> Result<Vec<T>,String>,
+{
+    let (seen,work) = before;
+    let item = work@.last();
+    work@.len() > 0 && match outcome {
+        Err(e) => mark.ensures((seen,&item),Err(e)) ||
+            ((exists|next:S| #[trigger] mark.ensures((seen,&item),Ok((next,true)))) &&
+             expanded_inputs(work@,visit,Err(e))),
+        Ok((next,w)) =>
+            (mark.ensures((seen,&item),Ok((next,false))) && w@ == work@.drop_last()) ||
+            (mark.ensures((seen,&item),Ok((next,true))) &&
+             expanded_inputs(work@,visit,Ok(w))),
+    }
+}
+
+/// Native ordered-set insertion increases cardinality exactly on a new
+/// identity. The other case removes work without admitting nested inputs.
+pub fn verify_worklist<T,S,N,M,V>(initial: S, inputs: Vec<T>, size: N, mark: M, visit: V)
+    -> (out: Result<(),String>)
+    where N: Fn(&S) -> usize, M: Fn(S,&T) -> Result<(S,bool),String>,
+        V: Fn(&T,Vec<T>) -> Result<Vec<T>,String>,
+    requires
+        forall|s:S| size.requires((&s,)),
+        forall|s:S,i:T| mark.requires((s,&i)),
+        forall|i:T,w:Vec<T>| visit.requires((&i,w)),
+        forall|s:S,i:T,n:usize,t:S,f:bool,m:usize|
+            #[trigger] size.ensures((&s,),n) && #[trigger] mark.ensures((s,&i),Ok((t,f)))
+            && #[trigger] size.ensures((&t,),m) ==> if f { n < m } else { n == m },
+    ensures exists|states:Seq<(S,Vec<T>)>| states.len() > 0 && states[0] == (initial,inputs)
+        && (forall|i:int| 0 <= i < states.len()-1 ==> #[trigger] input_step(states[i],mark,visit,Ok(states[i+1])))
+        && match out {
+            Ok(()) => states.last().1@.len() == 0,
+            Err(e) => input_step(states.last(),mark,visit,Err(e)),
+        },
+{
+    let mut seen = initial;
+    let mut work = inputs;
+    let mut _count = size(&seen);
+    let ghost mut states = seq![(initial,inputs)];
+    loop
+        invariant
+            states.len() > 0, states[0] == (initial,inputs), states.last() == (seen,work),
+            forall|i:int| 0 <= i < states.len()-1 ==> #[trigger] input_step(states[i],mark,visit,Ok(states[i+1])),
+            size.ensures((&seen,),_count),
+            forall|s:S| size.requires((&s,)),
+            forall|s:S,i:T| mark.requires((s,&i)),
+            forall|i:T,w:Vec<T>| visit.requires((&i,w)),
+            forall|s:S,i:T,n:usize,t:S,f:bool,m:usize|
+                #[trigger] size.ensures((&s,),n) && #[trigger] mark.ensures((s,&i),Ok((t,f)))
+                && #[trigger] size.ensures((&t,),m) ==> if f { n < m } else { n == m },
+        decreases usize::MAX - _count, work.len(),
+    {
+        let ghost before = (seen,work);
+        let item = match work.pop() {
+            None => return Ok(()),
+            Some(item) => item,
+        };
+        let (next,fresh) = match mark(seen,&item) {
+            Err(e) => {
+                assert(input_step(before,mark,visit,Err(e)));
+                return Err(e);
+            },
+            Ok(pair) => pair,
+        };
+        let ghost rest = work;
+        assert(rest@ == before.1@.drop_last());
+        assert(mark.ensures((seen,&item),Ok((next,fresh))));
+        _count = size(&next);
+        if fresh {
+            work = match visit(&item,work) {
+                Err(e) => {
+                    proof { show_expansion(before.1@,rest,visit,Err(e)); }
+                    assert(input_step(before,mark,visit,Err(e)));
+                    return Err(e);
+                },
+                Ok(w) => w,
+            };
+            assert(visit.ensures((&item,rest),Ok(work)));
+            proof { show_expansion(before.1@,rest,visit,Ok(work)); }
+        }
+        seen = next;
+        proof {
+            assert(input_step(before,mark,visit,Ok((seen,work))));
+            let old_states = states;
+            states = states.push((seen,work));
+            assert forall|i:int| 0 <= i < states.len()-1 implies
+                #[trigger] input_step(states[i],mark,visit,Ok(states[i+1])) by {
+                if i < old_states.len()-1 {
+                    assert(input_step(old_states[i],mark,visit,Ok(old_states[i+1])));
+                }
+            }
+        }
+    }
+}
+
 /// The two pending ledger lists and their report bindings have a fixed order.
 pub const RESULT_KINDS: usize = 2;
 
@@ -509,7 +1086,7 @@ pub fn result_fields(index: usize) -> (pair: (&'static str,&'static str))
 pub fn result_report_matches(schema: Option<&str>, path: bool, status: Option<&str>,
     receipt: bool) -> (accepted: bool)
     ensures accepted == ((schema.is_some() && schema.unwrap()@ == "chrono-worktree-report/v1"@) && path && receipt &&
-        ((status.is_some() && status.unwrap()@ == "used"@) || (status.is_some() && status.unwrap()@ == "finished"@) || (status.is_some() && status.unwrap()@ == "failed"@))),
+        ((status.is_some() && status.unwrap()@ == "used"@) || (status.is_some() && status.unwrap()@ == "finished"@) || required_text(status,"failed"))),
 {
     facts::identity_text(schema,"chrono-worktree-report/v1") && path && receipt &&
         (facts::identity_text(status,"used") || facts::identity_text(status,"finished")
