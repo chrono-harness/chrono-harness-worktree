@@ -2444,143 +2444,123 @@ impl Manager {
     /// The enrollment is an actual durable consumer, independently of any
     /// invocation's read scope. These are the fields owned by this schema;
     /// neither JSON traversal nor a directory scan defines dependencies.
+    // verus-boundary 1cabe9fe0b40f3275a7ca312ac6979a02ddefa7652af414e225dc08083af5350 Project ledger and JSON fields into enrollment_originals and the receipt, handoff, attempt and use selectors. Decode typed receipts and collect their native paths in the ordered set.
     fn original_paths(&self, ledger: &Ledger) -> Result<BTreeSet<String>, String> {
+        use crate::verified_lifecycle as policy;
         let mut paths = BTreeSet::new();
-        for e in &ledger.entries {
-            let kind = e.enrollment["kind"].as_str().unwrap_or("");
-            let consumes_birth = kind != "birth" || e.adopted_birth.is_none();
-            let consumes_enrollment = if kind == "import" {
-                // A malformed or conflicting current binding cannot justify
-                // pruning the original role before restoration rejects it.
-                if e.has_adopted_policy() {
-                    self.policy_binding(e)?;
-                }
-                crate::verified_lifecycle::imported_policy_required(kind, e.has_adopted_policy())
-            } else {
-                // Main-cache identity and adopted policy already live in this entry.
-                // Its first command report has no separate enrollment reader.
-                consumes_birth
-                    && crate::verified_lifecycle::needs_enrollment_report(
-                        e.cache_only,
-                        !e.uses.is_empty(),
-                        e.report_handoff_pending(),
-                    )
-            };
-            if consumes_enrollment
-                && (e.enrollment["receipt"]["source_root"].is_null()
-                    || e.enrollment["receipt"]["source_root"]
-                        == value!(self.inputs.policy.coordinator_root))
-            {
-                if let Some(path) = e.enrollment["receipt"]["report_path"].as_str() {
-                    paths.insert(path.into());
-                }
-            }
-            for field in ["sealed_receipt", "recovered_receipt", "cache_release"] {
-                if !consumes_birth && field != "cache_release" {
-                    continue;
-                }
-                if !e.enrollment[field].is_null() {
-                    let receipt: Receipt = serde_json::from_value(e.enrollment[field].clone())
-                        .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
-                    paths.insert(receipt.path);
-                }
-            }
-            for field in [
-                "interrupted_uses",
-                "completed_uses",
-                "main_cache_releases",
-                "terminal_history",
-            ] {
-                if !e.enrollment[field].is_null() {
-                    let receipts: Vec<Receipt> =
-                        serde_json::from_value(e.enrollment[field].clone())
-                            .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
-                    paths.extend(receipts.into_iter().map(|receipt| receipt.path));
-                }
-            }
-            if let Some(terminal) = &e.terminal {
-                if e.terminal_handoff()?.is_none() {
-                    paths.insert(terminal.receipt.path.clone());
-                }
-            }
+        policy::recover_entries(&mut paths, ledger.entries.len(), |paths, i| {
+            let e = &ledger.entries[i];
+            let receipt = &e.enrollment["receipt"];
+            let (birth, report) = policy::enrollment_originals(
+                e.enrollment["kind"].as_str().unwrap_or(""),
+                e.adopted_birth.is_some(),
+                e.has_adopted_policy(),
+                e.cache_only,
+                !e.uses.is_empty(),
+                e.report_handoff_pending(),
+                receipt["source_root"].is_null(),
+                || receipt["source_root"] == value!(self.inputs.policy.coordinator_root),
+                receipt["report_path"].as_str(),
+                || self.policy_binding(e).map(|_| ()),
+            )?;
+            paths.extend(report.map(str::to_owned));
+            policy::recover_entries(&mut *paths, policy::ORIGINAL_RECEIPTS, |set, index| {
+                policy::original_receipt_slot(
+                    set,
+                    index,
+                    birth,
+                    |set, field| {
+                        let receipt: Option<Receipt> =
+                            serde_json::from_value(e.enrollment[field].clone())
+                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
+                        set.extend(receipt.map(|r| r.path));
+                        Ok::<_, String>(set)
+                    },
+                    |set, field| {
+                        let receipts: Option<Vec<Receipt>> =
+                            serde_json::from_value(e.enrollment[field].clone())
+                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
+                        set.extend(receipts.into_iter().flatten().map(|r| r.path));
+                        Ok(set)
+                    },
+                )
+            })?;
+            paths.extend(
+                policy::terminal_dependency(e.terminal.as_ref().map(|t| &t.receipt.path), || {
+                    e.terminal_handoff()
+                })?
+                .cloned(),
+            );
             let observed = &e.enrollment["observed_explicit_removal"];
-            if !observed.is_null() {
-                for field in ["cleanup", "intent", "terminal_receipt"] {
-                    paths.insert(
-                        observed[field]["path"]
-                            .as_str()
-                            .ok_or("invalid observed cleanup reference")?
-                            .into(),
-                    );
-                }
-            }
-            if let Some(path) = e.enrollment["pending_explicit_cleanup"]["path"].as_str() {
-                paths.insert(path.into());
-            }
-            for (index, attempt) in e.attempts.iter().enumerate() {
-                if retain_cleanup_attempt(
-                    !e.enrollment["age_retirement"].is_null(),
-                    attempt.receipt.is_none()
-                        || e.attempts.last().is_some_and(|last| last.receipt.is_none()),
-                    index + 1 == e.attempts.len(),
-                ) {
-                    paths.insert(attempt.path.clone());
-                }
-            }
-            for attempt in &e.cache_attempts {
-                paths.insert(attempt.intent.path.clone());
-                paths.insert(attempt.path.clone());
-            }
-            paths.extend(e.policy_migrations.iter().map(|r| r.path.clone()));
-            paths.extend(e.main_cache_adoptions.iter().map(|r| r.path.clone()));
-            // Only disposed-history verification consumes this original.
-            // Pending/failed observations from older finish or maintain calls
-            // are descriptive sources, not additional retention roots.
-            if let Some(path) = e.cleanup.as_ref().and_then(|p| {
-                (p.stage == crate::verified_lifecycle::CleanupStage::Disposed)
-                    .then_some(p.report_path.as_ref())
-                    .flatten()
-            }) {
-                paths.insert(path.clone());
-            }
-            for token in &e.uses {
-                relative_path(token)?;
-                for prefix in ["use-intent-", "use-"] {
-                    paths.insert(format!(
-                        "{}{prefix}{token}.json",
-                        self.inputs.policy.state_directory
-                    ));
-                }
-            }
-        }
+            let explicit = policy::explicit_originals(
+                !observed.is_null(),
+                observed["cleanup"]["path"].as_str(),
+                observed["intent"]["path"].as_str(),
+                observed["terminal_receipt"]["path"].as_str(),
+                e.enrollment["pending_explicit_cleanup"]["path"].as_str(),
+            )?;
+            paths.extend(explicit.into_iter().flatten().map(str::to_owned));
+            let retired = !e.enrollment["age_retirement"].is_null();
+            let last_pending = e.attempts.last().is_some_and(|a| a.receipt.is_none());
+            paths.extend(e.attempts.iter().enumerate().filter_map(|(index, a)| {
+                policy::attempt_dependency(
+                    &a.path,
+                    retired,
+                    a.receipt.is_none(),
+                    last_pending,
+                    index,
+                    e.attempts.len(),
+                )
+                .cloned()
+            }));
+            paths.extend(
+                e.cache_attempts
+                    .iter()
+                    .flat_map(|a| [a.intent.path.clone(), a.path.clone()]),
+            );
+            paths.extend(
+                e.policy_migrations
+                    .iter()
+                    .chain(&e.main_cache_adoptions)
+                    .map(|r| r.path.clone()),
+            );
+            paths.extend(
+                policy::disposed_dependency(
+                    e.cleanup
+                        .as_ref()
+                        .map(|p| (&p.stage, p.report_path.as_deref())),
+                )
+                .map(str::to_owned),
+            );
+            policy::recover_entries(&mut *paths, e.uses.len(), |set, index| {
+                let token = &e.uses[index];
+                set.extend(policy::use_dependencies(relative_path(token), |prefix| {
+                    format!("{}{prefix}{token}.json", self.inputs.policy.state_directory)
+                })?);
+                Ok::<_, String>(set)
+            })?;
+            Ok::<_, String>(paths)
+        })?;
         Ok(paths)
     }
+    // verus-boundary 7ca2533ca4451e9e5831d0a076a84d90128457d505c579d6afc721c969d0b821 Supply the native checkout UTF-8 address and SHA-256 operation to enrollment_role.
     fn original_role(&self) -> Result<String, String> {
-        Ok(format!(
-            "worktree-enrollment:{}",
-            sha256(
-                self.scope
-                    .to_str()
-                    .ok_or("enrollment address UTF-8")?
-                    .as_bytes()
-            )
-        ))
+        crate::verified_lifecycle::enrollment_role(self.scope.to_str(), |addr| {
+            sha256(addr.as_bytes())
+        })
     }
+    // verus-boundary 9ab03420f1514ae22adc3e7b1787093d0f20a60c82c4da079bf3d3a832e14e13 Bind native inventory acquisition and the ledger set, prune and reference APIs to protect_references.
     fn protect_originals(&self) -> Result<(), String> {
-        if let Some(inventory) =
-            crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root)?
-        {
-            let paths = self
-                .original_paths(&self.ledger)?
-                .into_iter()
-                .collect::<Vec<_>>();
-            let role = self.original_role()?;
-            // A prior handoff can have committed its shrink before its role
-            // update. Remove those stale members before admitting new paths.
-            inventory.prune_reference_paths(&role, &paths)?;
-            inventory.reference_paths(&role, &paths)?;
-        }
-        Ok(())
+        crate::verified_lifecycle::protect_references(
+            crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root),
+            || {
+                self.original_paths(&self.ledger)
+                    .map(|paths| paths.into_iter().collect::<Vec<_>>())
+            },
+            || self.original_role(),
+            |inventory, role, paths| inventory.prune_reference_paths(role, paths),
+            |inventory, role, paths| inventory.reference_paths(role, paths),
+        )
     }
     /// These are pending report handoffs, not an additional command history.
     /// A full original accepting this receipt ends only its interim ledger
