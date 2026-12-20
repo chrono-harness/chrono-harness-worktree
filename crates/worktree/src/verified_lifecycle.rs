@@ -494,6 +494,68 @@ pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, term
     if handoff?.is_some() || retired { Ok(None) } else { Ok(terminal) }
 }
 
+/// Only pending references may acquire a guard. Return the same reference,
+/// capability and bytes together, so the next step cannot reopen the source.
+pub fn guarded_receipt<T,G,E,L,R>(
+    pending: Result<Option<T>,E>, lock: L, read: R,
+) -> (out: Result<Option<(T,G,Vec<u8>)>,E>)
+    where L: FnOnce(&T) -> Result<G,E>, R: FnOnce(&T) -> Result<Vec<u8>,E>,
+    requires match pending {
+        Ok(Some(t)) => lock.requires((&t,)) && read.requires((&t,)),
+        _ => true,
+    },
+    ensures match pending {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(None),
+        Ok(Some(t)) => match out {
+            Ok(None) => false,
+            Ok(Some((source,guard,bytes))) => source == t
+                && lock.ensures((&t,),Ok(guard)) && read.ensures((&t,),Ok(bytes)),
+            Err(e) => lock.ensures((&t,),Err(e)) ||
+                ((exists|g:G| #[trigger] lock.ensures((&t,),Ok(g))) && read.ensures((&t,),Err(e))),
+        },
+    },
+{
+    let t = match pending? { None => return Ok(None), Some(t) => t };
+    let guard = lock(&t)?;
+    let bytes = read(&t)?;
+    Ok(Some((t,guard,bytes)))
+}
+
+/// A cleanup can substitute for a missing terminal publication only if
+/// these very bytes are published and both producer and report agree.
+pub fn consume_cleanup<T,G,V,E,P,S,D,M>(
+    original: Result<Option<(T,G,Vec<u8>)>,E>, published: P, producer: S, decode: D, matches: M,
+) -> (out: Result<bool,E>)
+    where P: FnOnce(&T,usize) -> Result<bool,E>, S: FnOnce(&T) -> Result<V,E>,
+        D: FnOnce(&Vec<u8>) -> Result<V,E>, M: FnOnce(&T,&V,&V) -> bool,
+    requires match original {
+        Ok(Some((t,_,bytes))) => published.requires((&t,bytes.len())) && producer.requires((&t,))
+            && decode.requires((&bytes,)) && forall|s:V, r:V| matches.requires((&t,&s,&r)),
+        _ => true,
+    },
+    ensures match original {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(false),
+        Ok(Some((t,_,bytes))) =>
+            (out != Ok(true) && published.ensures((&t,bytes.len()),out)) ||
+            (published.ensures((&t,bytes.len()),Ok(true)) && (
+                (out.is_err() && producer.ensures((&t,),Err(out.unwrap_err()))) ||
+                (exists|s:V| #[trigger] producer.ensures((&t,),Ok(s)) && (
+                    (out.is_err() && decode.ensures((&bytes,),Err(out.unwrap_err()))) ||
+                    (exists|r:V| #[trigger] decode.ensures((&bytes,),Ok(r))
+                        && out.is_ok() && matches.ensures((&t,&s,&r),out->Ok_0))
+                ))
+            )),
+    },
+{
+    let (t,_held,bytes) = match original? { None => return Ok(false), Some(row) => row };
+    if !published(&t,bytes.len())? { return Ok(false); }
+    let source = producer(&t)?;
+    let report = decode(&bytes)?;
+    Ok(matches(&t,&source,&report))
+}
+
 /// History can be accepted without ever creating a durable completion.
 pub fn recover_original<A,C>(kind: TerminalOriginal, absence: A, completion: C)
     -> (out: Result<bool,String>)
@@ -571,6 +633,39 @@ pub fn persist_handoff<S,G,E,F>(state: S, pending: Option<(G,String)>, save: F)
     }
 }
 
+/// Install the binding in memory before writing. The save sees precisely
+/// that updated state, and a failed save is never a successful visit.
+pub fn save_transfer<S,G,E,A,W>(
+    state: S, transfer: Result<Option<(G,String)>,E>, assign: A, write: W,
+) -> (out: Result<S,E>)
+    where A: FnOnce(S,String) -> S, W: FnOnce(&S) -> Result<(),E>,
+    requires match transfer {
+        Ok(Some((_,value))) => assign.requires((state,value)) && forall|s:S| write.requires((&s,)),
+        _ => true,
+    },
+    ensures match transfer {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(state),
+        Ok(Some((_,value))) => match out {
+            Ok(next) => assign.ensures((state,value),next) && write.ensures((&next,),Ok(())),
+            Err(e) => exists|s:S| #[trigger] assign.ensures((state,value),s) && write.ensures((&s,),Err(e)),
+        },
+    },
+{
+    let pending = transfer?;
+    persist_handoff(state,pending,|s:S, value:String| -> (r:Result<S,E>)
+        requires s == state, pending.is_some(), value == pending.unwrap().1,
+        ensures match r {
+            Ok(next) => assign.ensures((s,value),next) && write.ensures((&next,),Ok(())),
+            Err(e) => exists|next:S| #[trigger] assign.ensures((s,value),next) && write.ensures((&next,),Err(e)),
+        },
+    {
+        let next = assign(s,value);
+        write(&next)?;
+        Ok(next)
+    })
+}
+
 /// A held source guard precludes substitution by an earlier cleanup result.
 pub fn established_publication<E, F: FnOnce() -> Result<bool, E>>(
     published: bool, guarded: bool, consumed: F,
@@ -582,6 +677,81 @@ pub fn established_publication<E, F: FnOnce() -> Result<bool, E>>(
         !published && !guarded ==> consumed.ensures((), result),
 {
     if published { Ok(true) } else if guarded { Ok(false) } else { consumed() }
+}
+
+/// An inventory, when present, has to authorize this source before hashing.
+/// A held original cannot be replaced with evidence from a previous cleanup.
+pub fn publication_digest<I,P,C,D>(
+    inventory: Result<Option<I>,String>, guarded: bool, published: P, consumed: C, digest: D,
+) -> (out: Result<String,String>)
+    where P: FnOnce(&I) -> Result<bool,String>, C: FnOnce(&I) -> Result<bool,String>,
+        D: FnOnce() -> Result<String,String>,
+    requires digest.requires(()),
+        match inventory {
+            Ok(Some(i)) => published.requires((&i,)) && (!guarded ==> consumed.requires((&i,))),
+            _ => true,
+        },
+    ensures match inventory {
+        Err(e) => out == Err(e),
+        Ok(None) => digest.ensures((),out),
+        Ok(Some(i)) =>
+            (out.is_err() && published.ensures((&i,),Err(out.unwrap_err()))) ||
+            (published.ensures((&i,),Ok(true)) && digest.ensures((),out)) ||
+            (published.ensures((&i,),Ok(false)) && (
+                (!guarded && out.is_err() && consumed.ensures((&i,),Err(out.unwrap_err()))) ||
+                (!guarded && consumed.ensures((&i,),Ok(true)) && digest.ensures((),out)) ||
+                ((guarded || consumed.ensures((&i,),Ok(false))) && out.is_err()
+                    && out.unwrap_err()@ == "terminal original publication is not established"@)
+            )),
+    },
+{
+    let inventory = inventory?;
+    if let Some(i) = inventory.as_ref() {
+        let found = published(i)?;
+        let accepted = established_publication(found, guarded, || -> (r:Result<bool,String>)
+            requires !guarded,
+            ensures consumed.ensures((i,),r),
+        { consumed(i) })?;
+        require_match(accepted, "terminal original publication is not established".to_string())?;
+    }
+    digest()
+}
+
+/// Decode the guarded bytes once. History cannot authorize a transfer, and
+/// the completion check and binding must use the very same terminal.
+pub fn terminal_transfer<T,G,V,D,C,B>(
+    original: Result<Option<(T,Option<G>,Vec<u8>)>,String>, decode: D, classify: C, bind: B,
+) -> (out: Result<Option<(Option<G>,String)>,String>)
+    where D: FnOnce(&Vec<u8>) -> Result<V,String>, C: FnOnce(&T,&V) -> Result<bool,String>,
+        B: FnOnce(&T,&Vec<u8>,bool) -> Result<String,String>,
+    requires match original {
+        Ok(Some((t,g,bytes))) => decode.requires((&bytes,))
+            && (forall|r:V| classify.requires((&t,&r,)))
+            && bind.requires((&t,&bytes,g.is_some())),
+        _ => true,
+    },
+    ensures match original {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(None),
+        Ok(Some((t,g,bytes))) =>
+            (out.is_err() && decode.ensures((&bytes,),Err(out->Err_0))) ||
+            (exists|r:V| #[trigger] decode.ensures((&bytes,),Ok(r)) && match out {
+                Ok(None) => classify.ensures((&t,&r),Ok(false)),
+                Ok(Some((held,value))) => held == g && classify.ensures((&t,&r),Ok(true))
+                    && bind.ensures((&t,&bytes,g.is_some()),Ok(value)),
+                Err(e) => classify.ensures((&t,&r),Err(e)) ||
+                    (classify.ensures((&t,&r),Ok(true))
+                        && bind.ensures((&t,&bytes,g.is_some()),Err(e))),
+            }),
+    },
+{
+    let (t,guard,bytes) = match original? { None => return Ok(None), Some(row) => row };
+    let document = decode(&bytes)?;
+    let completed = classify(&t,&document)?;
+    let guarded = guard.is_some();
+    completion_binding(completed,guard,|| -> (r:Result<String,String>)
+        ensures bind.ensures((&t,&bytes,guarded),r),
+    { bind(&t,&bytes,guarded) })
 }
 
 /// Only serialize facts for terminals with a recorded binding.
