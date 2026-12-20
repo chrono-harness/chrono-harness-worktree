@@ -63,6 +63,14 @@ pub fn policy_namespace_matches(a: &PolicyNamespace, b: &PolicyNamespace) -> (va
         && a.state_directory.as_str() == b.state_directory.as_str()
 }
 
+/// Only an independent, namespace-bound coordinator supplies historical data.
+pub fn coordinator_history(same_root: bool, caller: &PolicyNamespace, anchor: &PolicyNamespace)
+    -> (history: Option<bool>)
+    ensures history == (if same_policy_namespace(caller, anchor) { Some(!same_root) } else { None }),
+{
+    if policy_namespace_matches(caller, anchor) { Some(!same_root) } else { None }
+}
+
 // The JSON/IO adapter provides separate observed and declared values. All
 // decisions about those values and finite report-name sets live in this root.
 pub enum StageRequirement {

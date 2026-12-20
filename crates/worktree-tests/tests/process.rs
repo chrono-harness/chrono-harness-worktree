@@ -76,6 +76,20 @@ fn git_selection_reads_platform_data_only() {
     }
     assert_eq!(select(&selector).unwrap(), target);
     assert!(identity_reads().is_empty());
+    for historical in [false, true] {
+        let mut reads = Vec::new();
+        let result = selected_policy(entry, historical, |path| {
+            reads.push(path.to_owned());
+            match path {
+                p if p == entry => Ok(selector.to_string().into_bytes()),
+                p if p == target => Ok(br#"{"schema_version":4}"#.to_vec()),
+                _ => panic!("unexpected registration read"),
+            }
+        });
+        assert_eq!(reads, [entry, target]);
+        assert_eq!(result.is_ok(), historical);
+        assert!(identity_reads().is_empty());
+    }
     for (schema, active, history) in [
         (3, false, true),
         (4, false, true),

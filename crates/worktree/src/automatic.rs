@@ -1385,14 +1385,14 @@ impl PolicyInputs {
                 anchor_config.host_config,
             )
         };
-        if !policy_namespace_matches(
+        let historical = crate::verified_owner_publication::coordinator_history(
+            anchor == root,
             &policy_namespace(&policy),
             &policy_namespace(&anchor_policy),
-        ) {
-            return Err("coordinator policy/configuration ownership namespace mismatch".into());
-        }
+        )
+        .ok_or("coordinator policy/configuration ownership namespace mismatch")?;
         let (anchor_registrations, anchor_registry_digest) =
-            start::registrations(r, anchor, &anchor_head, &anchor_host_config)?;
+            start::fixed_registrations(r, anchor, &anchor_head, &anchor_host_config, historical)?;
         let anchor_registrations = Arc::new(anchor_registrations);
         let anchor_filemap_digest =
             crate::document::digest(&value!(anchor_registrations.filemap()))?;
@@ -1482,7 +1482,10 @@ impl PolicyInputs {
     }
     fn anchor_stable(&self, r: &mut Runner) -> Result<(), String> {
         let anchor = &self.policy.coordinator_root;
-        if r.oid(anchor, "HEAD")? != self.anchor_head
+        let observed = r.checkout_identity(anchor)?;
+        if absolute(&observed.top, false)? != *anchor
+            || absolute(&observed.common, false)? != self.common
+            || observed.head != self.anchor_head
             || fs::read(no_symlink_parents(anchor, &self.config_path)?)
                 .map_err(|e| e.to_string())?
                 != self.anchor_config_bytes
@@ -2152,6 +2155,12 @@ impl Observation<'_> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // Drop metadata leases before dispatch. Keep this operation's fixed
+    // registrations so completion cannot activate the coordinator as a caller.
+    fn into_inputs(self) -> PolicyInputs {
+        self.inputs
+    }
+
     fn protect_reports(&self, r: &mut Runner, invoking: &Path) -> Result<(), String> {
         let coordinator = &self.inputs.policy.coordinator_root;
         if coordinator != invoking && r.coordinator_inputs.is_none() {
@@ -6588,8 +6597,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         serde_json::to_string(&activation).map_err(|error| error.to_string())?,
                     );
                     manager.observe_attention(r, report, false)?;
-                    let coordinator_bytes = manager.inputs.anchor_config_bytes.clone();
-                    drop(manager);
+                    let inputs = manager.into_inputs();
                     let mut artifact = artifact_producer
                         .as_deref()
                         .map(|producer| {
@@ -6638,17 +6646,18 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     } else {
                         None
                     };
-                    let mut manager = Manager::open(
+                    inputs.anchor_stable(r)?;
+                    let mut manager = Manager::from_inputs(
                         r,
-                        &coordinator,
-                        config_path,
-                        &coordinator_bytes,
+                        inputs,
                         token,
                         target,
-                        false,
+                        EnrollmentAccess::Shared,
                         true,
-                    )?
-                    .ok_or("cleanup policy disappeared during managed use")?;
+                        true,
+                        false,
+                    )?;
+                    manager.restore_absent_policy(r)?;
                     let receipt=manager.immutable(&format!("use-{token}.json"),&value!({"schema":"chrono-worktree-managed-use-result/v1","path":target,"operation":use_operation,"report_path":report["report_path"],"process":report["managed_process"],"managed_process_original":report["managed_process_original"]}))?;
                     report["managed_use_receipt"] = value!(receipt);
                     crate::recovery::bind_report_inputs(&coordinator, report)?;

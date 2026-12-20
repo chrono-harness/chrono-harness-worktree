@@ -8,6 +8,7 @@
       "behavior": "Worktree configuration locates Git. Bind the probe and subsequent commands to the executable observed in that operation and retain execution evidence.",
       "acceptance": [
         "Reject non-null Git digests and exact version requirements. Admit current schema 5 hosts directly or through the v1 platform selector. Allow earlier documents for baseline reads and migration. Selection reads no Git executable bytes.",
+        "For automatic protection, validate the fixed registrations of a separate Git coordinator as data only after checking common ownership. The invoking checkout always requires schema 5.",
         "Independent runs accept compatible builds and vendor version suffixes. Preserve failed processes and reject replacements detected between calls or at command completion."
       ],
       "requires": [],
