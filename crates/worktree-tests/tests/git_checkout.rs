@@ -146,6 +146,464 @@ fn cleanup_consumption_stops_at_first_failure_and_uses_the_published_bytes() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn interrupted_intent_rejects_invalid_identity_before_publication() {
+    let schema = "chrono-worktree-recovery-intent/v1";
+    for op in ["start", "reconstruct", "cleanup"] {
+        let owner = policy::intent_creator(schema, Some(op), || {
+            assert_ne!(op, "cleanup");
+            Ok::<_, ()>(7)
+        });
+        assert_eq!(owner.unwrap(), (op != "cleanup").then_some(7));
+    }
+    let check = |op: &str, root: Option<&str>, digest: bool| {
+        policy::interrupted_identity(
+            schema, true, op, root, "root", true, digest, true, true, true, true, true, true,
+        )
+    };
+    assert!(check("start", Some("root"), true).is_ok());
+    assert_eq!(
+        check("cleanup", None, true).unwrap_err(),
+        "source root is not UTF-8"
+    );
+    for invalid in [
+        check("other", None, true),
+        check("start", Some("root"), false),
+        check("reconstruct", Some("other"), true),
+    ] {
+        assert_eq!(
+            invalid.unwrap_err(),
+            "interrupted-operation/configuration identity mismatch"
+        );
+    }
+    assert_eq!(policy::intent_text(Some("")), None);
+    assert_eq!(policy::intent_text(Some("head")), Some("head"));
+    assert_eq!(
+        policy::publish_intent(
+            Err("publication"),
+            || panic!("register"),
+            || panic!("fallback")
+        ),
+        Err("publication")
+    );
+    assert_eq!(
+        policy::publish_intent(Ok(true), || Err("role"), || panic!("fallback")),
+        Err("role")
+    );
+    assert_eq!(
+        policy::publish_intent(Ok(false), || panic!("role"), || Err("no-clobber")),
+        Err("no-clobber")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn interrupted_evidence_preserves_terminal_outcomes_and_failed_rebind_identity() {
+    use policy::RecoveryResult;
+    assert!(policy::expected_original(None, None, |_| panic!("absent")).is_ok());
+    assert!(
+        policy::expected_original(Some("id"), Some(&[1]), |b| {
+            assert_eq!(b, &[1]);
+            "id".into()
+        })
+        .is_ok()
+    );
+    for (expected, observed) in [
+        (None, Some(&[1][..])),
+        (Some("id"), None),
+        (Some("id"), Some(&[2][..])),
+    ] {
+        let error =
+            policy::expected_original(expected, observed, |_| "changed".into()).unwrap_err();
+        assert_eq!(error, "original result presence or digest mismatch");
+    }
+    assert_eq!(
+        policy::observed_outcome(None, false, || panic!("absent")),
+        Ok("unknown")
+    );
+    assert_eq!(
+        policy::observed_outcome(Some(RecoveryResult::Unknown), true, || panic!("unknown")),
+        Ok("failed")
+    );
+    let terminal =
+        policy::observed_outcome(Some(RecoveryResult::Terminal), false, || panic!("terminal"));
+    assert_eq!(
+        terminal.unwrap_err(),
+        "original result declares a terminal outcome; use its ordinary maintenance contract"
+    );
+    assert_eq!(
+        policy::observed_outcome(Some(RecoveryResult::FailedRebind), false, || true),
+        Ok("failed")
+    );
+    assert_eq!(
+        policy::observed_outcome(Some(RecoveryResult::FailedRebind), false, || false).unwrap_err(),
+        "original failed rebind differs from retained intent"
+    );
+    let failed = policy::recovery_guards("intent", "result", |p| {
+        if p == "intent" {
+            Ok(Some(p))
+        } else {
+            Err("result")
+        }
+    });
+    assert_eq!(failed, Err("result"));
+    assert_eq!(
+        policy::recovery_guards("intent", "result", |p| Ok::<_, ()>(Some(p))),
+        Ok((Some("intent"), Some("result")))
+    );
+    assert_eq!(
+        policy::outcome_error(false, || -> u8 { panic!("hashed successful output") }),
+        None
+    );
+    assert_eq!(policy::outcome_error(true, || 7), Some(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn settlement_binds_before_releasing_and_stops_at_the_first_error() {
+    use std::cell::Cell;
+    for stop in [
+        "path",
+        "collect",
+        "publish",
+        "inventory",
+        "reverse",
+        "process",
+        "diagnostic",
+        "report",
+        "ok",
+    ] {
+        let last = Cell::new("start");
+        let step = |from, to: &'static str| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let result = policy::settle_dependencies(
+            (stop != "path").then_some("result"),
+            || {
+                step("start", "collect")?;
+                Ok(vec![3, 5])
+            },
+            |p, inputs| {
+                assert_eq!(p, "result");
+                assert_eq!(inputs, &[3, 5]);
+                step("collect", "publish")
+            },
+            || step("publish", "inventory"),
+            || step("inventory", "reverse"),
+            |p| {
+                assert_eq!(p, "result");
+                policy::settle_recovery_roles(
+                    true,
+                    Some("failed"),
+                    Some("start"),
+                    || step("reverse", "process"),
+                    || step("process", "diagnostic"),
+                    || step("diagnostic", "report"),
+                )
+            },
+        );
+        match stop {
+            "path" => {
+                assert_eq!(result.unwrap_err(), "lifecycle result path");
+                assert_eq!(last.get(), "start");
+            }
+            "ok" => {
+                assert!(result.is_ok());
+                assert_eq!(last.get(), "report");
+            }
+            _ => {
+                assert_eq!(result.unwrap_err(), stop);
+                assert_eq!(last.get(), stop);
+            }
+        }
+    }
+    for (joined, failed, rebind, expected) in [
+        (false, true, true, 2),
+        (true, true, true, 3),
+        (false, false, true, 4),
+        (true, false, false, 5),
+        (false, true, false, 6),
+    ] {
+        let log = Cell::new(0);
+        let role = |bit| {
+            log.set(log.get() + bit);
+            Ok::<_, ()>(())
+        };
+        let result = policy::settle_recovery_roles(
+            joined,
+            failed.then_some("failed"),
+            rebind.then_some("rebind"),
+            || role(1),
+            || role(2),
+            || role(4),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(log.get(), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_input_selection_preserves_decode_and_inline_error_order() {
+    for stop in [0, 1, 2, 3] {
+        let next = std::cell::Cell::new(0);
+        let valid = policy::all_recovery_rows(3, |i| {
+            assert_eq!(next.replace(i + 1), i);
+            i != stop
+        });
+        assert_eq!(valid, stop == 3);
+        assert_eq!(next.get(), (stop + 1).min(3));
+    }
+    assert_eq!(
+        policy::owner_stage(Some("other"), Some("foreign")),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::owner_stage(Some("chrono-worktree-owner-adoption/v1"), None).unwrap_err(),
+        "owner adoption stage path"
+    );
+    assert_eq!(
+        policy::owner_stage(Some("chrono-worktree-owner-adoption/v1"), Some("stage")),
+        Ok(Some("stage"))
+    );
+    for (report, bytes) in [(true, false), (false, true), (true, true)] {
+        let bad = policy::collect_report_inputs(
+            (),
+            policy::reject_inline_prior(report, bytes),
+            |_| panic!("pointers"),
+            |_| panic!("migrations"),
+            |_| panic!("drain"),
+            || panic!("inline"),
+        );
+        assert_eq!(
+            bad.unwrap_err(),
+            "inline lifecycle prior reports are not the current contract"
+        );
+    }
+    for fail in [0, 1, 2, 3, 4] {
+        let mut seen = Vec::new();
+        let step = |log: &mut Vec<u8>, n| {
+            assert_eq!(log.len(), n as usize);
+            log.push(n);
+            if n == fail {
+                Err(format!("invalid {n}"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = policy::collect_report_inputs(
+            &mut seen,
+            policy::reject_inline_prior(false, false),
+            |s| {
+                step(s, 0)?;
+                Ok(s)
+            },
+            |s| {
+                step(s, 1)?;
+                Ok(s)
+            },
+            |s| step(s, 2),
+            || fail == 3,
+        );
+        match fail {
+            3 => assert_eq!(
+                result.unwrap_err(),
+                "inline lifecycle drain reports are not the current contract"
+            ),
+            4 => assert_eq!(result, Ok(())),
+            _ => assert_eq!(result.unwrap_err(), format!("invalid {fail}")),
+        }
+        assert_eq!(seen.len(), usize::from(fail.min(2)) + 1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_bytes_require_local_source_valid_format_length_and_digest() {
+    let schema = "chrono-worktree-retained-input/v1";
+    for (s, local, format) in [
+        ("other", true, "receipt"),
+        (schema, false, "bytes"),
+        (schema, true, "unknown"),
+    ] {
+        assert_eq!(
+            policy::retained_binding(s, local, format).unwrap_err(),
+            "invalid retained lifecycle input binding"
+        );
+    }
+    assert_eq!(policy::retained_binding(schema, true, "bytes"), Ok(()));
+    assert_eq!(policy::retained_binding(schema, true, "receipt"), Ok(()));
+    let error = "original lifecycle receipt changed: retained input mismatch";
+    assert_eq!(
+        policy::retained_content(vec![7], 2, |_| panic!("premature hash")).unwrap_err(),
+        error
+    );
+    assert_eq!(
+        policy::retained_content(vec![7], 1, |_| false).unwrap_err(),
+        error
+    );
+    assert_eq!(
+        policy::retained_content(vec![7], 1, |bytes| bytes == &[7]),
+        Ok(vec![7])
+    );
+    assert_eq!(
+        policy::visit_retained("bytes", || Ok(vec![7]), |_| panic!("decoded raw bytes")),
+        Ok(())
+    );
+    assert_eq!(
+        policy::visit_retained(
+            "receipt",
+            || Ok(vec![7]),
+            |b| {
+                assert_eq!(b, [7]);
+                Err("nested".into())
+            }
+        ),
+        Err("nested".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_worklist_checks_duplicates_but_only_expands_new_identities() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    for failure in [None, Some("binding"), Some("decode")] {
+        let marks = RefCell::new(Vec::new());
+        let reads = RefCell::new(Vec::new());
+        let result = policy::verify_worklist(
+            BTreeSet::new(),
+            vec![0, 1],
+            BTreeSet::len,
+            |mut seen, &id| {
+                marks.borrow_mut().push(id);
+                if failure == Some("binding") && seen.contains(&id) {
+                    return Err("binding".to_string());
+                }
+                let fresh = seen.insert(id);
+                Ok((seen, fresh))
+            },
+            |&id, mut work| {
+                reads.borrow_mut().push(id);
+                match id {
+                    1 => work.extend([2, 1]),
+                    2 if failure == Some("decode") => return Err("decode".to_string()),
+                    2 => work.push(1),
+                    _ => (),
+                }
+                Ok(work)
+            },
+        );
+        assert_eq!(result, failure.map_or(Ok(()), |e| Err(e.to_string())));
+        let (expected_marks, expected_reads) = match failure {
+            Some("binding") => (vec![1, 1], vec![1]),
+            Some("decode") => (vec![1, 1, 2], vec![1, 2]),
+            _ => (vec![1, 1, 2, 1, 0], vec![1, 2, 0]),
+        };
+        assert_eq!(marks.into_inner(), expected_marks);
+        assert_eq!(reads.into_inner(), expected_reads);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn failed_scoped_read_cannot_reopen_as_an_unscoped_consumer() {
+    use std::cell::Cell;
+    struct Guard<'a>(&'a Cell<bool>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let live = Cell::new(true);
+    let refused = policy::recovery_read(
+        Some("role"),
+        |_| Err::<(), _>("lease"),
+        || panic!("fallback"),
+        || -> Result<(), _> { panic!("read") },
+    );
+    assert_eq!(refused, Err("lease"));
+    for role in [None, Some("caller")] {
+        live.set(true);
+        let result = policy::recovery_read(
+            role,
+            |id| {
+                assert_eq!(Some(id), role);
+                Ok(Guard(&live))
+            },
+            || {
+                assert!(role.is_none());
+                Ok(Guard(&live))
+            },
+            || {
+                assert!(live.get());
+                Err::<(), _>("io")
+            },
+        );
+        assert_eq!(result, Err("io"));
+        assert!(!live.get());
+    }
+    let invalid =
+        policy::validated_state_path(Err("relative".into()), false, || -> Result<(), String> {
+            panic!("resolve")
+        });
+    assert_eq!(invalid.unwrap_err(), "relative");
+    let outside = policy::validated_state_path(Ok(()), false, || -> Result<(), String> {
+        panic!("resolve")
+    });
+    assert_eq!(
+        outside.unwrap_err(),
+        "maintenance inputs must be under .chrono-harness/state"
+    );
+    for (missing, expected) in [(true, Ok(None::<u8>)), (false, Err("metadata".into()))] {
+        assert_eq!(
+            policy::original_file(Err((missing, "metadata".into())), || panic!("read")),
+            expected
+        );
+    }
+    assert_eq!(
+        policy::original_file(Ok(false), || -> Result<u8, String> { panic!("read") }).unwrap_err(),
+        "original result is not a regular file"
+    );
+    assert_eq!(policy::original_file(Ok(true), || Ok(9)), Ok(Some(9)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn lifecycle_caller_must_obtain_the_actual_publication_reference() {
+    let none = policy::protect_consumer(None, Some(7), |_, _| -> Result<u8, String> {
+        panic!("no caller")
+    });
+    assert_eq!(none, Ok(None));
+    let missing =
+        policy::protect_consumer(Some("caller"), None::<u8>, |_, _| -> Result<u8, String> {
+            panic!("missing publication")
+        });
+    assert_eq!(
+        missing.unwrap_err(),
+        "report consumer requires adopted lifecycle retention"
+    );
+    assert_eq!(
+        policy::protect_consumer(Some("caller"), Some(7), |_, _| Err::<u8, _>(
+            "refused".into()
+        )),
+        Err("refused".into())
+    );
+    assert_eq!(
+        policy::protect_consumer(Some("caller"), Some(7), |p, c| {
+            assert_eq!(c, "caller");
+            Ok(p + 1)
+        }),
+        Ok(Some(("caller", 8)))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn final_reports_only_discharge_their_exact_pending_result() {
     assert_eq!(
         policy::result_fields(0),

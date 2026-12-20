@@ -100,38 +100,46 @@ use std::{
 /// Keeping the error body again in inventory would duplicate the original and
 /// could prevent publication of a legitimate large failure.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aebdecf0ab49047b25d445395182bbf91e2d019b01cf286135a3be09e3011a6e Serialize native status and descriptor fields and supply the original SHA-256 callback to outcome_error.
 pub(crate) fn publication_outcome(report: &Value, raw: &[u8]) -> Value {
     let mut outcome = value!({"operation":report["operation"],"status":report["status"]});
-    if !report["error"].is_null() {
-        outcome["error_original"] = value!({"path":report["report_path"],
-            "sha256":sha256(raw),"pointer":"/error"});
+    let error = crate::verified_lifecycle::outcome_error(
+        !report["error"].is_null(),
+        || value!({"path":report["report_path"],"sha256":sha256(raw),"pointer":"/error"}),
+    );
+    if let Some(original) = error {
+        outcome["error_original"] = original;
     }
     outcome
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eacb63d98b6cba648b4001099985acf237b3915594dfa85a7ed1db988e75a94d Pass native path validity, state-prefix membership and symlink resolution to validated_state_path.
 fn state_path(root: &Path, path: &str) -> Result<PathBuf, String> {
-    relative_path(path)?;
-    if !path.starts_with(".chrono-harness/state/") {
-        return Err("maintenance inputs must be under .chrono-harness/state".into());
-    }
-    no_symlink_parents(root, path)
+    crate::verified_lifecycle::validated_state_path(
+        relative_path(path),
+        path.starts_with(".chrono-harness/state/"),
+        || no_symlink_parents(root, path),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b1f20fb2cb86f721a2a3f9c950e91c49ec0678cb68b8a2cdc176c31a63fd211b Forward a native state path without a consumer role to state_bytes_for_consumer.
 pub(crate) fn state_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     state_bytes_for_consumer(root, path, None)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9946435a7919220d4f980d4fedad63f6bd622618c5653ac5c1464dc138c3fdcd Supply role-scoped and ordinary retention guards and the actual filesystem read to recovery_read.
 pub(crate) fn state_bytes_for_consumer(
     root: &Path,
     path: &str,
     consumer: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let _input = match consumer {
-        Some(consumer) => crate::retention::consumer_read_guard(root, path, consumer)?,
-        None => crate::retention::read_guard(root, path)?,
-    };
-    fs::read(state_path(root, path)?).map_err(|e| e.to_string())
+    crate::verified_lifecycle::recovery_read(
+        consumer,
+        |role| crate::retention::consumer_read_guard(root, path, role),
+        || crate::retention::read_guard(root, path),
+        || fs::read(state_path(root, path)?).map_err(|e| e.to_string()),
+    )
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,25 +154,24 @@ struct RetainedInput {
 }
 #[cfg(not(verus_keep_ghost))]
 impl RetainedInput {
+    // verus-boundary aa13026e4519391c57763d33be0998f483302980e823d490dc7810dd3d8079b1 Supply the native RetainedInput and root without an explicit reader role.
     fn bytes(&self, root: &Path) -> Result<Vec<u8>, String> {
         self.bytes_for_consumer(root, None)
     }
+    // verus-boundary afe1b91f8b67329362bb7a786e6ef85ef568c38f146acd28da99660c527d2388 Pass native source equality, guarded bytes and digest comparison to retained_binding and retained_content.
     fn bytes_for_consumer(&self, root: &Path, consumer: Option<&str>) -> Result<Vec<u8>, String> {
-        if self.schema != "chrono-worktree-retained-input/v1"
-            || self.source_root != root
-            || !matches!(self.format.as_str(), "bytes" | "receipt")
-        {
-            return Err("invalid retained lifecycle input binding".into());
-        }
-        let bytes = state_bytes_for_consumer(root, &self.path, consumer)?;
-        if bytes.len() != self.byte_length || sha256(&bytes) != self.sha256 {
-            return Err("original lifecycle receipt changed: retained input mismatch".into());
-        }
-        Ok(bytes)
+        use crate::verified_lifecycle as policy;
+        policy::retained_binding(&self.schema, self.source_root == root, &self.format)?;
+        policy::retained_content(
+            state_bytes_for_consumer(root, &self.path, consumer)?,
+            self.byte_length,
+            |bytes| sha256(bytes) == self.sha256,
+        )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 56230baa689479038d1b808c951117fc9d3b0090477deedf8a97f628709a685c Deserialize the typed native retained input and forward its checked read.
 pub(crate) fn retained_bytes(root: &Path, input: &Value) -> Result<Vec<u8>, String> {
     let input: RetainedInput = serde_json::from_value(input.clone())
         .map_err(|e| format!("invalid retained lifecycle input: {e}"))?;
@@ -172,6 +179,7 @@ pub(crate) fn retained_bytes(root: &Path, input: &Value) -> Result<Vec<u8>, Stri
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 10f0ac9bd6bad3f6777603715e0c7a409795a0aea0b27ced7c6baeb92ef6ec4d Serialize the native root, path, format, length and SHA-256 of the retained bytes.
 pub(crate) fn retained_input(root: &Path, path: &str, bytes: &[u8], format: &str) -> Value {
     value!(RetainedInput {
         schema: "chrono-worktree-retained-input/v1".into(),
@@ -185,107 +193,124 @@ pub(crate) fn retained_input(root: &Path, path: &str, bytes: &[u8], format: &str
 
 /// Follow only the reference-bearing fields of the lifecycle contract.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2e8afcf8d196f5a8e0b17b938338bf0c9d712d3ba88845d66ab17cbd014733b3 Decode the declared JSON pointers and optional migration and drain inputs in collect_report_inputs order.
 fn collect_inputs(report: &Value, inputs: &mut Vec<RetainedInput>) -> Result<(), String> {
-    if report
-        .get("prior_report")
-        .is_some_and(|prior| prior.get("report").is_some() || prior.get("input_bytes").is_some())
-    {
-        return Err("inline lifecycle prior reports are not the current contract".into());
-    }
-    {
-        for pointer in [
-            "/terminal_input",
-            "/prior_report/input",
-            "/prior_cache_attempt/intent_input",
-            "/prior_cache_attempt/result/input",
-            "/original_report/result/input",
-            "/unreferenced_original_receipt/input",
-            "/original_result/input",
-            "/declaration_input",
-            "/age_retirement_input",
-            "/prior_age_result/input",
-            "/age_reuse/input",
-            "/prior_terminal_input",
-        ] {
-            if let Some(input) = report.pointer(pointer) {
-                inputs.push(
-                    serde_json::from_value(input.clone()).map_err(|e| {
-                        format!("invalid retained lifecycle input at {pointer}: {e}")
-                    })?,
+    use crate::verified_lifecycle as policy;
+    let prior = &report["prior_report"];
+    let drain = report["drain"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let migrations = report["migration_inputs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    policy::collect_report_inputs(
+        inputs,
+        policy::reject_inline_prior(
+            prior.get("report").is_some(),
+            prior.get("input_bytes").is_some(),
+        ),
+        |set| {
+            let pointers = policy::retained_pointers();
+            policy::recover_entries(&mut *set, pointers.len(), |rows, i| {
+                let pointer = pointers[i];
+                rows.extend(
+                    report
+                        .pointer(pointer)
+                        .map(|input| {
+                            serde_json::from_value::<RetainedInput>(input.clone()).map_err(|e| {
+                                format!("invalid retained lifecycle input at {pointer}: {e}")
+                            })
+                        })
+                        .transpose()?,
                 );
-            }
-        }
-        if let Some(rows) = report.get("migration_inputs").and_then(Value::as_array) {
-            for row in rows {
-                if let Some(input) = row.get("input") {
-                    inputs.push(
-                        serde_json::from_value(input.clone())
-                            .map_err(|e| format!("invalid retained migration input: {e}"))?,
-                    );
-                }
-            }
-        }
-        if let Some(drain) = report.get("drain").and_then(Value::as_array) {
-            for entry in drain {
-                if let Some(input) = entry.get("input") {
-                    inputs.push(
-                        serde_json::from_value(input.clone())
-                            .map_err(|e| format!("invalid retained drain input: {e}"))?,
-                    );
-                }
-            }
-            if drain.iter().any(|entry| entry.get("report").is_some()) {
-                return Err("inline lifecycle drain reports are not the current contract".into());
-            }
-        }
-    }
-    Ok(())
+                Ok::<_, String>(rows)
+            })?;
+            Ok(set)
+        },
+        |set| {
+            policy::recover_entries(&mut *set, migrations.len(), |rows, i| {
+                rows.extend(
+                    migrations[i]
+                        .get("input")
+                        .map(|input| {
+                            serde_json::from_value::<RetainedInput>(input.clone())
+                                .map_err(|e| format!("invalid retained migration input: {e}"))
+                        })
+                        .transpose()?,
+                );
+                Ok::<_, String>(rows)
+            })?;
+            Ok(set)
+        },
+        |set| {
+            policy::recover_entries(set, drain.len(), |rows, i| {
+                rows.extend(
+                    drain[i]
+                        .get("input")
+                        .map(|input| {
+                            serde_json::from_value::<RetainedInput>(input.clone())
+                                .map_err(|e| format!("invalid retained drain input: {e}"))
+                        })
+                        .transpose()?,
+                );
+                Ok(rows)
+            })
+        },
+        || !policy::all_recovery_rows(drain.len(), |i| drain[i].get("report").is_none()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d51fc352f4f286c7b21c3bb150edd37afc95a97d6072c9add0b9160cff4b0e28 Forward the native report and root for input verification without a scoped consumer.
 pub(crate) fn verify_inputs(root: &Path, report: &Value) -> Result<(), String> {
     verify_inputs_for_consumer(root, report, None)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5a6bb32f5e444be4e816fbc383cf342c100b8da88239f4ae870c3d7c35aa5be2 Supply native BTreeSet length and insertion (length grows iff the path, hash, length and format tuple is new), JSON decoding and guarded reads to verify_worklist.
 pub(crate) fn verify_inputs_for_consumer(
     root: &Path,
     report: &Value,
     consumer: Option<&str>,
 ) -> Result<(), String> {
+    use crate::verified_lifecycle as policy;
     let mut inputs = Vec::new();
-    let mut checked = BTreeSet::new();
     collect_inputs(report, &mut inputs)?;
-    while let Some(input) = inputs.pop() {
-        if input.schema != "chrono-worktree-retained-input/v1"
-            || input.source_root != root
-            || !matches!(input.format.as_str(), "bytes" | "receipt")
-        {
-            return Err("invalid retained lifecycle input binding".into());
-        }
-        if !checked.insert((
-            input.path.clone(),
-            input.sha256.clone(),
-            input.byte_length,
-            input.format.clone(),
-        )) {
-            continue;
-        }
-        let bytes = input.bytes_for_consumer(root, consumer)?;
-        if input.format == "receipt" {
-            collect_inputs(&json(&bytes)?, &mut inputs)?;
-        }
-    }
-    Ok(())
+    policy::verify_worklist(
+        BTreeSet::new(),
+        inputs,
+        BTreeSet::len,
+        |mut checked, input| {
+            policy::retained_binding(&input.schema, input.source_root == root, &input.format)?;
+            let fresh = checked.insert((
+                input.path.clone(),
+                input.sha256.clone(),
+                input.byte_length,
+                input.format.clone(),
+            ));
+            Ok((checked, fresh))
+        },
+        |input, mut pending| {
+            policy::visit_retained(
+                &input.format,
+                || input.bytes_for_consumer(root, consumer),
+                |bytes| collect_inputs(&json(&bytes)?, &mut pending),
+            )?;
+            Ok(pending)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7c752f37dadd77f35a261937d4337325fe900201fcbf5389c62372f14de71a56 Supply filesystem metadata, not-found classification and read to original_file.
 pub(crate) fn original_bytes(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
     let path = state_path(root, path)?;
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-        Ok(m) if m.is_file() => fs::read(path).map(Some).map_err(|e| e.to_string()),
-        Ok(_) => Err("original result is not a regular file".into()),
-    }
+    crate::verified_lifecycle::original_file(
+        fs::symlink_metadata(&path)
+            .map(|m| m.is_file())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        || fs::read(path).map_err(|e| e.to_string()),
+    )
 }
 
 #[derive(Deserialize)]
@@ -309,6 +334,7 @@ struct Intent {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ad4bbb46a0e4aa4b0df88472406814e835a6dcbf31694c1795338134c2227d6f Forward the native root, report, wire schema, suffix and binding with the verified intent_fields.
 pub(crate) fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
     publish_fields(
         root,
@@ -316,22 +342,11 @@ pub(crate) fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
         "chrono-worktree-recovery-intent/v1",
         ".intent.json",
         "recovery_intent",
-        &[
-            "operation",
-            "source_root",
-            "source_commit",
-            "config_path",
-            "config_sha256",
-            "registry_digest",
-            "base",
-            "destination",
-            "branch_ref",
-            "lock_reason",
-            "report_path",
-        ],
+        &crate::verified_lifecycle::intent_fields(),
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c61cba57826eec511c19fb84c279652fb536e2b75912c83941a0cce6c9d66c4 Supply native report fields, creator JSON, retention APIs and the durable no-clobber file writer to intent_text, intent_creator and publish_intent.
 pub(crate) fn publish_fields(
     root: &Path,
     report: &mut Value,
@@ -341,52 +356,65 @@ pub(crate) fn publish_fields(
     fields: &[&str],
 ) -> Result<(), String> {
     let mut intent = value!({"schema":schema});
-    for &field in fields {
-        let text = report[field]
-            .as_str()
-            .filter(|s| !s.is_empty())
+    use crate::verified_lifecycle as policy;
+    policy::recover_entries(&mut intent, fields.len(), |document, i| {
+        let field = fields[i];
+        let text = policy::intent_text(report[field].as_str())
             .ok_or_else(|| format!("recovery intent lacks {field}"))?;
-        intent[field] = value!(text);
-    }
-    if schema == "chrono-worktree-recovery-intent/v1"
-        && matches!(report["operation"].as_str(), Some("start" | "reconstruct"))
-    {
-        intent["creator_agent"] = value!(crate::AgentIdentity::from_report(report)?);
-    }
+        document[field] = value!(text);
+        Ok::<_, String>(document)
+    })?;
+    let creator = policy::intent_creator(schema, report["operation"].as_str(), || {
+        crate::AgentIdentity::from_report(report)
+    })?;
+    policy::with_pending(creator, (), |id| {
+        intent["creator_agent"] = value!(id);
+        Ok::<_, String>(())
+    })?;
     let path = format!("{}{suffix}", intent["report_path"].as_str().unwrap());
     let target = state_path(root, &path)?;
     let mut bytes = serde_json::to_vec_pretty(&intent).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    if crate::retention::publish_owned_original(
+    let owned = crate::retention::publish_owned_original(
         root,
         "lifecycle-original",
         &path,
         &bytes,
         value!({"kind":"recovery-intent","completion":"not-established"}),
-    )? {
-        if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-            inventory.reference_paths(
-                &format!("recovery:{}", intent["report_path"].as_str().unwrap()),
-                &[path.clone(), intent["report_path"].as_str().unwrap().into()],
-            )?;
-        }
-        report[binding] = value!({"path":path,"sha256":sha256(&bytes)});
-        return Ok(());
-    }
-    let mut output = tempfile::Builder::new()
-        .prefix("intent-")
-        .tempfile_in(target.parent().ok_or("intent directory missing")?)
-        .map_err(|e| format!("recovery intent preparation: {e}"))?;
-    output
-        .write_all(&bytes)
-        .map_err(|e| format!("recovery intent write: {e}"))?;
-    output
-        .as_file()
-        .sync_all()
-        .map_err(|e| format!("recovery intent sync: {e}"))?;
-    output
-        .persist_noclobber(&target)
-        .map_err(|e| format!("recovery intent publication: {e}"))?;
+    );
+    policy::publish_intent(
+        owned,
+        || {
+            policy::with_pending(
+                crate::retention::Inventory::adopted(root)?,
+                (),
+                |inventory| {
+                    let result = intent["report_path"].as_str().unwrap();
+                    inventory.reference_paths(
+                        &format!("recovery:{result}"),
+                        &[path.clone(), result.into()],
+                    )
+                },
+            )
+        },
+        || {
+            let mut output = tempfile::Builder::new()
+                .prefix("intent-")
+                .tempfile_in(target.parent().ok_or("intent directory missing")?)
+                .map_err(|e| format!("recovery intent preparation: {e}"))?;
+            output
+                .write_all(&bytes)
+                .map_err(|e| format!("recovery intent write: {e}"))?;
+            output
+                .as_file()
+                .sync_all()
+                .map_err(|e| format!("recovery intent sync: {e}"))?;
+            output
+                .persist_noclobber(&target)
+                .map_err(|e| format!("recovery intent publication: {e}"))?;
+            Ok(())
+        },
+    )?;
     report[binding] = value!({"path":path,"sha256":sha256(&bytes)});
     Ok(())
 }
@@ -410,17 +438,25 @@ pub(crate) struct Evidence {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Evidence {
+    // verus-boundary f09adeab69c77d621775916d0a1c1c0abe4d1c1613bbc8016107936fcb616359 Provide native intent and result bytes to canonical_step and require_match for evidence stability.
     pub(crate) fn stable(&self) -> Result<(), String> {
-        if state_bytes(&self.root, &self.intent_path)? != self.intent_bytes
-            || original_bytes(&self.root, &self.result_path)? != self.result_bytes
-        {
-            return Err("interrupted-operation evidence changed during recovery".into());
-        }
-        Ok(())
+        use crate::verified_lifecycle as policy;
+        let same = policy::canonical_step(
+            state_bytes(&self.root, &self.intent_path).map(|bytes| bytes == self.intent_bytes),
+            || {
+                original_bytes(&self.root, &self.result_path)
+                    .map(|result| result == self.result_bytes)
+            },
+        )?;
+        policy::require_match(
+            same,
+            "interrupted-operation evidence changed during recovery".to_owned(),
+        )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a447cc8c4bcc5e859d762b7b623e0575df99bcd2140e6439ea9954fd7997ef20 Supply decoded native operation, paths, digest, agent and namespace evidence to interrupted_identity before full Git OID checks.
 pub(crate) fn inspect(
     root: &Path,
     config_path: &str,
@@ -433,29 +469,26 @@ pub(crate) fn inspect(
     let (bytes, descriptor) = read_intent(root, path, digest, report)?;
     let intent: Intent = decode(&bytes)?;
     let config: crate::Config = decode(config_bytes)?;
-    if intent.schema != "chrono-worktree-recovery-intent/v1"
-        || intent
+    crate::verified_lifecycle::interrupted_identity(
+        &intent.schema,
+        intent
             .creator_agent
             .as_ref()
-            .is_some_and(|agent| !agent.valid())
-        || !matches!(
-            intent.operation.as_str(),
-            "start" | "reconstruct" | "cleanup"
-        )
-        || intent.source_root != root.to_str().ok_or("source root is not UTF-8")?
-        || intent.config_path != config_path
-        || intent.config_sha256 != sha256(config_bytes)
-        || intent.report_path != format!("{}{}.json", config.report_directory, intent.lock_reason)
-        || path != format!("{}.intent.json", intent.report_path)
-        || !intent
+            .is_none_or(|agent| agent.valid()),
+        &intent.operation,
+        root.to_str(),
+        &intent.source_root,
+        intent.config_path == config_path,
+        intent.config_sha256 == sha256(config_bytes),
+        intent.report_path == format!("{}{}.json", config.report_directory, intent.lock_reason),
+        path == format!("{}.intent.json", intent.report_path),
+        intent
             .lock_reason
-            .starts_with(&format!("{}-", intent.operation))
-        || intent.registry_digest.is_empty()
-        || intent.branch_ref.is_empty()
-        || !Path::new(&intent.destination).is_absolute()
-    {
-        return Err("interrupted-operation/configuration identity mismatch".into());
-    }
+            .starts_with(&format!("{}-", intent.operation)),
+        !intent.registry_digest.is_empty(),
+        !intent.branch_ref.is_empty(),
+        Path::new(&intent.destination).is_absolute(),
+    )?;
     facts::full_oid(&intent.source_commit)?;
     facts::full_oid(&intent.base)?;
     observe_result(
@@ -470,6 +503,7 @@ pub(crate) fn inspect(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 79420617d1cebc44022945627056449264ffe32f30014ac57a3d15096082389a Supply the file digest check to require_match before JSON decoding and prior-intent serialization.
 pub(crate) fn read_intent(
     root: &Path,
     path: &str,
@@ -477,9 +511,10 @@ pub(crate) fn read_intent(
     report: &mut Value,
 ) -> Result<(Vec<u8>, Value), String> {
     let bytes = state_bytes(root, path)?;
-    if sha256(&bytes) != digest {
-        return Err("recovery intent digest mismatch".into());
-    }
+    crate::verified_lifecycle::require_match(
+        sha256(&bytes) == digest,
+        "recovery intent digest mismatch".to_owned(),
+    )?;
     let descriptor = json(&bytes)?;
     report["prior_intent"] =
         value!({"path":path,"sha256":digest,"input_bytes":bytes,"intent":descriptor});
@@ -487,6 +522,7 @@ pub(crate) fn read_intent(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8ce8e70f8dd1ad4f5c751126bef3639ed1cca59a39c2f63b58926ac14cba780 Forward native observed evidence with failed rebind recovery disabled.
 pub(crate) fn observe_result(
     root: &Path,
     path: &str,
@@ -509,6 +545,7 @@ pub(crate) fn observe_result(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 949320715488aafcd28303a4d58eba3a6ab79f5e8fc378171b54f6761cc06ee5 Forward native observed evidence with the failed rebind recovery mode enabled.
 pub(crate) fn observe_rebind_result(
     root: &Path,
     path: &str,
@@ -530,6 +567,7 @@ pub(crate) fn observe_rebind_result(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 45a4d93db6a1d5196f8705b3a9a643042926dbc18ce55e0431050fcb82c6bbbc Project native expected presence and original JSON into expected_original and observed_outcome, serialize the result and acquire recovery_guards.
 fn observe_result_kind(
     root: &Path,
     path: &str,
@@ -540,57 +578,39 @@ fn observe_result_kind(
     report: &mut Value,
     allow_failed_rebind: bool,
 ) -> Result<Evidence, String> {
+    use crate::verified_lifecycle as policy;
     let result = original_bytes(root, result_path)?;
-    match (expected, &result) {
-        (ExpectedResult::Absent {}, None) => (),
-        (ExpectedResult::Present { sha256: digest }, Some(bytes)) if sha256(bytes) == *digest => (),
-        _ => return Err("original result presence or digest mismatch".into()),
-    }
+    let expected_digest = match expected {
+        ExpectedResult::Absent {} => None,
+        ExpectedResult::Present { sha256 } => Some(sha256.as_str()),
+    };
+    policy::expected_original(expected_digest, result.as_deref(), sha256)?;
     report["prior_result"] = match &result {
         Some(bytes) => {
             value!({"path":result_path,"presence":"present","sha256":sha256(bytes),"input_bytes":bytes})
         }
         None => value!({"path":result_path,"presence":"absent"}),
     };
-    // A retained terminal result is never silently recast as an interrupted attempt.
-    if let Some(bytes) = &result {
-        if let Ok(original) = json(bytes) {
-            match recovery_result(original["schema"].as_str(), original["status"].as_str(),
-                original["operation"].as_str(), allow_failed_rebind) {
-                RecoveryResult::Unknown => (),
-                RecoveryResult::Terminal => return Err("original result declares a terminal outcome; use its ordinary maintenance contract".into()),
-                RecoveryResult::FailedRebind => {
-                for field in [
-                    "source_root",
-                    "source_commit",
-                    "config_path",
-                    "config_sha256",
-                    "registry_digest",
-                    "report_path",
-                    "lock_reason",
-                    "destination",
-                    "branch_ref",
-                    "head",
-                    "index_tree",
-                ] {
-                    if original[field] != descriptor[field] {
-                        return Err("original failed rebind differs from retained intent".into());
-                    }
-                }
-                report["original_outcome"] = value!("failed");
-                }
-            }
-        }
-    }
-    if report["original_outcome"] != "failed" {
-        report["original_outcome"] = value!("unknown");
-    }
-    let mut retention = Vec::new();
-    for original in [path, result_path] {
-        if let Some(guard) = crate::retention::read_guard(root, original)? {
-            retention.push(guard);
-        }
-    }
+    let original = result.as_deref().and_then(|bytes| json(bytes).ok());
+    let kind = original.as_ref().map(|r| {
+        recovery_result(
+            r["schema"].as_str(),
+            r["status"].as_str(),
+            r["operation"].as_str(),
+            allow_failed_rebind,
+        )
+    });
+    let outcome = policy::observed_outcome(kind, report["original_outcome"] == "failed", || {
+        original.as_ref().is_some_and(|original| {
+            let keys = policy::failed_rebind_fields();
+            policy::all_recovery_rows(keys.len(), |i| original[keys[i]] == descriptor[keys[i]])
+        })
+    })?;
+    report["original_outcome"] = value!(outcome);
+    let (intent_guard, result_guard) = policy::recovery_guards(path, result_path, |original| {
+        crate::retention::read_guard(root, original)
+    })?;
+    let retention = intent_guard.into_iter().chain(result_guard).collect();
     Ok(Evidence {
         _retention: retention,
         descriptor,
@@ -604,90 +624,81 @@ fn observe_result_kind(
 
 /// Hand the actual caller its exact root before relinquishing publication.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 09474cc280615d9f479ccd5ba38d05e499942b06a8585a6c264c032c6bcf3cba Supply the actual publication capability to protect_consumer and serialize its caller reference.
 pub(crate) fn protect_report_consumer(
     report: &mut Value,
     publication: Option<&crate::retention::Publication>,
     consumer: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(consumer) = consumer {
-        let original = publication
-            .ok_or("report consumer requires adopted lifecycle retention")?
-            .protect_consumer(consumer)?;
+    use crate::verified_lifecycle as policy;
+    let protected = policy::protect_consumer(consumer, publication, |p, c| p.protect_consumer(c))?;
+    policy::with_pending(protected, (), |(consumer, original)| {
         report["report_consumer"] = value!({"schema":"chrono-retention-consumer/v1",
             "consumer":consumer,"purpose":"Lifecycle caller consumes producer original and declared receipt closure",
             "originals":[original]});
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The schema's declared input paths, shared by automatic originals and final
 /// reports. Neither directory scans nor recursive JSON guesses define edges.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 534bec42313914775cfdb7e9d2ce485bb7ce8bcde2b90c9b00003b36aaf22e26 Read JSON slots selected by retained_pointers, recovery_bindings, recovery_pointers, owner_stage and drain_sources and sort and deduplicate native paths.
 pub(crate) fn original_paths(root: &Path, report: &Value) -> Result<Vec<String>, String> {
+    use crate::verified_lifecycle as policy;
     let mut originals = Vec::new();
-    if let Some(path) = report["complete_inventory"]["path"].as_str() {
-        state_path(root, path)?;
-        originals.push(path.into());
-    }
+    let checked_path = |path: &str| state_path(root, path).map(|_| path.to_owned());
+    originals.extend(
+        report["complete_inventory"]["path"]
+            .as_str()
+            .map(checked_path)
+            .transpose()?,
+    );
     let mut inputs = Vec::new();
     collect_inputs(report, &mut inputs)?;
-    for input in inputs {
-        if input.source_root != root
-            || input.schema != "chrono-worktree-retained-input/v1"
-            || !matches!(input.format.as_str(), "bytes" | "receipt")
-        {
-            return Err("invalid retained lifecycle input binding".into());
-        }
+    policy::recover_entries(&mut originals, inputs.len(), |paths, i| {
+        let input = &inputs[i];
+        policy::retained_binding(&input.schema, input.source_root == root, &input.format)?;
         state_path(root, &input.path)?;
-        originals.push(input.path);
-    }
-    for binding in [
-        "recovery_intent",
-        "fetch_intent",
-        "cache_intent",
-        "main_cache_release",
-        "managed_use_receipt",
-        "managed_use_intent",
-        "managed_process_original",
-        "intent",
-        "terminal_receipt",
-    ] {
-        if let Some(path) = report[binding]["path"].as_str() {
-            originals.push(path.into());
-        }
-    }
-    if report["schema"] == "chrono-worktree-owner-adoption/v1" {
-        let path = report["stage_result"]
-            .as_str()
-            .ok_or("owner adoption stage path")?;
-        state_path(root, path)?;
-        originals.push(path.into());
-    }
-    for pointer in [
-        "/owner_deployment/receipt/path",
-        "/owner_deployment/stage_result",
-        "/policy_migration/receipt/path",
-    ] {
-        if let Some(path) = report.pointer(pointer).and_then(Value::as_str) {
-            originals.push(path.into());
-        }
-    }
+        paths.push(input.path.clone());
+        Ok::<_, String>(paths)
+    })?;
     originals.extend(
-        crate::verified_lifecycle::result_back_reference(
-            report["schema"].as_str(),
-            report["report_path"].as_str(),
-        )
-        .map(str::to_owned),
+        policy::recovery_bindings()
+            .into_iter()
+            .filter_map(|binding| report[binding]["path"].as_str().map(str::to_owned)),
     );
-    for pass in [report, &report["post_use_cleanup"]] {
-        for field in ["drain", "producer_drains"] {
-            for item in pass[field].as_array().into_iter().flatten() {
-                if let Some(path) = item["receipt"]["path"].as_str() {
-                    originals.push(path.into());
-                }
-            }
-        }
-    }
+    originals.extend(
+        policy::owner_stage(report["schema"].as_str(), report["stage_result"].as_str())?
+            .map(checked_path)
+            .transpose()?,
+    );
+    originals.extend(
+        policy::recovery_pointers()
+            .into_iter()
+            .filter_map(|pointer| {
+                report
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+    );
+    originals.extend(
+        policy::result_back_reference(report["schema"].as_str(), report["report_path"].as_str())
+            .map(str::to_owned),
+    );
+    let passes = [report, &report["post_use_cleanup"]];
+    originals.extend(
+        policy::drain_sources()
+            .into_iter()
+            .flat_map(|(post, field)| {
+                passes[usize::from(post)][field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["receipt"]["path"].as_str().map(str::to_owned))
+            }),
+    );
     originals.sort();
     originals.dedup();
     Ok(originals)
@@ -696,14 +707,21 @@ pub(crate) fn original_paths(root: &Path, report: &Value) -> Result<Vec<String>,
 /// The actual result handoff or exclusive lifecycle reconciliation owns this
 /// release. It does not manufacture a missing command result.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ceacc20bb2dce30d6aa56c4f32452ed8fa745ed1b80c1a8f7e80dab2feb46c50 Provide optional native paths, checked state access and inventory reference writes to with_pending.
 pub(crate) fn release_managed_process_original(root: &Path, report: &Value) -> Result<(), String> {
-    if let Some(path) = report["managed_process_original"]["path"].as_str() {
-        state_path(root, path)?;
-        if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-            inventory.reference_paths(&format!("recovery:{path}"), &[])?;
-        }
-    }
-    Ok(())
+    use crate::verified_lifecycle as policy;
+    policy::with_pending(
+        report["managed_process_original"]["path"].as_str(),
+        (),
+        |path| {
+            state_path(root, path)?;
+            policy::with_pending(
+                crate::retention::Inventory::adopted(root)?,
+                (),
+                |inventory| inventory.reference_paths(&format!("recovery:{path}"), &[]),
+            )
+        },
+    )
 }
 
 /// Attach recovery inputs before the domain releases a use token or returns
@@ -764,29 +782,36 @@ fn bind_result_handoffs(
 /// A producer terminal result ends its interrupted-operation recovery need.
 /// A failed rebind has an explicit resume consumer and keeps that root.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2f9930087f081e02592f4cd9a3616ba680a3b8f8c90ca2d4fd738b0969171e98 Bind inventory, original paths and role operations to settle_dependencies and settle_recovery_roles.
 pub(crate) fn settle_report(root: &Path, report: &Value) -> Result<(), String> {
-    let Some(inventory) = crate::retention::Inventory::adopted(root)? else {
-        return Ok(());
-    };
-    let path = report["report_path"]
-        .as_str()
-        .ok_or("lifecycle result path")?;
-    let originals = original_paths(root, report)?;
-    inventory.dependencies_paths(path, &originals)?;
-    if let Some(original) = report["complete_inventory"]["receipt"]["path"].as_str() {
-        inventory.reference_paths(&format!("recovery:{original}"), &[])?;
-    }
-    bind_result_handoffs(&inventory, root, report, None)?;
-    if report["managed_process_original"]["joined"] == true {
-        release_managed_process_original(root, report)?;
-    }
-    if report["status"] == "failed" {
-        inventory.retain_diagnostic_path(path)?;
-    }
-    // The joined terminal producer accounts its unfinished-operation role.
-    // Failed rebind still has a distinct actual resume consumer.
-    if report["operation"] != "rebind" || report["status"] != "failed" {
-        inventory.reference_paths(&format!("recovery:{path}"), &[])?;
-    }
-    Ok(())
+    use crate::verified_lifecycle as policy;
+    policy::with_pending(
+        crate::retention::Inventory::adopted(root)?,
+        (),
+        |inventory| {
+            policy::settle_dependencies(
+                report["report_path"].as_str(),
+                || original_paths(root, report),
+                |path, originals| inventory.dependencies_paths(path, originals),
+                || {
+                    policy::with_pending(
+                        report["complete_inventory"]["receipt"]["path"].as_str(),
+                        (),
+                        |original| inventory.reference_paths(&format!("recovery:{original}"), &[]),
+                    )
+                },
+                || bind_result_handoffs(&inventory, root, report, None),
+                |path| {
+                    policy::settle_recovery_roles(
+                        report["managed_process_original"]["joined"] == true,
+                        report["status"].as_str(),
+                        report["operation"].as_str(),
+                        || release_managed_process_original(root, report),
+                        || inventory.retain_diagnostic_path(path),
+                        || inventory.reference_paths(&format!("recovery:{path}"), &[]),
+                    )
+                },
+            )
+        },
+    )
 }
