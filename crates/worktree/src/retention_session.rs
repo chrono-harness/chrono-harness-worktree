@@ -64,6 +64,53 @@ pub(crate) struct Session {
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct MaintenanceFeed<'a, F> {
+    session: &'a mut Session,
+    observe: F,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<F: FnMut(Value)> policy::WaitSource<policy::MaintenanceEvent<Value>, Value>
+    for MaintenanceFeed<'_, F>
+{
+    // verus-boundary d6fcc4ed6cb44f74f149723a728c4649fd8704d662172c95bdcc054777faa7cb Decode one untagged JSON frame from session stdout, representing a transport or serde error as a terminal error.
+    fn receive_event(&mut self) -> policy::MaintenanceEvent<Value> {
+        use policy::MaintenanceEvent;
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Frame {
+            Observation { observation: Value },
+            Complete(Result<Value, String>),
+        }
+        match self
+            .session
+            .receive()
+            .and_then(|line| serde_json::from_str::<Frame>(&line).map_err(|e| e.to_string()))
+        {
+            Ok(Frame::Observation { observation }) => MaintenanceEvent::Observation(observation),
+            Ok(Frame::Complete(outcome)) => MaintenanceEvent::Complete(outcome),
+            Err(error) => MaintenanceEvent::Complete(Err(error)),
+        }
+    }
+
+    // verus-boundary c1dac8c8a2203ca121c1d86e09a65c98b2cba0ddda3f6fb52ced8020345c5127 Invoke the inventory observer with the supplied JSON row.
+    fn apply_event(&mut self, row: Value) {
+        (self.observe)(row);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct WireRights<I>(I);
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: Iterator<Item = OwnedFd>> policy::Rights<OwnedFd> for WireRights<I> {
+    // verus-boundary bca9ba4611793fc6cf5914653cc9a6086c9292c6eae9e34b9664fb040b99f9e1 Advance the native SCM_RIGHTS iterator once.
+    fn next_right(&mut self) -> Option<OwnedFd> {
+        self.0.next()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Session {
     // verus-boundary cac9fbe5d1f66f0ce242b5b828b83f0c899f75a03115877323245d29bceacf18 Shut down the native socket, drop the output pipe and join the child during best-effort destruction.
     fn drop(&mut self) {
@@ -183,69 +230,68 @@ impl Session {
     }
 
     /// The owner emits observations as they occur. The inventory writer consumes each row immediately.
+    // verus-boundary 0c51efa1b3495d7c70bd5f603aacb707f027551b20c64249014d701d3b307be6 Supply the native request writer and frame and inventory adapters to session_request and observe_rows.
     pub(crate) fn observe_maintenance(
         &mut self,
         request: Value,
-        mut observe: impl FnMut(Value),
+        observe: impl FnMut(Value),
     ) -> Result<Value, String> {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Frame {
-            Observation { observation: Value },
-            Complete(Result<Value, String>),
-        }
-        self.send(request)?;
-        loop {
-            let frame =
-                serde_json::from_str::<Frame>(&self.receive()?).map_err(|e| e.to_string())?;
-            match frame {
-                Frame::Observation { observation } => observe(observation),
-                Frame::Complete(outcome) => return outcome,
-            }
-        }
+        policy::session_request(
+            self,
+            |s| {
+                s.send(request)?;
+                Ok(s)
+            },
+            |session| policy::observe_rows(&mut MaintenanceFeed { session, observe }),
+        )
     }
 
+    // verus-boundary 5e7b083884e6aefdbcb4370ce7f7b775cae3e6a2c9f8219c2f5765c3c602ea11 Supply the JSON request at the offset required by collect_rights and the native receive_batch adapter.
     pub(crate) fn descriptors(&mut self) -> Result<Vec<OwnedFd>, String> {
-        let mut received = Vec::new();
-        loop {
-            let count: usize =
-                self.call(json!({"operation":"scoped-descriptors","offset":received.len()}))?;
-            if !read_descriptor_batch(count)? {
-                return Ok(received);
-            }
-            let mut marker = [0u8];
-            let mut buffer =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(DESCRIPTOR_BATCH))];
-            let mut controls = RecvAncillaryBuffer::new(&mut buffer);
-            #[cfg(target_os = "linux")]
-            let flags = RecvFlags::CMSG_CLOEXEC;
-            #[cfg(not(target_os = "linux"))]
-            let flags = RecvFlags::empty();
-            let message = recvmsg(
-                &self.socket,
-                &mut [IoSliceMut::new(&mut marker)],
-                &mut controls,
-                flags,
-            )
-            .map_err(|e| e.to_string())?;
-            check_descriptor_marker(
-                message.bytes,
-                marker[0],
-                message.flags.contains(ReturnFlags::CTRUNC),
-            )?;
-            let before = received.len();
-            for message in controls.drain() {
-                if let RecvAncillaryMessage::ScmRights(fds) = message {
-                    for fd in fds {
-                        rustix::io::fcntl_setfd(fd.as_fd(), rustix::io::FdFlags::CLOEXEC)
-                            .map_err(|e| e.to_string())?;
-                        received.push(fd);
-                    }
-                }
-            }
-            if batch_finished(count, received.len() - before)? {
-                return Ok(received);
-            }
-        }
+        policy::collect_rights(
+            self,
+            |s, offset| {
+                let count: usize =
+                    s.call(json!({"operation":"scoped-descriptors","offset":offset}))?;
+                Ok((s, count))
+            },
+            |s, received| s.receive_batch(received),
+        )
+    }
+
+    // verus-boundary 07bfdfadf101e2e8ce6c9a902d2e52e8022830b1f4232a0f84da8c5b7a313343 Supply recvmsg metadata, lazy SCM_RIGHTS iterator and per-descriptor CLOEXEC syscall to receive_rights.
+    fn receive_batch(&self, received: Vec<OwnedFd>) -> Result<Vec<OwnedFd>, String> {
+        let mut marker = [0u8];
+        let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(DESCRIPTOR_BATCH))];
+        let mut controls = RecvAncillaryBuffer::new(&mut buffer);
+        #[cfg(target_os = "linux")]
+        let flags = RecvFlags::CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = RecvFlags::empty();
+        let message = recvmsg(
+            &self.socket,
+            &mut [IoSliceMut::new(&mut marker)],
+            &mut controls,
+            flags,
+        )
+        .map_err(|e| e.to_string())?;
+        let rights = controls
+            .drain()
+            .filter_map(|message| match message {
+                RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                _ => None,
+            })
+            .flatten();
+        policy::receive_rights(
+            message.bytes,
+            marker[0],
+            message.flags.contains(ReturnFlags::CTRUNC),
+            received,
+            WireRights(rights),
+            |fd| {
+                rustix::io::fcntl_setfd(fd.as_fd(), rustix::io::FdFlags::CLOEXEC)
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 }

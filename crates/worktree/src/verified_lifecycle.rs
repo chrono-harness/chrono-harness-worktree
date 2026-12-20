@@ -57,7 +57,7 @@ pub(crate) mod child_io;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 #[cfg(not(verus_keep_ghost))]
-use crate::{ownership, process_fds};
+use crate::{ownership, process_fds, retention_session};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;
@@ -1996,6 +1996,384 @@ pub fn carried_directory<F>(count: usize, inspect: F) -> (out: Result<bool,Strin
         i += 1;
     }
     Ok(false)
+}
+
+/// Proof view of an external run with a terminating event. Events and
+/// effects are ghost sequences; the native source reads one item at a time.
+pub trait WaitSource<E,A> {
+    spec fn events(&self) -> Seq<E>;
+    spec fn cursor(&self) -> nat;
+    spec fn effects(&self) -> Seq<A>;
+
+    fn receive_event(&mut self) -> (event: E)
+        requires old(self).cursor() < old(self).events().len(),
+        ensures
+            final(self).events() == old(self).events(),
+            final(self).cursor() == old(self).cursor() + 1,
+            final(self).effects() == old(self).effects(),
+            event == old(self).events()[old(self).cursor() as int];
+
+    fn apply_event(&mut self, action: A)
+        ensures
+            final(self).events() == old(self).events(),
+            final(self).cursor() == old(self).cursor(),
+            final(self).effects() == old(self).effects().push(action);
+}
+
+pub enum LeaseEvent { Acquired, Interrupted, Contended(u128), Failed(String) }
+pub enum LeaseStop { Acquired, Unavailable, Expired, Failed(String) }
+pub enum LeaseAction { Retry, Pause(u64), Stop(LeaseStop) }
+
+pub open spec fn lock_action(event: LeaseEvent, bound: Option<u128>) -> LeaseAction {
+    match event {
+        LeaseEvent::Acquired => LeaseAction::Stop(LeaseStop::Acquired),
+        LeaseEvent::Failed(e) => LeaseAction::Stop(LeaseStop::Failed(e)),
+        LeaseEvent::Interrupted => LeaseAction::Retry,
+        LeaseEvent::Contended(elapsed) => match bound {
+            None => LeaseAction::Stop(LeaseStop::Unavailable),
+            Some(limit) => if elapsed >= limit { LeaseAction::Stop(LeaseStop::Expired) }
+                else { LeaseAction::Pause(if limit - elapsed < 10_000_000 {
+                    (limit - elapsed) as u64
+                } else { 10_000_000 }) },
+        },
+    }
+}
+
+pub fn next_lock_action(event: LeaseEvent, bound: Option<u128>) -> (action: LeaseAction)
+    ensures action == lock_action(event,bound),
+{
+    match event {
+        LeaseEvent::Acquired => LeaseAction::Stop(LeaseStop::Acquired),
+        LeaseEvent::Failed(e) => LeaseAction::Stop(LeaseStop::Failed(e)),
+        LeaseEvent::Interrupted => LeaseAction::Retry,
+        LeaseEvent::Contended(elapsed) => {
+            let limit = match bound {
+                Some(n) => n,
+                None => return LeaseAction::Stop(LeaseStop::Unavailable),
+            };
+            if elapsed >= limit { return LeaseAction::Stop(LeaseStop::Expired); }
+            let remaining = limit - elapsed;
+            LeaseAction::Pause(if remaining > 10_000_000 { 10_000_000 } else { remaining as u64 })
+        },
+    }
+}
+
+pub open spec fn pauses(events: Seq<LeaseEvent>, bound: Option<u128>) -> Seq<u64>
+    decreases events.len(),
+{
+    if events.len() == 0 { Seq::empty() } else {
+        let prior = pauses(events.drop_last(),bound);
+        match lock_action(events.last(),bound) {
+            LeaseAction::Pause(n) => prior.push(n),
+            _ => prior,
+        }
+    }
+}
+
+/// Use the first stopping result. Interruptions neither sleep nor consume a
+/// contention timeout. The clock and kernel determine which runs terminate.
+pub fn wait_lease<I: WaitSource<LeaseEvent,u64>>(io: &mut I, bound: Option<u128>)
+    -> (end: LeaseStop)
+    requires exists|k:int| old(io).cursor() <= k < old(io).events().len() &&
+        (#[trigger] lock_action(old(io).events()[k],bound)) is Stop,
+    ensures
+        final(io).events() == old(io).events(),
+        old(io).cursor() < final(io).cursor() <= old(io).events().len(),
+        lock_action(old(io).events()[final(io).cursor()-1],bound) == LeaseAction::Stop(end),
+        forall|k:int| old(io).cursor() <= k < final(io).cursor()-1 ==>
+            !((#[trigger] lock_action(old(io).events()[k],bound)) is Stop),
+        final(io).effects() == old(io).effects() + pauses(
+            old(io).events().subrange(old(io).cursor() as int,final(io).cursor()-1),bound),
+{
+    let ghost start = io.cursor() as int;
+    let ghost events = io.events();
+    let ghost stop = choose|k:int| start <= k < events.len() && (#[trigger] lock_action(events[k],bound)) is Stop;
+    assert(events.subrange(start,start) =~= Seq::<LeaseEvent>::empty());
+    loop
+        invariant
+            io.events() == events, events == old(io).events(), start == old(io).cursor(),
+            start <= io.cursor() <= stop < events.len(),
+            lock_action(events[stop],bound) is Stop,
+            forall|k:int| start <= k < io.cursor() ==> !((#[trigger] lock_action(events[k],bound)) is Stop),
+            io.effects() == old(io).effects() + pauses(events.subrange(start,io.cursor() as int),bound),
+        decreases stop - io.cursor(),
+    {
+        let ghost i = io.cursor() as int;
+        let event = io.receive_event();
+        match next_lock_action(event,bound) {
+            LeaseAction::Stop(end) => return end,
+            LeaseAction::Pause(n) => io.apply_event(n),
+            LeaseAction::Retry => (),
+        }
+        proof {
+            let before = events.subrange(start,i);
+            let prefix = events.subrange(start,i+1);
+            assert(prefix.drop_last() =~= before);
+            assert(prefix.last() == events[i]);
+            assert(io.effects() =~= old(io).effects() + pauses(prefix,bound));
+        }
+    }
+}
+
+pub fn finish_lease<T,H,B>(end: LeaseStop, hold: H, busy: B)
+    -> (out: Result<Option<T>,String>)
+    where H: FnOnce() -> Result<T,String>, B: FnOnce() -> String,
+    requires hold.requires(()), busy.requires(()),
+    ensures match end {
+        LeaseStop::Acquired => match out {
+            Ok(Some(t)) => hold.ensures((),Ok(t)),
+            Ok(None) => false,
+            Err(e) => hold.ensures((),Err(e)),
+        },
+        LeaseStop::Unavailable => out == Ok(None),
+        LeaseStop::Expired => out.is_err() && busy.ensures((),out->Err_0),
+        LeaseStop::Failed(e) => out == Err(e),
+    },
+{
+    match end {
+        LeaseStop::Acquired => Ok(Some(hold()?)),
+        LeaseStop::Unavailable => Ok(None),
+        LeaseStop::Expired => Err(busy()),
+        LeaseStop::Failed(e) => Err(e),
+    }
+}
+
+pub enum MaintenanceEvent<T> { Observation(T), Complete(Result<T,String>) }
+
+/// Emit each row before reading the next frame. A read or decoding error
+/// terminates the run just like an explicit error reply from the owner.
+pub fn observe_rows<T,I: WaitSource<MaintenanceEvent<T>,T>>(io: &mut I)
+    -> (out: Result<T,String>)
+    requires exists|k:int| old(io).cursor() <= k < old(io).events().len() &&
+        (#[trigger] old(io).events()[k]) is Complete,
+    ensures
+        final(io).events() == old(io).events(),
+        old(io).cursor() < final(io).cursor() <= old(io).events().len(),
+        old(io).events()[final(io).cursor()-1] == MaintenanceEvent::Complete(out),
+        final(io).effects().len() == old(io).effects().len() + final(io).cursor() - old(io).cursor() - 1,
+        final(io).effects().take(old(io).effects().len() as int) == old(io).effects(),
+        forall|k:int| old(io).cursor() <= k < final(io).cursor()-1 ==>
+            #[trigger] old(io).events()[k] == MaintenanceEvent::Observation(
+                final(io).effects()[old(io).effects().len() + k - old(io).cursor()]),
+{
+    let ghost start = io.cursor() as int;
+    let ghost prior = io.effects();
+    let ghost events = io.events();
+    let ghost stop = choose|k:int| start <= k < events.len() && (#[trigger] events[k]) is Complete;
+    assert(prior.take(prior.len() as int) =~= prior);
+    loop
+        invariant
+            io.events() == events, events == old(io).events(), start == old(io).cursor(),
+            prior == old(io).effects(),
+            start <= io.cursor() <= stop < events.len(), events[stop] is Complete,
+            io.effects().len() == prior.len() + io.cursor() - start,
+            io.effects().take(prior.len() as int) == prior,
+            forall|k:int| start <= k < io.cursor() ==>
+                #[trigger] events[k] == MaintenanceEvent::Observation(io.effects()[prior.len() + k - start]),
+        decreases stop - io.cursor(),
+    {
+        match io.receive_event() {
+            MaintenanceEvent::Observation(row) => io.apply_event(row),
+            MaintenanceEvent::Complete(result) => return result,
+        }
+        assert(io.effects().take(prior.len() as int) =~= prior);
+    }
+}
+
+/// The native iterator yields the SCM_RIGHTS descriptors in wire order.
+pub trait Rights<T> {
+    spec fn pending(&self) -> Seq<T>;
+    fn next_right(&mut self) -> (fd: Option<T>)
+        ensures match fd {
+            None => old(self).pending().len() == 0,
+            Some(t) => old(self).pending().len() > 0 && t == old(self).pending()[0]
+                && final(self).pending() == old(self).pending().drop_first(),
+        };
+}
+
+/// Reject an invalid marker before consuming any rights. Secure each
+/// descriptor before retaining it or fetching the next one.
+pub fn receive_rights<T,I: Rights<T>,F>(bytes: usize, marker: u8, truncated: bool,
+    received: Vec<T>, iter: I, secure: F) -> (out: Result<Vec<T>,String>)
+    where F: Fn(&T) -> Result<(),String>,
+    requires forall|t:T| secure.requires((&t,)),
+    ensures
+        if bytes != 1 || marker != 1 || truncated {
+            out.is_err() && (out->Err_0)@ == "invalid removal descriptor transfer"@
+        } else {
+            match out {
+                Ok(all) => all@ == received@ + iter.pending() &&
+                    forall|j:int| 0 <= j < iter.pending().len() ==>
+                        #[trigger] secure.ensures((&iter.pending()[j],),Ok(())),
+                Err(e) => exists|k:int| 0 <= k < iter.pending().len() &&
+                    #[trigger] secure.ensures((&iter.pending()[k],),Err(e)) &&
+                    (forall|j:int| 0 <= j < k ==> #[trigger] secure.ensures((&iter.pending()[j],),Ok(()))),
+            }
+        },
+{
+    match retention_session::check_descriptor_marker(bytes,marker,truncated) {
+        Err(e) => return Err(e.to_string()),
+        Ok(()) => (),
+    }
+    let ghost original = received@;
+    let ghost rights = iter.pending();
+    let mut collected = received;
+    let mut source = iter;
+    let ghost mut n: int = 0;
+    assert(rights.take(n) =~= Seq::<T>::empty());
+    assert(rights.skip(n) =~= rights);
+    loop
+        invariant
+            original == received@, rights == iter.pending(),
+            bytes == 1, marker == 1, !truncated,
+            0 <= n <= rights.len(), source.pending() == rights.skip(n),
+            collected@ == original + rights.take(n),
+            forall|t:T| secure.requires((&t,)),
+            forall|j:int| 0 <= j < n ==> #[trigger] secure.ensures((&rights[j],),Ok(())),
+        decreases rights.len() - n,
+    {
+        let fd = match source.next_right() {
+            None => {
+                assert(rights.take(n) =~= rights);
+                return Ok(collected);
+            },
+            Some(fd) => fd,
+        };
+        assert(fd == rights[n]);
+        secure(&fd)?;
+        collected.push(fd);
+        proof {
+            assert(source.pending() =~= rights.skip(n+1));
+            assert(collected@ =~= original + rights.take(n+1));
+            n = n + 1;
+        }
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn transfer_step<T,S,Q,R>(state: S, prior: Vec<T>, query: Q, receive: R,
+    out: Result<(S,Vec<T>,bool),String>) -> bool
+    where Q: Fn(S,usize) -> Result<(S,usize),String>,
+        R: Fn(&S,Vec<T>) -> Result<Vec<T>,String>,
+{
+    (out.is_err() && query.ensures((state,prior.len()),Err(out->Err_0))) ||
+    exists|s:S,n:usize| #[trigger] query.ensures((state,prior.len()),Ok((s,n))) &&
+        if n > 32 {
+            out.is_err() && (out->Err_0)@ == "invalid removal descriptor count"@
+        } else if n == 0 {
+            out == Ok((s,prior,true))
+        } else {
+            (out.is_err() && receive.ensures((&s,prior),Err(out->Err_0))) ||
+            exists|all:Vec<T>| #[trigger] receive.ensures((&s,prior),Ok(all)) &&
+                if all.len() != prior.len() + n {
+                    out.is_err() && (out->Err_0)@ == "incomplete removal descriptor transfer"@
+                } else {
+                    out == Ok((s,all,n < 32))
+                }
+        }
+}
+
+pub fn descriptor_batch<T,S,Q,R>(state: S, prior: Vec<T>, query: &Q, receive: &R)
+    -> (out: Result<(S,Vec<T>,bool),String>)
+    where Q: Fn(S,usize) -> Result<(S,usize),String>,
+        R: Fn(&S,Vec<T>) -> Result<Vec<T>,String>,
+    requires
+        query.requires((state,prior.len())),
+        forall|s:S| receive.requires((&s,prior)),
+        forall|s:S,all:Vec<T>| #[trigger] receive.ensures((&s,prior),Ok(all)) ==>
+            prior.len() <= all.len() && all@.take(prior.len() as int) == prior@,
+    ensures
+        transfer_step(state,prior,*query,*receive,out),
+        out matches Ok((_,all,done)) ==> all@.take(prior.len() as int) == prior@ &&
+            (!done ==> all.len() == prior.len() + 32),
+{
+    let offset = prior.len();
+    let (session,count) = query(state,offset)?;
+    match retention_session::read_descriptor_batch(count) {
+        Err(e) => return Err(e.to_string()),
+        Ok(false) => {
+            assert(prior@.take(prior.len() as int) =~= prior@);
+            return Ok((session,prior,true));
+        },
+        Ok(true) => (),
+    }
+    let all = receive(&session,prior)?;
+    match retention_session::batch_finished(count,all.len() - offset) {
+        Err(e) => Err(e.to_string()),
+        Ok(done) => Ok((session,all,done)),
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn transfer_history<T,S,Q,R>(initial: S, query: Q, receive: R,
+    h: Seq<(S,Vec<T>)>, out: Result<Vec<T>,String>) -> bool
+    where Q: Fn(S,usize) -> Result<(S,usize),String>,
+        R: Fn(&S,Vec<T>) -> Result<Vec<T>,String>,
+{
+    h.len() > 0 && h[0].0 == initial && h[0].1.len() == 0 &&
+        (forall|i:int| 0 <= i < h.len()-1 ==>
+            #[trigger] transfer_step(h[i].0,h[i].1,query,receive,Ok((h[i+1].0,h[i+1].1,false))) &&
+            h[i+1].1.len() == h[i].1.len() + 32 && h[i+1].1@.take(h[i].1.len() as int) == h[i].1@)
+        && match out {
+            Err(e) => transfer_step(h.last().0,h.last().1,query,receive,Err(e)),
+            Ok(all) => exists|s:S| #[trigger] transfer_step(h.last().0,h.last().1,query,receive,Ok((s,all,true))),
+        }
+}
+
+/// Every continuation consumes a full batch. The vector length bounds
+/// progress without prescribing a timeout or a number of owner requests.
+pub fn collect_rights<T,S,Q,R>(initial: S, query: Q, receive: R)
+    -> (out: Result<Vec<T>,String>)
+    where Q: Fn(S,usize) -> Result<(S,usize),String>,
+        R: Fn(&S,Vec<T>) -> Result<Vec<T>,String>,
+    requires
+        forall|s:S,n:usize| query.requires((s,n)),
+        forall|s:S,v:Vec<T>| receive.requires((&s,v)),
+        forall|s:S,v:Vec<T>,w:Vec<T>| #[trigger] receive.ensures((&s,v),Ok(w)) ==>
+            v.len() <= w.len() && w@.take(v.len() as int) == v@,
+    ensures exists|h:Seq<(S,Vec<T>)>| #[trigger] transfer_history(initial,query,receive,h,out),
+{
+    let mut state = initial;
+    let mut received = Vec::new();
+    let ghost mut h = seq![(initial,received)];
+    loop
+        invariant
+            h.len() > 0, h[0].0 == initial, h[0].1.len() == 0, h.last() == (state,received),
+            forall|i:int| 0 <= i < h.len()-1 ==>
+                #[trigger] transfer_step(h[i].0,h[i].1,query,receive,Ok((h[i+1].0,h[i+1].1,false))) &&
+                h[i+1].1.len() == h[i].1.len() + 32 && h[i+1].1@.take(h[i].1.len() as int) == h[i].1@,
+            forall|s:S,n:usize| query.requires((s,n)),
+            forall|s:S,v:Vec<T>| receive.requires((&s,v)),
+            forall|s:S,v:Vec<T>,w:Vec<T>| #[trigger] receive.ensures((&s,v),Ok(w)) ==>
+                v.len() <= w.len() && w@.take(v.len() as int) == v@,
+        decreases usize::MAX - received.len(),
+    {
+        let (next,all,done) = match descriptor_batch(state,received,&query,&receive) {
+            Ok(batch) => batch,
+            Err(e) => {
+                assert(transfer_history(initial,query,receive,h,Err(e)));
+                return Err(e);
+            },
+        };
+        if done {
+            assert(transfer_step(h.last().0,h.last().1,query,receive,Ok((next,all,true))));
+            assert(transfer_history(initial,query,receive,h,Ok(all)));
+            return Ok(all);
+        }
+        proof {
+            let extended = h.push((next,all));
+            assert forall|i:int| 0 <= i < extended.len()-1 implies
+                #[trigger] transfer_step(extended[i].0,extended[i].1,query,receive,Ok((extended[i+1].0,extended[i+1].1,false))) &&
+                extended[i+1].1.len() == extended[i].1.len() + 32 &&
+                extended[i+1].1@.take(extended[i].1.len() as int) == extended[i].1@ by {
+                if i == h.len()-1 { assert(extended[i] == h.last()); }
+                else { assert(extended[i] == h[i] && extended[i+1] == h[i+1]); }
+            }
+            h = extended;
+        }
+        state = next;
+        received = all;
+    }
 }
 
 /// The two pending ledger lists and their report bindings have a fixed order.

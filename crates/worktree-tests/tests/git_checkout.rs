@@ -158,6 +158,197 @@ fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn descriptor_requests_use_the_exact_offset_and_stop_on_a_short_batch_or_first_error() {
+    use std::cell::RefCell;
+    for (counts, expected_offsets, total) in [
+        (vec![0], vec![0], 0),
+        (vec![1], vec![0], 1),
+        (vec![31], vec![0], 31),
+        (vec![32, 0], vec![0, 32], 32),
+        (vec![32, 32, 1], vec![0, 32, 64], 65),
+    ] {
+        let offsets = RefCell::new(vec![]);
+        let all = policy::collect_rights(
+            0usize,
+            |step, offset| {
+                offsets.borrow_mut().push(offset);
+                Ok((step + 1, counts[step]))
+            },
+            |step, mut prior| {
+                let count = counts[*step - 1];
+                assert_ne!(count, 0);
+                prior.extend(prior.len()..prior.len() + count);
+                Ok(prior)
+            },
+        );
+        assert_eq!(all.unwrap(), (0..total).collect::<Vec<_>>());
+        assert_eq!(offsets.into_inner(), expected_offsets);
+    }
+    for (reply, transfer, error) in [
+        (Err("request".to_owned()), None, "request"),
+        (Ok(33), None, "invalid removal descriptor count"),
+        (Ok(2), Some(Err("recvmsg".to_owned())), "recvmsg"),
+        (Ok(2), Some(Ok(1)), "incomplete removal descriptor transfer"),
+        (Ok(1), Some(Ok(2)), "incomplete removal descriptor transfer"),
+    ] {
+        let all = policy::collect_rights(
+            (),
+            |(), offset| {
+                assert_eq!(offset, 0);
+                reply.clone().map(|n| ((), n))
+            },
+            |_, _prior| {
+                let delivered = transfer.clone().expect("invalid receive")?;
+                Ok(vec![0u8; delivered])
+            },
+        );
+        assert_eq!(all.unwrap_err(), error);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn descriptor_marker_precedes_drain_and_each_right_is_secured_before_advancing() {
+    use std::cell::Cell;
+    struct Rights<'a>(&'a Cell<usize>);
+    impl policy::Rights<usize> for Rights<'_> {
+        fn next_right(&mut self) -> Option<usize> {
+            let i = self.0.get();
+            self.0.set(i + 1);
+            (i < 3).then_some(i)
+        }
+    }
+    for (bytes, marker, truncated) in [(0, 1, false), (2, 1, false), (1, 0, false), (1, 1, true)] {
+        let cursor = Cell::new(0);
+        let result =
+            policy::receive_rights(bytes, marker, truncated, vec![], Rights(&cursor), |_| {
+                panic!("invalid transfer")
+            });
+        assert_eq!(result.unwrap_err(), "invalid removal descriptor transfer");
+        assert_eq!(cursor.get(), 0);
+    }
+    for fail in [false, true] {
+        let cursor = Cell::new(0);
+        let secured = Cell::new(0);
+        let result = policy::receive_rights(1, 1, false, vec![9], Rights(&cursor), |fd| {
+            assert_eq!(cursor.get(), *fd + 1);
+            assert_eq!(secured.replace(*fd + 1), *fd);
+            if fail && *fd == 1 {
+                Err("fcntl".into())
+            } else {
+                Ok(())
+            }
+        });
+        if fail {
+            assert_eq!(result.unwrap_err(), "fcntl");
+            assert_eq!(cursor.get(), 2);
+        } else {
+            assert_eq!(result.unwrap(), [9, 0, 1, 2]);
+            assert_eq!(secured.get(), 3);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Feed<E, A> {
+    events: std::vec::IntoIter<E>,
+    effects: Vec<(usize, A)>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<E, A> policy::WaitSource<E, A> for Feed<E, A> {
+    fn receive_event(&mut self) -> E {
+        self.events.next().expect("read past terminal event")
+    }
+    fn apply_event(&mut self, action: A) {
+        self.effects.push((self.events.len(), action));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn lease_wait_sleeps_only_on_contention_and_keeps_the_first_stop() {
+    use policy::LeaseEvent::*;
+    let mut io = Feed {
+        events: vec![
+            Interrupted,
+            Contended(0),
+            Interrupted,
+            Contended(10_000_001),
+            Acquired,
+            Failed("late".into()),
+        ]
+        .into_iter(),
+        effects: vec![],
+    };
+    let stop = policy::wait_lease(&mut io, Some(10_000_002));
+    assert_eq!(io.effects, [(4, 10_000_000), (2, 1)]);
+    assert_eq!(io.events.len(), 1);
+    assert_eq!(
+        policy::finish_lease(stop, || Ok(8), || panic!("busy")),
+        Ok(Some(8))
+    );
+    for (event, limit, expected) in [
+        (Contended(0), None, Ok(None)),
+        (Contended(0), Some(0), Err("timeout".to_owned())),
+        (Contended(9), Some(9), Err("timeout".to_owned())),
+        (Contended(10), Some(9), Err("timeout".to_owned())),
+        (Failed("EIO".into()), Some(9), Err("EIO".to_owned())),
+        (Acquired, Some(0), Err("changed".to_owned())),
+    ] {
+        let mut io = Feed {
+            events: vec![Interrupted, event, Acquired].into_iter(),
+            effects: vec![],
+        };
+        let end = policy::wait_lease(&mut io, limit);
+        let actual =
+            policy::finish_lease(end, || Err::<u8, _>("changed".into()), || "timeout".into());
+        assert_eq!(actual, expected);
+        assert!(io.effects.is_empty());
+        assert_eq!(io.events.len(), 1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_emits_before_the_next_read_and_preserves_terminal_errors() {
+    use policy::MaintenanceEvent::*;
+    for result in [
+        Ok(4),
+        Err("EOF".to_owned()),
+        Err("decode".to_owned()),
+        Err("owner".to_owned()),
+    ] {
+        let mut io = Feed {
+            events: vec![
+                Observation(3),
+                Observation(1),
+                Complete(result.clone()),
+                Observation(2),
+            ]
+            .into_iter(),
+            effects: vec![],
+        };
+        let outcome = policy::session_request(&mut io, Ok, policy::observe_rows);
+        assert_eq!(outcome, result);
+        assert_eq!(io.effects, [(3, 3), (2, 1)]);
+        assert_eq!(io.events.len(), 1);
+    }
+    let mut io = Feed::<policy::MaintenanceEvent<u8>, u8> {
+        events: vec![Complete(Ok(8))].into_iter(),
+        effects: vec![],
+    };
+    assert_eq!(
+        policy::session_request(&mut io, |_| Err("write".into()), policy::observe_rows),
+        Err("write".into())
+    );
+    assert_eq!(io.events.len(), 1);
+    assert_eq!(policy::observe_rows(&mut io), Ok(8));
+    assert!(io.effects.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recovery_records_before_release_and_keeps_the_first_error() {
     use std::cell::Cell;
     for stop in [1, 2, 3, 4] {
