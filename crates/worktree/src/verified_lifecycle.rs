@@ -494,6 +494,184 @@ pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, term
     if handoff?.is_some() || retired { Ok(None) } else { Ok(terminal) }
 }
 
+/// The two pending ledger lists and their report bindings have a fixed order.
+pub const RESULT_KINDS: usize = 2;
+
+pub fn result_fields(index: usize) -> (pair: (&'static str,&'static str))
+    requires index < RESULT_KINDS,
+    ensures pair == if index == 0 { ("completed_uses","managed_use_receipt") }
+        else { ("main_cache_releases","main_cache_release") },
+{
+    if index == 0 { ("completed_uses","managed_use_receipt") }
+    else { ("main_cache_releases","main_cache_release") }
+}
+
+pub fn result_report_matches(schema: Option<&str>, path: bool, status: Option<&str>,
+    receipt: bool) -> (accepted: bool)
+    ensures accepted == ((schema.is_some() && schema.unwrap()@ == "chrono-worktree-report/v1"@) && path && receipt &&
+        ((status.is_some() && status.unwrap()@ == "used"@) || (status.is_some() && status.unwrap()@ == "finished"@) || (status.is_some() && status.unwrap()@ == "failed"@))),
+{
+    facts::identity_text(schema,"chrono-worktree-report/v1") && path && receipt &&
+        (facts::identity_text(status,"used") || facts::identity_text(status,"finished")
+            || facts::identity_text(status,"failed"))
+}
+
+/// The pending receipt can precede its final report. Only a missing file
+/// or undecodable report is treated as unavailable, never another I/O error.
+pub fn result_document<V,D>(read: Result<Vec<u8>,(bool,String)>, decode: D)
+    -> (out: Result<Option<(Vec<u8>,V)>,String>)
+    where D: FnOnce(&Vec<u8>) -> Result<V,String>,
+    requires read.is_ok() ==> decode.requires((&read->Ok_0,)),
+    ensures match read {
+        Err((missing,e)) => out == if missing { Ok(None) } else { Err(e) },
+        Ok(bytes) => match out {
+            Err(_) => false,
+            Ok(None) => exists|e:String| #[trigger] decode.ensures((&bytes,),Err(e)),
+            Ok(Some((used,report))) => used == bytes && decode.ensures((&bytes,),Ok(report)),
+        },
+    },
+{
+    let bytes = match read {
+        Ok(b) => b,
+        Err((true,_)) => return Ok(None),
+        Err((false,e)) => return Err(e),
+    };
+    match decode(&bytes) {
+        Ok(report) => Ok(Some((bytes,report))),
+        Err(e) => {
+            assert(decode.ensures((&bytes,),Err(e)));
+            Ok(None)
+        },
+    }
+}
+
+/// Bind the report inputs only after the exact original has been accepted.
+/// An absent inventory has no publication requirement, an open error does.
+pub fn bind_published_result<I,O,P,B>(
+    matches: bool, open: O, published: P, bind: B,
+) -> (out: Result<bool,String>)
+    where O: FnOnce() -> Result<Option<I>,String>, P: FnOnce(&I) -> Result<bool,String>,
+        B: FnOnce() -> Result<(),String>,
+    requires matches ==> open.requires(()) && bind.requires(())
+        && forall|i:I| published.requires((&i,)),
+    ensures
+        !matches ==> out == Ok(false),
+        matches ==> match out {
+            Ok(false) => exists|i:I| #[trigger] open.ensures((),Ok(Some(i))) && published.ensures((&i,),Ok(false)),
+            Ok(true) => bind.ensures((),Ok(())) && (open.ensures((),Ok(None))
+                || exists|i:I| #[trigger] open.ensures((),Ok(Some(i))) && published.ensures((&i,),Ok(true))),
+            Err(e) => open.ensures((),Err(e)) ||
+                (open.ensures((),Ok(None)) && bind.ensures((),Err(e))) ||
+                (exists|i:I| #[trigger] open.ensures((),Ok(Some(i))) &&
+                    (published.ensures((&i,),Err(e)) ||
+                        (published.ensures((&i,),Ok(true)) && bind.ensures((),Err(e))))),
+        },
+{
+    if !matches { return Ok(false); }
+    if let Some(i) = open()? {
+        if !published(&i)? { return Ok(false); }
+    }
+    bind()?;
+    Ok(true)
+}
+
+/// The exact matching pending receipt is the only record being discharged.
+pub fn keep_pending_result(same_receipt: bool) -> (keep: bool)
+    ensures keep == !same_receipt,
+{
+    !same_receipt
+}
+
+pub fn guarded_result<G>(accepted: Result<bool,String>, guard: G)
+    -> (out: Result<Option<G>,String>)
+    ensures out == match accepted {
+        Err(e) => Err(e),
+        Ok(true) => Ok(Some(guard)),
+        Ok(false) => Ok(None),
+    },
+{
+    if accepted? { Ok(Some(guard)) } else { Ok(None) }
+}
+
+/// Both guards stay live until the smaller ledger is durable. Clear the
+/// list field only if the matching receipts were its final members.
+pub fn finish_pending_result<S,G,E,T,C,W>(
+    state: S, transfer: Option<G>, trim: T, clear: C, write: W,
+) -> (out: Result<S,E>)
+    where T: FnOnce(S) -> Result<(S,bool),E>, C: FnOnce(S) -> Result<S,E>,
+        W: FnOnce(&S) -> Result<(),E>,
+    requires transfer.is_some() ==> trim.requires((state,)) &&
+        (forall|s:S| clear.requires((s,)) && write.requires((&s,))),
+    ensures
+        transfer.is_none() ==> out == Ok(state),
+        transfer.is_some() ==> match out {
+            Ok(saved) => write.ensures((&saved,),Ok(())) &&
+                (trim.ensures((state,),Ok((saved,false))) ||
+                    exists|s:S| #[trigger] trim.ensures((state,),Ok((s,true))) && clear.ensures((s,),Ok(saved))),
+            Err(e) => trim.ensures((state,),Err(e)) ||
+                (exists|s:S| #[trigger] trim.ensures((state,),Ok((s,false))) && write.ensures((&s,),Err(e))) ||
+                (exists|s:S| #[trigger] trim.ensures((state,),Ok((s,true))) && (clear.ensures((s,),Err(e)) ||
+                    (exists|next:S| #[trigger] clear.ensures((s,),Ok(next)) && write.ensures((&next,),Err(e))))),
+        },
+{
+    let _guards = match transfer { None => return Ok(state), Some(guards) => guards };
+    let (trimmed,empty) = trim(state)?;
+    let next = if empty { clear(trimmed)? } else { trimmed };
+    write(&next)?;
+    Ok(next)
+}
+
+/// Do not install the reverse edge until both byte identity and the
+/// destination named by the original have been checked.
+pub fn bind_result_original<V,D,N,A>(
+    same_digest: bool, decode: D, names_report: N, attach: A,
+) -> (out: Result<(),String>)
+    where D: FnOnce() -> Result<V,String>, N: FnOnce(&V) -> bool, A: FnOnce(&V) -> Result<(),String>,
+    requires same_digest ==> decode.requires(()) &&
+        (forall|v:V| names_report.requires((&v,)) && attach.requires((&v,))),
+    ensures
+        !same_digest ==> out.is_err() && out->Err_0@ == "pending report handoff original changed"@,
+        same_digest ==> (out.is_err() && decode.ensures((),Err(out->Err_0))) ||
+            (exists|v:V| #[trigger] decode.ensures((),Ok(v)) && (
+                (names_report.ensures((&v,),true) && attach.ensures((&v,),out)) ||
+                (names_report.ensures((&v,),false) && out.is_err()
+                    && out->Err_0@ == "pending result names another final report"@)
+            )),
+{
+    if !same_digest { return Err("pending report handoff original changed".to_string()); }
+    let v = decode()?;
+    if !names_report(&v) { return Err("pending result names another final report".to_string()); }
+    attach(&v)
+}
+
+/// The forward dependency must exist before either reverse edge is admitted.
+pub fn bind_result_dependencies<F,B>(
+    path: Option<&str>, forward: F, reverse: B,
+) -> (out: Result<(),String>)
+    where F: FnOnce(&str) -> Result<(),String>, B: FnOnce() -> Result<(),String>,
+    requires path.is_some() ==> forward.requires((path.unwrap(),)) && reverse.requires(()),
+    ensures match path {
+        None => out.is_err() && out->Err_0@ == "lifecycle result path"@,
+        Some(p) => (out.is_err() && forward.ensures((p,),out)) ||
+            (forward.ensures((p,),Ok(())) && reverse.ensures((),out)),
+    },
+{
+    let p = match path {
+        None => return Err("lifecycle result path".to_string()),
+        Some(p) => p,
+    };
+    forward(p)?;
+    reverse()
+}
+
+pub fn result_back_reference<'a>(schema: Option<&str>, path: Option<&'a str>) -> (out: Option<&'a str>)
+    ensures out == if (schema.is_some() && schema.unwrap()@ == "chrono-worktree-managed-use-result/v1"@)
+        || (schema.is_some() && schema.unwrap()@ == "chrono-main-cache-release/v1"@) { path } else { None },
+{
+    if facts::identity_text(schema,"chrono-worktree-managed-use-result/v1")
+        || facts::identity_text(schema,"chrono-main-cache-release/v1") { path } else { None }
+}
+
 /// Only pending references may acquire a guard. Return the same reference,
 /// capability and bytes together, so the next step cannot reopen the source.
 pub fn guarded_receipt<T,G,E,L,R>(

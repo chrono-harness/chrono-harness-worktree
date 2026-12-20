@@ -672,14 +672,13 @@ pub(crate) fn original_paths(root: &Path, report: &Value) -> Result<Vec<String>,
             originals.push(path.into());
         }
     }
-    if matches!(
-        report["schema"].as_str(),
-        Some("chrono-worktree-managed-use-result/v1" | "chrono-main-cache-release/v1")
-    ) {
-        if let Some(path) = report["report_path"].as_str() {
-            originals.push(path.into());
-        }
-    }
+    originals.extend(
+        crate::verified_lifecycle::result_back_reference(
+            report["schema"].as_str(),
+            report["report_path"].as_str(),
+        )
+        .map(str::to_owned),
+    );
     for pass in [report, &report["post_use_cleanup"]] {
         for field in ["drain", "producer_drains"] {
             for item in pass[field].as_array().into_iter().flatten() {
@@ -710,50 +709,56 @@ pub(crate) fn release_managed_process_original(root: &Path, report: &Value) -> R
 /// Attach recovery inputs before the domain releases a use token or returns
 /// an original which its still-unpublished report must consume.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3fb72ee6d2152c7421629477bc87a8225caf6ee47b220df982a910f7f13b1f64 Forward native report and root references without an existing retention role.
 pub(crate) fn bind_report_inputs(root: &Path, report: &Value) -> Result<(), String> {
     bind_report_inputs_for_consumer(root, report, None)
 }
 
 /// Complete an existing domain's report handoff without admitting new readers.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fbddbe579b60c892b671f7f0f1aa00aea6a191748df39de9202825168e5ee03e Supply inventory acquisition, the report address and native dependency writes to with_pending and bind_result_dependencies.
 pub(crate) fn bind_report_inputs_for_consumer(
     root: &Path,
     report: &Value,
     consumer: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-        let path = report["report_path"]
-            .as_str()
-            .ok_or("lifecycle result path")?;
-        inventory.dependencies_paths(path, &original_paths(root, report)?)?;
-        bind_result_handoffs(&inventory, root, report, consumer)?;
-    }
-    Ok(())
+    use crate::verified_lifecycle as policy;
+    policy::with_pending(
+        crate::retention::Inventory::adopted(root)?,
+        (),
+        |inventory| {
+            policy::bind_result_dependencies(
+                report["report_path"].as_str(),
+                |path| inventory.dependencies_paths(path, &original_paths(root, report)?),
+                || bind_result_handoffs(&inventory, root, report, consumer),
+            )
+        },
+    )
 }
 
 /// The pending result is the ledger's actual reader of its final report.
 /// Retention already collects unrooted cycles: neither direction is a root.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 553461becd3d3ee6a192a72cee435784505814cb14687df57636828f7d0454f2 Supply the receipt bytes, SHA-256, JSON fields and dependency writer at each result_fields binding to bind_result_original.
 fn bind_result_handoffs(
     inventory: &crate::retention::Inventory,
     root: &Path,
     report: &Value,
     consumer: Option<&str>,
 ) -> Result<(), String> {
-    for binding in ["managed_use_receipt", "main_cache_release"] {
-        if let Some(path) = report[binding]["path"].as_str() {
+    use crate::verified_lifecycle as policy;
+    policy::recover_entries((), policy::RESULT_KINDS, |(), kind| {
+        let (_, binding) = policy::result_fields(kind);
+        policy::with_pending(report[binding]["path"].as_str(), (), |path| {
             let bytes = state_bytes_for_consumer(root, path, consumer)?;
-            if report[binding]["sha256"] != sha256(&bytes) {
-                return Err("pending report handoff original changed".into());
-            }
-            let original = json(&bytes)?;
-            if original["report_path"] != report["report_path"] {
-                return Err("pending result names another final report".into());
-            }
-            inventory.dependencies_paths(path, &original_paths(root, &original)?)?;
-        }
-    }
-    Ok(())
+            policy::bind_result_original(
+                report[binding]["sha256"] == sha256(&bytes),
+                || json(&bytes),
+                |original| original["report_path"] == report["report_path"],
+                |original| inventory.dependencies_paths(path, &original_paths(root, original)?),
+            )
+        })
+    })
 }
 
 /// A producer terminal result ends its interrupted-operation recovery need.
