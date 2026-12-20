@@ -1,5 +1,7 @@
 //! Git object and checkout observations consumed by lifecycle operations.
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub(crate) fn equal_bytes(left: &[u8], right: &[u8]) -> (equal: bool)
