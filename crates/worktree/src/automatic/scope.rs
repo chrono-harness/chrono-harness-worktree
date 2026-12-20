@@ -185,6 +185,7 @@ mod native {
     #[derive(Default)]
     pub(crate) struct Scan {
         seen: BTreeSet<(u64, u64)>,
+        requested: BTreeSet<PathBuf>,
         roots: BTreeSet<PathBuf>,
         rows: BTreeMap<PathBuf, Value>,
         // Git pointers are data. Join them only to names actually seen by this walk.
@@ -271,7 +272,8 @@ mod native {
                 return Ok(0);
             }
             let mut size = dir.metadata().map_err(|e| e.to_string())?.blocks() * 512;
-            let mut kind = if depth == 0 {
+            let requested = self.requested.contains(path);
+            let mut kind = if requested {
                 Some("root")
             } else if depth == 1 {
                 Some("loose")
@@ -292,6 +294,18 @@ mod native {
                         return Err("cross-volume boundary".into());
                     }
                     let file_type = FileType::from_raw_mode(stat.st_mode);
+                    service::observe_boundary("scope-entry", &child);
+                    let stable = || -> Result<(), String> {
+                        let now = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(|e| e.to_string())?;
+                        if stat.st_dev != now.st_dev
+                            || stat.st_ino != now.st_ino
+                            || file_type != FileType::from_raw_mode(now.st_mode)
+                        {
+                            return Err("entry identity changed during measurement".into());
+                        }
+                        Ok(())
+                    };
                     if name == ".git" {
                         kind = Some("unknown-checkout");
                         match file_type {
@@ -327,8 +341,11 @@ mod native {
                                 (primary.to_owned(), gitfile.parent().unwrap().to_owned()),
                             );
                         }
-                        return self.walk(&child, sub, dev, depth + 1);
+                        let count = self.walk(&child, sub, dev, depth + 1)?;
+                        stable()?;
+                        return Ok(count);
                     }
+                    stable()?;
                     let bytes = stat.st_blocks as u64 * 512;
                     if depth == 0 && name != ".git" {
                         self.rows.insert(child.clone(),json!({"path":child,"kind":if file_type==FileType::Symlink{"link"}else{"loose"},"allocated_bytes":bytes,"action":"preserved","reason":"no owner authority"}));
@@ -341,6 +358,12 @@ mod native {
                     Err(e) => self.error(&child, e),
                 }
             }
+            if requested {
+                if identity(&directory(path)?)? != id {
+                    return Err("scope root identity changed".into());
+                }
+                self.roots.insert(path.to_owned());
+            }
             if let Some(kind) = kind {
                 self.rows.insert(path.to_owned(),json!({"path":path,"kind":kind,"id":format!("{}:{}",id.0,id.1),"common_id":common_id,"allocated_bytes":size,"action":"preserved","reason":"discovery only"}));
                 Ok(0)
@@ -349,14 +372,20 @@ mod native {
             }
         }
         fn collect(scope: &Scope) -> Self {
-            let mut scan = Self::default();
-            let mut roots = scope.roots.clone();
-            roots.sort();
-            for path in roots {
+            let mut scan = Self {
+                requested: scope.roots.iter().cloned().collect(),
+                ..Self::default()
+            };
+            for path in scan.requested.clone() {
+                if scan.roots.contains(&path) {
+                    continue;
+                }
                 let result = directory(&path).and_then(|dir| {
                     let dev = identity(&dir)?.0;
                     scan.walk(&path, dir, dev, 0)?;
-                    scan.roots.insert(path.clone());
+                    if !scan.roots.contains(&path) {
+                        return Err("root aliases an already measured directory".into());
+                    }
                     Ok::<_, String>(())
                 });
                 if let Err(error) = result {
@@ -520,7 +549,7 @@ mod native {
             json!({"schema":"chrono-worktree-scope-report/v1","complete":complete,
         "window_started_unix_millis":begin,"window_finished_unix_millis":inventory::timestamp()?,
         "roots":scope.roots,"members":scan.rows.into_values().collect::<Vec<_>>(),"errors":scan.errors,
-        "owners":actions,"entries_examined":scan.entries,"method":"lstat-blocks-times-512-disjoint-paths","physical_release_bytes":null,
+        "owners":actions,"entries_examined":scan.entries,"method":"lstat-blocks-times-512-disjoint-paths-hard-links-per-path","physical_release_bytes":null,
         "remaining":after.map(|s|json!({"members":s.rows.into_values().collect::<Vec<_>>(),"errors":s.errors,"entries_examined":s.entries}))}),
         )
     }

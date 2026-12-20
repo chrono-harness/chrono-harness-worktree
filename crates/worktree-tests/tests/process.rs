@@ -26,6 +26,89 @@ fn digest(raw: &[u8]) -> String {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn overlapping_roots_partition_paths_and_preserve_replaced_entries() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let deep = root.join("one/two/three");
+    let sibling = root.join("safe");
+    let source = deep.join("bytes");
+    let alias = deep.join("other");
+    let scope = base.join("scope");
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(&source, [7u8; 16384]).unwrap();
+    fs::hard_link(&source, &alias).unwrap();
+    let observe = |roots: Value| {
+        fs::write(
+            &scope,
+            json!({"schema":"chrono-worktree-scope/v1","roots":roots,"owners":[]}).to_string(),
+        )
+        .unwrap();
+        chrono_worktree::exercise_scope(&scope, None, &root, |_, _| panic!("discovery ran owner"))
+            .unwrap()
+    };
+    let single = observe(json!([root]));
+    let repeated = observe(json!([root, deep, root, deep]));
+    assert_eq!(single["entries_examined"], repeated["entries_examined"]);
+    let rows = repeated["members"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().filter(|r| r["path"] == json!(deep)).count(),
+        1,
+        "{repeated}"
+    );
+    let total = |v: &Value| {
+        v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["allocated_bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(total(&single), total(&repeated));
+    let here = rows.iter().find(|r| r["path"] == json!(deep)).unwrap();
+    assert_eq!(
+        here["allocated_bytes"],
+        (deep.metadata().unwrap().blocks() + source.metadata().unwrap().blocks() * 2) * 512
+    );
+    assert!(
+        repeated["method"]
+            .as_str()
+            .unwrap()
+            .contains("hard-links-per-path")
+    );
+    assert!(repeated["physical_release_bytes"].is_null());
+    let file = source.clone();
+    let dir = sibling.clone();
+    let changed = chrono_worktree::with_maintenance_observer(
+        move |kind, p| {
+            if kind == "scope-entry" && p == file {
+                fs::rename(p, p.with_extension("old")).unwrap();
+                fs::write(p, b"new").unwrap();
+            }
+            if kind == "scope-entry" && p == dir {
+                fs::rename(p, p.with_extension("old")).unwrap();
+                fs::create_dir(p).unwrap();
+            }
+        },
+        || observe(json!([root, deep])),
+    );
+    assert_eq!(changed["complete"], false);
+    for path in [source, sibling] {
+        assert!(
+            changed["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == json!(path)),
+            "{changed}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_round_observes_foreign_and_missing_trees_without_running_them() {
     use std::{
         fs,

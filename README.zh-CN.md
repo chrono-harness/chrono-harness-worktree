@@ -146,7 +146,7 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 受管 `host-maintenance-install` 末尾可追加相同的 `--scope /绝对路径/scope.json`。7200 秒定时服务用 `--scope-sha256` 固定范围文件，字节变化拒绝调度。原范围可原样重装。变更或取消先显式卸载。回退时用当前版本卸载，再按单仓方式安装旧版本。
 
-在入口 `report_path` 读取 `maintenance_scope`，核对 `complete`、`errors`、`members` 和相对各主检出的 `owners[].receipt`。原件关联完整清单和实际动作。分组按互不重复的路径统计 512 字节分配块，`remaining` 为调度后再次测量，非原子，物理释放未知。部分失败返回 2。保留原回执、未知附件、活跃租约和未交接工作，修复失败输入后由后续轮次接续。
+在入口 `report_path` 读取 `maintenance_scope`，核对 `complete`、`errors`、`members` 和相对各主检出的 `owners[].receipt`。原件关联完整清单和实际动作。重叠范围只遍历一次，每个显式目录独立列行。按路径统计 512 字节分配块，同一文件的多个硬链接分别计数，共享块可能重复。读错或身份变化标为不完整。`remaining` 为调度后再次测量，非原子，物理释放未知。部分失败返回 2。保留原回执、未知附件、活跃租约和未交接工作，修复失败输入后由后续轮次接续。
 
 ## 同一台机器如何排队清理
 
