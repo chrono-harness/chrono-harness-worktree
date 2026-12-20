@@ -24,6 +24,147 @@ use std::{
 fn digest(raw: &[u8]) -> String {
     hex::encode(Sha256::digest(raw))
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn git_configuration_cannot_prescribe_a_build_or_exact_version() {
+    for key in ["sha256", "expected_version", "size"] {
+        let mut git = json!({"program":"git"});
+        git[key] = if key == "sha256" {
+            json!("a".repeat(64))
+        } else {
+            json!("git version 2.47")
+        };
+        let result = serde_json::from_value::<chrono_worktree::Git>(git);
+        assert!(
+            result.err().is_some_and(|e| e.to_string().contains(key)),
+            "{key}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn git_selection_reads_platform_data_only() {
+    use chrono_worktree::{identity_reads, selected_policy};
+    let entry = ".chrono-harness/config.json";
+    let target = ".chrono-harness/native.json";
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let program = env!("CARGO_BIN_EXE_mock-worktree-child");
+    let mut selector =
+        json!({"schema":"chrono-git-configs/v1","platforms":{(platform.clone()):target}});
+    let select = |selector: &Value| {
+        selected_policy(entry, false, |path| {
+            if path == entry {
+                return Ok(selector.to_string().into_bytes());
+            }
+            assert_eq!(path, target);
+            Ok(br#"{"schema_version":5}"#.to_vec())
+        })
+    };
+    identity_reads();
+    for version in [2, 3] {
+        let mut row = json!({"path":target,"sha256":"a".repeat(64)});
+        if version == 3 {
+            row["registry_path"] = json!(target);
+        }
+        let old = json!({"schema":format!("chrono-git-configs/v{version}"),"platforms":{(platform.clone()):{"program":program,"configurations":[row]}}});
+        let error = select(&old).unwrap_err();
+        let reads = identity_reads();
+        eprintln!("v{version} {error} reads={reads:?}");
+        assert!(reads.is_empty() && error.contains("chrono-git-configs/v1"));
+    }
+    assert_eq!(select(&selector).unwrap(), target);
+    assert!(identity_reads().is_empty());
+    for (schema, active, history) in [
+        (3, false, true),
+        (4, false, true),
+        (5, true, true),
+        (6, false, false),
+    ] {
+        for (historical, expected) in [(false, active), (true, history)] {
+            let result = selected_policy(entry, historical, |_| {
+                Ok(json!({"schema_version":schema}).to_string().into_bytes())
+            });
+            assert_eq!(result.is_ok(), expected, "{schema} {historical}");
+        }
+    }
+    selector["platforms"]["other"] = json!("../escape");
+    assert!(select(&selector).is_err());
+    assert!(
+        selected_policy(entry, false, |_| Ok(
+            br#"{"schema_version":5,"schema_version":5}"#.to_vec()
+        ))
+        .unwrap_err()
+        .contains("duplicate")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn git_execution_binds_each_probe_and_rejects_in_flight_replacement() {
+    use chrono_worktree::{identity_reads, observe_git};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("source");
+    fs::create_dir(&root).unwrap();
+    let program = root.join("probe");
+    let other = root.join("other");
+    let fixture = env!("CARGO_BIN_EXE_mock-worktree-child");
+    let mut env = BTreeMap::from([("PATH".into(), base.join("bin").to_str().unwrap().into())]);
+    let mut last = String::new();
+    for version in [
+        "git version 2.47.0",
+        "git version 2.47.0",
+        "git version 2.50 (vendor)",
+    ] {
+        let source = if last.is_empty() {
+            env!("CARGO_BIN_EXE_mock-allocation-git")
+        } else {
+            fixture
+        };
+        fs::copy(source, &other).unwrap();
+        fs::rename(&other, &program).unwrap();
+        env.insert("VERSION".into(), version.into());
+        identity_reads();
+        let start = Instant::now();
+        let result = observe_git(&root, program.to_str().unwrap(), &env).unwrap();
+        let reads = identity_reads();
+        eprintln!("probe elapsed={:?} reads={reads:?}", start.elapsed());
+        let hash = digest(&fs::read(&program).unwrap());
+        if !last.is_empty() && version == "git version 2.47.0" {
+            assert_ne!(last, hash);
+        }
+        assert_eq!(result["sha256"], hash);
+        assert_eq!(result["version"]["exit_code"], 0);
+        assert_eq!(result["version"]["stdout"], format!("{version}\n"));
+        assert_eq!(
+            reads,
+            vec![(program.clone(), fs::metadata(&program).unwrap().len()); 2]
+        );
+        last = hash;
+    }
+    assert!(
+        observe_git(&root, "git", &BTreeMap::new())
+            .unwrap_err()
+            .contains("declared PATH")
+    );
+    env.remove("VERSION");
+    let failure = observe_git(&root, program.to_str().unwrap(), &env).unwrap();
+    assert_eq!(failure["version"]["exit_code"], 23);
+    assert_eq!(failure["version"]["stderr"], "probe failed\n");
+    env.insert("VERSION".into(), "git version 2.50".into());
+    fs::write(&other, b"replacement").unwrap();
+    env.insert("REPLACE_WITH".into(), other.to_str().unwrap().into());
+    let result = observe_git(&root, program.to_str().unwrap(), &env).unwrap();
+    assert!(
+        result["version"]["failure"]
+            .as_str()
+            .unwrap()
+            .contains("changed")
+    );
+}
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn rejected_finish_leaves_no_address_for_the_next_round() {

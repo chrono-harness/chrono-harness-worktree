@@ -107,7 +107,7 @@ use crate::document::sha256;
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
 #[cfg(not(verus_keep_ghost))]
-use crate::process::{self as observation, CommandSpec, ProcessResult, run_process_observed};
+use crate::process::{self as observation, CommandSpec, ProcessResult};
 #[cfg(not(verus_keep_ghost))]
 use crate::registration::Registrations;
 #[cfg(not(verus_keep_ghost))]
@@ -221,16 +221,13 @@ impl Runner {
             output_limit_bytes: self.config.output_limit_bytes,
         };
         let _custody = crate::retention::forward_scope()?;
-        let result = match input_limit {
-            Some(limit) => crate::process::run_process_observed_data(
-                root,
-                &spec,
-                input,
-                &self.tool.sha256,
-                limit,
-            ),
-            None => run_process_observed(root, &spec, input, &self.tool.sha256),
-        };
+        let result = crate::process::git_process(
+            root,
+            &spec,
+            input,
+            Some(&self.tool.sha256),
+            input_limit.unwrap_or(spec.output_limit_bytes),
+        );
         match result {
             Ok(process) => {
                 let mut record = value!({"root":root,"argv":argv});
@@ -1088,20 +1085,6 @@ pub(crate) fn with_report_for_consumer<T>(
     {
         return Err("Git repository redirection environment is unsupported".into());
     }
-    if config.git.sha256.is_some() {
-        if !config.git.program.contains('/') && !environment.contains_key("PATH") {
-            return Err("Git resolution requires declared PATH".into());
-        }
-        let path = crate::process::resolve_program(
-            &root,
-            &config.git.program,
-            Some(environment.get("PATH").map(String::as_str).unwrap_or("")),
-        )?;
-        let observed = crate::document::file_identity(&path)?.0;
-        if config.git.sha256.as_deref() != Some(observed.as_str()) {
-            return Err("Git executable digest mismatch before version probe".into());
-        }
-    }
     // Tool observation retains a failed version process instead of converting it into a success.
     let _custody = crate::retention::forward_scope()?;
     let tool = observation::tool(
@@ -1122,20 +1105,6 @@ pub(crate) fn with_report_for_consumer<T>(
                 "Git version probe exited {}",
                 tool.version.exit_code
             ))
-        } else if config
-            .git
-            .sha256
-            .as_ref()
-            .is_some_and(|s| s != &tool.sha256)
-        {
-            Some("Git executable digest mismatch".into())
-        } else if config
-            .git
-            .expected_version
-            .as_ref()
-            .is_some_and(|v| tool.version.stdout.trim() != v)
-        {
-            Some("Git version mismatch".into())
         } else {
             None
         }

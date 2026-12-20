@@ -152,6 +152,30 @@ pub(crate) fn observed(
     stdout_limit: usize,
     evidence: Option<&Evidence<'_>>,
 ) -> Result<ProcessResult, String> {
+    execute(root, s, input, expected, stdout_limit, evidence, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn git_process(
+    root: &Path,
+    s: &CommandSpec,
+    input: &[u8],
+    binding: Option<&str>,
+    stdout_limit: usize,
+) -> Result<ProcessResult, String> {
+    execute(root, s, input, binding, stdout_limit, None, true)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn execute(
+    root: &Path,
+    s: &CommandSpec,
+    input: &[u8],
+    expected: Option<&str>,
+    stdout_limit: usize,
+    evidence: Option<&Evidence<'_>>,
+    git: bool,
+) -> Result<ProcessResult, String> {
     validate_command(s)?;
     if !transport_limit(stdout_limit) {
         return Err("invalid output transport limit".into());
@@ -163,7 +187,8 @@ pub(crate) fn observed(
         return Err("prelaunch executable digest mismatch".into());
     }
     let mut command = Command::new(&executable);
-    if expected.is_some() {
+    let isolated = git || expected.is_some();
+    if isolated {
         command.env_clear();
     }
     command
@@ -174,7 +199,7 @@ pub(crate) fn observed(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut environment = if expected.is_some() {
+    let mut environment = if isolated {
         BTreeMap::new()
     } else {
         std::env::vars_os()
@@ -250,9 +275,22 @@ pub(crate) fn observed(
     .map_err(|e| e.to_string())?;
     let out = captured.stdout.bytes;
     let err = captured.stderr.bytes;
-    let failure = captured
+    let mut failure = captured
         .failure
         .map(|cause| format!("{cause}; child {child_pid}, argv {}", json!(&argv)));
+    if git {
+        let changed = match file_identity(&executable) {
+            Ok((after, _)) if executable_matches(Some(&hash), &after) => None,
+            Ok(_) => Some("Git executable changed during execution".to_owned()),
+            Err(e) => Some(format!("cannot verify Git executable after execution: {e}")),
+        };
+        if let Some(error) = changed {
+            failure = Some(match failure {
+                Some(previous) => format!("{previous}; {error}"),
+                None => error,
+            });
+        }
+    }
     let failure_record=failure.as_ref().map(|message| json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::process","code":"E_PROCESS_BOUND","message":message,"context":{"child_pid":child_pid},"source":null}}));
     let launch_original = if let Some(original) = evidence {
         let path = original.directory.join("launch.json");
@@ -345,20 +383,15 @@ pub(crate) fn tool(
     if !program.contains('/') && !env.contains_key("PATH") {
         return Err("tool resolution requires declared PATH".into());
     }
-    let path = resolve_program(
-        root,
-        program,
-        Some(env.get("PATH").map(String::as_str).unwrap_or("")),
-    )?;
-    let hash = file_identity(&path)?.0;
     let s = CommandSpec {
-        program: path.to_str().ok_or("non-UTF8 executable")?.into(),
+        program: program.into(),
         args: version.to_vec(),
         env: env.clone(),
         timeout_seconds: timeout,
         output_limit_bytes: limit,
     };
-    let version = run_process_observed(root, &s, &[], &hash)?;
+    let version = git_process(root, &s, &[], None, limit)?;
+    let path = version.executable.clone();
     Ok(Tool {
         program: program.into(),
         basename: path
@@ -367,7 +400,7 @@ pub(crate) fn tool(
             .ok_or("tool basename")?
             .into(),
         path,
-        sha256: hash,
+        sha256: version.sha256.clone(),
         version,
     })
 }

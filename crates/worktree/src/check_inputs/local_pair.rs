@@ -517,7 +517,8 @@ mod native {
         token: &str,
         report: &mut Value,
     ) -> Result<(String, Option<Guard>), String> {
-        let base_config = crate::host_config::read(profile, |path| r.blob(root, base, path))?;
+        let base_config =
+            crate::host_config::read_policy(profile, true, |path| r.blob(root, base, path))?;
         let baseline = &base_config.values[&base_config.selected];
         let mut env = BTreeMap::new();
         for cfg in [baseline, config] {

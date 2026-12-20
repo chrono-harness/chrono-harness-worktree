@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-worktree",
   "requirements": [
     {
+      "id": "worktree/git-admission",
+      "title": "按平台选择登记并核对本次 Git 调用",
+      "behavior": "工作树配置只定位 Git。探测与后续命令使用同次观察到的程序，保留每次执行的证据。",
+      "acceptance": [
+        "拒绝非空 Git 摘要和完整版本要求。当前宿主只接受直接的 schema 5 或经 v1 平台选择器取得的 schema 5。基线与迁移可读取旧文档。选路不读取 Git 文件内容。",
+        "独立运行接受兼容构建和厂商版本后缀。保留进程失败并拒绝调用间及调用结束时发现的替换。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/424"]
+    },
+    {
       "id": "worktree/cleanup-manifest",
       "title": "按清单预览或删除临时目录中的文件和登记工作树",
       "behavior": "保留每一个输入路径和顺序。默认预览，显式删除复用登记工作树的身份检查、锁和原生删除；普通文件与目录按自身修改时间决定。",
@@ -485,6 +496,13 @@
     }
   ],
   "deliveries": [
+    {
+      "requirement": "worktree/git-admission",
+      "tag": "v0.2.0",
+      "change": "added",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/424"]
+    },
     {
       "requirement": "worktree/cleanup-state",
       "tag": "v0.1.34",

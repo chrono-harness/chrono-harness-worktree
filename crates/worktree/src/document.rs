@@ -194,5 +194,13 @@ pub(crate) fn file_identity(path: &Path) -> Result<(String, u64), String> {
             path.display()
         ));
     }
-    copy_hashed(file, io::sink())
+    let result = copy_hashed(file, io::sink())?;
+    #[cfg(feature = "remote-observation-test")]
+    IDENTITY_READS.with(|reads| reads.borrow_mut().push((path.to_owned(), result.1)));
+    Ok(result)
+}
+
+#[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
+std::thread_local! {
+    pub(crate) static IDENTITY_READS: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
