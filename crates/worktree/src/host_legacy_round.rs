@@ -3,6 +3,9 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+use super::*;
+
 verus! {
 /// Git records commits in whole seconds, but the preview's clock can be
 /// between two seconds. At the cutoff, any elapsed fraction is significant.
@@ -17,7 +20,7 @@ pub fn preview_lanes_expired(now: u64, between_seconds: bool, head: u64, cutoff:
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy)]
-enum LegacySelection {
+pub(super) enum LegacySelection {
     Expired(std::time::Duration),
     Named { force: bool },
 }
@@ -41,7 +44,7 @@ fn legacy_disposition(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn dispose_registered(
+pub(super) fn dispose_registered(
     main: &Path,
     common: &Path,
     coordinator: &Lease,
@@ -143,7 +146,7 @@ fn dispose_registered(
 // Resolve the calling checkout before removing any registration. A linked
 // checkout may itself have been selected. The coordinator survives the batch.
 #[cfg(not(verus_keep_ghost))]
-fn legacy_explicit(
+pub(super) fn legacy_explicit(
     root: &Path,
     names: Option<&str>,
     base: Option<&str>,

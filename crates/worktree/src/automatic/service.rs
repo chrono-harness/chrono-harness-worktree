@@ -1298,7 +1298,7 @@ pub fn run_with_socket(
 
 #[cfg(feature = "producer-birth-test")]
 #[cfg(not(verus_keep_ghost))]
-thread_local! {
+::std::thread_local! {
     static BOUNDARY: std::cell::RefCell<Option<Box<dyn FnMut(&str, &Path)>>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(feature = "producer-birth-test")]

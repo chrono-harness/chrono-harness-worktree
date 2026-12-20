@@ -494,6 +494,175 @@ pub enum CleanupStage {
 }
 
 
+/// Never retire a checkout through the age policy of its own coordinator.
+pub fn age_candidate(cache_only: bool, coordinator: bool) -> (eligible: bool)
+    ensures eligible == (!cache_only && !coordinator),
+{
+    !cache_only && !coordinator
+}
+
+/// Only a linked, non-cache checkout can accumulate continuous idle time.
+pub fn observe_idle_mode(cache_only: bool, coordinator: bool, continuous: bool, status: &str)
+    -> (idle: bool)
+    ensures idle == (!cache_only && !coordinator && continuous
+        && (status@ == "active"@ || status@ == "terminal"@ || status@ == "retained"@)),
+{
+    age_candidate(cache_only, coordinator) && continuous
+        && (status == "active" || status == "terminal" || status == "retained")
+}
+
+/// Git's lock file includes one final newline and must match the original token exactly.
+pub fn original_idle_lock(lock: &[u8], token: &[u8]) -> (ours: bool)
+    ensures ours == (lock@ == token@.push(10u8)),
+{
+    if lock.len() == 0 || lock.len() - 1 != token.len() || lock[lock.len() - 1] != 10u8 {
+        return false;
+    }
+    let mut i = 0;
+    while i < token.len()
+        invariant
+            lock.len() == token.len() + 1,
+            lock@[token.len() as int] == 10u8,
+            0 <= i <= token.len(),
+            forall|j: int| 0 <= j < i ==> lock@[j] == token@[j],
+        decreases token.len() - i,
+    {
+        if lock[i] != token[i] {
+            assert(lock@[i as int] != token@.push(10u8)[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(lock@ =~= token@.push(10u8));
+    true
+}
+
+pub open spec fn continues_observation(attached: bool, old: Option<&str>, head: &str,
+    since: Option<u64>) -> bool {
+    attached && since.is_some() && match old {
+        Some(previous) => previous@ == head@,
+        None => false,
+    }
+}
+
+/// A changed registration or HEAD starts a new window. Even a successful
+/// write only establishes a starting point, never eligibility for this pass.
+pub fn idle_observation<S, E, R, C>(state: S, attached: bool, old: Option<&str>,
+    head: &str, since: Option<u64>, restart: R, check: C)
+    -> (out: Result<bool, E>)
+    where R: FnOnce(S) -> Result<(), E>, C: FnOnce(S) -> Result<bool, E>,
+    requires restart.requires((state,)), check.requires((state,)),
+    ensures
+        continues_observation(attached, old, head, since) ==> check.ensures((state,), out),
+        !continues_observation(attached, old, head, since) ==> match out {
+            Ok(eligible) => !eligible && restart.ensures((state,), Ok(())),
+            Err(error) => restart.ensures((state,), Err(error)),
+        },
+{
+    if attached && since.is_some() && matches!(old, Some(previous) if previous == head) {
+        check(state)
+    } else {
+        restart(state)?;
+        Ok(false)
+    }
+}
+
+pub enum IdleAction<E> { Continue, BoundArtifacts, Preserve, Reset(E) }
+
+pub fn after_idle<E>(observed: Result<bool, E>, prompt: bool) -> (action: IdleAction<E>)
+    ensures action == match observed {
+        Ok(true) => IdleAction::Continue,
+        Ok(false) if prompt => IdleAction::BoundArtifacts,
+        Ok(false) => IdleAction::Preserve,
+        Err(error) => IdleAction::Reset(error),
+    },
+{
+    match observed {
+        Ok(true) => IdleAction::Continue,
+        Ok(false) => if prompt { IdleAction::BoundArtifacts } else { IdleAction::Preserve },
+        Err(error) => IdleAction::Reset(error),
+    }
+}
+
+/// A settled pass still needs a live attachment check under the original lease.
+pub fn settled_age_candidate(status: &str, cache_pending: Option<bool>,
+    stage: Option<&CleanupStage>, missing_receipt: bool) -> (recheck: bool)
+    ensures recheck == ((status@ == "active"@ || status@ == "retained"@)
+        && cache_pending == Some(false) && !missing_receipt && match stage {
+            Some(s) => *s == CleanupStage::CachesReleased || *s == CleanupStage::Retained,
+            None => false,
+        }),
+{
+    (status == "active" || status == "retained") && matches!(cache_pending, Some(false))
+        && matches!(stage, Some(CleanupStage::CachesReleased | CleanupStage::Retained))
+        && !missing_receipt
+}
+
+/// In kernel mode the lease must belong to this policy. An unowned legacy entry
+/// can only be observed by the legacy policy.
+pub fn enrollment_owner_error(kernel: bool, in_state_directory: Option<bool>)
+    -> (error: Option<&'static str>)
+    ensures error == match in_state_directory {
+        None if kernel => Some("kernel enrollment ownership is missing; preserve legacy/unknown work"),
+        Some(inside) if !kernel || !inside => Some("enrollment ownership policy mismatch"),
+        _ => None,
+    },
+{
+    match in_state_directory {
+        None if kernel => Some("kernel enrollment ownership is missing; preserve legacy/unknown work"),
+        Some(inside) if !kernel || !inside => Some("enrollment ownership policy mismatch"),
+        _ => None,
+    }
+}
+
+/// Matching HEAD alone cannot authorize the main cache of another clone.
+pub fn same_main_checkout(same_root: bool, same_common: bool, observed: &str, expected: &str)
+    -> (bound: bool)
+    ensures bound == (same_root && same_common && observed@ == expected@),
+{
+    same_root && same_common && observed == expected
+}
+
+/// A policy adoption may change the registered set, never the uniqueness requirement.
+pub fn valid_main_ownership(count: usize, unique: usize, adopted: bool, exact: bool)
+    -> (valid: bool)
+    ensures valid == (count == unique && (adopted || exact)),
+{
+    count == unique && (adopted || exact)
+}
+
+/// Reuse the coordinator's immutable registry only for the same commit and entry.
+pub fn same_registry_snapshot(head: &str, source: &str, entry: &str, registered: &str)
+    -> (reuse: bool)
+    ensures reuse == (head@ == source@ && entry@ == registered@),
+{
+    head == source && entry == registered
+}
+
+pub fn release_generation(schema: Option<&str>, same_path: bool, same_attachment: bool,
+    generation: Option<u64>) -> (out: Result<u64, &'static str>)
+    ensures out == if !same_path || !same_attachment || (match schema {
+        Some(s) => s@ != "chrono-main-cache-release/v1"@, None => true,
+    }) {
+        Err("main cache release does not bind this enrollment")
+    } else {
+        match generation {
+            Some(n) => Ok(n),
+            None => Err("main cache release generation missing"),
+        }
+    },
+{
+    if !matches!(schema, Some(s) if s == "chrono-main-cache-release/v1")
+        || !same_path || !same_attachment {
+        Err("main cache release does not bind this enrollment")
+    } else {
+        match generation {
+            Some(n) => Ok(n),
+            None => Err("main cache release generation missing"),
+        }
+    }
+}
+
 /// History belongs to a finished checkout after all local responsibilities leave.
 pub fn terminal_history_ready(uses: usize, pending_report: bool, cache_only: bool,
     artifacts_only: bool, cache_pending: Option<bool>) -> (ready: bool)

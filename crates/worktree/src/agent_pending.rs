@@ -5,6 +5,115 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum IdentityField { Environment, Scope, Token }
+
+pub open spec fn allowed_byte(kind: IdentityField, first: bool, b: u8) -> bool {
+    let lower = 97 <= b <= 122;
+    let alphanumeric = lower || 65 <= b <= 90 || 48 <= b <= 57;
+    match kind {
+        IdentityField::Environment => alphanumeric || b == 95,
+        IdentityField::Scope => lower || (!first && (48 <= b <= 57 || b == 45)),
+        IdentityField::Token => alphanumeric || (!first && (b == 45 || b == 46 || b == 95)),
+    }
+}
+
+fn accepts_byte(kind: &IdentityField, first: bool, b: u8) -> (accepted: bool)
+    ensures accepted == allowed_byte(*kind, first, b),
+{
+    let lower = b'a' <= b && b <= b'z';
+    let digit = b'0' <= b && b <= b'9';
+    let alphanumeric = lower || (b'A' <= b && b <= b'Z') || digit;
+    match kind {
+        IdentityField::Environment => alphanumeric || b == b'_',
+        IdentityField::Scope => lower || (!first && (digit || b == b'-')),
+        IdentityField::Token => alphanumeric || (!first && (b == b'_' || b == b'.' || b == b'-')),
+    }
+}
+
+pub open spec fn valid_field(kind: IdentityField, bytes: Seq<u8>) -> bool {
+    bytes.len() > 0
+        && (kind is Scope ==> bytes.len() <= 32)
+        && (kind is Token ==> bytes.len() <= 160)
+        && forall|i: int| 0 <= i < bytes.len() ==> allowed_byte(kind, i == 0, bytes[i])
+}
+
+pub fn identity_field(kind: IdentityField, bytes: &[u8]) -> (valid: bool)
+    ensures valid == valid_field(kind, bytes@),
+{
+    if bytes.is_empty() || (matches!(kind, IdentityField::Scope) && bytes.len() > 32)
+        || (matches!(kind, IdentityField::Token) && bytes.len() > 160) {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            0 <= i <= bytes.len(), bytes.len() > 0,
+            kind is Scope ==> bytes.len() <= 32,
+            kind is Token ==> bytes.len() <= 160,
+            forall|j: int| 0 <= j < i ==> allowed_byte(kind, j == 0, bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        if !accepts_byte(&kind, i == 0, bytes[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn separated_fields(input: Seq<u8>, at: int, separator: u8,
+    first: IdentityField, second: IdentityField) -> bool {
+    0 <= at < input.len() && input[at] == separator
+        && (forall|j: int| 0 <= j < at ==> input[j] != separator)
+        && valid_field(first, input.subrange(0, at))
+        && valid_field(second, input.subrange(at + 1, input.len() as int))
+}
+
+fn parse_fields(bytes: &[u8], separator: u8, first: IdentityField,
+    second: IdentityField, optional: bool) -> (valid: bool)
+    ensures valid == ((optional && valid_field(first, bytes@)
+        && forall|i: int| 0 <= i < bytes.len() ==> bytes@[i] != separator)
+        || exists|i: int| separated_fields(bytes@, i, separator, first, second)),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            0 <= i <= bytes.len(),
+            forall|j: int| 0 <= j < i ==> bytes@[j] != separator,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == separator {
+            proof {
+                assert forall|j: int| separated_fields(bytes@, j, separator, first, second)
+                    implies j == i by {
+                    if j > i { assert(bytes@[i as int] != separator); }
+                }
+            }
+            let (left, tail) = bytes.split_at(i);
+            let (_, right) = tail.split_at(1);
+            assert(right@ =~= bytes@.subrange(i as int + 1, bytes.len() as int));
+            let ok = identity_field(first, left) && identity_field(second, right);
+            assert(ok == separated_fields(bytes@, i as int, separator, first, second));
+            return ok;
+        }
+        i += 1;
+    }
+    optional && identity_field(first, bytes)
+}
+
+pub fn valid_id(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (exists|i: int|
+        separated_fields(bytes@, i, 58, IdentityField::Scope, IdentityField::Token)),
+{
+    parse_fields(bytes, b':', IdentityField::Scope, IdentityField::Token, false)
+}
+
+pub fn valid_selector(bytes: &[u8]) -> (valid: bool)
+    ensures valid == ((valid_field(IdentityField::Environment, bytes@)
+        && forall|i: int| 0 <= i < bytes.len() ==> bytes@[i] != 61)
+        || exists|i: int| separated_fields(bytes@, i, 61, IdentityField::Environment, IdentityField::Scope)),
+{
+    parse_fields(bytes, b'=', IdentityField::Environment, IdentityField::Scope, true)
+}
+
 /// Only a stable, attached HEAD can be released by its own marker.
 pub fn host_released(stable: bool, branch: &str, head: &str, marker: &str) -> (released: bool)
     ensures released <==> stable && branch@ != ""@ && head@ != ""@ && head@ == marker@,
@@ -71,7 +180,7 @@ pub fn replace_allocation(identified: bool, matching_branch: bool) -> (replace: 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{record_allocation, run, valid_selector};
+pub(crate) use native::{record_allocation, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -95,31 +204,6 @@ mod native {
     const RECORD: &str = "agent-state.json";
     const LIMIT: u64 = 16384;
 
-    fn valid_id(value: &str) -> bool {
-        let Some((scope, token)) = value.split_once(':') else {
-            return false;
-        };
-        (1..=32).contains(&scope.len())
-            && scope.as_bytes()[0].is_ascii_lowercase()
-            && scope
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            && (1..=160).contains(&token.len())
-            && token.as_bytes()[0].is_ascii_alphanumeric()
-            && token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-    }
-
-    pub(crate) fn valid_selector(choice: &str) -> bool {
-        let (name, scope) = choice
-            .split_once('=')
-            .map_or((choice, None), |(n, s)| (n, Some(s)));
-        !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && scope.is_none_or(|s| valid_id(&format!("{s}:x")))
-    }
-
     struct Request<'a> {
         root: &'a Path,
         key: &'a str,
@@ -137,7 +221,7 @@ mod native {
             let (name, scope) = choice
                 .split_once('=')
                 .map_or((choice, None), |(n, s)| (n, Some(s)));
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if !super::identity_field(super::IdentityField::Environment, name.as_bytes()) {
                 return Err("invalid identity environment name".into());
             }
             if let Some(raw) = std::env::var_os(name).filter(|_| selected.is_none()) {
@@ -146,7 +230,7 @@ mod native {
                     None => value,
                 });
                 selected = Some(
-                    id.filter(|id| valid_id(id))
+                    id.filter(|id| super::valid_id(id.as_bytes()))
                         .ok_or_else(|| format!("malformed:{name}")),
                 );
             }
@@ -386,7 +470,10 @@ mod native {
     }
 
     fn valid_nullable_id(value: &Value) -> bool {
-        value.is_null() || value.as_str().is_some_and(valid_id)
+        value.is_null()
+            || value
+                .as_str()
+                .is_some_and(|id| super::valid_id(id.as_bytes()))
     }
 
     fn record(raw: &str, stamp: [u64; 2]) -> Result<Value, Error> {

@@ -59,7 +59,7 @@ use std::{
 pub(crate) const POLICY_PATH: &str = ".chrono-harness/retention.json";
 
 #[cfg(not(verus_keep_ghost))]
-thread_local! {
+::std::thread_local! {
     static SESSIONS: RefCell<BTreeMap<(PathBuf, bool), Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new());
 }
 

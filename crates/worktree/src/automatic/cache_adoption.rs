@@ -66,17 +66,12 @@ impl Manager {
         let receipt: Receipt =
             serde_json::from_value(request.clone()).map_err(|e| e.to_string())?;
         let record = json(&self.receipt(&receipt)?)?;
-        if record["schema"] != "chrono-main-cache-release/v1"
-            || record["path"] != value!(e.path)
-            || record["attachment"] != value!(e.attachment)
-        {
-            return Err("main cache release does not bind this enrollment".into());
-        }
-        Ok(Some(
-            record["cache_generation"]
-                .as_u64()
-                .ok_or("main cache release generation missing")?,
-        ))
+        Ok(Some(crate::verified_lifecycle::release_generation(
+            record["schema"].as_str(),
+            record["path"] == value!(e.path),
+            record["attachment"] == value!(e.attachment),
+            record["cache_generation"].as_u64(),
+        )?))
     }
 
     pub(super) fn main_cache_owned(&self, e: &Entry) -> Result<BTreeSet<String>, String> {

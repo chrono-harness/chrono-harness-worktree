@@ -22,6 +22,7 @@ pub fn service_record_matches(manager: bool, target: bool, paths: bool) -> (acce
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = ""]
 mod native {
     use crate::document::{no_symlink_parents, sha256};
     use crate::ownership::Lease;
@@ -222,7 +223,11 @@ mod native {
         remove_file(&record_path)
     }
 
-    include!("host_enroll.rs");
+    #[path = "host_enroll.rs"]
+    mod enroll;
+    use super::service_record_matches;
+    pub(crate) use enroll::install;
+    pub use enroll::service_update_allowed;
 
     pub(crate) fn uninstall(args: &[String]) -> crate::CliOutput {
         match remove(args) {

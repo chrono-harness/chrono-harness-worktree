@@ -105,6 +105,7 @@ pub(crate) use native::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+#[path = ""]
 mod native {
     use crate::allocation::Policy;
     use crate::ownership::Lease;
@@ -554,10 +555,14 @@ mod native {
         Ok(head)
     }
 
-    include!("host_legacy_round.rs");
-    mod manifest {
-        include!("host_manifest.rs");
-    }
+    #[path = "host_legacy_round.rs"]
+    mod legacy;
+    use super::clean_lanes_expired;
+    pub(crate) use legacy::legacy_round;
+    pub use legacy::preview_lanes_expired;
+    use legacy::{LegacySelection, dispose_registered, legacy_explicit};
+    #[path = "host_manifest.rs"]
+    mod manifest;
     pub(crate) use manifest::clean_manifest;
     pub use manifest::manifest_eligible;
 
