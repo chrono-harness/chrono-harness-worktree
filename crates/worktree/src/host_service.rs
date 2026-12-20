@@ -37,6 +37,8 @@ mod native {
         manager: String,
         target: String,
         files: Vec<PathBuf>,
+        scope: Option<String>,
+        scope_sha256: Option<String>,
     }
 
     fn manager_call(root: &Path, program: &str, args: &[&str]) -> Result<(i32, String), String> {

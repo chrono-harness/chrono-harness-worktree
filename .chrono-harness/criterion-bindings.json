@@ -324,6 +324,13 @@
 
   {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/maintenance.rs","owner":"worktree"},
   {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/automatic/inventory.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/automatic/scope.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/automatic/service.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"source","path":"crates/worktree/src/retention_session.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
   {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/complete_inventory.rs","owner":"worktree-tests"},
   {"requirement":"worktree/maintenance-round","criterion":"b082d9a1ad33a4dadd815f73e941ecd9a58c0399","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"a94a7a41c2fc89e6621a3bca5264b907d09207fae2e3015b56a0676a38007712"},
 

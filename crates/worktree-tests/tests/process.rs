@@ -25,6 +25,128 @@ fn digest(raw: &[u8]) -> String {
     hex::encode(Sha256::digest(raw))
 }
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_round_observes_foreign_and_missing_trees_without_running_them() {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let roots = base.join("roots");
+    let scope = base.join("scope");
+    let a = roots.join("a");
+    let b = roots.join("b");
+    let linked = roots.join("external");
+    let ghost = roots.join("absent");
+    let outside = base.join("outside");
+    let id = |p: &Path| {
+        let m = p.metadata().unwrap();
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    let primary = |p: &Path| {
+        fs::create_dir_all(p.join(".git")).unwrap();
+        fs::create_dir_all(p.join(".chrono-harness")).unwrap();
+        let cfg = include_bytes!("../../../.chrono-harness/worktree.json");
+        let policy = include_bytes!("../../../.chrono-harness/cleanup.json");
+        fs::write(p.join(".chrono-harness/worktree.json"), cfg).unwrap();
+        fs::write(p.join(".chrono-harness/cleanup.json"), policy).unwrap();
+        json!({"root":p,"root_id":id(p),"common_id":id(&p.join(".git")),
+            "config_sha256":digest(cfg),"cleanup_sha256":digest(policy)})
+    };
+    let first = primary(&a);
+    let mut second = primary(&b);
+    let other = primary(&outside);
+    let slot = ".chrono-harness/state/collection/check.json";
+    second["expire_local_check_slots"] = json!([slot]);
+    second["expire_collection_baselines"] = json!(true);
+    for path in [&linked, &ghost] {
+        let meta = b.join(".git/worktrees").join(path.file_name().unwrap());
+        fs::create_dir_all(&meta).unwrap();
+        fs::write(meta.join("commondir"), "../..\n").unwrap();
+        fs::write(meta.join("gitdir"), format!("{}/.git\n", path.display())).unwrap();
+        if path == &linked {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+            fs::create_dir_all(path.join(".chrono-harness")).unwrap();
+            fs::write(
+                path.join(".chrono-harness/worktree.json"),
+                b"invalid foreign config",
+            )
+            .unwrap();
+        }
+    }
+    fs::create_dir_all(a.join("nested/.git")).unwrap();
+    fs::write(roots.join("loose"), b"no owner").unwrap();
+    symlink(&outside, roots.join("alias")).unwrap();
+    let write = |owners: Value| {
+        let content =
+            json!({"schema":"chrono-worktree-scope/v1","roots":[roots,roots,&a],"owners":owners})
+                .to_string();
+        fs::write(&scope, &content).unwrap();
+        digest(content.as_bytes())
+    };
+    let pin = write(json!([]));
+    let observe =
+        |pin| chrono_worktree::exercise_scope(&scope, pin, &a, |_, _| panic!("unauthorized owner"));
+    let seen = observe(Some(&pin)).unwrap();
+    let members = seen["members"].as_array().unwrap();
+    assert_eq!(
+        members.iter().filter(|v| v["kind"] == "primary").count(),
+        3,
+        "{seen}"
+    );
+    assert!(
+        members
+            .iter()
+            .any(|v| v["path"] == json!(linked) && v["coordinator"] == json!(b))
+    );
+    assert!(
+        members
+            .iter()
+            .any(|v| v["kind"] == "missing" && v["path"] == json!(ghost))
+    );
+    assert!(
+        members
+            .iter()
+            .any(|v| v["kind"] == "loose" && v["allocated_bytes"].is_number())
+    );
+    assert!(!members.iter().any(|v| v["path"] == json!(outside)));
+    write(json!([other, first, second]));
+    assert!(observe(Some(&pin)).unwrap_err().contains("digest"));
+    let mut runs = Vec::new();
+    let outcome=chrono_worktree::exercise_scope(&scope,None,&a,|p,request|{
+        runs.push(p.to_owned());
+        if p==a{
+            assert_eq!(request,json!({"operation":"observe-maintenance"}));
+            return Err("owner offline".into())
+        }
+        assert_eq!(request,json!({"operation":"observe-maintenance","expire_local_check_slots":[slot],"expire_collection_baselines":true}));
+        Ok(json!({"status":"maintained","owned_work_joined":true,"round_started":true,
+            "receipt":{"path":"result"},"complete_inventory":{"status":"observed","publication_complete":true},
+            "output_retention":{"local_check_slots":{(slot):{"status":"retained"}},"collection_baselines":{"removed":0,"retained":1,"failed":0}}}))
+    }).unwrap();
+    assert_eq!(runs, [a.clone(), b.clone()], "{outcome}");
+    assert_eq!(outcome["complete"], false);
+    assert_eq!(outcome["owners"][2]["complete"], true);
+    assert!(outcome["remaining"]["members"].is_array());
+    write(json!([second]));
+    let short = chrono_worktree::exercise_scope(&scope, None, &a, |_, _| Ok(json!({}))).unwrap();
+    assert!(
+        short["owners"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("slot")
+    );
+    fs::rename(b.join(".git"), b.join("old")).unwrap();
+    fs::create_dir(b.join(".git")).unwrap();
+    assert_eq!(observe(None).unwrap()["complete"], false);
+    fs::remove_dir(b.join(".git")).unwrap();
+    symlink(outside.join(".git"), b.join(".git")).unwrap();
+    assert_eq!(observe(None).unwrap()["complete"], false);
+    assert!(linked.exists() && outside.exists());
+}
+#[cfg(not(verus_keep_ghost))]
 fn run(
     root: &Path,
     argv: Vec<String>,

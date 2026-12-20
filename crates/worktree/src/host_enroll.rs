@@ -233,6 +233,7 @@ fn config_bytes(
     worker: &Path,
     requests: &Path,
     legacy: bool,
+    scope: Option<(&str, &str)>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let worker = path_text(worker)?;
     let primary = path_text(primary)?;
@@ -258,6 +259,9 @@ fn config_bytes(
     let mut argv = vec![worker, operation, "--host-root", primary];
     if legacy {
         argv.push("--legacy");
+    }
+    if let Some((path, digest)) = scope {
+        argv.extend(["--scope", path, "--scope-sha256", digest]);
     }
     if layout.manager == "launchd" {
         let mut value = json!({"Label":label,"ProgramArguments":argv,
@@ -291,7 +295,7 @@ fn config_bytes(
         "[Unit]\nDescription=Worktree maintenance\n[Service]\nType=oneshot\n{environment}ExecStart={} {operation} --host-root {}{}\n",
         unit_arg(worker),
         unit_arg(primary),
-        if legacy { " --legacy" } else { "" }
+        if legacy { " --legacy".to_owned() } else { scope.map_or_else(String::new, |(s,digest)| format!(" --scope {} --scope-sha256 {digest}", unit_arg(s))) }
     )
     .into_bytes()];
     if !layout.enrolled {
@@ -345,6 +349,12 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     } else {
         args
     };
+    let (options, scope) = match options {
+        [options @ .., key, path] if key == "--scope" => {
+            (options, Some(path_text(Path::new(path))?))
+        }
+        _ => (options, None),
+    };
     let [host, root, namespace, prefix, selector, pin] = options else {
         return Err("expected --host-root ROOT --label-prefix PREFIX --worker-pin PATH".into());
     };
@@ -362,6 +372,17 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     if layout.enrolled && legacy {
         return Err("legacy cleanup cannot own an enrolled checkout".into());
     }
+    let scope = if let Some(path) = scope {
+        if !layout.enrolled {
+            return Err("maintenance scope requires automatic cleanup".into());
+        }
+        Some((
+            path,
+            crate::automatic::scope::read(Path::new(path), None)?.1,
+        ))
+    } else {
+        None
+    };
     let primary = PathBuf::from(crate::host_cleanup::primary_checkout(Path::new(root))?);
     fs::DirBuilder::new()
         .recursive(true)
@@ -375,6 +396,12 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     if registered {
         let prior: ServiceRecord =
             crate::document::decode(&fs::read(&record).map_err(|e| e.to_string())?)?;
+        if (prior.scope.is_some() || prior.scope_sha256.is_some())
+            && prior.scope.as_deref().zip(prior.scope_sha256.as_ref())
+                != scope.as_ref().map(|(p, d)| (*p, d))
+        {
+            return Err("installed maintenance scope changed or omitted; explicitly uninstall before replacing it".into());
+        }
         if !super::service_record_matches(
             prior.manager == layout.manager,
             prior.target == layout.target,
@@ -395,7 +422,14 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
             .map_err(|e| e.to_string())?;
     }
     let worker = stage_worker(&primary, &layout.state, pin, from_source)?;
-    let configs = config_bytes(&layout, &primary, &worker, &requests, legacy)?;
+    let configs = config_bytes(
+        &layout,
+        &primary,
+        &worker,
+        &requests,
+        legacy,
+        scope.as_ref().map(|(p, d)| (*p, d.as_str())),
+    )?;
     let mut old = Vec::new();
     for path in &layout.files {
         let relative = path.strip_prefix(&home).map_err(|e| e.to_string())?;
@@ -434,6 +468,10 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":if legacy {"legacy"} else {"chrono-worktree"},
         "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
     service["interval_seconds"] = json!(INTERVAL_SECONDS);
+    if let Some((path, digest)) = scope {
+        service["scope"] = json!(path);
+        service["scope_sha256"] = json!(digest);
+    }
     service["operation"] = json!(if layout.enrolled {
         "maintain"
     } else {

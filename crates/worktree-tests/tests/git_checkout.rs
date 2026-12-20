@@ -3712,4 +3712,43 @@ locked = "true"
     }
     assert_eq!(remove().exit_code, 0);
     assert!(paths.iter().all(|path| !path.exists()));
+
+    // The same pinned worker must receive exactly one explicit scope on every tick.
+    let scope = root.join("test scope.json");
+    fs::write(
+        &scope,
+        json!({"schema":"chrono-worktree-scope/v1",
+        "roots":[root],"owners":[]})
+        .to_string(),
+    )
+    .unwrap();
+    let scoped = chrono_worktree::run(&[
+        "host-maintenance-install".into(),
+        "--host-root".into(),
+        main.display().to_string(),
+        "--label-prefix".into(),
+        "org.fixture.worktree".into(),
+        "--worker-pin".into(),
+        "pins/worker.toml".into(),
+        "--scope".into(),
+        scope.display().to_string(),
+    ]);
+    assert_eq!(scoped.exit_code, 0, "{}", scoped.stderr);
+    let unit = fs::read_to_string(&paths[0]).unwrap();
+    assert!(
+        unit.contains("--scope")
+            && unit.contains("test scope.json")
+            && unit.contains("--scope-sha256")
+            && unit.contains(
+                serde_json::from_str::<Value>(&scoped.stdout).unwrap()["scope_sha256"]
+                    .as_str()
+                    .unwrap()
+            ),
+        "{unit}"
+    );
+    let refused = install(false);
+    assert_eq!(refused.exit_code, 1);
+    assert!(refused.stderr.contains("explicitly uninstall"));
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), unit);
+    assert_eq!(remove().exit_code, 0);
 }

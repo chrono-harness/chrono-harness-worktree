@@ -398,10 +398,11 @@
         "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
         "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。"
       ],
-      "details": "单纯时间流逝不触发产品维护。宿主已登记的调度服务可以产生事件；收到事件与真正完成回收分别报告。",
+      "details": "单纯时间流逝不触发产品维护。宿主已登记的调度服务可以产生事件；收到事件与真正完成回收分别报告。显式维护范围按物理目录盘点，不运行发现的代码。只允许范围内或明确列出的入口主检出按固定身份在现有机器锁下顺序运行自己的单仓政策。保护未知或变更的附件、活跃读者和保留中的原件。逐仓报告缺口、独立结果和原回执。服务安装固定范围文件的字节摘要，变更已安装范围须先卸载。默认仍为单仓。",
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/23",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/413"
       ]
     },
     {

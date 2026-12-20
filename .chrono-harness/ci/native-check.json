@@ -19,6 +19,7 @@
     "src/automatic/inventory.rs",
     "src/automatic/migration.rs",
     "src/automatic/service.rs",
+    "src/automatic/scope.rs",
     "src/automatic/producer.rs",
     "src/automatic/producer/rolling.rs",
     "src/automatic/retirement.rs",
