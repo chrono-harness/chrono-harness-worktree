@@ -352,8 +352,9 @@ pub use automatic_verification::service::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::artifact_disposal::{
-    add_measure, allocation_bytes, dispose_entry, identity as disposal_identity, measure_leaf,
-    observed_artifact_footprint, recheck_effect, registered as registered_artifacts,
+    ObservedFile, Usage, add_measure, allocation_bytes, dispose_entry,
+    identity as disposal_identity, measure_leaf, measure_node, observed_artifact_footprint,
+    observed_metadata, paths as disposal_paths, recheck_effect, registered as registered_artifacts,
     remove_generation, verified_removal,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
@@ -406,10 +407,11 @@ pub use automatic_verification::producer::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::retirement::{
-    DirectoryRows, address_vacant, checked_member, finish_address, member_effect, member_read,
-    registered_address, remove_capability, resume_candidate, resume_locked, retire_members,
-    retired_pass, retired_suffix, retirement_admission, retirement_candidate, retirement_owner,
-    retirement_snapshot, save_retirement, stable_retirement, walk_directory,
+    DirectoryRows, Entries, address_vacant, checked_member, child_batch, finish_address,
+    member_effect, member_read, registered_address, remove_capability, resume_candidate,
+    resume_locked, retire_members, retired_pass, retired_suffix, retirement_admission,
+    retirement_candidate, retirement_owner, retirement_snapshot, save_retirement,
+    stable_retirement, walk_directory,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::retirement::{expired_original, retire_cache_history, retire_history};
@@ -548,7 +550,7 @@ pub use crate::document::{
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::evidence_retirement::unlink_alias;
+pub use crate::evidence_retirement::{signature as evidence_signature, unlink_alias};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_cleanup::{

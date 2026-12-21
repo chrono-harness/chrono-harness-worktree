@@ -1,5 +1,9 @@
 //! Finite current custody of released file aliases; original outcomes remain data.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::automatic_verification::retirement::DirectoryRows;
+#[cfg(not(verus_keep_ghost))]
+use crate::automatic::retirement::{DirectoryRows, Entries};
 use vstd::prelude::*;
 
 verus! {
@@ -36,12 +40,53 @@ pub(crate) fn entry_lookup<S,T,I,C>(set:S, name:T, insert:bool, add:I, contains:
     if insert { add(set,name) } else { contains(set,name) }
 }
 
-pub(crate) fn overlap_step(observed:Result<bool,String>) -> (stop:Option<Result<bool,String>>)
+pub(crate) fn overlap_step(observed:Result<bool,String>) -> (stop:Result<Option<()>,String>)
     ensures stop==match observed {
-        Ok(false)=>None, Ok(true)=>Some(Ok::<bool,String>(true)), Err(e)=>Some(Err::<bool,String>(e)),
+        Ok(false)=>Ok(None), Ok(true)=>Ok(Some(())), Err(e)=>Err(e),
     },
 {
-    match observed { Ok(false)=>None, other=>Some(other) }
+    if observed? { Ok(Some(())) } else { Ok(None) }
+}
+
+/// Only an absent parent or a nonmatching survivor permits another observation.
+pub(crate) fn first_custody<T,I:DirectoryRows<Result<Option<T>,String>>>(input:I)
+    -> (out:Result<Option<T>,String>)
+    ensures if out == Ok(None) {
+        forall|j:int| 0 <= j < input.pending().len() ==> input.pending()[j] == Ok(None)
+    } else {
+        exists|i:int| 0 <= i < input.pending().len() && input.pending()[i] == out &&
+            (forall|j:int| 0 <= j < i ==> input.pending()[j] == Ok(None))
+    },
+{
+    let ghost rows=input.pending();
+    let ghost mut i=0int;
+    let mut stream=input;
+    assert(rows.skip(0) =~= rows);
+    loop
+        invariant 0<=i<=rows.len(), rows==input.pending(), stream.pending()==rows.skip(i),
+            forall|j:int| 0<=j<i ==> rows[j]==Ok(None),
+        decreases stream.pending().len(),
+    {
+        let Some(row)=stream.next_row() else { return Ok(None); };
+        assert(row==rows[i]);
+        match row {
+            Ok(None)=>(),
+            other=>return other,
+        }
+        proof {
+            assert(stream.pending() =~= rows.skip(i+1));
+            i=i+1;
+        }
+    }
+}
+
+pub(crate) fn custody_name<T,F:FnOnce()->Result<T,String>,G:FnOnce()->T>(
+    components:usize, spelling:F, suffix:G) -> (out:Result<T,String>)
+    requires components==1 ==> spelling.requires(()), components!=1 ==> suffix.requires(()),
+    ensures if components==1 { spelling.ensures((),out) }
+        else { out.is_ok() && suffix.ensures((),out->Ok_0) },
+{
+    if components==1 { spelling() } else { Ok(suffix()) }
 }
 
 /// A recorded absence is a successful replay. Only a still-authorized entry
@@ -155,7 +200,7 @@ pub(crate) fn finish_journal<S,W,F>(record:Result<S,String>, newline:W, sync:F)
     sync(file)
 }
 
-pub(crate) struct FileSignature {
+pub struct FileSignature {
     pub(crate) device: u64,
     pub(crate) inode: u64,
     pub(crate) length: u64,
@@ -164,6 +209,16 @@ pub(crate) struct FileSignature {
     pub(crate) ctime: i64,
     pub(crate) ctime_nsec: i64,
     pub(crate) mode: u32,
+}
+
+impl FileSignature {
+    fn journal_fields(&self) -> (fields:(u64,u64,u64,i64,i64,i64,i64,u32))
+        ensures fields.0==self.device, fields.1==self.inode, fields.2==self.length,
+            fields.3==self.mtime, fields.4==self.mtime_nsec, fields.5==self.ctime,
+            fields.6==self.ctime_nsec, fields.7==self.mode,
+    {
+        (self.device,self.inode,self.length,self.mtime,self.mtime_nsec,self.ctime,self.ctime_nsec,self.mode)
+    }
 }
 
 pub(crate) fn same_signature(a: &FileSignature, b: &FileSignature) -> (same: bool)
@@ -463,25 +518,27 @@ pub struct SelectedEntries {
 #[cfg(not(verus_keep_ghost))]
 impl SelectedEntries {
     /// Insertion returns true for a new entry; lookup returns true for an existing selection.
-    // verus-boundary 3695ce604b9ac60fd969330c74c524716fcab8b48511077497084e770ea0c045 Bind native ancestor walking and directory maps to custody_parent, selected_parent and entry_lookup using the first existing parent.
+    // verus-boundary b781f901599e6bbd4cde78e2a9102e9a76d38fbdc4a738f9c735d739e005edb0 Feed ancestor metadata to first_custody and bind selected_parent, custody_name and entry_lookup to native directory maps.
     fn observe(&mut self, path: &Path, insert: bool) -> Result<bool, String> {
         // Preserve missing aliases on retry, even when their parent was also removed.
-        for parent in path.ancestors().skip(1) {
-            let Some(metadata) = custody_parent(fs::metadata(parent).map_err(|e| {
+        let parents = path.ancestors().skip(1).map(|parent| {
+            custody_parent(fs::metadata(parent).map(|m| (parent, m)).map_err(|e| {
                 (
                     e.kind() == std::io::ErrorKind::NotFound,
                     format!("{}: {e}", parent.display()),
                 )
-            }))?
-            else {
-                continue;
-            };
-            let id = (metadata.dev(), metadata.ino());
-            if !selected_parent(insert, self.selected.contains_key(&id)) {
-                return Ok(false);
-            }
-            let suffix = path.strip_prefix(parent).map_err(|e| e.to_string())?;
-            let name = if suffix.components().count() == 1 {
+            }))
+        });
+        let (parent, metadata) = first_custody(Entries(parents))?
+            .ok_or_else(|| format!("missing custody parent: {}", path.display()))?;
+        let id = (metadata.dev(), metadata.ino());
+        if !selected_parent(insert, self.selected.contains_key(&id)) {
+            return Ok(false);
+        }
+        let suffix = path.strip_prefix(parent).map_err(|e| e.to_string())?;
+        let name = custody_name(
+            suffix.components().count(),
+            || {
                 let names = match self.directory_names.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -495,20 +552,18 @@ impl SelectedEntries {
                         entry.insert(members)
                     }
                 };
-                directory_spelling(path, suffix, names)?
-            } else {
-                suffix.to_owned()
-            };
-            let selected = self.selected.entry(id).or_default();
-            return Ok(entry_lookup(
-                selected,
-                name,
-                insert,
-                |s, n| s.insert(n),
-                |s, n| s.contains(&n),
-            ));
-        }
-        Err(format!("missing custody parent: {}", path.display()))
+                directory_spelling(path, suffix, names)
+            },
+            || suffix.to_owned(),
+        )?;
+        let selected = self.selected.entry(id).or_default();
+        Ok(entry_lookup(
+            selected,
+            name,
+            insert,
+            |s, n| s.insert(n),
+            |s, n| s.contains(&n),
+        ))
     }
 
     // verus-boundary c39b713920ec8a927c6cfe4749f0c44bec48695ba0613f00c60cd303779c6985 Request insertion of the observed directory entry through the shared physical-name lookup.
@@ -521,16 +576,16 @@ impl SelectedEntries {
         self.observe(path, false)
     }
 
-    // verus-boundary 80c9bd4a2af2a95ee5acc84f85e9cf0524191cc5f4b7212043e87f2d330364d8 Supply native paths in order to overlap_step and stop the iterator at the first conflict or error.
-    fn overlaps<'a>(
+    // verus-boundary cdf8c3c7b03431e739f198f5610a9f688e99a7b2421cc41b38afbaeb09da8aca Feed lazy survivor lookups to overlap_step and first_custody in declaration order.
+    pub fn overlaps<'a>(
         &mut self,
         root: &Path,
         paths: impl IntoIterator<Item = &'a String>,
     ) -> Result<bool, String> {
-        paths
+        let rows = paths
             .into_iter()
-            .find_map(|path| overlap_step(self.contains(&root.join(path))))
-            .unwrap_or(Ok(false))
+            .map(|path| overlap_step(self.contains(&root.join(path))));
+        Ok(first_custody(Entries(rows))?.is_some())
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -559,25 +614,16 @@ fn directory_spelling(
 
 #[cfg(not(verus_keep_ghost))]
 impl FileSignature {
-    // verus-boundary 2829fd4d739ca52675f0770d5793a767fad1cc3db53d210ec95deac254d97437 Render the eight native signature fields in the existing colon-delimited journal format.
-    fn journal_identity(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
-            self.device,
-            self.inode,
-            self.length,
-            self.mtime,
-            self.mtime_nsec,
-            self.ctime,
-            self.ctime_nsec,
-            self.mode
-        )
+    // verus-boundary 094126bfe3fe9635c054714b42b797137dae2ab864d37ca3ed0b869db1b4b90e Render the eight native signature fields in the existing colon-delimited journal format.
+    pub fn journal_identity(&self) -> String {
+        let (dev, ino, len, mt, mn, ct, cn, mode) = self.journal_fields();
+        format!("{dev}:{ino}:{len}:{mt}:{mn}:{ct}:{cn}:{mode}")
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4aaf67591e39a810611d28aa1463c8d39541083966078d7bd40d07d767f533b3 Supply evidence_file with literal regular-file and symlink flags and extract the native Unix signature fields.
-fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
+// verus-boundary ed6d0361db5ede198f885929392a26eae22c6fba6df31b635a2d7c378d8011bd Supply evidence_file with literal regular-file and symlink flags and extract the native Unix signature fields.
+pub fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
     if !evidence_file(meta.is_file(), meta.file_type().is_symlink()) {
         return Err("evidence member must be a physical regular file".into());
     }

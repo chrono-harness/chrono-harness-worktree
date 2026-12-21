@@ -1444,6 +1444,94 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn directory_observation_preserves_first_error_and_never_reads_past_it() {
+    use policy::{Entries, ObservedFile, Usage, child_batch, measure_node, observed_metadata};
+    let paths = [Ok("z"), Ok("a"), Ok("b")];
+    assert_eq!(
+        child_batch(Entries(paths.into_iter())).unwrap(),
+        ["z", "a", "b"]
+    );
+    let interrupted =
+        [Ok("z"), Err("read failed".to_string())]
+            .into_iter()
+            .chain(std::iter::once_with(|| {
+                panic!("read past first failed child")
+            }));
+    assert_eq!(child_batch(Entries(interrupted)), Err("read failed".into()));
+    let state = || Usage {
+        entries: 3,
+        bytes: 7,
+        blocks: 10,
+        sockets: 1,
+    };
+    let forbidden = || -> Result<Vec<u8>, String> { panic!("unrequested descent") };
+    let missing = observed_metadata(Err((true, "missing".to_string())));
+    assert_eq!(
+        measure_node(state(), false, missing, forbidden),
+        Ok((state(), None))
+    );
+    let denied = observed_metadata(Err((false, "denied".to_string())));
+    assert_eq!(
+        measure_node(state(), true, denied, forbidden),
+        Err("denied".into())
+    );
+    let node = |directory, blocks| {
+        Ok(Some(ObservedFile {
+            blocks,
+            length: 40,
+            directory,
+            socket: false,
+            file: false,
+            link: false,
+        }))
+    };
+    for directory in [true, false] {
+        assert_eq!(
+            measure_node(state(), false, node(directory, u64::MAX), forbidden),
+            Err("artifact allocation overflow".into())
+        );
+    }
+    assert_eq!(
+        measure_node(state(), false, node(true, 2), || Err::<(), _>(
+            "open".into()
+        )),
+        Err("open".into())
+    );
+    assert_eq!(
+        measure_node(state(), false, node(true, 2), || Ok(vec![8, 3])),
+        Ok((
+            Usage {
+                blocks: 12,
+                ..state()
+            },
+            Some(vec![8, 3])
+        ))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn generation_visits_last_sibling_then_its_children_before_resuming_parent() {
+    use chrono_worktree::artifact_generation;
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("z/inner/.git");
+    let later = root.path().join("a");
+    fs::create_dir_all(&first).unwrap();
+    symlink("missing", &later).unwrap();
+    assert_eq!(
+        artifact_generation(root.path()),
+        Err(format!("unverified artifact member {}", first.display()))
+    );
+    fs::remove_dir(&first).unwrap();
+    assert_eq!(
+        artifact_generation(root.path()),
+        Err(format!("unverified artifact member {}", later.display()))
+    );
+    assert!(later.is_symlink());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn disposal_footprint_counts_links_blocks_and_observes_sockets_only_on_request() {
     use chrono_worktree::artifact_footprint;
     use std::{
@@ -11505,6 +11593,54 @@ fn rebind_foreign_lock_and_non_directory_ancestors_are_preserved() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn custody_stops_at_first_parent_and_first_survivor_result() {
+    use chrono_worktree::SelectedEntries;
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut selected = SelectedEntries::default();
+    let pending = root.path().join("a/b/entry");
+    assert!(!selected.contains(&pending).unwrap());
+    assert!(selected.insert(&pending).unwrap());
+    assert!(selected.contains(&pending).unwrap());
+    fs::create_dir(root.path().join("a")).unwrap();
+    assert!(!selected.contains(&pending).unwrap());
+    let alias = root.path().join("alias");
+    fs::write(&alias, b"preserved").unwrap();
+    assert!(selected.insert(&alias).unwrap());
+    let rows = [
+        "absent".to_string(),
+        "alias".to_string(),
+        "alias/sub/file".to_string(),
+    ];
+    assert_eq!(selected.overlaps(root.path(), &rows[..1]), Ok(false));
+    assert_eq!(selected.overlaps(root.path(), &rows), Ok(true));
+    let bad = alias.join("sub");
+    let expected = format!("{}: {}", bad.display(), fs::metadata(&bad).unwrap_err());
+    assert_eq!(
+        selected.overlaps(root.path(), rows.iter().rev()),
+        Err(expected)
+    );
+    let m = fs::symlink_metadata(&alias).unwrap();
+    let identity = policy::evidence_signature(&m).unwrap().journal_identity();
+    assert_eq!(
+        identity,
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mode()
+        )
+    );
+    assert_eq!(fs::read(&alias).unwrap(), b"preserved");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn custody_protects_actual_entries_and_keeps_distinct_hard_link_names() {
     use chrono_worktree::SelectedEntries;
     let root = tempfile::tempdir().unwrap();
@@ -13554,6 +13690,10 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             &["ls-files", "--stage", "-z"],
             &format!("100644 {EMPTY} 0\t.gitmodules\x00160000 {BASE} 0\tmodule\0"),
         ),
+        git(&probe, &["ls-files", "-z"], "staged/é\0"),
+        git(&probe, &["ls-files", "-z"], "staged/é\0"),
+        git(&probe, &["ls-files", "-z"], "staged-other/é\0"),
+        git(&probe, &["ls-files", "-z"], ""),
     ];
     fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(home.join("git-trace"), []).unwrap();
@@ -13578,6 +13718,30 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 rejected.starts_with("E_SNAPSHOT_DIRTY:") && rejected.contains("\"module\""),
                 "{rejected}"
             );
+            let mut paths = |names: &[&str]| {
+                let names: Vec<_> = names.iter().map(|s| s.to_string()).collect();
+                policy::disposal_paths(runner, &probe, BASE, &names)
+            };
+            assert_eq!(paths(&[]), Ok(vec![]));
+            assert_eq!(
+                paths(&["module/", "staged/"]),
+                Err("disposal directory contains tracked paths: module/".into())
+            );
+            assert_eq!(
+                paths(&["staged/"]),
+                Err("disposal directory contains tracked paths: staged/".into())
+            );
+            fs::create_dir(probe.join("folder")).unwrap();
+            assert_eq!(
+                paths(&["staged//", "folder/"]),
+                Ok(vec![probe.join("staged"), probe.join("folder")])
+            );
+            fs::write(probe.join("regular"), b"preserve").unwrap();
+            assert_eq!(
+                paths(&["regular/"]),
+                Err("disposal requires a physical directory: regular/".into())
+            );
+            assert_eq!(fs::read(probe.join("regular")).unwrap(), b"preserve");
             Ok(())
         },
     )
