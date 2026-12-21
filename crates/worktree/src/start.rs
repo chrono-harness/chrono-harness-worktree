@@ -5,6 +5,221 @@ use vstd::prelude::*;
 
 verus! {
 
+fn report_lease<F>(schema:&str, policy_present:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires schema@=="chrono-worktree-config/v3"@ ==> policy_present.requires(()),
+    ensures if schema@=="chrono-worktree-config/v3"@ {
+        match out { Ok(lease)=>policy_present.ensures((),Ok(!lease)),Err(e)=>policy_present.ensures((),Err(e)) }
+    } else {out==Ok::<bool,String>(false)},
+{
+    Ok(schema=="chrono-worktree-config/v3" && !policy_present()?)
+}
+
+fn dispatch_prepared<P,T,F>(prepared:Result<(P,T),String>,execute:F) -> (out:Result<(),String>)
+    where F:FnOnce(T)->Result<(),String>,
+    requires prepared.is_ok() ==> execute.requires((prepared->Ok_0.1,)),
+    ensures match prepared {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok((_,inputs))=>execute.ensures((inputs,),out),
+    },
+{
+    let (_,inputs)=prepared?;
+    execute(inputs)
+}
+
+fn committed_config(fetched:bool,same:bool) -> (out:Result<(),&'static str>)
+    ensures if same {out.is_ok()}
+        else if fetched {out==Err::<(),&str>("fetched target changed worktree configuration; adopt it before starting")}
+        else {out==Err::<(),&str>("worktree configuration differs from source commit")},
+{
+    if same { Ok(()) }
+    else if fetched {Err("fetched target changed worktree configuration; adopt it before starting")}
+    else {Err("worktree configuration differs from source commit")}
+}
+
+
+pub enum ReportStatus { Checkpoint, Allocation, Requested, Success }
+pub fn report_status(op:&str, deferred:bool) -> (kind:ReportStatus)
+    ensures (kind is Checkpoint)==(op@=="checkpoint"@),
+        (kind is Allocation)==(op@=="allocate"@),
+        (kind is Requested)==(deferred && (op@=="maintain"@ || op@=="host-maintenance"@ ||
+            op@=="preview-expired"@ || op@=="sweep-expired"@)),
+{
+    if op=="checkpoint" { ReportStatus::Checkpoint }
+    else if op=="allocate" { ReportStatus::Allocation }
+    else if deferred && (op=="maintain" || op=="host-maintenance" || op=="preview-expired" || op=="sweep-expired") {
+        ReportStatus::Requested
+    } else { ReportStatus::Success }
+}
+
+fn seal_required(operation:&str, successful:bool) -> (seal:bool)
+    ensures seal==((operation@=="start"@ || operation@=="reconstruct"@) && successful),
+{ (operation=="start" || operation=="reconstruct") && successful }
+
+fn announce_result(operation:&str) -> (notify:bool)
+    ensures notify==(operation@=="start"@ || operation@=="reconstruct"@ || operation@=="producer-finish"@),
+{ seal_required(operation,true) || operation=="producer-finish" }
+
+pub fn write_report<T,W,S,F>(checked:Result<T,String>, write:W, sync:S, finish:F) -> (out:Result<(),String>)
+    where W:FnOnce(T)->Result<T,String>, S:FnOnce(T)->Result<T,String>, F:FnOnce(T)->Result<(),String>,
+    requires checked.is_ok() ==> write.requires((checked->Ok_0,)),
+        forall|s:T| sync.requires((s,)), forall|s:T| finish.requires((s,)),
+    ensures match checked {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(f)=>(out.is_err() && write.ensures((f,),Err(out->Err_0))) ||
+            (exists|w:T| #[trigger] write.ensures((f,),Ok(w)) &&
+                ((out.is_err() && sync.ensures((w,),Err(out->Err_0))) ||
+                    (exists|s:T| #[trigger] sync.ensures((w,),Ok(s)) && finish.ensures((s,),out)))),
+    },
+{
+    finish(sync(write(checked?)?)?)
+}
+
+pub fn publication_result<T,F>(operation:&str, inventory:bool, error:String, incomplete:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce(String)->T,
+    requires operation@=="maintain"@ && inventory ==> incomplete.requires((error,)),
+    ensures if operation@=="maintain"@ && inventory {
+        out.is_ok() && incomplete.ensures((error,),out->Ok_0)
+    } else {out==Err::<T,String>(error)},
+{
+    if operation=="maintain" && inventory { Ok(incomplete(error)) } else { Err(error) }
+}
+
+
+fn creation_labels(reconstruct:bool) -> (out:(&'static str,&'static str))
+    ensures if reconstruct { out.0@=="reconstruct"@ && out.1@=="reconstructed"@ }
+        else { out.0@=="start"@ && out.1@=="created"@ },
+{
+    if reconstruct { ("reconstruct","reconstructed") } else { ("start","created") }
+}
+
+fn publish_origin<T,F>(success:bool, policy:Option<T>, publish:F) -> (out:Result<(),String>)
+    where F:FnOnce(T)->Result<(),String>,
+    requires success && policy.is_some() ==> publish.requires((policy->Some_0,)),
+    ensures if success && policy.is_some() { publish.ensures((policy->Some_0,),out) } else { out.is_ok() },
+{
+    if success { if let Some(p)=policy { return publish(p); } }
+    Ok(())
+}
+
+fn need_registry(loaded:bool, pending:bool) -> (read:bool)
+    ensures read==(!loaded && !pending),
+{ !loaded && !pending }
+
+fn inherited_name<F>(empty:bool, forbidden:bool, insert:F) -> (valid:bool)
+    where F:FnOnce()->bool,
+    requires !empty && !forbidden ==> insert.requires(()),
+    ensures if empty || forbidden { !valid } else { insert.ensures((),valid) },
+{ !empty && !forbidden && insert() }
+
+fn invalid_setting(empty:bool, key_invalid:bool, value_invalid:bool) -> (reject:bool)
+    ensures reject==(empty || key_invalid || value_invalid),
+{ empty || key_invalid || value_invalid }
+
+fn guard_monitor(op:&str) -> (disable:bool)
+    ensures disable==(op@=="allocate"@ || op@=="sync-default"@ || op@=="remove-named"@ ||
+        op@=="remove-exact"@ || op@=="preview-expired"@ || op@=="sweep-expired"@ ||
+        op@=="host-maintenance"@ || op@=="clean-lanes"@),
+{
+    op=="allocate" || op=="sync-default" || op=="remove-named" || op=="remove-exact" ||
+        op=="preview-expired" || op=="sweep-expired" || op=="host-maintenance" || op=="clean-lanes"
+}
+
+pub fn prepare_report<T,F,E>(failure:Option<String>, code:i32, explain:E, prepare:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>, E:FnOnce(i32)->String,
+    requires failure.is_none() && code==0 ==> prepare.requires(()),
+        failure.is_none() && code!=0 ==> explain.requires((code,)),
+    ensures match failure {
+        Some(e)=>out==Err::<T,String>(e),
+        None=>if code!=0 { out.is_err() && explain.ensures((code,),out->Err_0) }
+            else { prepare.ensures((),out) },
+    },
+{
+    if let Some(e)=failure { return Err(e); }
+    if code!=0 { return Err(explain(code)); }
+    prepare()
+}
+
+
+fn detached_options(root:&str, commit:&str, path:&str) -> (ok:bool)
+    ensures ok==(root@=="--host-root"@ && commit@=="--commit"@ && path@=="--path"@),
+{ root=="--host-root" && commit=="--commit" && path=="--path" }
+
+fn detached_source<F>(main:bool, overlap:F) -> (out:Result<(), &'static str>)
+    where F:FnOnce()->bool,
+    requires main ==> overlap.requires(()),
+    ensures if !main { out==Err::<(),&str>("run detached checkout from the main worktree") }
+        else { (out.is_ok() && overlap.ensures((),false)) ||
+            (out==Err::<(),&str>("destination overlaps a registered worktree") && overlap.ensures((),true)) },
+{
+    if !main { return Err("run detached checkout from the main worktree"); }
+    if overlap() { return Err("destination overlaps a registered worktree"); }
+    Ok(())
+}
+
+pub fn after_intent<T,F>(record:Result<(),String>, effect:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires record.is_ok() ==> effect.requires(()),
+    ensures match record { Err(e)=>out==Err::<T,String>(e), Ok(())=>effect.ensures((),out) },
+{
+    record?;
+    effect()
+}
+
+fn initial_source<F>(enabled:bool, parentless:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires enabled ==> parentless.requires(()),
+    ensures if enabled { parentless.ensures((),out) } else { out==Ok::<bool,String>(false) },
+{
+    if enabled { parentless() } else { Ok(false) }
+}
+
+fn source_ref(branch:bool, advertised:&str, source:&str) -> (ok:bool)
+    ensures ok==(branch && advertised@==source@),
+{ branch && advertised==source }
+
+fn unlocked_registration(path:bool, head:bool, reference:bool, locked:bool) -> (ok:bool)
+    ensures ok==(path && head && reference && !locked),
+{ path && head && reference && !locked }
+
+pub fn new_branch<E>(code:i32, error:E) -> (out:Result<(),String>)
+    where E:FnOnce(i32)->String,
+    requires code!=0 && code!=1 ==> error.requires((code,)),
+    ensures if code==1 { out.is_ok() }
+        else if code==0 { out.is_err() && out->Err_0@=="branch already exists; preserve it and choose a new name"@ }
+        else { out.is_err() && error.ensures((code,),out->Err_0) },
+{
+    match code {
+        1=>Ok(()),
+        0=>Err("branch already exists; preserve it and choose a new name".to_string()),
+        n=>Err(error(n)),
+    }
+}
+
+fn finish_creation<F>(keep:bool, release:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires !keep ==> release.requires(()),
+    ensures if keep {out.is_ok()} else {release.ensures((),out)},
+{
+    if keep { Ok(()) } else { release() }
+}
+
+fn policy_owners<F>(listed:bool, untracked:F) -> (out:Result<(),&'static str>)
+    where F:FnOnce()->bool,
+    requires listed ==> untracked.requires(()),
+    ensures if !listed { out==Err::<(),&str>("worktree configuration is not explicitly registered in FILEMAP") }
+        else { (out.is_ok() && untracked.ensures((),true)) ||
+            (out==Err::<(),&str>("worktree report directory lacks a registered untracked artifact owner") &&
+                untracked.ensures((),false)) },
+{
+    if !listed { return Err("worktree configuration is not explicitly registered in FILEMAP"); }
+    if !untracked() { return Err("worktree report directory lacks a registered untracked artifact owner"); }
+    Ok(())
+}
+
+
 fn explicit_read<F>(declared:bool, read:F) -> (out:Result<(),String>)
     where F:FnOnce()->Result<(),String>,
     requires declared ==> read.requires(()),
@@ -684,11 +899,12 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
     fresh_destination(target, observed)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a042c4d771b4b8c810209c3043d832d2cf50701e43a3a349df964fb1baf35f70 Bind detached_options and detached_source to CLI fields, Git inventory and native destination paths before creating the detached checkout.
 pub(crate) fn detached(args: &[String]) -> Result<Value, String> {
     let [_, root_key, root, commit_key, commit, path_key, path] = args else {
         return Err("usage: chrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION".into());
     };
-    if root_key != "--host-root" || commit_key != "--commit" || path_key != "--path" {
+    if !detached_options(root_key, commit_key, path_key) {
         return Err("expected --host-root ROOT --commit OID --path DESTINATION".into());
     }
     facts::full_oid(commit)?;
@@ -717,20 +933,18 @@ pub(crate) fn detached(args: &[String]) -> Result<Value, String> {
             let inventory = r.inventory(&root)?;
             // A linked checkout may be older than the coordinator's committed lifecycle policy.
             // This standalone entry is owned by the actual coordinator.
-            if inventory
-                .first()
-                .and_then(|row| row.get("worktree"))
-                .map(Path::new)
-                != Some(root.as_path())
-            {
-                return Err("run detached checkout from the main worktree".into());
-            }
-            if inventory
-                .iter()
-                .any(|row| target.starts_with(Path::new(&row["worktree"])))
-            {
-                return Err("destination overlaps a registered worktree".into());
-            }
+            detached_source(
+                inventory
+                    .first()
+                    .and_then(|row| row.get("worktree"))
+                    .map(Path::new)
+                    == Some(root.as_path()),
+                || {
+                    inventory
+                        .iter()
+                        .any(|row| target.starts_with(Path::new(&row["worktree"])))
+                },
+            )?;
             if r.oid(&root, &format!("{commit}^{{commit}}"))? != *commit {
                 return Err("requested object must itself be a commit".into());
             }
@@ -971,6 +1185,7 @@ pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7c89fbfe948629722cc6c1c100c63e505b097ad25def5d63cd313efeffdba9eb Feed checkout blobs, Git parents and advertised HEAD to committed_config, initial_source and source_ref. Gate fetch and add on after_intent, then check identity and cleanliness before finish_creation.
 pub(crate) fn execute(
     r: &mut Runner,
     o: &Start,
@@ -987,9 +1202,10 @@ pub(crate) fn execute(
     let source_head = observed.head;
     report["source_commit"] = value!(source_head);
     report["creation_kind"] = value!(o.kind);
-    if r.blob(source, &source_head, &o.config_path)? != bytes {
-        return Err("worktree configuration differs from source commit".into());
-    }
+    committed_config(
+        false,
+        r.blob(source, &source_head, &o.config_path)? == bytes,
+    )?;
     let source_config_path = r.config.host_config.clone();
     let (source_registrations, source_digest) =
         registrations(r, source, &source_head, &source_config_path)?;
@@ -999,13 +1215,20 @@ pub(crate) fn execute(
         .to_string();
     let remote = r.config.remote.clone();
     // Inspect the commit object itself. A shallow clone can hide a real parent from rev-list.
-    let initial = r.config.initial_remote_default
-        && crate::facts::commit_parents(&r.git(source, &["cat-file", "commit", &source_head])?)?
-            .is_empty();
+    let initial = initial_source(r.config.initial_remote_default, || {
+        Ok(
+            crate::facts::commit_parents(&r.git(source, &["cat-file", "commit", &source_head])?)?
+                .is_empty(),
+        )
+    })?;
     let target_ref = if initial {
         let (reference, advertised) = crate::default_branch::advertised_head(r, source, &remote)?
             .ok_or("initial worktree requires a symbolic remote HEAD")?;
-        if !reference.starts_with("refs/heads/") || advertised != source_head {
+        if !source_ref(
+            reference.starts_with("refs/heads/"),
+            &advertised,
+            &source_head,
+        ) {
             return Err(
                 "initial worktree requires the remote default branch at the source commit".into(),
             );
@@ -1016,12 +1239,14 @@ pub(crate) fn execute(
     };
     r.git(source, &["check-ref-format", &target_ref])?;
     let target = destination(&o.destination)?;
-    for row in r.inventory(source)? {
-        let existing = Path::new(row.get("worktree").unwrap());
+    let rows = r.inventory(source)?;
+    crate::verified_lifecycle::recover_entries((), rows.len(), |(), i| {
+        let existing = Path::new(rows[i].get("worktree").unwrap());
         if target.starts_with(existing) {
-            return Err("destination overlaps an existing worktree".into());
+            return Err("destination overlaps an existing worktree".to_string());
         }
-    }
+        Ok(())
+    })?;
     let fetch_ref = format!("refs/chrono-harness/fetch/{token}");
     let spec = format!("{target_ref}:{fetch_ref}");
     report["fetch_ref"] = value!(fetch_ref);
@@ -1033,19 +1258,20 @@ pub(crate) fn execute(
         &r.config.report_directory,
     )?;
     report["source_registry_digest"] = value!(source_digest);
-    crate::fetch_recovery::publish(source, report)?;
-    r.git(
-        source,
-        &[
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "--",
-            &remote,
-            &spec,
-        ],
-    )?;
+    after_intent(crate::fetch_recovery::publish(source, report), || {
+        r.git(
+            source,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--",
+                &remote,
+                &spec,
+            ],
+        )
+    })?;
     let base = r.oid(source, &fetch_ref)?;
     let tree = r.oid(source, &format!("{base}^{{tree}}"))?;
     let peeled = r.oid(source, &format!("{base}^{{commit}}"))?;
@@ -1072,11 +1298,7 @@ pub(crate) fn execute(
             return Err("remote default branch changed during initial worktree creation".into());
         }
     }
-    if r.blob(source, &base, &o.config_path)? != bytes {
-        return Err(
-            "fetched target changed worktree configuration; adopt it before starting".into(),
-        );
-    }
+    committed_config(true, r.blob(source, &base, &o.config_path)? == bytes)?;
     let config_path = r.config.host_config.clone();
     let (registrations, registry_digest) = registrations(r, source, &base, &config_path)?;
     let workflow = registrations.workflow();
@@ -1092,11 +1314,7 @@ pub(crate) fn execute(
     let branch_ref = format!("refs/heads/{branch}");
     r.git(source, &["check-ref-format", &branch_ref])?;
     let old = r.command(source, &["show-ref", "--verify", "--quiet", &branch_ref])?;
-    match old.exit_code {
-        1 => (),
-        0 => return Err("branch already exists; preserve it and choose a new name".into()),
-        n => return Err(format!("branch lookup exited {n}")),
-    }
+    new_branch(old.exit_code, |n| format!("branch lookup exited {n}"))?;
     if destination(&target)? != target {
         return Err("destination changed during preparation".into());
     }
@@ -1108,33 +1326,32 @@ pub(crate) fn execute(
     report["branch_started_at"] = value!(started);
     report["registry_digest"] = value!(registry_digest);
     let path = target.to_str().ok_or("destination is not UTF-8")?;
-    crate::recovery::publish(source, report)?;
-    // No existing branch reset, no inherited tracking setup, no restore recipe.
-    r.git(
-        source,
-        &[
-            "worktree",
-            "add",
-            "--lock",
-            "--reason",
-            token,
-            "--no-track",
-            "-b",
-            &branch,
-            "--",
-            path,
-            &base,
-        ],
-    )?;
+    after_intent(crate::recovery::publish(source, report), || {
+        // No existing branch reset, no inherited tracking setup, no restore recipe.
+        r.git(
+            source,
+            &[
+                "worktree",
+                "add",
+                "--lock",
+                "--reason",
+                token,
+                "--no-track",
+                "-b",
+                &branch,
+                "--",
+                path,
+                &base,
+            ],
+        )
+    })?;
     ensure_identity(r, source, &target, &branch, &base, token)?;
     cleanliness(r, &target, registrations.config())?;
     report["context"] = value!({"base":base,"candidate":base,"dev_tip":base,"fork_point":base,"branch_ref":branch,"branch_started_at":started});
-    if keep_locked {
-        return Ok(());
-    }
-    unlock(r, source, path, &branch_ref, &base)
+    finish_creation(keep_locked, || unlock(r, source, path, &branch_ref, &base))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e6da95a5fc0157cdd3a72988a516f2af9e469412c92753ad4227eb95a4592f12 Supply the resolved config and FILEMAP JSON to registered_policy_inputs.
 pub(crate) fn registered_policy(
     registrations: &Registrations,
     policy: &str,
@@ -1148,31 +1365,32 @@ pub(crate) fn registered_policy(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn registered_policy_inputs(
+// verus-boundary ef55379260b45c550674e56f12ec5cdffe429651cce889ec6d3afe22454aecd0 Project JSON membership and the untracked directory prefix into policy_owners in diagnostic order.
+pub fn registered_policy_inputs(
     config: &Value,
     filemap: &Value,
     policy: &str,
     report_directory: &str,
 ) -> Result<(), String> {
-    if !filemap["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["path"] == policy)
-    {
-        return Err("worktree configuration is not explicitly registered in FILEMAP".into());
-    }
-    if !config["artifacts"].as_array().unwrap().iter().any(|a| {
-        a["tracked"] == false
-            && a["path"]
-                .as_str()
-                .is_some_and(|p| report_directory.starts_with(p))
-    }) {
-        return Err("worktree report directory lacks a registered untracked artifact owner".into());
-    }
-    Ok(())
+    policy_owners(
+        filemap["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == policy),
+        || {
+            config["artifacts"].as_array().unwrap().iter().any(|a| {
+                a["tracked"] == false
+                    && a["path"]
+                        .as_str()
+                        .is_some_and(|p| report_directory.starts_with(p))
+            })
+        },
+    )
+    .map_err(str::to_owned)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f9a5a3e2180a735eaf212bcd2c2fabcf74a321c6b6567189a41a91c7852ccec5 Observe Git inventory after unlock and require unlocked_registration for the same path, base and branch.
 pub(crate) fn unlock(
     r: &mut Runner,
     source: &Path,
@@ -1183,32 +1401,26 @@ pub(crate) fn unlock(
     r.git(source, &["worktree", "unlock", path])?;
     let rows = r.inventory(source)?;
     if !rows.iter().any(|row| {
-        row.get("worktree").is_some_and(|p| p == path)
-            && row.get("HEAD").map(String::as_str) == Some(base)
-            && crate::maintenance::matches_checkout_reference(row, branch_ref)
-            && !row.contains_key("locked")
+        unlocked_registration(
+            row.get("worktree").is_some_and(|p| p == path),
+            row.get("HEAD").map(String::as_str) == Some(base),
+            crate::maintenance::matches_checkout_reference(row, branch_ref),
+            row.contains_key("locked"),
+        )
     }) {
         return Err("worktree changed during final observation".into());
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1948640b3d9bb35738a9db18754d385277384c08ac24edb076e65997f4a233e5 Use creation_labels and publish_origin to bind successful creation to its full input policy and native publisher.
 pub(super) fn create(
     o: Start,
     config: Config,
     bytes: Vec<u8>,
     plan: Option<crate::reconstruct::Input>,
 ) -> Result<Value, String> {
-    let operation = if plan.is_some() {
-        "reconstruct"
-    } else {
-        "start"
-    };
-    let success = if plan.is_some() {
-        "reconstructed"
-    } else {
-        "created"
-    };
+    let (operation, success) = creation_labels(plan.is_some());
     let origin = config.check_inputs.clone();
     let report =
         with_report(
@@ -1229,14 +1441,17 @@ pub(super) fn create(
                 })
             },
         )?;
-    if report["status"] == success {
-        if let Some(crate::check_inputs::Policy::Full(p)) = origin {
-            crate::check_inputs::publish_origin(&o.root, &report, &p)?;
-        }
-    }
+    let full = match origin {
+        Some(crate::check_inputs::Policy::Full(p)) => Some(p),
+        _ => None,
+    };
+    publish_origin(report["status"] == success, full, |p| {
+        crate::check_inputs::publish_origin(&o.root, &report, &p)
+    })?;
     Ok(report)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b748b25a31822948487eae65045ceae51e78be7724c128e95111c4d2b6ebd10b Forward ordinary execution and its invoking root through with_report_for_consumer without a separate consumer.
 pub(crate) fn with_report(
     root: &Path,
     config_path: &str,
@@ -1260,6 +1475,7 @@ pub(crate) fn with_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9fceb6ae7dffec83d88c073487cc2ea37aff3bd263f3e5171e4c62c24bad2af5 Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
 pub(crate) fn with_report_for_consumer<T>(
     root: &Path,
     config_path: &str,
@@ -1275,17 +1491,7 @@ pub(crate) fn with_report_for_consumer<T>(
         return Err("host root must be canonical".into());
     }
     let (inherited, mut environment) = environment(&config)?;
-    if matches!(
-        operation,
-        "allocate"
-            | "sync-default"
-            | "remove-named"
-            | "remove-exact"
-            | "preview-expired"
-            | "sweep-expired"
-            | "host-maintenance"
-            | "clean-lanes"
-    ) {
+    if guard_monitor(operation) {
         // Git children keep transaction leases while they work. A detached fsmonitor
         // outlives the checkout, including when Git runs inside a preparation command.
         // Append Git's command-scope setting so nested invocations inherit it too.
@@ -1322,16 +1528,8 @@ pub(crate) fn with_report_for_consumer<T>(
     tool_record["version"] = tool.version.compact()?;
     let mut report = value!({"schema":"chrono-worktree-report/v1","operation":operation,"status":"failed","governance":"not-evaluated","parity":"unestablished","source_root":root,"config_path":config_path,"config_sha256":sha256(&bytes),"environment":{"inherited":inherited,"effective":environment},"tool":tool_record,"fetch_ref_removed":false,"recovery":"Failed creation preserves worktrees and branches; inspect recorded identities before recovery."});
     report["agent"] = crate::AgentIdentity::context(&config);
-    let version_error = tool.version.failure.clone().or_else(|| {
-        if tool.version.exit_code != 0 {
-            Some(format!(
-                "Git version probe exited {}",
-                tool.version.exit_code
-            ))
-        } else {
-            None
-        }
-    });
+    let failure = tool.version.failure.clone();
+    let version_code = tool.version.exit_code;
     let mut runner = Runner {
         report_guard: None,
         registration_root: root.to_path_buf(),
@@ -1347,10 +1545,12 @@ pub(crate) fn with_report_for_consumer<T>(
     };
     // Preparation reads and validates ownership before choosing the one report
     // producer. The durable reservation still precedes manager effects/dispatch.
-    let prepared = match version_error {
-        Some(error) => Err(error),
-        None => prepare(&mut runner, &mut report),
-    };
+    let prepared = prepare_report(
+        failure,
+        version_code,
+        |code| format!("Git version probe exited {code}"),
+        || prepare(&mut runner, &mut report),
+    );
     let publication_root = prepared
         .as_ref()
         .map(|(root, _)| root.clone())
@@ -1362,12 +1562,12 @@ pub(crate) fn with_report_for_consumer<T>(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // One shared business-directory lease covers this producer and its native descendants.
     // The singleton performing a maintenance round takes the exclusive lease only during expiry.
-    runner.report_guard = if runner.config.schema == "chrono-worktree-config/v3"
-        && !publication_root
+    runner.report_guard = if report_lease(&runner.config.schema, || {
+        publication_root
             .join(crate::retention::POLICY_PATH)
             .try_exists()
-            .map_err(|e| e.to_string())?
-    {
+            .map_err(|e| e.to_string())
+    })? {
         Some(crate::ownership::DirectoryLease::shared(&dir)?)
     } else {
         None
@@ -1411,26 +1611,21 @@ pub(crate) fn with_report_for_consumer<T>(
     report["source_root"] = value!(publication_root);
     report["report_path"] = value!(report_path);
     report["lock_reason"] = value!(name);
-    let result = prepared.and_then(|(_, inputs)| execute(&mut runner, &name, &mut report, inputs));
+    let result = dispatch_prepared(prepared, |inputs| {
+        execute(&mut runner, &name, &mut report, inputs)
+    });
     match result {
         Ok(()) => {
-            report["status"] = if operation == "checkpoint" {
-                report["checkpoint"].clone()
-            } else if operation == "allocate" {
-                report["allocation"].clone()
-            } else if matches!(
-                operation,
-                "maintain" | "host-maintenance" | "preview-expired" | "sweep-expired"
-            ) && report["round_started"] == false
-            {
-                value!("maintenance-requested")
-            } else {
-                value!(success)
+            report["status"] = match report_status(operation, report["round_started"] == false) {
+                ReportStatus::Checkpoint => report["checkpoint"].clone(),
+                ReportStatus::Allocation => report["allocation"].clone(),
+                ReportStatus::Requested => value!("maintenance-requested"),
+                ReportStatus::Success => value!(success),
             }
         }
         Err(e) => report["error"] = value!(e),
     }
-    if matches!(operation, "start" | "reconstruct") && report["status"] == success {
+    if seal_required(operation, report["status"] == success) {
         // Birth sealing consumes a snapshot before its own Git observations.
         report["processes"] = value!(&runner.processes);
         if let Err(error) =
@@ -1454,37 +1649,49 @@ pub(crate) fn with_report_for_consumer<T>(
     crate::recovery::protect_report_consumer(&mut report, report_publication.as_ref(), consumer)?;
     let mut data = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
     data.push(b'\n');
-    let published = (|| -> Result<(), String> {
-        if let Some(publication) = &report_publication {
-            publication.check_length(data.len() as u64)?;
-        }
-        output.write_all(&data).map_err(|e| e.to_string())?;
-        output.sync_all().map_err(|e| e.to_string())?;
-        if let Some(publication) = report_publication {
-            publication.complete(crate::recovery::publication_outcome(&report, &data))?;
-        }
-        Ok(())
-    })();
+    let checked = report_publication.as_ref().map_or(Ok(()), |publication| {
+        publication.check_length(data.len() as u64)
+    });
+    let published = write_report(
+        checked.map(|()| &mut output),
+        |file| {
+            file.write_all(&data).map_err(|e| e.to_string())?;
+            Ok(file)
+        },
+        |file| {
+            file.sync_all().map_err(|e| e.to_string())?;
+            Ok(file)
+        },
+        |_| {
+            if let Some(publication) = report_publication {
+                publication.complete(crate::recovery::publication_outcome(&report, &data))?;
+            }
+            Ok(())
+        },
+    );
     if let Err(error) = published {
-        if operation == "maintain" && report["complete_inventory"].is_object() {
-            // stdout can still describe the producer's actual incomplete work when
-            // the host cannot store its full report. Do not claim a sealed report.
-            return Ok(value!({
-                "schema":report["schema"],"operation":operation,"status":"failed",
-                "report_path":report_path,"report_publication":"failed","error":error,
-                "operation_error":report["error"],"complete_inventory":report["complete_inventory"]
-            }));
-        }
-        return Err(error);
+        return publication_result(
+            operation,
+            report["complete_inventory"].is_object(),
+            error,
+            |error| {
+                value!({
+                    "schema":report["schema"],"operation":operation,"status":"failed",
+                    "report_path":report_path,"report_publication":"failed","error":error,
+                    "operation_error":report["error"],"complete_inventory":report["complete_inventory"]
+                })
+            },
+        );
     }
     crate::recovery::settle_report(&publication_root, &report)?;
-    if matches!(operation, "start" | "reconstruct" | "producer-finish") {
+    if announce_result(operation) {
         crate::maintenance_signal::announce_adopted(&publication_root, "published-handoff");
     }
     Ok(report)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dc019e4844a03f61a964f356bb29fd0f3c6df0b24ae292f9d7de0ba9594ee2bf Request current policy from fixed_registrations with the caller's fixed commit.
 pub(crate) fn registrations(
     r: &mut Runner,
     root: &Path,
@@ -1495,6 +1702,7 @@ pub(crate) fn registrations(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 02da8b9c7774c390d08f1c58a9d290cff3f0472fc9505bd993c892b12550b10c Use replay_entries and need_registry on registered roles and sibling paths. Native client reads blobs and computes the digest.
 pub(crate) fn fixed_registrations(
     r: &mut Runner,
     root: &Path,
@@ -1506,23 +1714,26 @@ pub(crate) fn fixed_registrations(
         crate::host_config::read_policy(config_path, historical, |path| r.blob(root, head, path))?;
     let mut values = resolved.values;
     let client = r.registration()?;
-    let mut pending = Vec::new();
-    for role in ["judges", "projects", "filemap", "workflow"] {
-        let path = values[&resolved.selected]["registries"][role]
-            .as_str()
-            .ok_or_else(|| format!("missing {role} registry"))?;
-        crate::document::relative_path(path)?;
-        if !values.contains_key(path) && !pending.iter().any(|p| p == path) {
-            pending.push(path.to_owned());
-        }
-    }
+    let roles = ["judges", "projects", "filemap", "workflow"];
+    let mut pending =
+        crate::verified_lifecycle::replay_entries(Vec::new(), roles.len(), |mut pending, i| {
+            let role = roles[i];
+            let path = values[&resolved.selected]["registries"][role]
+                .as_str()
+                .ok_or_else(|| format!("missing {role} registry"))?;
+            crate::document::relative_path(path)?;
+            if need_registry(values.contains_key(path), pending.iter().any(|p| p == path)) {
+                pending.push(path.to_owned());
+            }
+            Ok::<_, String>(pending)
+        })?;
     if matches!(client.as_ref(), crate::registration::Client::Registered(_)) {
         let filemap = values[&resolved.selected]["registries"]["filemap"]
             .as_str()
             .ok_or("missing filemap registry")?;
         let tree = r.tree(root, head)?;
         let mut siblings = facts::filemap_siblings(filemap, &tree)?;
-        siblings.retain(|path| !values.contains_key(path) && !pending.contains(path));
+        siblings.retain(|path| need_registry(values.contains_key(path), pending.contains(path)));
         pending.extend(siblings);
     }
     for (path, raw) in r.registry_blobs(root, head, &pending)? {
@@ -1538,32 +1749,42 @@ pub(crate) fn fixed_registrations(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b7cf6d89878f8b0b654e1fbe546f07243e74dbcf90bcb235e4847256783971d Replay inherited names through inherited_name and check invalid_setting against the merged native environment.
 pub(crate) fn environment(
     config: &Config,
 ) -> Result<(serde_json::Map<String, Value>, BTreeMap<String, String>), String> {
-    let mut inherited = serde_json::Map::new();
-    let mut environment = BTreeMap::new();
-    let mut names = BTreeSet::new();
-    for key in &config.environment.inherit {
-        if key.is_empty() || key.contains(['=', '\0']) || !names.insert(key) {
-            return Err("invalid or duplicate inherited environment name".into());
-        }
-        match std::env::var(key) {
-            Ok(v) => {
-                inherited.insert(key.clone(), value!(v));
-                environment.insert(key.clone(), v);
+    let keys = &config.environment.inherit;
+    let (inherited, mut environment, _) = crate::verified_lifecycle::replay_entries(
+        (serde_json::Map::new(), BTreeMap::new(), BTreeSet::new()),
+        keys.len(),
+        |(mut inherited, mut environment, mut names), i| {
+            let key = &keys[i];
+            if !inherited_name(key.is_empty(), key.contains(['=', '\0']), || {
+                names.insert(key)
+            }) {
+                return Err("invalid or duplicate inherited environment name".into());
             }
-            Err(std::env::VarError::NotPresent) => {
-                inherited.insert(key.clone(), Value::Null);
+            match std::env::var(key) {
+                Ok(v) => {
+                    inherited.insert(key.clone(), value!(v));
+                    environment.insert(key.clone(), v);
+                }
+                Err(std::env::VarError::NotPresent) => {
+                    inherited.insert(key.clone(), Value::Null);
+                }
+                Err(_) => return Err("non-UTF8 inherited environment value".into()),
             }
-            Err(_) => return Err("non-UTF8 inherited environment value".into()),
-        }
-    }
+            Ok::<_, String>((inherited, environment, names))
+        },
+    )?;
     environment.extend(config.environment.values.clone());
-    if environment
-        .iter()
-        .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
-    {
+    if environment.iter().any(|(key, value)| {
+        invalid_setting(
+            key.is_empty(),
+            key.contains(['=', '\0']),
+            value.contains('\0'),
+        )
+    }) {
         return Err("invalid explicit environment entry".into());
     }
     Ok((inherited, environment))

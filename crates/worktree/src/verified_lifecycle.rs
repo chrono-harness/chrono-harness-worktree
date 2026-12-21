@@ -157,6 +157,18 @@ pub use check_inputs::{
 pub(crate) mod start_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::allocation::{
+    acquire_pair, allocation_source, complete_preparation, contributor_command, initialized,
+    lease_result, owned_resume, pending_retry, preparation_result, prepare_step, prepared_identity,
+    release_reservation, request_mode, valid_stale_key, validate_preparation,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::start::{
+    after_intent, prepare_report, publication_result, registered_policy_inputs, write_report,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::start::{
     cached_input, check_untracked, checkout_lock, live_checkout, parse_inventory,
     paths as git_paths, select_blob,
