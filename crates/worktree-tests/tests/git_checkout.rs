@@ -26,6 +26,302 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn inventory_writes_charge_the_newline_and_commit_only_complete_rows() {
+    use chrono_worktree::write_inventory_record as record;
+    use serde_json::json;
+    let (mut bytes, mut rows) = (3, 1);
+    let mut output = Vec::new();
+    let row = json!({"a":1});
+    let result = record(&mut output, &row, &mut bytes, &mut rows, |n| {
+        assert_eq!(n, 11);
+        Err("quota".into())
+    });
+    assert_eq!(result.unwrap_err(), "quota");
+    assert!(output.is_empty());
+    assert_eq!((bytes, rows), (3, 1));
+    let mut slice = [0; 3];
+    let result = record(&mut &mut slice[..], &row, &mut bytes, &mut rows, |_| Ok(()));
+    assert!(result.is_err());
+    assert_eq!(&slice, b"{\"a");
+    assert_eq!((bytes, rows), (3, 1));
+    record(&mut output, &row, &mut bytes, &mut rows, |_| Ok(())).unwrap();
+    assert_eq!(output, b"{\"a\":1}\n");
+    assert_eq!((bytes, rows), (11, 2));
+    for (mut bytes, mut rows, why) in [
+        (u64::MAX, 0, "inventory byte overflow"),
+        (0, u64::MAX, "inventory row overflow"),
+    ] {
+        let previous = (bytes, rows);
+        assert_eq!(
+            record(&mut output, &row, &mut bytes, &mut rows, |_| panic!(
+                "charged overflow"
+            ))
+            .unwrap_err(),
+            why
+        );
+        assert_eq!((bytes, rows), previous);
+        assert_eq!(output.len(), 8);
+    }
+    assert_eq!(
+        policy::record_once(Some("first".into()), || panic!("retried")),
+        Err("first".into())
+    );
+    assert_eq!(
+        policy::record_once(None, || Err("write".into())),
+        Err("write".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_flush_failure_never_syncs_or_retries_on_drop() {
+    use chrono_worktree::{finish_inventory_writer, inventory_writer};
+    use std::io::Write;
+    struct Fails(usize);
+    impl Write for Fails {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            assert_eq!(data, b"abc");
+            Err(std::io::Error::other("disk"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("ignored write failure")
+        }
+    }
+    let mut output = Fails(0);
+    let mut writer = inventory_writer(&mut output);
+    writer.write_all(b"abc").unwrap();
+    let result = finish_inventory_writer(writer, |_| panic!("synced a partial row"));
+    assert_eq!(result.unwrap_err(), "inventory flush: disk");
+    assert_eq!(output.0, 1);
+    let mut writer = inventory_writer(Vec::new());
+    writer.write_all(b"row").unwrap();
+    let result = finish_inventory_writer(writer, |data| {
+        assert_eq!(data, b"row");
+        Err("denied".into())
+    });
+    assert_eq!(result.unwrap_err(), "inventory sync: denied");
+    let mut pending = Vec::new();
+    let mut writer = inventory_writer(&mut pending);
+    writer.write_all(b"not persisted").unwrap();
+    let result = policy::persist_inventory(
+        writer,
+        Some("partial".into()),
+        |w| {
+            let _ = w.into_parts();
+        },
+        |_| panic!("flushed"),
+    );
+    assert_eq!(result.unwrap_err(), "partial");
+    assert!(pending.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_reuses_only_declaration_bodies_and_projects_all_matching_actions() {
+    use chrono_worktree::{
+        compact_inventory_retention_record as compact, inventory_worktree_action as action,
+    };
+    use serde_json::json;
+    use std::path::Path;
+    let mut first = std::collections::BTreeMap::new();
+    let body = json!({"path":"a"});
+    let mut row = json!({"kind":"round","record":body});
+    compact(&mut row, &mut first, 1).unwrap();
+    assert!(first.is_empty());
+    row["kind"] = json!("declaration-state");
+    compact(&mut row, &mut first, 3).unwrap();
+    assert_eq!(row["record"], body);
+    let mut other = json!({"kind":"declaration-state","record":{"path":"b"}});
+    compact(&mut other, &mut first, 4).unwrap();
+    assert_eq!(first.len(), 2);
+    row["measurement"] = json!(9);
+    compact(&mut row, &mut first, 5).unwrap();
+    assert_eq!(
+        row,
+        json!({"kind":"declaration-state","record_ref":3,"measurement":9})
+    );
+    let drain = json!([{"path":"a"},null,{"path":"b"},{"path":"a"}]);
+    let selected = action(Path::new("a"), &drain);
+    assert_eq!(
+        selected["parent_report_pointers"],
+        json!(["/drain/0", "/drain/3"])
+    );
+    assert_eq!(selected["execution"], "see original results");
+    assert_eq!(
+        action(Path::new("c"), &drain)["selection"],
+        "not-selected-or-not-reached"
+    );
+    assert_eq!(
+        action(Path::new("a"), &json!(null))["execution"],
+        "not-executed"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_root_fails_closed_and_preserves_the_first_measurement_error() {
+    use policy::{observe_root, timed_measurement};
+    assert_eq!(
+        observe_root(Err("parent".into()), || panic!("lstat"), || Ok(0)),
+        Err("parent".into())
+    );
+    assert_eq!(
+        observe_root(
+            Ok(()),
+            || Ok(true),
+            || -> Result<u8, _> { panic!("walked link") }
+        ),
+        Err("inventory root is a symbolic link".into())
+    );
+    assert_eq!(
+        observe_root(
+            Ok(()),
+            || Err((false, "denied".into())),
+            || -> Result<u8, _> { panic!("walked unknown") }
+        ),
+        Err("denied".into())
+    );
+    assert_eq!(
+        observe_root(Ok(()), || Err((true, "gone".into())), || Ok(0)),
+        Ok((false, 0))
+    );
+    assert_eq!(
+        observe_root(Ok(()), || Ok(false), || Ok(12)),
+        Ok((true, 12))
+    );
+    for (footprint, start, expected) in [
+        (Err("walk".into()), Err("start".into()), "walk"),
+        (Ok(1), Err("start".into()), "start"),
+        (Ok(1), Ok(1), "end"),
+    ] {
+        assert_eq!(
+            timed_measurement(footprint, start, Err("end".into())).unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(timed_measurement(Ok(7), Ok(1), Ok(2)), Ok(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_keeps_partial_observations_and_never_measures_an_alias_twice() {
+    use policy::{snapshot_index, unknown_policy, worktree_measurement};
+    let entries = ["disposed", "active", "active"];
+    assert_eq!(snapshot_index(0, |_| panic!("empty")), None);
+    assert_eq!(
+        snapshot_index(3, |i| {
+            assert!(i < 2);
+            entries[i]
+        }),
+        Some(1)
+    );
+    assert_eq!(snapshot_index(3, |_| "disposed"), Some(2));
+    let visits = policy::inventory_pass(Vec::new(), 4, |mut v, i| {
+        v.push(i);
+        v
+    });
+    assert_eq!(visits, [0, 1, 2, 3]);
+    for missing in [true, false] {
+        assert_eq!(
+            policy::status_available(String::new(), Err("partial".into()), missing, |_, e| e),
+            ("partial".to_owned(), !missing)
+        );
+    }
+    for (path, address, phase, expected) in [
+        (Some("a"), true, "before", (2, Some("a"), true)),
+        (Some("a"), true, "after", (1, None, true)),
+        (Some("a"), false, "before", (1, None, true)),
+        (None, true, "before", (0, None, false)),
+    ] {
+        assert_eq!(
+            worktree_measurement(0, path, address, phase, |s, _| s + 1, |s, p| (s + 1, p)),
+            expected
+        );
+    }
+    assert_eq!(unknown_policy(true, Some("a"), |_| false), Some("a"));
+    assert_eq!(unknown_policy(true, Some("a"), |_| true), None);
+    assert_eq!(unknown_policy(false, Some("a"), |_| panic!("alias")), None);
+    assert_eq!(
+        policy::declaration_measurement(true, None, Some("meta")),
+        None
+    );
+    assert_eq!(
+        policy::declaration_measurement(false, Some("path"), Some("meta"))
+            .unwrap()
+            .0,
+        "meta"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_publication_requires_persistence_identity_and_read_guard() {
+    use policy::{inventory_receipt, inventory_status, partial_rows, publish_inventory};
+    use std::cell::Cell;
+    let recorded = Cell::new(false);
+    let result = inventory_receipt(
+        (),
+        Err("sync".into()),
+        |_| recorded.set(true),
+        || -> Result<u8, _> { panic!("read partial file") },
+    );
+    assert_eq!(result, Err("sync".into()));
+    assert!(recorded.get());
+    assert_eq!(
+        inventory_receipt(
+            (),
+            Ok(()),
+            |_| panic!("marked partial"),
+            || Err::<u8, _>("identity".into())
+        ),
+        Err("identity".into())
+    );
+    assert_eq!(partial_rows(Some(0)), Some(0));
+    assert_eq!(partial_rows(Some(2)), None);
+    assert_eq!(partial_rows(None), None);
+    let failed = publish_inventory(
+        Some(1),
+        1,
+        |p, status| {
+            assert_eq!((p, status), (1, "failed"));
+            Err("completion".into())
+        },
+        || -> Result<u8, _> { panic!("guard after failure") },
+    );
+    assert_eq!(failed, Err("completion".into()));
+    assert_eq!(
+        publish_inventory(
+            Some(2),
+            0,
+            |_, s| {
+                assert_eq!(s, "observed");
+                Ok(())
+            },
+            || Err::<u8, _>("guard".into())
+        ),
+        Err("guard".into())
+    );
+    assert_eq!(
+        publish_inventory(None::<u8>, 0, |_, _| panic!("no adoption"), || Ok(5)),
+        Ok(5)
+    );
+    assert_eq!(
+        inventory_status(0, true, true, false),
+        ("observed", true, true)
+    );
+    assert_eq!(
+        inventory_status(0, true, true, true),
+        ("incomplete", false, false)
+    );
+    assert_eq!(
+        inventory_status(1, true, false, false),
+        ("incomplete", true, false)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recovery_preserves_errors_and_never_replaces_a_rejected_original() {
     for missing in [false, true] {
         let result = policy::reconcile_file(

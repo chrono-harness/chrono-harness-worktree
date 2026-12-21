@@ -189,6 +189,13 @@ pub use automatic_verification::cache_adoption::{
 
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::inventory::append_action_index;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::inventory::{
+    declaration_measurement, inventory_pass, inventory_receipt, inventory_status, observe_root,
+    partial_rows, persist_inventory, publish_inventory, record_once, snapshot_index,
+    status_available, timed_measurement, unknown_policy, worktree_measurement,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::migration::{
     adopted_policy_binding_error, checkout_migration_ready, policy_migration_decision,
