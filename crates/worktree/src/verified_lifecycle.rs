@@ -268,6 +268,16 @@ pub use automatic_verification::service::{
 pub use crate::automatic::producer::rolling::{
     clamp_rolling_deadline, rolling_disposal, rolling_keep, temporary_idle,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::producer::{
+    GateEvent, accept_owned, acquire_directory, activate_partition, admit_birth, bind_coordinator,
+    consumer_publication, drop_binding, exact_registration, generated_directory, legacy_member,
+    load_if_held, metadata_gate, namespace_birth, object_address, object_exclusion, open_identity,
+    owner_unchanged, partition_entry, partition_source, partition_write, physical_record,
+    producer_intent, published_bytes, reference_signal, reference_state, retain_receipt,
+    save_object, sealed_publication, store_resolution,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::{
     ProducerDeclarations, ProducerLookupError, ProducerNamespaceMember, find_producer_declaration,
