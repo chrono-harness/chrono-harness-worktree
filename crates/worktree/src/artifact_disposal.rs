@@ -135,14 +135,19 @@ pub fn allocation_bytes(blocks:u64) -> (out:Result<u64,&'static str>)
     Ok(blocks*512)
 }
 
+pub open spec fn leaf_result(allow_sockets:bool,socket:bool,file:bool,link:bool,
+    sockets:u64,entries:u64,bytes:u64,length:u64) -> Result<(u64,u64,u64),&'static str> {
+    if allow_sockets && socket && sockets==u64::MAX { Err("artifact socket count overflow") }
+    else if !(allow_sockets && socket) && !file && !link { Err("artifact contains a special file; preserve it") }
+    else if entries==u64::MAX { Err("artifact count overflow") }
+    else if bytes as int + length as int > u64::MAX as int { Err("artifact byte count overflow") }
+    else { Ok(((sockets + if allow_sockets && socket {1int} else {0int}) as u64,
+        (entries+1) as u64,(bytes+length) as u64)) }
+}
+
 pub fn measure_leaf(allow_sockets:bool,socket:bool,file:bool,link:bool,
     sockets:u64,entries:u64,bytes:u64,length:u64) -> (out:Result<(u64,u64,u64),&'static str>)
-    ensures if allow_sockets && socket && sockets==u64::MAX { out==Err("artifact socket count overflow") }
-        else if !(allow_sockets && socket) && !file && !link {out==Err("artifact contains a special file; preserve it")}
-        else if entries==u64::MAX {out==Err("artifact count overflow")}
-        else if bytes as int + length as int > u64::MAX as int {out==Err("artifact byte count overflow")}
-        else {out.is_ok() && out->Ok_0.0 as int == sockets as int + if allow_sockets && socket {1int} else {0int}
-            && out->Ok_0.1 as int == entries as int + 1 && out->Ok_0.2 as int == bytes as int + length as int},
+    ensures out==leaf_result(allow_sockets,socket,file,link,sockets,entries,bytes,length),
 {
     let count=if allow_sockets && socket {
         add_measure(sockets,1,"artifact socket count overflow")?
@@ -152,6 +157,96 @@ pub fn measure_leaf(allow_sockets:bool,socket:bool,file:bool,link:bool,
     };
     Ok((count,add_measure(entries,1,"artifact count overflow")?,
         add_measure(bytes,length,"artifact byte count overflow")?))
+}
+
+pub fn observed_metadata<T,E>(metadata:Result<T,(bool,E)>) -> (out:Result<Option<T>,E>)
+    ensures out==match metadata {
+        Ok(m)=>Ok(Some(m)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
+    },
+{
+    match metadata {
+        Ok(m)=>Ok(Some(m)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug,Default,PartialEq,Eq))]
+pub struct Usage {
+    pub entries:u64, pub bytes:u64, pub blocks:u64, pub sockets:u64,
+}
+
+pub struct ObservedFile {
+    pub blocks:u64, pub length:u64, pub directory:bool, pub socket:bool, pub file:bool, pub link:bool,
+}
+
+/// Account for the node before descending. A missing path contributes nothing.
+pub fn measure_node<D,F:FnOnce()->Result<D,String>>(start:Usage, allow_sockets:bool,
+    observed:Result<Option<ObservedFile>,String>, children:F)
+    -> (out:Result<(Usage,Option<D>),String>)
+    requires children.requires(()),
+    ensures match observed {
+        Err(e)=>out==Err(e),
+        Ok(None)=>out==Ok((start,None)),
+        Ok(Some(m))=>{
+            let blocks=start.blocks as int+m.blocks as int;
+            if blocks>u64::MAX as int { out.is_err() && out->Err_0@=="artifact allocation overflow"@ }
+            else if m.directory {
+                match out {
+                    Err(e)=>children.ensures((),Err(e)),
+                    Ok((u,Some(d)))=>children.ensures((),Ok(d)) && u.blocks==blocks &&
+                        u.entries==start.entries && u.bytes==start.bytes && u.sockets==start.sockets,
+                    _=>false,
+                }
+            } else {
+                match leaf_result(allow_sockets,m.socket,m.file,m.link,start.sockets,start.entries,start.bytes,m.length) {
+                    Err(e)=>out.is_err() && out->Err_0@==e@,
+                    Ok((s,n,b))=>out==Ok((Usage{entries:n,bytes:b,blocks:blocks as u64,sockets:s},None)),
+                }
+            }
+        },
+    },
+{
+    let Some(m)=observed? else {return Ok((start,None));};
+    let blocks=match add_measure(start.blocks,m.blocks,"artifact allocation overflow") {
+        Ok(b)=>b, Err(e)=>return Err(e.to_string()),
+    };
+    if m.directory {
+        return Ok((Usage{blocks,..start},Some(children()?)));
+    }
+    match measure_leaf(allow_sockets,m.socket,m.file,m.link,start.sockets,start.entries,start.bytes,m.length) {
+        Err(e)=>Err(e.to_string()),
+        Ok((sockets,entries,bytes))=>Ok((Usage{entries,bytes,blocks,sockets},None)),
+    }
+}
+
+/// Native enumeration supplies each batch. Only the last sibling in the
+/// innermost batch may be consumed, including for sorted generation inputs.
+pub(crate) struct Batches<T>(pub(crate) Vec<Vec<T>>);
+
+impl<T> Batches<T> {
+    fn active(&self) -> (yes:bool)
+        ensures yes == (self.0@.len()>0),
+    { !self.0.is_empty() }
+
+    fn sibling(&mut self) -> (out:Option<T>)
+        requires old(self).0@.len()>0,
+        ensures final(self).0@.len()==old(self).0@.len(),
+            final(self).0@.drop_last()==old(self).0@.drop_last(),
+            if old(self).0@.last()@.len()==0 { out==None && final(self).0@.last()@.len()==0 }
+            else { out==Some(old(self).0@.last()@.last()) &&
+                final(self).0@.last()@==old(self).0@.last()@.drop_last() },
+    {
+        let n=self.0.len();
+        self.0[n-1].pop()
+    }
+
+    fn push_batch(&mut self, children:Vec<T>)
+        ensures final(self).0@==old(self).0@.push(children),
+    { self.0.push(children); }
+
+    fn close_batch(&mut self)
+        requires old(self).0@.len()>0, old(self).0@.last()@.len()==0,
+        ensures final(self).0@==old(self).0@.drop_last(),
+    { self.0.pop(); }
 }
 
 pub fn generation_member(same_device:bool,directory:bool,file:bool,git:bool) -> (valid:bool)
@@ -312,8 +407,8 @@ impl<'a, I: Iterator<Item = &'a String>> SourcePaths<'a> for Sources<I> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a88ebecc9eec0e2576c1b6a20059641cf32dc863a1f277592f7d515612d7ba6e Apply replay_entries, disposal_directory, contains_any and physical_directory to tree, index and symlink-safe path observations.
-pub(crate) fn paths(
+// verus-boundary bfacd7a6b875a586d6b820a92cb1c9588a6211db4f6dc67342e6866e497449ee Apply replay_entries, disposal_directory, contains_any and physical_directory to tree, index and symlink-safe path observations.
+pub fn paths(
     r: &mut Runner,
     target: &Path,
     head: &str,
@@ -345,47 +440,44 @@ pub(crate) fn paths(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3ce80f01f0928046b37ead007048d55961170a6b79b27ddeee5987a81522e6f1 Supply physical directory kind, NotFound or the original metadata error to physical_directory.
+// verus-boundary 4f99f4828d5ae9b0cbf081c86b958ddf6490e82612da8fd00015897c2c5de9f7 Supply physical directory kind, NotFound or the original metadata error to physical_directory.
 fn directory_state(path: &Path) -> Result<Option<bool>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some(m.is_dir())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+    observed_metadata(
+        fs::symlink_metadata(path)
+            .map(|m| m.is_dir())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
+    )
+    .map_err(|e| e.to_string())
 }
-
-// Each level consumes siblings from the end, including sorted generation batches.
-#[cfg(not(verus_keep_ghost))]
-pub(crate) struct Batches<T>(pub(crate) Vec<Vec<T>>);
 
 #[cfg(not(verus_keep_ghost))]
 impl<T> DirectoryStack<T, Vec<T>> for Batches<T> {
-    // verus-boundary 97dfeb0a79ec8f422df3d5806a520b9f84d44f8227dcdcbdd4733c332bc7e91d Report whether a native sibling batch is still open for scan_tree.
+    // verus-boundary 86e519832585c2696a5d5a962b8b8365fa601d52dc7389348c5994fb6a0a2787 Report whether a native sibling batch is still open for scan_tree.
     fn open(&self) -> bool {
-        !self.0.is_empty()
+        self.active()
     }
-    // verus-boundary 2262a43cbb060a96d7a924535ec2d69a32eb707b8f5a3a58b78835e3f3ac459f Pop one sibling from the end of the current batch in scan_tree.
+    // verus-boundary 81744d5813866362590d8c1c463bbf6fe789cee6ff2e4b78014f410bb3866111 Pop one sibling from the end of the current batch in scan_tree.
     fn read(&mut self) -> Option<T> {
-        self.0.last_mut().unwrap().pop()
+        self.sibling()
     }
-    // verus-boundary 619d35f498035d39d5231f095878cb03d33409632df2ee4137f2247339ee2c9e Push the child batch selected by scan_tree.
+    // verus-boundary 820ed2c1826e96ee8ed754f4b8532d6dd86af3a263ea4784adf3556969856f83 Push the child batch selected by scan_tree.
     fn descend(&mut self, children: Vec<T>) {
-        self.0.push(children);
+        self.push_batch(children);
     }
-    // verus-boundary b7201c1defc02b68a0446ca453fb9fc03990b2416224f914548f4c752e72307d Release only the exhausted sibling batch in scan_tree.
+    // verus-boundary b46aa6ae5d8a9ad9ef790f91a8694ea664c6e23017625fc4795f69986553b10b Release only the exhausted sibling batch in scan_tree.
     fn ascend(&mut self) {
-        self.0.pop();
+        self.close_batch();
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6922d820625d6c2a46ccbac65339c48f982ed8691a750e12d0bd6938ec4cc4af Collect native ReadDir entries in observation order, propagating the first directory or entry error.
+// verus-boundary d6581bf751a826e4bb1697ca3e8ddc01feb1835ea6eb98c8570d53cfb3eb8e3e Supply child_batch with native ReadDir paths and errors in observation order.
 fn children(path: &Path) -> Result<Vec<PathBuf>, String> {
-    fs::read_dir(path)
+    use crate::automatic::retirement::{Entries, child_batch};
+    let rows = fs::read_dir(path)
         .map_err(|e| e.to_string())?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+        .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()));
+    child_batch(Entries(rows))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -397,43 +489,40 @@ pub struct ArtifactFootprint {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 25158ad5b482fb11b9aaea369bd644cc6e5b994212af000b7d337b87f544c096 Drive scan_tree with lstat observations, add_measure, measure_leaf and allocation_bytes.
+// verus-boundary 1d218efb1c78123aa80df64ad1ee4d83e7a8af55bb66843e4bf7af2d64f8b0e1 Drive scan_tree with observed_metadata, measure_node and allocation_bytes on native lstat fields.
 fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64), String> {
-    let initial = (ArtifactFootprint::default(), 0u64, 0u64);
-    let (mut footprint, blocks, sockets) = scan_tree(
+    let usage = scan_tree(
         Batches(vec![vec![root.to_owned()]]),
-        initial,
-        |(mut footprint, blocks, sockets), path| {
-            let m = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Some(((footprint, blocks, sockets), None)));
-                }
-                Err(e) => return Err(e.to_string()),
-            };
-            let blocks = add_measure(blocks, m.blocks(), "artifact allocation overflow")?;
-            let kind = m.file_type();
-            if kind.is_dir() {
-                return Ok(Some(((footprint, blocks, sockets), Some(children(&path)?))));
-            }
-            let (sockets, count, bytes) = measure_leaf(
-                allow_sockets,
-                kind.is_socket(),
-                kind.is_file(),
-                kind.is_symlink(),
-                sockets,
-                footprint.file_entries,
-                footprint.logical_bytes,
-                m.len(),
-            )?;
-            footprint.file_entries = count;
-            footprint.logical_bytes = bytes;
-            Ok(Some(((footprint, blocks, sockets), None)))
+        Usage::default(),
+        |usage, path| {
+            let observed = observed_metadata(
+                fs::symlink_metadata(&path)
+                    .map(|m| {
+                        let kind = m.file_type();
+                        ObservedFile {
+                            blocks: m.blocks(),
+                            length: m.len(),
+                            directory: kind.is_dir(),
+                            socket: kind.is_socket(),
+                            file: kind.is_file(),
+                            link: kind.is_symlink(),
+                        }
+                    })
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
+            )
+            .map_err(|e| e.to_string());
+            measure_node(usage, allow_sockets, observed, || children(&path)).map(Some)
         },
     )?
     .ok_or("artifact measurement interrupted")?;
-    footprint.allocated_bytes = Some(allocation_bytes(blocks)?);
-    Ok((footprint, sockets))
+    Ok((
+        ArtifactFootprint {
+            file_entries: usage.entries,
+            logical_bytes: usage.bytes,
+            allocated_bytes: Some(allocation_bytes(usage.blocks)?),
+        },
+        usage.sockets,
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]

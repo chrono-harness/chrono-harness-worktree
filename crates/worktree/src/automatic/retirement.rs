@@ -556,6 +556,41 @@ pub fn walk_directory<S,T,I:DirectoryRows<T>,F:Fn(S,T) -> Result<S,String>>(inpu
     }
 }
 
+/// A child batch is complete only after the stream ends without an error.
+pub fn child_batch<T,I:DirectoryRows<Result<T,String>>>(input:I) -> (out:Result<Vec<T>,String>)
+    ensures match out {
+        Ok(v)=>v@.len()==input.pending().len() &&
+            forall|j:int| 0<=j<v@.len() ==> input.pending()[j]==Ok(v@[j]),
+        Err(e)=>exists|i:int| 0<=i<input.pending().len() && input.pending()[i]==Err(e) &&
+            (forall|j:int| 0<=j<i ==> input.pending()[j].is_ok()),
+    },
+{
+    let ghost rows=input.pending();
+    let mut stream=input;
+    let mut paths=Vec::new();
+    assert(rows.skip(0) =~= rows);
+    loop
+        invariant rows==input.pending(), paths@.len()<=rows.len(),
+            stream.pending()==rows.skip(paths@.len() as int),
+            forall|j:int| 0<=j<paths@.len() ==> rows[j]==Ok(paths@[j]),
+        decreases stream.pending().len(),
+    {
+        let Some(row)=stream.next_row() else { return Ok(paths); };
+        let ghost i=paths@.len() as int;
+        assert(row==rows[i]);
+        match row {
+            Err(e)=>{
+                assert forall|j:int| 0<=j<i implies rows[j].is_ok() by {
+                    assert(rows[j]==Ok(paths@[j]));
+                }
+                return Err(e);
+            }
+            Ok(path)=>paths.push(path),
+        }
+        assert(stream.pending() =~= rows.skip(i+1));
+    }
+}
+
 pub fn scan_retirements(schema:&str) -> (out: bool)
     ensures out == (schema@ == "chrono-worktree-automatic-cleanup/v2"@),
 {
@@ -654,11 +689,11 @@ pub(super) fn absent(path: &Path) -> Result<bool, String> {
     .map(|present| !present)
 }
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct Entries(pub(super) fs::ReadDir);
+pub struct Entries<I>(pub I);
 #[cfg(not(verus_keep_ghost))]
-impl DirectoryRows<std::io::Result<fs::DirEntry>> for Entries {
-    // verus-boundary 7a0a70bcc528e1705b47cb6e69a501d3a6004b16a05893d274d1e1401c77eb44 Expose one native read_dir entry or error in stream order. Finite enumeration is assumed.
-    fn next_row(&mut self) -> Option<std::io::Result<fs::DirEntry>> {
+impl<T, I: Iterator<Item = T>> DirectoryRows<T> for Entries<I> {
+    // verus-boundary 0397013cdf26ddf50d972948ba218191110bd7530b55603bc79c98d902b05e65 Expose one native directory or custody observation in stream order. Finite enumeration is assumed.
+    fn next_row(&mut self) -> Option<T> {
         self.0.next()
     }
 }
