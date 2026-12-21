@@ -3047,6 +3047,439 @@ pub fn registry_document<'a,T,F>(field: &str, path: Option<&'a str>, read: F)
     }
 }
 
+/// Exit code, stdout and stderr from one fully joined contributor command.
+pub type ProviderReply = (u8,String,String);
+
+pub fn provider_exit(code: i32, failure: bool, joined: bool, stdout: bool, stderr: bool)
+    -> (out: Result<u8,bool>)
+    ensures if failure || !joined || !stdout || !stderr { out == Err::<u8,bool>(true) }
+        else if 0 <= code <= 255 { out == Ok::<u8,bool>(code as u8) }
+        else { out == Err::<u8,bool>(false) },
+{
+    if failure || !joined || !stdout || !stderr { return Err(true); }
+    if code < 0 || code > 255 { Err(false) } else { Ok(code as u8) }
+}
+
+pub fn advisory_text(messages: String, result: Result<String,String>) -> (out: String)
+    ensures out@ == match result {
+        Ok(text) => messages@ + text@, Err(e) => messages@ + e@ + "\n"@,
+    },
+{
+    let mut messages = messages;
+    match result {
+        Ok(text) => messages.push_str(text.as_str()),
+        Err(e) => { messages.push_str(e.as_str()); messages.push_str("\n"); },
+    }
+    messages
+}
+
+#[verifier::prophetic]
+pub open spec fn advised<C,F>(prior: Seq<char>, reply: ProviderReply, pending: &C,
+    run: F, out: ProviderReply) -> bool
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+{
+    out.0 == reply.0 && out.1 == reply.1 && if reply.0 != 0 {
+        out.2@ == prior + reply.2@
+    } else {
+        exists|advice:Result<ProviderReply,String>| #[trigger] run.ensures((pending,None),advice)
+            && out.2@ == match advice {
+                Ok(a) => prior + reply.2@ + a.2@, Err(e) => prior + reply.2@ + e@ + "\n"@,
+            }
+    }
+}
+
+/// Allocation has committed. Advisory failures add diagnostics only.
+pub fn advise_provider<C,F>(mut prior: String, reply: ProviderReply, pending: &C, run: &F)
+    -> (out: ProviderReply)
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+    requires reply.0 == 0 ==> run.requires((pending,None)),
+    ensures advised(prior@,reply,pending,*run,out),
+{
+    prior.push_str(reply.2.as_str());
+    if reply.0 == 0 {
+        let result = match run(pending,None) {
+            Ok(advice) => Ok(advice.2),
+            Err(e) => Err(e),
+        };
+        prior = advisory_text(prior,result);
+    }
+    (reply.0,reply.1,prior)
+}
+
+#[verifier::prophetic]
+pub open spec fn terminal_reply<C,F>(prior: Seq<char>, reply: ProviderReply, present: &Option<C>,
+    pending: &C, run: F, out: Result<ProviderReply,String>) -> bool
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+{
+    if reply.0 == 0 && present.is_some() {
+            ((out.is_err() && run.ensures((&present.unwrap(),Some(&reply.1)),Err(out->Err_0))) ||
+            (exists|r:ProviderReply| #[trigger] run.ensures((&present.unwrap(),Some(&reply.1)),Ok(r))
+                && out.is_ok() && advised(prior + reply.2@,r,pending,run,out.unwrap())))
+    } else { out.is_ok() && advised(prior,reply,pending,run,out.unwrap()) }
+}
+
+pub fn finish_provider<C,F>(mut prior: String, reply: ProviderReply, present: &Option<C>,
+    pending: &C, run: &F) -> (out: Result<ProviderReply,String>)
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+    requires forall|c:C,s:Option<&String>| run.requires((&c,s)),
+    ensures terminal_reply(prior@,reply,present,pending,*run,out),
+{
+    if reply.0 == 0 {
+        if let Some(command) = present {
+            prior.push_str(reply.2.as_str());
+            let shown = run(command,Some(&reply.1))?;
+            return Ok(advise_provider(prior,shown,pending,run));
+        }
+    }
+    Ok(advise_provider(prior,reply,pending,run))
+}
+
+pub open spec fn diagnostics(replies: Seq<ProviderReply>) -> Seq<char>
+    decreases replies.len(),
+{
+    if replies.len() == 0 { Seq::empty() }
+    else { diagnostics(replies.drop_last()) + replies.last().2@ }
+}
+
+#[verifier::prophetic]
+pub open spec fn route_trace<C,F>(providers: Seq<(C,Option<C>)>, declined: Seq<ProviderReply>,
+    pending: &C, fallback: &C, run: F, out: Result<ProviderReply,String>) -> bool
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+{
+    let i = declined.len() as int;
+    i <= providers.len() &&
+    (forall|k:int| 0 <= k < i ==> (#[trigger] declined[k]).0 == 78 &&
+        run.ensures((&providers[k].0,None),Ok(declined[k]))) &&
+    if i == providers.len() {
+        (out.is_err() && run.ensures((fallback,None),Err(out->Err_0))) ||
+        (exists|r:ProviderReply| #[trigger] run.ensures((fallback,None),Ok(r)) && out.is_ok()
+            && out.unwrap().0 == r.0 && out.unwrap().1 == r.1 &&
+            out.unwrap().2@ == diagnostics(declined) + r.2@)
+    } else {
+        (out.is_err() && run.ensures((&providers[i].0,None),Err(out->Err_0))) ||
+        (exists|r:ProviderReply| #[trigger] run.ensures((&providers[i].0,None),Ok(r)) && r.0 != 78
+            && terminal_reply(diagnostics(declined),r,&providers[i].1,pending,run,out))
+    }
+}
+
+pub fn dispatch_providers<C,F>(providers: &[(C,Option<C>)], pending: &C, fallback: &C, run: F)
+    -> (out: Result<ProviderReply,String>)
+    where F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+    requires forall|c:C,s:Option<&String>| run.requires((&c,s)),
+    ensures exists|h:Seq<ProviderReply>| #[trigger] route_trace(providers@,h,pending,fallback,run,out),
+{
+    let mut messages = String::new();
+    let mut i = 0;
+    let ghost mut h = Seq::<ProviderReply>::empty();
+    while i < providers.len()
+        invariant
+            i <= providers.len(), h.len() == i, messages@ == diagnostics(h),
+            forall|c:C,s:Option<&String>| run.requires((&c,s)),
+            forall|k:int| 0 <= k < i ==> (#[trigger] h[k]).0 == 78 &&
+                run.ensures((&providers@[k].0,None),Ok(h[k])),
+        decreases providers.len() - i,
+    {
+        let reply = match run(&providers[i].0,None) {
+            Ok(reply) => reply,
+            Err(e) => {
+                assert(route_trace(providers@,h,pending,fallback,run,Err(e)));
+                return Err(e);
+            },
+        };
+        assert(run.ensures((&providers@[i as int].0,None),Ok(reply)));
+        let status = provider_outcome(reply.0);
+        if !matches!(status,ProviderOutcome::Unavailable) {
+            assert(reply.0 != 78);
+            let result = finish_provider(messages,reply,&providers[i].1,pending,&run);
+            assert(terminal_reply(diagnostics(h),reply,&providers@[i as int].1,pending,run,result));
+            assert(route_trace(providers@,h,pending,fallback,run,result));
+            return result;
+        }
+        assert(reply.0 == 78);
+        messages.push_str(reply.2.as_str());
+        proof {
+            let next = h.push(reply);
+            assert(next.drop_last() =~= h);
+            assert forall|k:int| 0 <= k < i+1 implies (#[trigger] next[k]).0 == 78 &&
+                run.ensures((&providers@[k].0,None),Ok(next[k])) by {
+                if k < i { assert(next[k] == h[k]); } else { assert(next[k] == reply); }
+            }
+            h = next;
+        }
+        i += 1;
+    }
+    let fallback_reply = match run(fallback,None) {
+        Ok(reply) => reply,
+        Err(e) => {
+            assert(route_trace(providers@,h,pending,fallback,run,Err(e)));
+            return Err(e);
+        },
+    };
+    messages.push_str(fallback_reply.2.as_str());
+    let result = Ok((fallback_reply.0,fallback_reply.1,messages));
+    assert(route_trace(providers@,h,pending,fallback,run,result));
+    result
+}
+
+#[verifier::prophetic]
+pub open spec fn resolution_error<T,F: Fn(usize) -> Result<T,String>>(
+    resolve: F, prior: Seq<T>, i: usize, count: usize, result: Result<Vec<T>,String>) -> bool
+{
+    result.is_err() && prior.len() == i && i < count && resolve.ensures((i,),Err(result->Err_0)) &&
+        forall|k:usize| k < i ==> #[trigger] resolve.ensures((k,),Ok(prior[k as int]))
+}
+
+/// Resolve a whole command or provider list before invoking any provider.
+pub fn resolve_commands<T,F>(count: usize, resolve: F) -> (out: Result<Vec<T>,String>)
+    where F: Fn(usize) -> Result<T,String>,
+    requires forall|i:usize| i < count ==> resolve.requires((i,)),
+    ensures
+        out.is_ok() ==> out.unwrap().len() == count &&
+            forall|k:usize| k < count ==> #[trigger] resolve.ensures((k,),Ok(out.unwrap()@[k as int])),
+        out.is_err() ==> exists|i:usize,prior:Seq<T>| #[trigger] resolution_error(resolve,prior,i,count,out),
+{
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count, items.len() == i,
+            forall|j:usize| j < count ==> resolve.requires((j,)),
+            forall|k:usize| k < i ==> #[trigger] resolve.ensures((k,),Ok(items@[k as int])),
+        decreases count - i,
+    {
+        match resolve(i) {
+            Err(e) => {
+                let result = Err(e);
+                assert(resolution_error(resolve,items@,i,count,result));
+                return result;
+            },
+            Ok(item) => items.push(item),
+        }
+        i += 1;
+    }
+    Ok(items)
+}
+
+pub fn provider_options(keys: [&str;8], selection: &str, disk: &str) -> (out: Result<(),String>)
+    ensures out.is_ok() == (keys[0]@ == "--host-root"@ && keys[1]@ == "--routes"@ &&
+        keys[2]@ == "--kind"@ && keys[3]@ == "--name"@ && keys[4]@ == "--path"@ &&
+        keys[5]@ == "--base"@ && keys[6]@ == "--selection"@ && keys[7]@ == "--allow-low-disk"@ &&
+        (selection@ == "exact"@ || selection@ == "any"@) && (disk@ == "0"@ || disk@ == "1"@)),
+        out.is_err() ==> (out->Err_0)@ == "invalid allocate-contributor request"@,
+{
+    if keys[0] != "--host-root" || keys[1] != "--routes" || keys[2] != "--kind" ||
+        keys[3] != "--name" || keys[4] != "--path" || keys[5] != "--base" ||
+        keys[6] != "--selection" || keys[7] != "--allow-low-disk" ||
+        !(selection == "exact" || selection == "any") || !(disk == "0" || disk == "1") {
+        return Err("invalid allocate-contributor request".to_string());
+    }
+    Ok(())
+}
+
+pub fn provider_environment(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==>
+        env_byte(#[trigger] bytes@[i])),
+{
+    if bytes.len() == 0 { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant 0 < bytes.len(), i <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> env_byte(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if !(b'A' <= b && b <= b'Z' || b'a' <= b && b <= b'z' ||
+            b'0' <= b && b <= b'9' || b == b'_') { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn env_byte(b: u8) -> bool {
+    65 <= b <= 90 || 97 <= b <= 122 || 48 <= b <= 57 || b == 95
+}
+
+pub fn provider_eligible(kind: bool, name: &str, slash: bool, base: &str, option: bool)
+    -> (eligible: bool)
+    ensures eligible == (kind && name@ != ""@ && !slash && base@ != ""@ && !option),
+{ kind && name != "" && !slash && base != "" && !option }
+
+pub fn provider_list<'a,T>(selection: &str, exact: &'a [T], any: &'a [T]) -> (out: &'a [T])
+    ensures out == if selection@ == "exact"@ { exact } else { any },
+{
+    if selection == "exact" { exact } else { any }
+}
+
+pub enum AllocationReply<'a> { Refused(u8,&'a str), Unavailable, Prepared, Claimed, Reused, Failed }
+
+pub fn allocation_reply<'a>(refused: Option<&'a str>, started: bool, conflict: bool, status: Option<&str>, prepared: bool)
+    -> (out: AllocationReply<'a>)
+    ensures out == if refused.is_some() { AllocationReply::Refused(if started {73} else {2},refused.unwrap()) }
+        else if !started && !conflict { AllocationReply::Unavailable }
+        else if prepared && status.is_some() && status.unwrap()@ == "succeeded"@ { AllocationReply::Prepared }
+        else if prepared && status.is_some() && status.unwrap()@ == "claimed"@ { AllocationReply::Claimed }
+        else if status.is_some() && status.unwrap()@ == "reused"@ { AllocationReply::Reused }
+        else { AllocationReply::Failed },
+{
+    if let Some(reason) = refused { return AllocationReply::Refused(if started {73} else {2},reason); }
+    if !started && !conflict { return AllocationReply::Unavailable; }
+    match status {
+        Some(s) if s == "succeeded" && prepared => AllocationReply::Prepared,
+        Some(s) if s == "claimed" && prepared => AllocationReply::Claimed,
+        Some(s) if s == "reused" => AllocationReply::Reused,
+        _ => AllocationReply::Failed,
+    }
+}
+
+pub fn contributor_line(mut stdout: String, line: &str) -> (out: String)
+    ensures out@ == stdout@ + line@ + "\n"@,
+{
+    stdout.push_str(line);
+    stdout.push_str("\n");
+    stdout
+}
+
+/// Advisory-only requests do not load the fallback. Otherwise validate the
+/// fallback first, and prepare the selected commands before dispatch.
+pub fn contributor_route<C,P,L,F>(advisory: bool, eligible: bool, prepare: P, load: L, run: F)
+    -> (out: Result<ProviderReply,String>)
+    where P: Fn(bool) -> Result<C,String>, L: FnOnce() -> Result<Vec<(C,Option<C>)>,String>,
+        F: Fn(&C,Option<&String>) -> Result<ProviderReply,String>,
+    requires prepare.requires((advisory,)), !advisory && eligible ==> prepare.requires((true,)),
+        !advisory && eligible ==> load.requires(()),
+        forall|c:C,s:Option<&String>| run.requires((&c,s)),
+    ensures (out.is_err() && prepare.ensures((advisory,),Err(out->Err_0))) ||
+        (exists|initial:C| #[trigger] prepare.ensures((advisory,),Ok(initial)) &&
+            if advisory || !eligible { run.ensures((&initial,None),out) }
+            else {
+                (out.is_err() && prepare.ensures((true,),Err(out->Err_0))) ||
+                (exists|pending:C| #[trigger] prepare.ensures((true,),Ok(pending)) &&
+                    ((out.is_err() && load.ensures((),Err(out->Err_0))) ||
+                    (exists|providers:Vec<(C,Option<C>)>| #[trigger] load.ensures((),Ok(providers)) &&
+                        exists|h:Seq<ProviderReply>| #[trigger] route_trace(providers@,h,&pending,&initial,run,out))))
+            }),
+{
+    let initial = prepare(advisory)?;
+    if advisory || !eligible { return run(&initial,None); }
+    let pending = prepare(true)?;
+    let commands = load()?;
+    dispatch_providers(&commands,&pending,&initial,run)
+}
+
+pub fn contributor_token<'a,F,H>(token: &str, literal: Option<&str>, env: Option<&'a str>,
+    path: Option<&'a str>, variable: F, host: H) -> (out: Result<String,String>)
+    where F: FnOnce(&'a str) -> Result<String,String>, H: FnOnce(&'a str) -> Result<String,String>,
+    requires forall|s:&'a str| variable.requires((s,)), forall|s:&'a str| host.requires((s,)),
+    ensures match literal {
+        Some(value) => out.is_ok() && out.unwrap()@ == value@,
+        None => match env {
+            Some(name) => variable.ensures((name,),out),
+            None => match path {
+                Some(p) => host.ensures((p,),out),
+                None => out.is_ok() && out.unwrap()@ == token@,
+            },
+        },
+    },
+{
+    if let Some(value) = literal { return Ok(value.to_string()); }
+    if let Some(name) = env { return variable(name); }
+    if let Some(p) = path { return host(p); }
+    Ok(token.to_string())
+}
+
+pub fn refusal_request(args: &[String], routes: &str) -> (out: Result<Vec<String>,String>)
+    ensures if args.len() < 15 {
+        out.is_err() && (out->Err_0)@ == "missing allocation arguments"@
+    } else {
+        out.is_ok() && out.unwrap().len() == 16 &&
+        forall|k:int| 0 <= k < 16 ==> #[trigger] out.unwrap()@[k]@ ==
+            if k < 2 { args@[k+1]@ } else if k == 2 { "--routes"@ }
+            else if k == 3 { routes@ } else { args@[k-1]@ }
+    },
+{
+    if args.len() < 15 { return Err("missing allocation arguments".to_string()); }
+    let mut request = Vec::<String>::new();
+    let mut i = 0usize;
+    while i < 16
+        invariant 15 <= args.len(), i <= 16, request.len() == i,
+            forall|k:int| 0 <= k < i ==> #[trigger] request@[k]@ ==
+                if k < 2 { args@[k+1]@ } else if k == 2 { "--routes"@ }
+                else if k == 3 { routes@ } else { args@[k-1]@ },
+        decreases 16 - i,
+    {
+        let part = if i < 2 { args[i+1].as_str() } else if i == 2 { "--routes" }
+            else if i == 3 { routes } else { args[i-1].as_str() };
+        request.push(part.to_string());
+        i += 1;
+    }
+    Ok(request)
+}
+
+pub fn disk_events<T,F>(enabled: bool, sample: F) -> (out: Result<Option<[T;2]>,String>)
+    where F: Fn(bool) -> Result<T,String>,
+    requires enabled ==> (sample.requires((false,)) && sample.requires((true,))),
+    ensures if !enabled { out == Ok(None) }
+        else { match out {
+            Ok(Some(pair)) => sample.ensures((false,),Ok(pair[0])) && sample.ensures((true,),Ok(pair[1])),
+            Ok(None) => false,
+            Err(e) => sample.ensures((false,),Err(e)) ||
+                ((exists|prior:T| #[trigger] sample.ensures((false,),Ok(prior))) && sample.ensures((true,),Err(e))),
+        } },
+{
+    if !enabled { return Ok(None); }
+    let root = sample(false)?;
+    let target = sample(true)?;
+    Ok(Some([root,target]))
+}
+
+pub fn contributor_refusal<F>(recorded: Result<(),String>, reason: String, publish: F)
+    -> (out: Result<(),String>)
+    where F: FnOnce(&String),
+    requires recorded.is_ok() ==> publish.requires((&reason,)),
+    ensures match recorded {
+        Err(e) => out == Err(e),
+        Ok(()) => publish.ensures((&reason,),()) && out == Err(reason),
+    },
+{
+    recorded?;
+    publish(&reason);
+    Err(reason)
+}
+
+pub open spec fn sample_text(lines: Seq<String>) -> Seq<char>
+    decreases lines.len(),
+{
+    if lines.len() == 0 { Seq::empty() } else {
+        sample_text(lines.drop_last()) + lines.last()@ + "\n"@
+    }
+}
+
+pub fn sample_lines<F>(count: usize, render: F) -> (out: String)
+    where F: Fn(usize) -> String,
+    requires forall|i:usize| i < count ==> render.requires((i,)),
+    ensures exists|lines:Seq<String>| lines.len() == count && #[trigger] sample_text(lines) == out@ &&
+        forall|k:usize| k < count ==> #[trigger] render.ensures((k,),lines[k as int]),
+{
+    let mut text = String::new();
+    let ghost mut lines = Seq::<String>::empty();
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count, lines.len() == i, text@ == sample_text(lines),
+            forall|k:usize| k < count ==> render.requires((k,)),
+            forall|j:usize| j < i ==> #[trigger] render.ensures((j,),lines[j as int]),
+        decreases count-i,
+    {
+        let line = render(i);
+        text = contributor_line(text,line.as_str());
+        proof {
+            let next = lines.push(line);
+            assert(next.drop_last() =~= lines);
+            lines = next;
+        }
+        i += 1;
+    }
+    text
+}
+
 /// The two pending ledger lists and their report bindings have a fixed order.
 pub const RESULT_KINDS: usize = 2;
 

@@ -158,6 +158,197 @@ fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn contributor_receipts_and_disk_events_preserve_the_original_failure() {
+    use policy::AllocationReply::*;
+    use std::cell::Cell;
+    let outcome = policy::allocation_reply;
+    assert!(matches!(
+        outcome(Some("busy"), true, false, Some("succeeded"), true),
+        Refused(73, "busy")
+    ));
+    assert!(matches!(
+        outcome(Some("bad"), false, false, None, false),
+        Refused(2, "bad")
+    ));
+    assert!(matches!(
+        outcome(None, false, false, Some("succeeded"), true),
+        Unavailable
+    ));
+    assert!(matches!(outcome(None, false, true, None, false), Failed));
+    assert!(matches!(
+        outcome(None, true, false, Some("succeeded"), true),
+        Prepared
+    ));
+    assert!(matches!(
+        outcome(None, true, false, Some("claimed"), true),
+        Claimed
+    ));
+    assert!(matches!(
+        outcome(None, true, false, Some("claimed"), false),
+        Failed
+    ));
+    assert!(matches!(
+        outcome(None, true, false, Some("reused"), false),
+        Reused
+    ));
+    assert_eq!(
+        policy::disk_events::<u8, _>(false, |_| panic!("disabled")),
+        Ok(None)
+    );
+    for stop in [0, 1, 2] {
+        let cursor = Cell::new(0);
+        let result = policy::disk_events(true, |target| {
+            let i = cursor.get();
+            assert_eq!(target, i == 1);
+            cursor.set(i + 1);
+            if i == stop {
+                return Err(format!("sample {i}"));
+            }
+            Ok(i)
+        });
+        if stop == 2 {
+            assert_eq!(result.unwrap(), Some([0, 1]));
+        } else {
+            assert_eq!(cursor.get(), stop + 1);
+            let e = result.unwrap_err();
+            assert_eq!(
+                policy::contributor_refusal(Err(e), "reason".into(), |_| panic!("published")),
+                Err(format!("sample {stop}"))
+            );
+        }
+    }
+    let samples = policy::sample_lines(2, |i| format!("line {i}"));
+    assert_eq!(
+        policy::contributor_line(samples, "receipt"),
+        "line 0\nline 1\nreceipt\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn contributor_route_validates_all_commands_and_stops_at_the_first_failure() {
+    use std::cell::RefCell;
+    for fail in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let calls = RefCell::new(Vec::new());
+        let step = |n| {
+            calls.borrow_mut().push(n);
+            if n == fail {
+                Err(format!("failed {n}"))
+            } else {
+                Ok(())
+            }
+        };
+        let outcome = policy::contributor_route(
+            false,
+            true,
+            |pending| {
+                step(if pending { 2 } else { 1 })?;
+                Ok(if pending { 8 } else { 9 })
+            },
+            || {
+                policy::resolve_commands(2, |i| {
+                    step(3 + i)?;
+                    Ok((5 + i, Some(7)))
+                })
+            },
+            |command, input| {
+                let n = *command;
+                assert_eq!(input.map(String::as_str), (n == 7).then_some("accepted"));
+                step(n)?;
+                Ok(match n {
+                    5 => (78, "unused".into(), "declined ".into()),
+                    6 => (0, "accepted".into(), "chosen ".into()),
+                    7 => (0, "shown".into(), "presented ".into()),
+                    8 => (5, "ignored".into(), "hint".into()),
+                    _ => panic!("unexpected fallback"),
+                })
+            },
+        );
+        assert_eq!(calls.into_inner(), (1..=fail.min(8)).collect::<Vec<_>>());
+        match fail {
+            8 => assert_eq!(
+                outcome,
+                Ok((
+                    0,
+                    "shown".into(),
+                    "declined chosen presented failed 8\n".into()
+                ))
+            ),
+            9 => assert_eq!(
+                outcome,
+                Ok((0, "shown".into(), "declined chosen presented hint".into()))
+            ),
+            _ => assert_eq!(outcome.unwrap_err(), format!("failed {fail}")),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn contributor_advice_and_fallback_never_load_the_other_route() {
+    for advisory in [true, false] {
+        let result = policy::contributor_route(
+            advisory,
+            false,
+            |pending| {
+                assert_eq!(pending, advisory);
+                Ok(pending)
+            },
+            || panic!("provider list"),
+            |c, input| {
+                assert_eq!(*c, advisory);
+                assert!(input.is_none());
+                Ok((73, "output".into(), "diagnostic".into()))
+            },
+        );
+        assert_eq!(result, Ok((73, "output".into(), "diagnostic".into())));
+    }
+    for code in [-1, 256] {
+        assert_eq!(
+            policy::provider_exit(code, false, true, true, true),
+            Err(false)
+        );
+    }
+    for (failed, joined, out, err) in [
+        (true, true, true, true),
+        (false, false, true, true),
+        (false, true, false, true),
+        (false, true, true, false),
+    ] {
+        assert_eq!(
+            policy::provider_exit(-1, failed, joined, out, err),
+            Err(true)
+        );
+    }
+    assert_eq!(policy::provider_exit(255, false, true, true, true), Ok(255));
+    for key in ["", "bad-key", "PATH="] {
+        assert!(!policy::provider_environment(key.as_bytes()));
+    }
+    assert!(policy::provider_environment(b"ROOT_1"));
+    assert_eq!(
+        policy::contributor_token(
+            "key",
+            Some("explicit"),
+            Some("VAR"),
+            Some("file"),
+            |_| panic!("env"),
+            |_| panic!("host")
+        ),
+        Ok("explicit".into())
+    );
+    let args = (0..17).map(|i| i.to_string()).collect::<Vec<_>>();
+    assert!(policy::refusal_request(&args[..14], "file").is_err());
+    assert_eq!(
+        policy::refusal_request(&args, "file").unwrap(),
+        [
+            "1", "2", "--routes", "file", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+            "13", "14"
+        ]
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn selected_host_document_validates_every_platform_before_reading_the_target() {
     use chrono_worktree::selected_policy;
     use serde_json::json;
