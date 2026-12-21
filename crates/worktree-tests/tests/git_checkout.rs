@@ -6753,6 +6753,254 @@ fn require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor()
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn maintenance_validates_arguments_and_original_receipt_bytes() {
+    use policy::{
+        discard_directory, maintenance_artifacts, maintenance_option, maintenance_status,
+        receipt_digest, resume_publication, stable_inputs,
+    };
+    for key in ["--host-root", "--config", "--plan"] {
+        assert!(maintenance_option(key, "x", || true));
+        assert!(!maintenance_option(key, "x", || false));
+        assert!(!maintenance_option(key, "", || panic!()));
+    }
+    assert!(!maintenance_option("--other", "x", || panic!()));
+    assert!(receipt_digest(&[b'F'; 64]));
+    assert!(!receipt_digest(&[b'0'; 63]));
+    let mut bad = [b'0'; 64];
+    bad[63] = b'G';
+    assert!(!receipt_digest(&bad));
+    let schema = "chrono-worktree-maintenance/v1";
+    assert_eq!(
+        maintenance_status(schema, "recover", "recover"),
+        Ok("recovered")
+    );
+    assert_eq!(
+        maintenance_status(schema, "resume-rebind", "resume-rebind"),
+        Ok("rebound")
+    );
+    assert_eq!(
+        maintenance_status(schema, "cleanup-fetch", "cleanup-fetch"),
+        Ok("cleaned")
+    );
+    assert!(maintenance_status(schema, "resume-start", "cleanup").is_err());
+    assert!(maintenance_status("other", "cleanup", "cleanup").is_err());
+    assert!(resume_publication("resume-start", Some("created")));
+    assert!(!resume_publication("resume-start", Some("failed")));
+    assert!(!resume_publication("start", Some("created")));
+    assert!(!discard_directory(b"src", || panic!()));
+    assert!(!discard_directory(b"out/", || false));
+    assert!(discard_directory(b"out/", || true));
+    assert_eq!(
+        maintenance_artifacts(Err("registration".into())),
+        Err("registration".into())
+    );
+    assert!(maintenance_artifacts(Ok(1)).is_err());
+    assert_eq!(maintenance_artifacts(Ok(0)), Ok(()));
+    assert_eq!(
+        stable_inputs(Ok(vec![0]), &[1], || panic!(), &[], "changed"),
+        Err("changed".into())
+    );
+    assert_eq!(
+        stable_inputs(Ok(vec![1]), &[1], || Err("read".into()), &[], "changed"),
+        Err("read".into())
+    );
+    assert_eq!(
+        stable_inputs(Ok(vec![1]), &[1], || Ok(vec![2]), &[3], "changed"),
+        Err("changed".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn maintenance_bindings_and_effects_reject_every_missing_premise() {
+    let bound = |f: [bool; 8]| {
+        policy::explicit_binding(
+            "chrono-worktree-maintenance/v1",
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+            f[4],
+            f[5],
+            f[6],
+            f[7],
+        )
+    };
+    assert!(bound([true; 8]));
+    for i in 0..8 {
+        let mut f = [true; 8];
+        f[i] = false;
+        assert!(!bound(f));
+    }
+    let checked = std::cell::RefCell::new(Vec::new());
+    assert!(policy::checkout_effects(5, |i, unlock| {
+        checked.borrow_mut().push((i, unlock));
+        matches!((i, unlock), (1, false) | (3, true))
+    }));
+    assert_eq!(
+        *checked.borrow(),
+        [(0, false), (1, false), (2, true), (3, true)]
+    );
+    assert!(!policy::checkout_effects(1, |_, _| true));
+    assert!(!policy::checkout_effects(2, |i, unlock| matches!(
+        (i, unlock),
+        (0, true) | (1, false)
+    )));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn maintenance_cleanup_stops_on_failed_recheck_and_requires_verified_absence() {
+    use policy::{CleanupStep::*, cleanup_steps, detached_cleanup, target_present};
+    assert!(detached_cleanup("HEAD", "explicit").is_err());
+    assert_eq!(detached_cleanup("HEAD", "import"), Ok(true));
+    assert_eq!(detached_cleanup("feature/a", "explicit"), Ok(false));
+    assert_eq!(
+        target_present(Err((true, "missing".into())), true),
+        Ok(false)
+    );
+    assert_eq!(
+        target_present(Err((true, "missing".into())), false),
+        Err("missing".into())
+    );
+    assert_eq!(
+        target_present(Err((false, "io".into())), true),
+        Err("io".into())
+    );
+    for failed in [
+        Some(1),
+        Some(5),
+        Some(6),
+        Some(8),
+        Some(11),
+        Some(12),
+        Some(13),
+        Some(14),
+        None,
+    ] {
+        let mut seen = Vec::new();
+        let outcome = cleanup_steps(&mut seen, |seen, step| {
+            let i = seen.len();
+            seen.push(step);
+            if Some(i) == failed {
+                Err(step)
+            } else {
+                Ok(seen)
+            }
+        });
+        assert_eq!(outcome, failed.map_or(Ok(()), |i| Err(seen[i])));
+        assert_eq!(seen.len(), failed.map_or(15, |i| i + 1));
+        if failed.is_some_and(|i| i < 13) {
+            assert!(!seen.contains(&Remove));
+        }
+        if failed.is_some_and(|i| i < 14) {
+            assert!(!seen.contains(&Absent));
+        }
+        if failed.is_none() {
+            assert_eq!(
+                seen,
+                [
+                    Guard,
+                    Lock,
+                    LockedIdentity,
+                    Saved,
+                    Source,
+                    Dispose,
+                    Source,
+                    Saved,
+                    Unlock,
+                    UnlockedIdentity,
+                    Saved,
+                    Source,
+                    Guard,
+                    Remove,
+                    Absent
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn maintenance_ref_removal_requires_live_identity_guard_and_final_absence() {
+    use policy::{delete_matching_ref, fetch_absence};
+    assert_eq!(
+        delete_matching_ref(
+            0,
+            "new",
+            "old",
+            "drift",
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("drift".into())
+    );
+    assert_eq!(
+        delete_matching_ref(
+            0,
+            "a",
+            "a",
+            "drift",
+            |_| Err("receipt".into()),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("receipt".into())
+    );
+    assert_eq!(
+        delete_matching_ref(
+            0,
+            "a",
+            "a",
+            "drift",
+            Ok,
+            |_| Err("delete".into()),
+            |_| panic!()
+        ),
+        Err("delete".into())
+    );
+    assert_eq!(
+        delete_matching_ref(
+            0,
+            "a",
+            "a",
+            "drift",
+            |s| Ok(s + 1),
+            |s| Ok(s + 1),
+            |s| {
+                assert_eq!(s, 2);
+                Err("still present".into())
+            }
+        ),
+        Err("still present".into())
+    );
+    assert_eq!(
+        delete_matching_ref(
+            1,
+            "a",
+            "a",
+            "drift",
+            |s| Ok(s + 1),
+            |s| Ok(s * 2),
+            |s| Ok(s + 3)
+        ),
+        Ok(7)
+    );
+    for code in [0, 128] {
+        assert_eq!(fetch_absence(code, || panic!()), Ok(false));
+    }
+    assert_eq!(fetch_absence(1, || Ok(0)), Ok(false));
+    assert_eq!(fetch_absence(1, || Ok(1)), Ok(true));
+    assert_eq!(
+        fetch_absence(1, || Err("symbolic-ref".into())),
+        Err("symbolic-ref".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
     use chrono_worktree::verify_completed_checkout;
     use serde_json::json;
