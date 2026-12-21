@@ -4113,6 +4113,7 @@ fn inventory_flush_failure_never_syncs_or_retries_on_drop() {
     }
     let mut output = Fails(0);
     let mut writer = inventory_writer(&mut output);
+    assert_eq!(writer.capacity(), 64 * 1024);
     writer.write_all(b"abc").unwrap();
     let result = finish_inventory_writer(writer, |_| panic!("synced a partial row"));
     assert_eq!(result.unwrap_err(), "inventory flush: disk");
@@ -4137,6 +4138,73 @@ fn inventory_flush_failure_never_syncs_or_retries_on_drop() {
     );
     assert_eq!(result.unwrap_err(), "partial");
     assert!(pending.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_window_and_receipt_bind_the_written_json_lines() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let parent = || json!({"report_path":"maintain","maintenance_trigger":"test","producer_drains":[{"name":"one"},{"name":"two"}]});
+    let mut report = parent();
+    let mut writer = policy::InventoryReport::begin(&root, &mut report).unwrap();
+    let path = root.join("maintain.inventory.jsonl");
+    assert_eq!(report["complete_inventory"]["publication_complete"], false);
+    assert!(policy::InventoryReport::begin(&root, &mut parent()).is_err());
+    let missing = writer.measure(&root.join("absent"));
+    assert_eq!(missing["presence"], "absent");
+    for field in ["window_started_unix_millis", "window_finished_unix_millis"] {
+        assert!(missing[field].is_u64());
+    }
+    writer.finish(&mut report).unwrap();
+    let original = fs::read(&path).unwrap();
+    let descriptor = &report["complete_inventory"];
+    assert_eq!(descriptor["publication_complete"], true);
+    assert_eq!(descriptor["status"], "observed");
+    assert_eq!(descriptor["byte_length"], original.len());
+    assert_eq!(
+        descriptor["receipt"]["sha256"],
+        hex::encode(Sha256::digest(&original))
+    );
+    assert_eq!(original.last(), Some(&b'\n'));
+    let rows: Vec<Value> = std::str::from_utf8(&original)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(descriptor["rows"], 4);
+    assert_eq!(rows[0]["kind"], "scope");
+    assert_eq!(rows[1]["original"]["name"], "one");
+    assert_eq!(rows[2]["original"]["name"], "two");
+    assert_eq!(rows[3]["kind"], "completion");
+    assert_eq!(rows[3]["data_rows"], 3);
+    assert_eq!(
+        rows[3]["data_bytes"],
+        original
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'\n')
+            .nth(2)
+            .unwrap()
+            .0
+            + 1
+    );
+    assert_eq!(
+        descriptor["window_started_unix_millis"],
+        rows[0]["window_started_unix_millis"]
+    );
+    assert_eq!(
+        descriptor["window_finished_unix_millis"],
+        rows[3]["window_finished_unix_millis"]
+    );
+    assert!(descriptor["elapsed_millis"].is_u64());
+    assert_eq!(policy::elapsed_millis(u64::MAX as u128), Some(u64::MAX));
+    assert_eq!(policy::elapsed_millis(u64::MAX as u128 + 1), None);
+    assert!(policy::timestamp().unwrap() > 0);
+    assert!(policy::InventoryReport::begin(&root, &mut parent()).is_err());
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5556,12 +5624,21 @@ fn observe_fixed_registration(
         Ok(())
     };
     released(false)?;
-    let fixed = manager.into_inputs();
+    let mut sample = lifecycle_row();
+    sample["path"] = json!(target);
+    sample["attachment"]["metadata"] = json!(root.join(".git"));
+    sample["enrollment"]["idle_observation"] = json!({"since_ns":0});
+    let entry = |v: &Value| serde_json::from_value::<policy::LifecycleEntry>(v.clone()).unwrap();
+    assert_eq!(manager.age_eligible(&entry(&sample), true), Ok(false));
+    let mut fixed = manager.into_inputs();
     released(true)?;
     assert!(Arc::ptr_eq(&fixed.registrations, &registrations));
     assert_eq!(fixed.registry_digest, digest);
     assert_eq!(fixed.config_bytes, b"source");
     assert_eq!(fixed.anchor_config_bytes, b"anchor");
+    let mut idle = config.clone();
+    idle["age_policy"] = json!({"idle_after_seconds":86400,"preserved_branch_prefix":"keep/"});
+    fixed.policy = serde_json::from_value(idle).unwrap();
     let reopened = Manager::from_inputs(
         runner,
         fixed,
@@ -5573,6 +5650,36 @@ fn observe_fixed_registration(
         false,
     )?;
     released(false)?;
+    let age = |row: &Value| reopened.age_eligible(&entry(row), false);
+    let marker = root.join(".git/MERGE_HEAD");
+    let lock = root.join(".git/index.lock");
+    fs::write(&marker, b"merge").unwrap();
+    fs::write(&lock, b"busy").unwrap();
+    assert_eq!(
+        age(&sample),
+        Err("unfinished Git operation: MERGE_HEAD".into())
+    );
+    let mut skip = sample.clone();
+    skip["cache_only"] = json!(true);
+    assert_eq!(age(&skip), Ok(false));
+    skip["cache_only"] = json!(false);
+    skip["path"] = json!(root);
+    assert_eq!(age(&skip), Ok(false));
+    fs::remove_file(marker).unwrap();
+    assert_eq!(
+        age(&sample),
+        Err("unfinished Git operation: index.lock".into())
+    );
+    fs::remove_file(lock).unwrap();
+    assert_eq!(age(&sample), Err("unknown Git activity at HEAD".into()));
+    fs::write(root.join(".git/HEAD"), b"head").unwrap();
+    assert_eq!(age(&sample), Ok(false));
+    assert_eq!(
+        reopened.age_after_disposals(&entry(&sample), true, &[target.join("gone")]),
+        Ok(false)
+    );
+    symlink("HEAD", root.join(".git/index")).unwrap();
+    assert_eq!(age(&sample), Err("unknown Git activity at index".into()));
     assert!(Arc::ptr_eq(
         &reopened.into_inputs().registrations,
         &registrations
@@ -9829,6 +9936,114 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
     }
     fs::write(root.join("file"), b"D").unwrap();
     assert!(snapshot(root, &config, &index, Some(&source), git).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_policy_routes_first_error_before_reuse_or_deletion() {
+    use policy::{AgePolicy, age_decision};
+    use serde_json::json;
+    let created:AgePolicy=serde_json::from_value(json!({"reuse_after_seconds":3,"delete_after_seconds":7,"preserved_branch_prefix":"history/"})).unwrap();
+    let idle: AgePolicy =
+        serde_json::from_value(json!({"idle_after_seconds":9,"preserved_branch_prefix":"idle/"}))
+            .unwrap();
+    assert_eq!(created.prefix(), "history/");
+    assert_eq!(idle.prefix(), "idle/");
+    for policy in [&created, &idle] {
+        policy.validate(true).unwrap();
+        assert!(policy.validate(false).is_err());
+        assert_eq!(
+            age_decision(
+                Some(policy),
+                true,
+                false,
+                || Err("marker".into()),
+                |_| panic!(),
+                || panic!()
+            ),
+            Err("marker".into())
+        );
+    }
+    for (seconds, deleting) in [(3u128, false), (7, true)] {
+        for offset in [0, 1] {
+            assert_eq!(
+                age_decision(
+                    Some(&created),
+                    true,
+                    deleting,
+                    || Ok(()),
+                    |_| panic!(),
+                    || Ok(seconds * 1_000_000_000 + offset)
+                ),
+                Ok(offset == 1)
+            );
+        }
+    }
+    assert_eq!(
+        age_decision(
+            Some(&created),
+            true,
+            true,
+            || Ok(()),
+            |_| panic!(),
+            || Err("creation unknown".into())
+        ),
+        Err("creation unknown".into())
+    );
+    assert_eq!(
+        age_decision(
+            Some(&idle),
+            true,
+            true,
+            || Ok(()),
+            |s| Ok(s == 9),
+            || panic!()
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        age_decision(None, true, true, || panic!(), |_| panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        age_decision(
+            Some(&idle),
+            false,
+            true,
+            || panic!(),
+            |_| panic!(),
+            || panic!()
+        ),
+        Ok(false)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_rows_stop_before_reading_past_the_first_error() {
+    let mut input = ["first", "second", "unread"].into_iter();
+    let result = policy::walk_directory(policy::AgeRows(&mut input), 0, |n, row| {
+        if n == 0 {
+            assert_eq!(row, "first");
+            Ok(1)
+        } else {
+            assert_eq!(row, "second");
+            Err("unreadable".into())
+        }
+    });
+    assert_eq!(result, Err("unreadable".into()));
+    assert_eq!(input.next(), Some("unread"));
+    let values: Vec<_> = (0..257).collect();
+    let sizes = policy::walk_directory(
+        policy::AgeRows(values.chunks(128)),
+        Vec::new(),
+        |mut sizes, rows| {
+            sizes.push(rows.len());
+            Ok(sizes)
+        },
+    )
+    .unwrap();
+    assert_eq!(sizes, [128, 128, 1]);
 }
 
 #[cfg(not(verus_keep_ghost))]

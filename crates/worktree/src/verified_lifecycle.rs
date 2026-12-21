@@ -267,12 +267,12 @@ pub use automatic_verification::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::age::{
-    AgeAction, SourceCommit, activity, activity_timestamp, age_action, age_lock_matches,
-    blob_output, branch_lookup, cache_generation, checkout_change_nanos, clear_observation,
-    confirm_settled, created_commit, direct_commit, git_activity, idle_policy, no_age_effect,
-    preserve_or_settle, recheck_idle, require_reuse_age, retained_history, retained_identity,
-    retirement_check, retirement_identity, same_open_file, source_commit, store_snapshot,
-    verify_snapshot,
+    AgeAction, AgePolicy, AgeRows, SourceCommit, activity, activity_timestamp, age_action,
+    age_decision, age_lock_matches, blob_output, branch_lookup, cache_generation,
+    checkout_change_nanos, clear_observation, confirm_settled, created_commit, direct_commit,
+    git_activity, idle_policy, no_age_effect, preserve_or_settle, recheck_idle, require_reuse_age,
+    retained_history, retained_identity, retirement_check, retirement_identity, same_open_file,
+    source_commit, store_snapshot, verify_snapshot,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{
@@ -312,9 +312,10 @@ pub use crate::automatic::inventory::append_action_index;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::inventory::{
-    declaration_measurement, inventory_pass, inventory_receipt, inventory_status, observe_root,
-    partial_rows, persist_inventory, publish_inventory, record_once, snapshot_index,
-    status_available, timed_measurement, unknown_policy, worktree_measurement,
+    Report as InventoryReport, declaration_measurement, elapsed_millis, inventory_pass,
+    inventory_receipt, inventory_status, observe_root, partial_rows, persist_inventory,
+    publish_inventory, record_once, snapshot_index, status_available, timed_measurement, timestamp,
+    unknown_policy, worktree_measurement,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::migration::{

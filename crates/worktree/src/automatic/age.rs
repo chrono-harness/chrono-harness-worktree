@@ -5,6 +5,64 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+#[cfg_attr(not(verus_keep_ghost),derive(Clone,serde::Deserialize,serde::Serialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(untagged,deny_unknown_fields))]
+pub enum AgePolicy {
+    Idle { idle_after_seconds:u64, preserved_branch_prefix:String },
+    Created { reuse_after_seconds:u64, delete_after_seconds:u64, preserved_branch_prefix:String },
+}
+
+impl AgePolicy {
+    pub fn prefix(&self) -> (out:&str)
+        ensures out@==match self {
+            Self::Idle{preserved_branch_prefix,..}=>preserved_branch_prefix@,
+            Self::Created{preserved_branch_prefix,..}=>preserved_branch_prefix@,
+        },
+    {
+        match self {
+            Self::Idle{preserved_branch_prefix,..}=>preserved_branch_prefix.as_str(),
+            Self::Created{preserved_branch_prefix,..}=>preserved_branch_prefix.as_str(),
+        }
+    }
+}
+
+fn clear_marker<F:FnOnce()->String>(absent:Result<bool,String>,busy:F) -> (out:Result<(),String>)
+    requires busy.requires(()),
+    ensures match absent {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(true)=>out.is_ok(),
+        Ok(false)=>out.is_err() && busy.ensures((),out->Err_0),
+    },
+{
+    if absent? {Ok(())} else {Err(busy())}
+}
+
+pub fn age_decision<M,I,C>(policy:Option<&AgePolicy>,candidate:bool,deleting:bool,markers:M,idle:I,created:C)
+    -> (out:Result<bool,String>)
+    where M:FnOnce()->Result<(),String>, I:FnOnce(u64)->Result<bool,String>, C:FnOnce()->Result<u128,String>,
+    requires markers.requires(()), forall|s:u64| idle.requires((s,)), created.requires(()),
+    ensures if !candidate || policy.is_none() {out==Ok::<bool,String>(false)}
+        else {(out.is_err() && markers.ensures((),Err(out->Err_0))) ||
+            (markers.ensures((),Ok(())) && match policy.unwrap() {
+                AgePolicy::Idle{idle_after_seconds,..}=>idle.ensures((*idle_after_seconds,),out),
+                AgePolicy::Created{reuse_after_seconds,delete_after_seconds,..}=>match out {
+                    Err(e)=>created.ensures((),Err(e)),
+                    Ok(ready)=>exists|elapsed:u128| #[trigger] created.ensures((),Ok(elapsed))
+                        && ready==(elapsed as int > 1_000_000_000 *
+                            (if deleting {*delete_after_seconds as int} else {*reuse_after_seconds as int})),
+                },
+            })},
+{
+    let Some(policy)=policy else {return Ok(false);};
+    if !candidate {return Ok(false);}
+    markers()?;
+    match policy {
+        AgePolicy::Idle{idle_after_seconds,..}=>idle(*idle_after_seconds),
+        AgePolicy::Created{reuse_after_seconds,delete_after_seconds,..}=>Ok(age_window_passed(
+            created()?,*reuse_after_seconds,*delete_after_seconds,deleting)),
+    }
+}
+
 /// ASCII slash delimiting a Git branch namespace.
 pub const BRANCH_SEPARATOR: u8 = 47;
 
@@ -554,23 +612,9 @@ pub fn activity(root: &Path, disposal_parents: &BTreeSet<PathBuf>) -> Result<u64
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub(super) enum AgePolicy {
-    Idle {
-        idle_after_seconds: u64,
-        preserved_branch_prefix: String,
-    },
-    Created {
-        reuse_after_seconds: u64,
-        delete_after_seconds: u64,
-        preserved_branch_prefix: String,
-    },
-}
-#[cfg(not(verus_keep_ghost))]
 impl AgePolicy {
-    // verus-boundary 4041f523c05b4f14d0ea261bc4162667b072dd0f3d83399d09f17906d24e4be8 Decode the native AgePolicy, apply idle_policy or admits_age_policy and validate the registered relative path.
-    pub(super) fn validate(&self, kernel: bool) -> Result<(), String> {
+    // verus-boundary 9d1de7ef4bc2ac5f3d09ccd939728757bab175b9e7cee14ccd8a9573011a06a0 Decode the native AgePolicy, apply idle_policy or admits_age_policy and validate the registered relative path.
+    pub fn validate(&self, kernel: bool) -> Result<(), String> {
         let prefix = self.prefix();
         let valid = match self {
             Self::Idle {
@@ -595,22 +639,9 @@ impl AgePolicy {
         }
         relative_path(prefix.trim_end_matches('/'))
     }
-    // verus-boundary b308579b089345116ca5d5a27d36bdc99704d900ea74d9aad34267da614174f7 Borrow the configured branch namespace from the native untagged AgePolicy variant.
-    fn prefix(&self) -> &str {
-        match self {
-            Self::Idle {
-                preserved_branch_prefix,
-                ..
-            }
-            | Self::Created {
-                preserved_branch_prefix,
-                ..
-            } => preserved_branch_prefix,
-        }
-    }
 }
 #[cfg(not(verus_keep_ghost))]
-struct AgeRows<I>(I);
+pub struct AgeRows<I>(pub I);
 #[cfg(not(verus_keep_ghost))]
 impl<T, I: Iterator<Item = T>> super::retirement::DirectoryRows<T> for AgeRows<I> {
     // verus-boundary 1d882615c480c5db5f28ea7ae1ed633e303f74f9e173257d1f53d2ec01887946 Pull one ordered row from a native Git or map iterator for walk_directory.
@@ -1008,27 +1039,18 @@ impl Manager {
         )
     }
 
-    // verus-boundary d1e479dfefa12f17c02ab147c4ca14569d971ff797125d47c32ff1bafefb3f1f Invoke age_after_disposals before any output has been removed.
-    pub(super) fn age_eligible(&self, e: &Entry, deleting: bool) -> Result<bool, String> {
+    // verus-boundary 3198322611d93952f46a6c218ef5340327152fdcf439356201eae060d01f405b Invoke age_after_disposals before any output has been removed.
+    pub fn age_eligible(&self, e: &Entry, deleting: bool) -> Result<bool, String> {
         self.age_after_disposals(e, deleting, &[])
     }
 
-    // verus-boundary a6db53cafc19dc5db088c1c4d3ec47195970b7db30bcb89cde5cb847bf3f523d Replay Git markers and deleted outputs, bind recheck_idle and git_activity to metadata or use age_window_passed for creation age.
-    pub(super) fn age_after_disposals(
+    // verus-boundary 53f7505dba51f0f14d491037a374c2e61888a9568c4c1566e985404c0f797bc3 Supply checked markers, idle activity and native creation time to age_decision, clear_marker, recheck_idle and git_activity.
+    pub fn age_after_disposals(
         &self,
         e: &Entry,
         deleting: bool,
         initial: &[PathBuf],
     ) -> Result<bool, String> {
-        let Some(policy) = &self.inputs.policy.age_policy else {
-            return Ok(false);
-        };
-        if !crate::verified_lifecycle::age_candidate(
-            e.cache_only,
-            e.path == self.inputs.policy.coordinator_root,
-        ) {
-            return Ok(false);
-        }
         use crate::verified_lifecycle::replay_entries;
         let markers = [
             "MERGE_HEAD",
@@ -1040,20 +1062,26 @@ impl Manager {
             "sequencer",
             "index.lock",
         ];
-        replay_entries((), markers.len(), |(), i| {
-            let marker = markers[i];
-            if !super::retirement::absent(&e.attachment.metadata.join(marker))? {
-                return Err(format!("unfinished Git operation: {marker}"));
-            }
-            Ok(())
-        })?;
-        let (reuse, delete) = match policy {
-            AgePolicy::Idle {
-                idle_after_seconds, ..
-            } => {
+        age_decision(
+            self.inputs.policy.age_policy.as_ref(),
+            crate::verified_lifecycle::age_candidate(
+                e.cache_only,
+                e.path == self.inputs.policy.coordinator_root,
+            ),
+            deleting,
+            || {
+                replay_entries((), markers.len(), |(), i| {
+                    let marker = markers[i];
+                    clear_marker(
+                        super::retirement::absent(&e.attachment.metadata.join(marker)),
+                        || format!("unfinished Git operation: {marker}"),
+                    )
+                })
+            },
+            |idle_after_seconds| {
                 let since = e.enrollment["idle_observation"]["since_ns"].as_u64();
                 let now = nanos(SystemTime::now())?;
-                return recheck_idle(now, since, *idle_after_seconds, || {
+                recheck_idle(now, since, idle_after_seconds, || {
                     let parents =
                         replay_entries(BTreeSet::new(), initial.len(), |mut parents, i| {
                             let path = &initial[i];
@@ -1079,22 +1107,19 @@ impl Manager {
                             || format!("unknown Git activity at {name}"),
                         )
                     })
-                });
-            }
-            AgePolicy::Created {
-                reuse_after_seconds,
-                delete_after_seconds,
-                ..
-            } => (*reuse_after_seconds, *delete_after_seconds),
-        };
-        let created = fs::symlink_metadata(&e.path)
-            .map_err(|e| e.to_string())?
-            .created()
-            .map_err(|e| format!("checkout creation age unknown: {e}"))?;
-        let age = SystemTime::now()
-            .duration_since(created)
-            .map_err(|_| "checkout creation time is in the future; preserve it")?;
-        Ok(age_window_passed(age.as_nanos(), reuse, delete, deleting))
+                })
+            },
+            || {
+                let created = fs::symlink_metadata(&e.path)
+                    .map_err(|e| e.to_string())?
+                    .created()
+                    .map_err(|e| format!("checkout creation age unknown: {e}"))?;
+                let age = SystemTime::now()
+                    .duration_since(created)
+                    .map_err(|_| "checkout creation time is in the future; preserve it")?;
+                Ok(age.as_nanos())
+            },
+        )
     }
 
     // verus-boundary 15f131828b1e30dc2d5feb3a9474cfabcaa1de61e84a35c8fd7df9cafd51f2b7 Use branch_lookup and retained_identity for direct-ref admission, Git compare-and-create and final readback.
