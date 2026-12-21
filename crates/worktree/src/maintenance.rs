@@ -387,6 +387,37 @@ pub fn detached_cleanup(branch: &str, kind: &str) -> (out: Result<bool,&'static 
     Ok(true)
 }
 
+pub fn cleanup_reference(checked:Result<(),String>,local:bool,retained:&str,branch:&str)
+    -> (out:Result<(),String>)
+    ensures match checked {
+        Err(e)=>out==Err(e),
+        Ok(())=>if local && retained@!=branch@ {out==Ok(())} else {
+            out.is_err() && out->Err_0@=="retention must name a distinct explicit local branch"@
+        },
+    },
+{
+    checked?;
+    if !local || retained==branch {
+        return Err("retention must name a distinct explicit local branch".to_string());
+    }
+    Ok(())
+}
+
+/// Source and disposal observations must both succeed before writing intent.
+pub fn cleanup_preflight<T,P:FnOnce()->Result<(),String>,W:FnOnce()->Result<T,String>>(
+    source:Result<(),String>, paths:P, write:W) -> (out:Result<T,String>)
+    requires paths.requires(()), write.requires(()),
+    ensures match source {
+        Err(e)=>out==Err(e),
+        Ok(())=>(out.is_err() && paths.ensures((),Err(out->Err_0))) ||
+            (paths.ensures((),Ok(())) && write.ensures((),out)),
+    },
+{
+    source?;
+    paths()?;
+    write()
+}
+
 pub fn target_present(read: Result<(),(bool,String)>, retry: bool) -> (out: Result<bool,String>)
     ensures out == match read {
         Ok(()) => Ok(true),
@@ -1584,8 +1615,8 @@ pub struct Cleanup {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Cleanup {
-    // verus-boundary 2aa5cde164f069a52f60249ad8d52fc6f8fa750298669e096854d72aa0c1d8f5 Bind checkout path and head to the registered artifact_disposal paths lookup.
-    fn disposal_paths(&self, r: &mut Runner, target: &Path) -> Result<Vec<PathBuf>, String> {
+    // verus-boundary 635a93306b218150f0d0e75f893e4465f8331038b17758bfa0d578b4f5860f5a Bind checkout path and head to the registered artifact_disposal paths lookup.
+    pub fn disposal_paths(&self, r: &mut Runner, target: &Path) -> Result<Vec<PathBuf>, String> {
         crate::artifact_disposal::paths(r, target, &self.head, &self.discard_artifacts)
     }
     // verus-boundary a3453958b17c0e065fb67e5e99686fafe4dacccee23493aca17c7995791865e8 Pass this checkout's retained reference, policy and advance permission to saved_commit_with_reference.
@@ -1634,8 +1665,8 @@ impl Cleanup {
         }
         Ok(())
     }
-    // verus-boundary 78f8a2a57c67bc3a0833b269198fa2f887849e0e03b8521991f29e9ba1d3f865 Select the native cleanliness callback for execute_with_source and forward the original guard.
-    pub(crate) fn execute_checked(
+    // verus-boundary 5c1ef3dfd47f633640b3dd3644485dccf55a7f78172a26fcd3f33fc0c3b131b5 Select the native cleanliness callback for execute_with_source and forward the original guard.
+    pub fn execute_checked(
         self,
         r: &mut Runner,
         root: &Path,
@@ -1656,7 +1687,7 @@ impl Cleanup {
             start::cleanliness,
         )
     }
-    // verus-boundary 50b4d7a25c955e2223bc7900f042c0064753c45ff3b93b9ba3811baa83446dd6 Drive cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
+    // verus-boundary 1072b98c610218b67a980bd62f50cafa02bbf5c5b5e7d084fb0d5515b2fe5f09 Drive cleanup_reference, cleanup_preflight and cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
     pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
@@ -1685,10 +1716,13 @@ impl Cleanup {
         } else {
             r.git(root, &["check-ref-format", &branch_ref])?;
         }
-        r.git(root, &["check-ref-format", &self.retained_ref])?;
-        if !self.retained_ref.starts_with("refs/heads/") || self.retained_ref == branch_ref {
-            return Err("retention must name a distinct explicit local branch".into());
-        }
+        cleanup_reference(
+            r.git(root, &["check-ref-format", &self.retained_ref])
+                .map(drop),
+            self.retained_ref.starts_with("refs/heads/"),
+            &self.retained_ref,
+            &branch_ref,
+        )?;
         let workflow = registrations.workflow();
         if !crate::verified_lifecycle::accepts_cleanup_branch(
             enrollment_kind,
@@ -1737,10 +1771,15 @@ impl Cleanup {
                 })
                 .is_some()
             });
-            verify_source(r, &target, &disposal)?;
-            self.disposal_paths(r, &target)?;
-            let path = target.to_str().ok_or("cleanup path is not UTF-8")?;
-            recovery::publish(root, report)?;
+            let path = cleanup_preflight(
+                verify_source(r, &target, &disposal),
+                || self.disposal_paths(r, &target).map(drop),
+                || {
+                    let path = target.to_str().ok_or("cleanup path is not UTF-8")?;
+                    recovery::publish(root, report)?;
+                    Ok(path)
+                },
+            )?;
             cleanup_steps(
                 (&mut *r, &mut *report, &mut guard),
                 |(r, report, guard), step| {

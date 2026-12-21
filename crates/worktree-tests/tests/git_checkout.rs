@@ -1595,6 +1595,146 @@ fn disposal_footprint_counts_links_blocks_and_observes_sockets_only_on_request()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn retirement_publication_keeps_both_originals_on_conflict_and_checks_identity_after_move() {
+    use policy::{publish_entry, publish_retired, stage_retirement};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let active = tmp.path().join("active");
+    let metadata = tmp.path().join("metadata");
+    let archived = metadata.join("retired-record.json");
+    let trash = tmp.path().join("trash");
+    fs::create_dir(&metadata).unwrap();
+    fs::write(&active, b"active").unwrap();
+    fs::write(&archived, b"previous").unwrap();
+    let stage = || {
+        stage_retirement(
+            false,
+            || Ok(true),
+            || publish_entry(&active, &archived),
+            || panic!(),
+        )
+    };
+    assert!(stage().is_err());
+    assert_eq!(fs::read(&active).unwrap(), b"active");
+    assert_eq!(fs::read(&archived).unwrap(), b"previous");
+    fs::rename(&archived, tmp.path().join("saved")).unwrap();
+    stage().unwrap();
+    assert!(!active.exists());
+    let before = fs::metadata(&metadata).unwrap().ino();
+    let publish = || publish_entry(&metadata, &trash);
+    assert_eq!(
+        publish_retired(Err("owner read".into()), b"id", || panic!(), || panic!()),
+        Err("owner read".into())
+    );
+    assert_eq!(
+        publish_retired(Ok(b"ix".to_vec()), b"id", || panic!(), || panic!()),
+        Err("metadata disposal owner changed".into())
+    );
+    fs::create_dir(&trash).unwrap();
+    assert!(publish_retired(Ok(b"id".to_vec()), b"id", publish, || panic!()).is_err());
+    assert!(metadata.is_dir() && trash.is_dir());
+    fs::remove_dir(&trash).unwrap();
+    assert_eq!(
+        publish_retired(Ok(b"id".to_vec()), b"id", publish, || Ok(fs::metadata(
+            &trash
+        )
+        .unwrap()
+        .ino()
+            == before)),
+        Ok(true)
+    );
+    assert!(!metadata.exists());
+    assert_eq!(
+        fs::read(trash.join("retired-record.json")).unwrap(),
+        b"active"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disposal_admission_preserves_refusals_and_aborts_on_lost_guards() {
+    use policy::{DisposalAdmission::*, admit_disposal, dispose};
+    use serde_json::json;
+    assert_eq!(
+        admit_disposal(false, true, || panic!(), |_: &u8| panic!(), || panic!()),
+        Ok(Absent)
+    );
+    assert_eq!(
+        admit_disposal(
+            true,
+            true,
+            || Err("busy".into()),
+            |_: &u8| panic!(),
+            || panic!()
+        ),
+        Ok(Preserve("busy".into()))
+    );
+    assert_eq!(
+        admit_disposal(
+            true,
+            true,
+            || Ok(Some(4)),
+            |g| {
+                assert_eq!(*g, 4);
+                Err("lost".into())
+            },
+            || panic!()
+        ),
+        Err("lost".into())
+    );
+    assert_eq!(
+        admit_disposal(
+            true,
+            true,
+            || Ok(None),
+            |_: &u8| panic!(),
+            || Err("path".into())
+        ),
+        Err("path".into())
+    );
+    assert_eq!(
+        admit_disposal(true, false, || Ok(Some(4)), |_| Ok(()), || panic!()),
+        Ok(Proceed(Some(4)))
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let names = ["absent/", "remove/", "stop/", "last/"].map(String::from);
+    let paths = names
+        .each_ref()
+        .map(|name| root.join(name.trim_end_matches('/')));
+    for path in &paths[1..] {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("file"), b"keep").unwrap();
+    }
+    symlink("../last/file", paths[1].join("alias")).unwrap();
+    let mut report = json!({"artifact_disposals":[]});
+    let mut calls = 0;
+    let result = dispose(root, &names, &paths, &mut report, || {
+        calls += 1;
+        if calls == 1 {
+            Ok(())
+        } else {
+            Err("guard changed".into())
+        }
+    });
+    assert_eq!(result, Err("guard changed".into()));
+    assert_eq!(calls, 2);
+    assert_eq!(
+        report["artifact_disposals"],
+        json!([
+            {"path":"absent/","status":"already-absent"},
+            {"path":"remove/","status":"verified-absent"}
+        ])
+    );
+    assert!(!paths[1].exists());
+    for path in &paths[2..] {
+        assert_eq!(fs::read(path.join("file")).unwrap(), b"keep");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn disposal_skips_missing_paths_and_stops_at_the_first_callback_failure() {
     use chrono_worktree::dispose_generations;
     use serde_json::json;
@@ -4770,7 +4910,12 @@ fn local_admission_and_prepared_original_fallback_are_fail_closed() {
 fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("main");
+    let target = home.join("topic");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(target.join("reports")).unwrap();
+    fs::write(target.join("reports/keep"), b"original").unwrap();
     let git = env!("CARGO_BIN_EXE_mock-publication-git");
     let entry = ".chrono-harness/config.json";
     let selected = ".chrono-harness/local.json";
@@ -4879,6 +5024,156 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 &json!({"operation":"snapshot","entry":entry,"documents":documents}).to_string(),
                 &json!({"effective_config":path,"filemap":effective}).to_string(),
             ));
+        } else {
+            let at_target = |args: &[&str], stdin: &str, stdout: &str| {
+                let mut row = step(args, stdin, stdout);
+                row["call"]["cwd"] = json!(target);
+                row
+            };
+            let branch = "refs/heads/feature/task";
+            let saved = "refs/heads/dev";
+            let rows = format!(
+                "worktree {}\0HEAD {head}\0branch {saved}\0\0worktree {}\0HEAD {head}\0branch {branch}\0\0",
+                root.display(),
+                target.display()
+            );
+            let identity = format!(
+                "{}\n../main/.git\n../main/.git/worktrees/task\n{head}\n{branch}\n",
+                target.display()
+            );
+            plan.extend([
+                step(
+                    &["--no-replace-objects", "check-ref-format", branch],
+                    "",
+                    "",
+                ),
+                step(&["--no-replace-objects", "check-ref-format", saved], "", ""),
+                step(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--revs-only",
+                        "--end-of-options",
+                        saved,
+                        &format!("{head}^{{commit}}"),
+                    ],
+                    "",
+                    &format!("{head}\n{head}\n"),
+                ),
+                step(
+                    &[
+                        "--no-replace-objects",
+                        "merge-base",
+                        "--is-ancestor",
+                        &head,
+                        &head,
+                    ],
+                    "",
+                    "",
+                ),
+                step(
+                    &[
+                        "--no-replace-objects",
+                        "worktree",
+                        "list",
+                        "--porcelain",
+                        "-z",
+                    ],
+                    "",
+                    &rows,
+                ),
+                at_target(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--show-toplevel",
+                        "--git-common-dir",
+                        "--absolute-git-dir",
+                        "HEAD",
+                        "--symbolic-full-name",
+                        "HEAD",
+                    ],
+                    "",
+                    &identity,
+                ),
+                step(
+                    &["--no-replace-objects", "rev-parse", "--git-common-dir"],
+                    "",
+                    " .git\n",
+                ),
+                at_target(
+                    &["--no-replace-objects", "show", &format!("{head}:{entry}")],
+                    "",
+                    &selector.to_string(),
+                ),
+                at_target(
+                    &[
+                        "--no-replace-objects",
+                        "show",
+                        &format!("{head}:{selected}"),
+                    ],
+                    "",
+                    &config.to_string(),
+                ),
+                at_target(
+                    &["--no-replace-objects", "cat-file", "--batch-check"],
+                    &check,
+                    &headers,
+                ),
+                at_target(
+                    &["--no-replace-objects", "cat-file", "--batch"],
+                    &input,
+                    &data,
+                ),
+                at_target(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        "HEAD",
+                    ],
+                    "",
+                    &head,
+                ),
+                at_target(
+                    &[
+                        "--no-replace-objects",
+                        "ls-tree",
+                        "-rz",
+                        "--full-tree",
+                        &head,
+                    ],
+                    "",
+                    "",
+                ),
+                at_target(
+                    &["--no-replace-objects", "ls-files", "--stage", "-z"],
+                    "",
+                    "",
+                ),
+                at_target(
+                    &[
+                        "--no-replace-objects",
+                        "ls-files",
+                        "--others",
+                        "--directory",
+                        "--no-empty-directory",
+                        "-z",
+                        "--",
+                        ".",
+                        ":(top,exclude,literal)reports/",
+                    ],
+                    "",
+                    "",
+                ),
+                at_target(
+                    &["--no-replace-objects", "ls-files", "-z"],
+                    "",
+                    "reports/keep\0",
+                ),
+                at_target(&["--no-replace-objects", "ls-files", "-z"], "", ""),
+            ]);
         }
         fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
         fs::write(root.join("git-trace"), []).unwrap();
@@ -4911,6 +5206,28 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     "worktree configuration is not explicitly registered in FILEMAP");
                 assert_eq!(policy::registered_policy(&snapshot,accepted,"reports-other/").unwrap_err(),
                     "worktree report directory lacks a registered untracked artifact owner");
+                if reply.is_none() {
+                    let cleanup = || policy::LocalCleanup {
+                        path:target.clone(), branch:"feature/task".into(), head:head.clone(),
+                        retained_ref:"refs/heads/dev".into(), retained_commit:head.clone(),
+                        retention:policy::Retention::Ancestor, allow_retained_ref_advance:false,
+                        discard_artifacts:vec!["reports/".into()], remove_branch:true, allow_absent_worktree:false,
+                    };
+                    let mut attempt=json!({});
+                    assert_eq!(cleanup().execute_checked(runner,&root,&snapshot,"guard",&mut attempt,
+                        "import", |_| Err("lease lost".into())),Err("lease lost".into()));
+                    assert_eq!(attempt,json!({}));
+                    let mut guards=0;
+                    let outcome=cleanup().execute_checked(runner,&root,&snapshot,"guard",&mut attempt,
+                        "import", |_| { guards+=1; Ok(()) });
+                    assert_eq!(outcome,Err("disposal directory contains tracked paths: reports/".into()));
+                    assert_eq!(guards,1);
+                    assert_eq!(attempt["artifact_disposals"], json!([]));
+                    assert_eq!(attempt["worktree_removal"], "not-attempted");
+                    assert!(attempt.get("recovery_intent").is_none());
+                    assert_eq!(cleanup().disposal_paths(runner,&target)?,[target.join("reports")]);
+                    assert_eq!(fs::read(target.join("reports/keep")).unwrap(),b"original");
+                }
                 Ok(())
             }).unwrap();
         assert_eq!(report["status"], "observed", "{report}");
@@ -9002,6 +9319,38 @@ fn age_effect_stops_at_disposal_or_error_and_rechecks_settled_ownership() {
 fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_data() {
     use chrono_worktree::{read_index, snapshot};
     let root = tempfile::tempdir().unwrap();
+    let patterns = [
+        "a/[x]*/", "no-slash", "a//b/", "b/./c/", "../", "/x/", "z/", "z/",
+    ]
+    .map(|path| serde_json::json!({"path":path}));
+    let mut visits = 0;
+    snapshot(
+        root.path(),
+        &serde_json::json!({"artifacts":patterns}),
+        &Default::default(),
+        None,
+        |args, input| {
+            assert!(input.is_none());
+            let mut expected = vec![
+                "ls-files",
+                "--others",
+                "-z",
+                "--",
+                ".",
+                ":(top,exclude,literal)a/[x]*/",
+                ":(top,exclude,literal)z/",
+                ":(top,exclude,literal)z/",
+            ];
+            if visits == 1 {
+                expected.insert(2, "--exclude-standard");
+            }
+            assert_eq!(args, expected);
+            visits += 1;
+            Ok(Vec::new())
+        },
+    )
+    .unwrap();
+    assert_eq!(visits, 2);
     let oid = "a".repeat(40);
     let row = format!("100644 {oid} 0\tfile\0");
     assert!(read_index(row.repeat(2).as_bytes()).is_err());
@@ -10579,6 +10928,39 @@ fn maintenance_bindings_and_effects_reject_every_missing_premise() {
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn maintenance_cleanup_stops_on_failed_recheck_and_requires_verified_absence() {
+    use policy::{cleanup_preflight, cleanup_reference};
+    let branch = "refs/heads/feature/task";
+    assert_eq!(
+        cleanup_reference(Err("git".into()), false, branch, branch),
+        Err("git".into())
+    );
+    assert!(cleanup_reference(Ok(()), true, branch, branch).is_err());
+    assert!(cleanup_reference(Ok(()), false, "refs/tags/save", branch).is_err());
+    assert_eq!(
+        cleanup_reference(Ok(()), true, "refs/heads/dev", branch),
+        Ok(())
+    );
+    assert_eq!(
+        cleanup_preflight(
+            Err("source".into()),
+            || panic!(),
+            || -> Result<(), String> { panic!() }
+        ),
+        Err("source".into())
+    );
+    assert_eq!(
+        cleanup_preflight(
+            Ok(()),
+            || Err("paths".into()),
+            || -> Result<(), String> { panic!() }
+        ),
+        Err("paths".into())
+    );
+    assert_eq!(
+        cleanup_preflight(Ok(()), || Ok(()), || Err::<(), _>("write".into())),
+        Err("write".into())
+    );
+    assert_eq!(cleanup_preflight(Ok(()), || Ok(()), || Ok(7)), Ok(7));
     use policy::{CleanupStep::*, cleanup_steps, detached_cleanup, target_present};
     assert!(detached_cleanup("HEAD", "explicit").is_err());
     assert_eq!(detached_cleanup("HEAD", "import"), Ok(true));

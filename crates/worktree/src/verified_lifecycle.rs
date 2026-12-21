@@ -127,12 +127,12 @@ pub(crate) mod maintenance_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::maintenance::{
-    Cleanup as LocalCleanup, CleanupStep, Retention, checkout_effects, cleanup_steps,
-    delete_matching_ref, detached_cleanup, discard_directory, explicit_binding, fetch_absence,
-    guarded_unlock, joined_effect, maintenance_artifacts, maintenance_option, maintenance_status,
-    reach_commit, receipt_digest, recovery_index, registration_conflict, report_field,
-    resume_publication, retention_count, retention_proof, stable_inputs, start_context,
-    target_present,
+    Cleanup as LocalCleanup, CleanupStep, Retention, checkout_effects, cleanup_preflight,
+    cleanup_reference, cleanup_steps, delete_matching_ref, detached_cleanup, discard_directory,
+    explicit_binding, fetch_absence, guarded_unlock, joined_effect, maintenance_artifacts,
+    maintenance_option, maintenance_status, reach_commit, receipt_digest, recovery_index,
+    registration_conflict, report_field, resume_publication, retention_count, retention_proof,
+    stable_inputs, start_context, target_present,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};
@@ -352,17 +352,18 @@ pub use automatic_verification::service::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::artifact_disposal::{
-    ObservedFile, Usage, add_measure, allocation_bytes, dispose_entry,
-    identity as disposal_identity, measure_leaf, measure_node, observed_artifact_footprint,
-    observed_metadata, paths as disposal_paths, recheck_effect, registered as registered_artifacts,
-    remove_generation, verified_removal,
+    DisposalAdmission, ObservedFile, Usage, add_measure, admit_disposal, allocation_bytes, dispose,
+    dispose_entry, identity as disposal_identity, measure_leaf, measure_node,
+    observed_artifact_footprint, observed_metadata, paths as disposal_paths, publish_entry,
+    recheck_effect, registered as registered_artifacts, remove_generation, verified_removal,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::producer::rolling::{
     allocation_report, allow_missing, before_unlink, disposal_intent, finish_retirement,
-    idle_seconds, physical_allocation, publish_terminal, retirement_ready, rolling_deadline,
-    stage_retirement, staged_binding, staged_rights, terminal_once, trash_entry, trash_owner,
+    idle_seconds, physical_allocation, publish_retired, publish_terminal, retirement_ready,
+    rolling_deadline, stage_retirement, staged_binding, staged_rights, terminal_once, trash_entry,
+    trash_owner,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
