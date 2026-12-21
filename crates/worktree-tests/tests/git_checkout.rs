@@ -26,6 +26,389 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn retired_lease_removal_keeps_failures_in_place_and_saves_before_reporting() {
+    use policy::{retired_pass, save_retirement};
+    let (ledger, trace) = retired_pass(
+        (vec![1, 2, 3, 4], Vec::new()),
+        4,
+        |(ledger, mut trace), i| {
+            let id = ledger[i];
+            trace.push((id, i, "visit"));
+            let result = if id % 2 == 0 {
+                Err("busy".into())
+            } else {
+                Ok("removed")
+            };
+            save_retirement(
+                (ledger, trace),
+                result,
+                |(mut ledger, trace)| {
+                    assert_eq!(ledger.remove(i), id);
+                    (ledger, trace)
+                },
+                |(ledger, trace), e| {
+                    assert_eq!(e, "busy");
+                    (ledger, trace)
+                },
+                |(ledger, mut trace)| {
+                    trace.push((id, i, "save"));
+                    Ok((ledger, trace))
+                },
+                |(ledger, mut trace), out| {
+                    assert_eq!(out.is_err(), id % 2 == 0);
+                    trace.push((id, i, "note"));
+                    (ledger, trace)
+                },
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(ledger, [2, 4]);
+    for (chunk, (id, i)) in trace.chunks_exact(3).zip([(1, 0), (2, 0), (3, 1), (4, 1)]) {
+        assert_eq!(chunk, [(id, i, "visit"), (id, i, "save"), (id, i, "note")]);
+    }
+    assert_eq!(trace.len(), 12);
+    let failed = retired_pass((), 3, |(), i| {
+        assert_eq!(i, 0);
+        save_retirement(
+            (),
+            Err("live".into()),
+            |_| panic!("removed"),
+            |_, _| (),
+            |_| Err("save".into()),
+            |_, _| panic!("published"),
+        )
+    });
+    assert_eq!(failed, Err("save".into()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
+    use policy::{remove_capability, retired_suffix};
+    assert!(retired_suffix(&[b'0'; 64], false));
+    assert!(!retired_suffix(&[b'f'; 64], true));
+    assert!(!retired_suffix(&[b'F'; 64], false));
+    assert!(!retired_suffix(&[b'f'; 63], false));
+    assert_eq!(
+        remove_capability(
+            Ok(true),
+            || -> Result<Option<i32>, _> { panic!("acquire") },
+            || panic!("size"),
+            |_| panic!("remove"),
+            || panic!("confirm")
+        ),
+        Ok("already-absent")
+    );
+    assert_eq!(
+        remove_capability(
+            Ok(false),
+            || Ok(None::<u8>),
+            || panic!("size"),
+            |_| panic!("remove"),
+            || panic!("confirm")
+        )
+        .unwrap_err(),
+        "retired capability still has live consumers"
+    );
+    assert_eq!(
+        remove_capability(
+            Ok(false),
+            || Ok(Some(1)),
+            || Ok(1),
+            |_| panic!("remove"),
+            || panic!("confirm")
+        )
+        .unwrap_err(),
+        "retired capability contains unknown bytes"
+    );
+    for absent in [false, true] {
+        let result = remove_capability(
+            Ok(false),
+            || Ok(Some(7)),
+            || Ok(0),
+            |l| {
+                assert_eq!(*l, 7);
+                Ok(())
+            },
+            || Ok(absent),
+        );
+        if absent {
+            assert_eq!(result, Ok("removed"));
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "retired capability removal is unverified"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retiring_address_rechecks_original_members_and_stops_before_the_first_effect() {
+    use policy::{checked_member, member_read, retire_members, retirement_snapshot};
+    use std::cell::{Cell, RefCell};
+    assert_eq!(
+        member_read("a".into(), || Ok(vec![1]), || Ok("b".into())).unwrap_err(),
+        "enrollment retirement member changed"
+    );
+    assert_eq!(
+        checked_member(
+            Ok(false),
+            2,
+            || Ok(3),
+            || panic!("read changed size"),
+            |early| {
+                assert!(early);
+                "size".into()
+            }
+        ),
+        Err("size".into())
+    );
+    for fields in [(false, true, 2), (true, false, 2), (true, true, 3)] {
+        assert_eq!(
+            checked_member(
+                Ok(false),
+                2,
+                || Ok(2),
+                || Ok(fields),
+                |early| {
+                    assert!(!early);
+                    "changed".into()
+                }
+            ),
+            Err("changed".into())
+        );
+    }
+    assert_eq!(
+        retirement_snapshot(3, |i| match i {
+            0 => Ok(i),
+            1 => Err("read".into()),
+            _ => panic!("read past failure"),
+        }),
+        Err("read".into())
+    );
+    assert_eq!(
+        retire_members(
+            3,
+            |i| if i == 2 { Err("last".into()) } else { Ok(true) },
+            |_| panic!("removed before preflight")
+        ),
+        Err("last".into())
+    );
+    let reads = Cell::new(0);
+    let actions = RefCell::new(Vec::new());
+    let result = retire_members(
+        3,
+        |i| {
+            assert_eq!(reads.get() % 3, i);
+            reads.set(reads.get() + 1);
+            Ok(i != 1)
+        },
+        |i| {
+            assert!(reads.get() > 3);
+            actions.borrow_mut().push(i);
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(reads.get(), 6);
+    assert_eq!(*actions.borrow(), [0, 2]);
+    assert_eq!(
+        retire_members(
+            3,
+            |_| Ok(true),
+            |i| {
+                assert_eq!(i, 0);
+                Err("remove".into())
+            }
+        ),
+        Err("remove".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retirement_owner_and_vacancy_reject_rebound_addresses() {
+    use policy::{address_vacant, registered_address, retirement_candidate, retirement_owner};
+    for (gate, entries, leases, primary) in [
+        (false, 0, 0, false),
+        (true, 1, 0, false),
+        (true, 0, 1, false),
+        (true, 0, 0, true),
+    ] {
+        assert_eq!(
+            retirement_candidate(gate, entries, leases, primary, || panic!("stat")),
+            Ok(false)
+        );
+    }
+    assert!(registered_address(3, |i| {
+        assert!(i < 2);
+        i == 1
+    }));
+    assert!(address_vacant(Ok(false), || panic!("Git probe")).is_err());
+    assert!(address_vacant(Ok(true), || Ok(true)).is_err());
+    assert_eq!(address_vacant(Ok(true), || Ok(false)), Ok(()));
+    for bad in 0..=11 {
+        let accepted = retirement_owner(
+            if bad == 0 {
+                ""
+            } else {
+                "chrono-worktree-address-retirement/v1"
+            },
+            bad != 1,
+            bad != 2,
+            || Ok(bad != 3),
+            bad == 4,
+            || Ok(bad != 5),
+            if bad == 6 { 2 } else { 3 },
+            if bad == 7 { "other" } else { "ledger.json" },
+            if bad == 8 { "other" } else { "owner.json" },
+            if bad == 9 { "other" } else { "metadata.lease" },
+            bad != 10,
+        );
+        assert_eq!(accepted, Ok(bad == 11));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retirement_rechecks_the_lease_and_declaration_before_removal() {
+    use policy::{finish_address, member_effect, retirement_admission, stable_retirement};
+    let held = retirement_admission(
+        Some(false),
+        || panic!("wrong lease"),
+        || panic!("stat"),
+        || Ok(Some(7)),
+        |_| Ok(()),
+    );
+    assert_eq!(held.unwrap_err(), "retirement admission changed");
+    let busy = retirement_admission(
+        None,
+        || panic!("not held"),
+        || Ok(false),
+        || Ok(None::<u8>),
+        |_| panic!("not acquired"),
+    );
+    assert_eq!(
+        busy.unwrap_err(),
+        "retiring enrollment still has live metadata consumers"
+    );
+    let acquired = retirement_admission(
+        None,
+        || panic!("not held"),
+        || Ok(false),
+        || Ok(Some(7)),
+        |l| {
+            assert_eq!(*l, 7);
+            Ok(())
+        },
+    );
+    assert_eq!(acquired, Ok(Some(7)));
+    let changed = stable_retirement(Ok(()), || Ok(()), || Ok(false));
+    assert_eq!(
+        member_effect(changed, true, || panic!("lease"), || panic!("read")).unwrap_err(),
+        "enrollment retirement declaration changed"
+    );
+    assert_eq!(
+        member_effect(Ok(()), false, || panic!("not held"), || Ok(false)).unwrap_err(),
+        "retirement member disappeared"
+    );
+    assert!(
+        finish_address(
+            false,
+            || panic!("unknown member"),
+            || panic!("directory"),
+            || panic!("check")
+        )
+        .is_err()
+    );
+    assert_eq!(
+        finish_address(
+            true,
+            || Err("declaration".into()),
+            || panic!("directory"),
+            || panic!("check")
+        ),
+        Err("declaration".into())
+    );
+    assert_eq!(
+        finish_address(true, || Ok(()), || Ok(()), || Ok(false)).unwrap_err(),
+        "retired enrollment removal is unverified"
+    );
+    assert_eq!(
+        finish_address(true, || Ok(()), || Ok(()), || Ok(true)),
+        Ok(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retirement_walk_stops_on_enumeration_error_and_rechecks_under_lock() {
+    use policy::{DirectoryRows, resume_candidate, resume_locked, walk_directory};
+    struct Rows(usize);
+    impl DirectoryRows<usize> for Rows {
+        fn next_row(&mut self) -> Option<usize> {
+            assert!(self.0 < 2, "prefetched after failure");
+            self.0 += 1;
+            Some(self.0)
+        }
+    }
+    assert_eq!(
+        walk_directory(Rows(0), 0, |last, row| {
+            assert_eq!(row, last + 1);
+            if row == 2 {
+                Err("read".into())
+            } else {
+                Ok(row)
+            }
+        }),
+        Err("read".into())
+    );
+    assert_eq!(resume_candidate(false, || panic!("names")), Ok(false));
+    assert_eq!(resume_candidate(true, || Ok((false, false))), Ok(false));
+    assert_eq!(resume_candidate(true, || Ok((false, true))), Ok(true));
+    assert_eq!(
+        resume_locked(
+            (),
+            Ok(None::<u8>),
+            || panic!("busy"),
+            |_, _| panic!("remove"),
+            |_, _| panic!("resume")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        resume_locked(
+            (),
+            Ok(Some(8)),
+            || Ok(false),
+            |_, _| panic!("changed"),
+            |g, _| {
+                assert_eq!(*g, 8);
+                Err("preserve".into())
+            }
+        ),
+        Err("preserve".into())
+    );
+    assert_eq!(
+        resume_locked(
+            (),
+            Ok(Some(9)),
+            || Ok(true),
+            |g, _| {
+                assert_eq!(*g, 9);
+                Ok(())
+            },
+            |_, _| panic!("empty")
+        ),
+        Ok(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn service_queue_retries_interruptions_and_stops_at_the_first_failure() {
     use policy::{Hint::*, service_queue};
     struct Socket {
