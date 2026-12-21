@@ -256,6 +256,14 @@ pub use automatic_verification::producer::{
     take_resolved_store, visit_producer_stores,
 };
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::retirement::{
+    DirectoryRows, address_vacant, checked_member, finish_address, member_effect, member_read,
+    registered_address, remove_capability, resume_candidate, resume_locked, retire_members,
+    retired_pass, retired_suffix, retirement_admission, retirement_candidate, retirement_owner,
+    retirement_snapshot, save_retirement, stable_retirement, walk_directory,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::retirement::{expired_original, retire_cache_history, retire_history};
 #[cfg(not(verus_keep_ghost))]
