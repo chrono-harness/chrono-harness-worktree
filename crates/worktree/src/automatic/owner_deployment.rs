@@ -7,6 +7,20 @@ use vstd::prelude::*;
 
 verus! {
 
+fn guard_adoption<R,T,P,G,L,H>(verified:Result<(R,T),String>,paths:L,hold:H)
+    -> (out:Result<G,String>)
+    where L:FnOnce(T)->Result<P,String>, H:FnOnce(R,P)->Result<G,String>,
+    requires forall|t:T| paths.requires((t,)), forall|r:R,p:P| hold.requires((r,p)),
+    ensures match verified {
+        Err(e)=>out==Err::<G,String>(e),
+        Ok((r,t))=>(out.is_err() && paths.ensures((t,),Err(out->Err_0))) ||
+            exists|p:P| #[trigger] paths.ensures((t,),Ok(p)) && hold.ensures((r,p),out),
+    },
+{
+    let (receipt,original)=verified?;
+    hold(receipt,paths(original)?)
+}
+
 fn host_program(absolute:bool,component:bool) -> (join:bool)
     ensures join==(!absolute && component),
 { !absolute && component }
@@ -153,6 +167,8 @@ pub fn absent_attachment_conflict(path_matches: bool, branch: &str, branch_match
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_owner_publication as publication_policy;
+#[cfg(not(verus_keep_ghost))]
+use publication_policy::stage_claim;
 
 #[cfg(not(verus_keep_ghost))]
 const CURRENT_OWNER_SLOT: &str = ".chrono-harness/state/bootstrap-owner-current.json";
@@ -192,23 +208,23 @@ fn adoption_original(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 98204cb250ded5935227c648ab06904dcf5be5a068ef6f1b4b9fdf8f467c13ed Forward verified adoption_original and its original paths to the native retained report guard.
-fn protect_adoption(
+// verus-boundary 8905192be57e352f743c3ae13ae6bc8580cea2cd71045e8bffe8754ef29a4ea6 Bind guard_adoption to adoption_original, original_paths and the retention reference.
+pub fn protect_adoption(
     root: &Path,
     adoption: &Value,
 ) -> Result<Option<crate::retention::Guard>, String> {
-    let (receipt, original) = adoption_original(root, adoption, None)?;
-    crate::retention::reference_report(
-        root,
-        CURRENT_OWNER_SLOT,
-        &receipt.path,
-        &crate::recovery::original_paths(root, &original)?,
+    guard_adoption(
+        adoption_original(root, adoption, None),
+        |original| crate::recovery::original_paths(root, &original),
+        |receipt, inputs| {
+            crate::retention::reference_report(root, CURRENT_OWNER_SLOT, &receipt.path, &inputs)
+        },
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3b5c41053def0b857ea4f8b229598dfa8c603e286be2722746713f555e4409cb Supply native identity, timestamps and lengths around the byte read to stable_observation before hashing.
-fn executable_binding(path: &Path) -> Result<Value, String> {
+// verus-boundary cb2759cb9364a59f1c4ed740998216071f4ad6df3c7cf7743d2208e001ee786e Supply native identity, timestamps and lengths around the byte read to stable_observation before hashing.
+pub fn owner_binding(path: &Path) -> Result<publication_policy::Binding, String> {
     use std::os::unix::fs::MetadataExt;
     let id = crate::ownership::identity(path)?;
     let before = fs::metadata(path).map_err(|e| e.to_string())?;
@@ -226,7 +242,11 @@ fn executable_binding(path: &Path) -> Result<Value, String> {
     ) {
         return Err("deployment executable identity changed".into());
     }
-    Ok(value!({"identity":id,"sha256":sha256(&bytes),"size":bytes.len()}))
+    Ok(publication_policy::Binding {
+        identity: id,
+        sha256: sha256(&bytes),
+        size: bytes.len() as u64,
+    })
 }
 
 // Fixed producer data is checked here before any selected bytes change.
@@ -251,23 +271,8 @@ fn stage_registration(
     Ok(bytes)
 }
 
-// Decoding, serialization, hashing and path/OS observations are interface
-// operations. The finite predicates over their results use the required root.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fe0176d0405ebebafafcbe815fc8789d2fa08b9f29f2f1217d0f12ff27e228aa Append the supplied typed StageRequirement and native diagnostic for first_stage_failure.
-fn stage_claim(
-    checks: &mut Vec<publication_policy::StageCheck>,
-    requirement: publication_policy::StageRequirement,
-    diagnostic: impl Into<String>,
-) {
-    checks.push(publication_policy::StageCheck {
-        requirement,
-        diagnostic: diagnostic.into(),
-    });
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary a1348dd5882ab9aacbd1f370f088dd8b1eed66b3f4c4f63879470f1af6fdc21f Serialize actual and expected native JSON into an Equal stage_claim.
+// verus-boundary 5a8145571a48b5a9ce40a6ab24a96416704c390c85602502c9fc473227c20edf Serialize actual and expected native JSON into an Equal stage_claim.
 fn stage_value(
     checks: &mut Vec<publication_policy::StageCheck>,
     actual: &Value,
@@ -280,7 +285,7 @@ fn stage_value(
             actual: serde_json::to_vec(actual).map_err(|e| e.to_string())?,
             expected: serde_json::to_vec(expected).map_err(|e| e.to_string())?,
         },
-        diagnostic,
+        diagnostic.into(),
     );
     Ok(())
 }
@@ -308,8 +313,8 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8261bd15f0e3ce113cc71722d961682fa842e20ebc0a8bd011bfa6c588ba4a2f Use replay_entries on registered source inputs and recover_entries on actual operations with both original streams. Evaluate typed requirements with first_stage_failure.
-fn validate_stage(
+// verus-boundary d6e4b62f84e744515aabb744e125e3503fd27c4f4d7623e3cf60dc0606d4611c Use replay_entries on registered source inputs and recover_entries on actual operations with both original streams. Apply relocation_allowed and stage_result at the two typed check points.
+pub fn validate_stage(
     r: &mut Runner,
     root: &Path,
     head: &str,
@@ -484,7 +489,7 @@ fn validate_stage(
                 Requirement::Digest {
                     bytes: binding.sha256.as_bytes().to_vec(),
                 },
-                "invalid owner stage executable binding",
+                "invalid owner stage executable binding".into(),
             );
             stage_claim(
                 &mut checks,
@@ -492,7 +497,7 @@ fn validate_stage(
                     registry: policy.get("tool_bindings_registry").is_some(),
                     has_path: binding.path.is_some(),
                 },
-                "invalid owner stage executable binding",
+                "invalid owner stage executable binding".into(),
             );
             let path = row["path"].as_str().ok_or("owner stage executable path")?;
             stage_claim(
@@ -517,7 +522,7 @@ fn validate_stage(
             stage_claim(
                 &mut checks,
                 Requirement::Relocation {
-                    allowed: binding.allow_relocation.unwrap_or(false),
+                    allowed: publication_policy::relocation_allowed(binding.allow_relocation),
                     actual: path.as_bytes().to_vec(),
                     declared: binding
                         .path
@@ -530,14 +535,12 @@ fn validate_stage(
                         })
                         .transpose()?,
                 },
-                "owner stage executable relocation is not permitted",
+                "owner stage executable relocation is not permitted".into(),
             );
             selected.insert(name, path);
         }
         // Keep malformed counts from reaching indexed selection construction.
-        if let Some(index) = publication_policy::first_stage_failure(&checks) {
-            return Err(checks[index].diagnostic.clone());
-        }
+        publication_policy::stage_result(&checks)?;
         stage_value(
             &mut checks,
             &stage["selection"],
@@ -628,7 +631,7 @@ fn validate_stage(
             names,
             nonempty: true,
         },
-        "duplicate or empty owner stage operation",
+        "duplicate or empty owner stage operation".into(),
     );
     let actual = stage["operations"]
         .as_array()
@@ -747,18 +750,9 @@ fn validate_stage(
             names: streams,
             nonempty: false,
         },
-        "owner stage original process stream differs: duplicate address",
+        "owner stage original process stream differs: duplicate address".into(),
     );
-    match publication_policy::first_stage_failure(&checks) {
-        Some(index) => Err(checks[index].diagnostic.clone()),
-        None => Ok(()),
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 178b584936ef1d75ba5368f94ba7100892466af761ab591904bf252b5d22e2be Decode the checked executable_binding as the publication root's typed Binding.
-fn owner_binding(path: &Path) -> Result<publication_policy::Binding, String> {
-    serde_json::from_value(executable_binding(path)?).map_err(|e| e.to_string())
+    publication_policy::stage_result(&checks)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -845,7 +839,7 @@ fn completed_publication(
 
 /// Return the validated publication for a bootstrap caller holding its own construction report.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 53ba7f1763369cd7cbf7560df6ba25ec2a1b762790e4f76d58edd290d40d3e71 Use valid_owner_input, selected_owner, retained_paths, staged_binding_equal and adopted_original around reads of the deployment slot and original binaries.
+// verus-boundary 3e240150b2d7913fdb237e54d5e8c803887f55ea225d3da49dee254f4e2c94e5 Use valid_owner_input, selected_owner, retained_paths, staged_binding_equal and adopted_original around reads of the deployment slot and original binaries.
 pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
     let (root, selected, match_installed, commit) = match args {
         [_, root, selected] => (root, selected, false, None),
@@ -877,7 +871,7 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
             && current["source_commit"].as_str() == Some(id.as_str())
     });
     if !selected_owner(selected_commit, match_installed, || {
-        Ok(current["installed"] == executable_binding(&target)?)
+        Ok(current["installed"] == value!(owner_binding(&target)?))
     })? {
         return Ok(Value::Null);
     }
@@ -936,7 +930,12 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
         publication == adopted.publication,
         publication["installed"] == value!(adopted.installed),
         record["previous"] == value!(adopted.original_owner),
-        || Ok(executable_binding(&target)? == value!(adopted.installed)),
+        || {
+            Ok(publication_policy::binding_equal(
+                &owner_binding(&target)?,
+                &adopted.installed,
+            ))
+        },
         || Ok(json(&fs::read(&slot).map_err(|e| e.to_string())?)? == current),
     )? {
         return Err("current owner adoption changed".into());
@@ -952,7 +951,7 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
 // enrollment remain exclusive. Intent and the retained inode survive interruption
 // after rename; publication alone claims neither adoption nor task completion.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83e18fdd8aec863e28e0d7459a59af9f1ce953d2b2a815b5b9ecd5a84fa15a41 Use qualified_stage, preserve_original, intent_action and selected_action to drive the native publication. Gate rename on replace_prepared and require valid_publication before completion.
+// verus-boundary e6b2ab1b14b37ae0c3823008bf8e1c1945be1f2322909b65f4fddc073a429076 Use qualified_stage, preserve_original, intent_action and selected_action to drive the native publication. Gate rename on replace_prepared and require valid_publication before completion.
 fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
     let expected: publication_policy::Stage =
         serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
@@ -1026,7 +1025,7 @@ fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
                 .and_then(|f| f.sync_all())
                 .map_err(|e| e.to_string())?;
             let planned = value!({"schema":"chrono-bootstrap-owner-publication-intent/v1",
-            "stage":record,"replacement":executable_binding(&next)?});
+            "stage":record,"replacement":owner_binding(&next)?});
             publication_original(&intent, &planned, publication.as_ref())?;
             planned
         }
@@ -1111,7 +1110,7 @@ impl Manager {
         self.git_locks(entry, None)
     }
 
-    // verus-boundary 51cda3ffe1528f7f95e5e3251e9de8769fa75712cd5bf668b1c7ad625570fdf1 Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
+    // verus-boundary 8b052fb4bc9f99080ecc9b18a7dd7b8a11e833a2fac0a204ccd4f88d58a513fd Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
     pub(super) fn deploy_owner(
         &mut self,
         r: &mut Runner,
@@ -1307,7 +1306,7 @@ impl Manager {
             return Err("owner deployment stage must survive cache disposal".into());
         }
         let staged = no_symlink_parents(root, staged_path)?;
-        let mut bound = executable_binding(&staged)?;
+        let mut bound = value!(owner_binding(&staged)?);
         bound["path"] = value!(staged_path);
         if bound != record["staged"]
             || fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
@@ -1348,14 +1347,14 @@ impl Manager {
         stable(r)?;
         if publication["schema"] != "chrono-bootstrap-owner-publication/v1"
             || publication["stage"] != *record
-            || publication["installed"] != executable_binding(&selected)?
+            || publication["installed"] != value!(owner_binding(&selected)?)
             || publication["installed"]["sha256"] != record["staged"]["sha256"]
-            || executable_binding(
+            || value!(owner_binding(
                 &staged
                     .parent()
                     .ok_or("stage directory")?
                     .join("previous-owner"),
-            )? != record["previous"]
+            )?) != record["previous"]
         {
             return Err(
                 "owner publication original/result identity mismatch; adoption not claimed".into(),
@@ -1375,7 +1374,7 @@ impl Manager {
             &adoption,
         )?;
         stable(r)?;
-        if executable_binding(&selected)? != adoption["installed"] {
+        if value!(owner_binding(&selected)?) != adoption["installed"] {
             return Err("installed owner changed before adoption".into());
         }
         adoption["receipt"] = value!(receipt);

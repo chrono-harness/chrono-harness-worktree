@@ -13770,6 +13770,299 @@ fn coordinator_drift_stops_before_the_next_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn owner_stage_replays_registration_and_binds_the_first_diagnostic() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json",
+        "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":"reports/"});
+    let head = COMMIT;
+    let tree = "b".repeat(40);
+    let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let observed = json!({"commit":head,"tree":tree,"dirty":false,"error":null});
+    let binding = |path: &str| json!({"path":path,"sha256":digest(path.as_bytes()),"version":"1"});
+    let policy = json!({"entrypoint":{"script":"start.sh"},"projects":"projects.json","operations":["build"],
+        "rust_toolchain":"stable","tool_bindings":{"cargo":binding("cargo"),"rustc":binding("rustc")}});
+    let projects = json!({"projects":[{"actions":{"build":{"tool":"cargo","operation":"build","argv":["test"]}}}],"scripts":[]});
+    let step = |argv: &[&str], stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":""},"stdout":stdout,"exit":0});
+    let rev = step(
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &tree,
+    );
+    let mut plan = vec![step(&["--version"], "git version 2.49.0\n"), rev.clone()];
+    let mut registrations = json!({});
+    for (path, body) in [
+        ("profile.json", policy.to_string()),
+        ("projects.json", projects.to_string()),
+        ("start.sh", "entry".into()),
+    ] {
+        fs::write(root.join(path), &body).unwrap();
+        registrations[path] = json!(digest(body.as_bytes()));
+        plan.push(step(
+            &["--no-replace-objects", "show", &format!("{head}:{path}")],
+            &body,
+        ));
+    }
+    let stream = |name: &str| {
+        let path = format!(".chrono-harness/state/{name}");
+        fs::write(root.join(&path), b"data").unwrap();
+        json!({"path":path,"sha256":digest(b"data"),"size":4})
+    };
+    let cargo = root.join("cargo");
+    let rustc = root.join("rustc");
+    let mut stage = json!({"source":{"state":"clean","commit":head,"tree":tree,"before":observed,"after":observed},
+        "installed":[],"registrations":registrations,"executables":[binding("cargo"),binding("rustc")],
+        "selection":{"cargo":cargo,"rustc":rustc,"compiler":rustc,"toolchain":"stable"},
+        "versions":{"cargo":"1","rustc":"1"},
+        "environment":{"RUSTUP_TOOLCHAIN":"stable","RUSTC":rustc,"RUSTC_WRAPPER":"","RUSTC_WORKSPACE_WRAPPER":""},
+        "operations":[{"operation":"build","tool":"cargo","argv":[cargo,"test"],"cwd":root,
+            "pid":1,"exit_code":0,"executable_sha256":digest(b"cargo"),"stdout":stream("out"),"stderr":stream("err")}]});
+    stage["executables"][0]["path"] = json!(cargo);
+    stage["executables"][1]["path"] = json!(rustc);
+    let cases = [
+        "good",
+        "null-path",
+        "null-flag",
+        "missing",
+        "relocated",
+        "allowed",
+        "short",
+        "first",
+        "process",
+        "duplicate",
+        "size",
+    ];
+    plan.extend(cases.iter().skip(1).map(|_| rev.clone()));
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let result=policy::with_report(&root,".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(), &serde_json::to_vec(&settings).unwrap(),
+        "inspect","observed",|runner,_,_|{
+            for case in cases {
+                let mut input=policy.clone();
+                let mut data=stage.clone();
+                let tool=&mut input["tool_bindings"]["cargo"];
+                let expected=match case {
+                    "good"=>None,
+                    "null-path"=>{tool["path"]=Value::Null;Some("invalid owner stage executable binding")},
+                    "null-flag"=>{tool["allow_relocation"]=Value::Null;Some("invalid owner stage executable binding")},
+                    "missing"=>{tool.as_object_mut().unwrap().remove("path");Some("invalid owner stage executable binding")},
+                    "relocated"=>{tool["path"]=json!("other");Some("owner stage executable relocation is not permitted")},
+                    "allowed"=>{tool["path"]=json!("other");tool["allow_relocation"]=json!(true);None},
+                    "short"=>{data["executables"]=json!([]);Some("owner stage requires exactly Cargo and rustc bindings")},
+                    "first"=>{data["source"]["state"]=json!("changed");data["executables"]=json!([]);
+                        Some("owner stage requires its original clean source and no installations")},
+                    "process"=>{data["operations"][0]["exit_code"]=json!(1);Some("owner stage producer operation execution differs: build")},
+                    "duplicate"=>{data["operations"][0]["stderr"]=data["operations"][0]["stdout"].clone();
+                        Some("owner stage original process stream differs: duplicate address")},
+                    "size"=>{data["operations"][0]["stdout"]["size"]=json!(3);
+                        Some("owner stage original process stream differs: .chrono-harness/state/out")},
+                    _=>unreachable!(),
+                };
+                let got=policy::validate_stage(runner,&root,head,"profile.json",&input,&data);
+                assert_eq!(got.err().as_deref(),expected,"{case}");
+            }
+            Ok(())
+        }).unwrap();
+    assert_eq!(result["status"], "observed", "{result}");
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_claim_uses_exact_bytes_rejects_overlap_and_preserves_corruption() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let scopes = std::collections::BTreeMap::from([(
+        "build".into(),
+        policy::CommandScope {
+            reads: vec!["git:head".into()],
+            writes: vec!["checkout".into()],
+        },
+    )]);
+    let enter = |token: &str| {
+        policy::enter_scope(
+            &root,
+            &scopes,
+            || {
+                Ok(policy::CheckoutIdentity {
+                    top: root.clone(),
+                    common: root.join("repo"),
+                    metadata: root.join("meta"),
+                    head: COMMIT.into(),
+                    branch: "refs/heads/dev".into(),
+                })
+            },
+            "build",
+            token,
+        )
+    };
+    let held = enter("first").unwrap().unwrap();
+    let directory = root.join("operation-scopes");
+    let path = fs::read_dir(&directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        path,
+        directory.join(format!("use-{}.json", hex::encode(Sha256::digest(&bytes))))
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"operation":"build","token":"first","reads":[root.join("meta/HEAD")],"writes":[root]})
+    );
+    assert_eq!(
+        enter("second").err().unwrap(),
+        "managed operation overlaps a live read/write scope held by build"
+    );
+    assert_eq!(policy::cleanup_scopes(&root), Ok(0));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    drop(held);
+    assert!(!path.exists());
+    fs::write(&path, b"{").unwrap();
+    assert!(
+        policy::cleanup_scopes(&root)
+            .unwrap_err()
+            .starts_with("managed scope record identity differs")
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(policy::cleanup_scopes(&root), Ok(1));
+    assert!(!path.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_identity_requires_original_inode_and_file_bytes() {
+    use chrono_worktree::verified_owner_publication::binding_equal;
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("selected");
+    assert!(policy::owner_binding(&path).is_err());
+    fs::write(&path, b"old").unwrap();
+    let first = policy::owner_binding(&path).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(
+        first.identity,
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    );
+    assert_eq!(first.size, 3);
+    assert_eq!(first.sha256, hex::encode(Sha256::digest(b"old")));
+    assert!(binding_equal(
+        &first,
+        &policy::owner_binding(&path).unwrap()
+    ));
+    let previous = tmp.path().join("previous");
+    fs::rename(&path, &previous).unwrap();
+    fs::write(&path, b"old").unwrap();
+    let next = policy::owner_binding(&path).unwrap();
+    assert_eq!(next.sha256, first.sha256);
+    assert!(!binding_equal(&first, &next));
+    fs::write(&path, b"new").unwrap();
+    assert!(!binding_equal(
+        &next,
+        &policy::owner_binding(&path).unwrap()
+    ));
+    let link = tmp.path().join("link");
+    symlink(&previous, &link).unwrap();
+    assert_eq!(
+        policy::owner_binding(&link).unwrap_err(),
+        "ownership lease must be a physical regular file"
+    );
+    assert!(binding_equal(
+        &first,
+        &policy::owner_binding(&previous).unwrap()
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_adoption_holds_only_verified_originals() {
+    use serde_json::{Value, json};
+    let Some(root) = retention_child("owner_adoption_holds_only_verified_originals") else {
+        return;
+    };
+    let path = ".chrono-harness/state/automatic-cleanup-v2/adopt.json";
+    let stage = ".chrono-harness/state/stage.json";
+    let slot = ".chrono-harness/state/bootstrap-owner-current.json";
+    fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+    let original = json!({"schema":"chrono-worktree-owner-adoption/v1","stage_result":stage,"source_commit":"old"});
+    let bytes = serde_json::to_vec(&original).unwrap();
+    fs::write(root.join(path), &bytes).unwrap();
+    let mut adopted = original;
+    adopted["receipt"] = json!({"path":path,"sha256":hex::encode(Sha256::digest(&bytes))});
+    let check = |v: &Value| policy::protect_adoption(&root, v);
+    assert_eq!(
+        check(&json!({})).err().unwrap(),
+        "current owner adoption schema"
+    );
+    let mut changed = adopted.clone();
+    changed["source_commit"] = json!("new");
+    assert_eq!(
+        check(&changed).err().unwrap(),
+        "current owner adoption original changed"
+    );
+    let mut missing = json!({"schema":"chrono-worktree-owner-adoption/v1"});
+    let raw = serde_json::to_vec(&missing).unwrap();
+    fs::write(root.join(path), &raw).unwrap();
+    missing["receipt"] = json!({"path":path,"sha256":hex::encode(Sha256::digest(&raw))});
+    assert_eq!(check(&missing).err().unwrap(), "owner adoption stage path");
+    fs::write(root.join(path), &bytes).unwrap();
+    let publish = |action: Value| json!({"operation":"publication","action":action});
+    let read = publish(json!({"kind":"read","path":path,"consumer":null}));
+    let held = publish(json!({"kind":"reference-held","slot":slot,"path":path,"inputs":[stage]}));
+    let release = |token: u64| publish(json!({"kind":"release-read","token":token}));
+    let ok = json!({"Ok":null});
+    let exchanges = vec![
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (read.clone(), json!({"Ok":1})),
+        (release(1), ok.clone()),
+        (read.clone(), json!({"Ok":2})),
+        (release(2), ok.clone()),
+        (held.clone(), json!({"Err":"cannot hold"})),
+        (read, json!({"Ok":3})),
+        (release(3), ok.clone()),
+        (held, json!({"Ok":4})),
+        (release(4), ok),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    changed["receipt"]["sha256"] = json!("wrong");
+    assert_eq!(
+        check(&changed).err().unwrap(),
+        "current owner adoption original changed"
+    );
+    assert_eq!(check(&adopted).err().unwrap(), "cannot hold");
+    drop(check(&adopted).unwrap().unwrap());
+    assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
+    assert!(!root.join(slot).exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn deployment_refuses_drift_and_does_not_settle_partial_adoption() {
     use policy::{
         adopted_original, adoption_matches, inventory_entry, replace_prepared, selected_owner,

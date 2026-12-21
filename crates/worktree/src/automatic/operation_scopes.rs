@@ -4,6 +4,15 @@ use vstd::prelude::*;
 
 verus! {
 
+fn claim_address(digest:&str) -> (name:String)
+    ensures name@=="use-"@ + digest@ + ".json"@,
+{
+    let mut name="use-".to_string();
+    name.push_str(digest);
+    name.push_str(".json");
+    name
+}
+
 /// Observe each pair until the first overlapping pair, or exhaust both lists.
 fn any_overlap<T, F: Fn(&T, &T) -> bool>(left: &[T], right: &[T], overlap: &F) -> (found: bool)
     requires forall|a: &T, b: &T| #[trigger] overlap.requires((a, b)),
@@ -272,7 +281,7 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct Scope {
+pub struct Scope {
     pub reads: Vec<String>,
     pub writes: Vec<String>,
 }
@@ -369,9 +378,9 @@ impl Claim {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 09494be41d5bbd76cd77d096f1fb97060eeb428d4eb74316c735f1dfc31a1ed2 Format the digest of exact serialized claim bytes.
+// verus-boundary 972b2d6b84a999c0eaaab8ea29ec21bfa04c89ff8a74a9ddb54d272e53cfd1eb Hash the exact serialized claim bytes for claim_address.
 fn record_name(bytes: &[u8]) -> String {
-    format!("use-{}.json", crate::document::sha256(bytes))
+    claim_address(&crate::document::sha256(bytes))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -445,7 +454,7 @@ fn sweep(dir: &Path, requested: Option<&Claim>) -> Result<usize, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct Active {
+pub struct Active {
     directory: PathBuf,
     path: PathBuf,
     lease: Option<Lease>,
@@ -477,8 +486,8 @@ impl Drop for Active {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 53c35f224490f3f318e9ce8a51f57045773023661ea51718db4b8ce42c21eb92 Bind scope_required and publish_claim to the admission lock, staging file and kernel lease.
-pub(super) fn enter(
+// verus-boundary 8e674e184b77e8bed1f68097e5f4c6ce02fbf2e7c2ac2d82eb7a6e171004d912 Bind scope_required and publish_claim to the admission lock, staging file and kernel lease.
+pub fn enter(
     directory: &Path,
     registered: &BTreeMap<String, Scope>,
     checkout: impl FnOnce() -> Result<CheckoutIdentity, String>,
@@ -524,8 +533,8 @@ pub(super) fn enter(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 381a563704a639c8ca1f8ae5d27f7c810c4d9d710c44495ccf4a834c8b53f3bb Observe a physical directory and hold its exclusive gate for cleanup_claims.
-pub(super) fn cleanup(directory: &Path) -> Result<usize, String> {
+// verus-boundary 7e0dc2d2c4cb6e5f3fdf20db394041afa2363c81bc10122384ab5d9523ef7020 Observe a physical directory and hold its exclusive gate for cleanup_claims.
+pub fn cleanup(directory: &Path) -> Result<usize, String> {
     let dir = directory.join("operation-scopes");
     let directory = match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

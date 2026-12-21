@@ -225,17 +225,20 @@ pub use crate::automatic::{
     bootstrap_allowed, bootstrap_command, complete_status, drain_action, exceeds_history,
     expiry_check, explicit_generation, finish_process, gate_retry, generation_valid,
     inventory_entry, live_policy, main_admission, mark_explicit_disposed, namespace_write,
-    open_records, pending_action, persist_record, policy_format, policy_namespace, probe_evidence,
-    process_stream, record_disposal, registered_operation, reminder, removal_action, removal_trace,
-    replace_prepared, row_status, scope_allowed, selected_owner, settle_adoption, status_pass,
-    write_json,
+    open_records, owner_binding, pending_action, persist_record, policy_format, policy_namespace,
+    probe_evidence, process_stream, protect_adoption, record_disposal, registered_operation,
+    reminder, removal_action, removal_trace, replace_prepared, row_status, scope_allowed,
+    selected_owner, settle_adoption, status_pass, validate_stage, write_json,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::child_io::{capture, release_on_drop};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::{registration::Registrations, start::Runner};
+pub use crate::{
+    registration::Registrations,
+    start::{CheckoutIdentity, Runner},
+};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use libc::{ECHILD, WNOHANG, waitpid};
@@ -325,8 +328,9 @@ pub use crate::automatic::migration::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::operation_scopes::{
-    Resource, checkout_component, cleanup_claims, decode_claim, implicit_claim, publish_claim,
-    recover_staging, release_claim, resolve_claim, resource_kind, scope_required, sweep_claim,
+    Resource, Scope as CommandScope, checkout_component, cleanup as cleanup_scopes, cleanup_claims,
+    decode_claim, enter as enter_scope, implicit_claim, publish_claim, recover_staging,
+    release_claim, resolve_claim, resource_kind, scope_required, sweep_claim,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
