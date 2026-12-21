@@ -347,10 +347,14 @@ pub(crate) fn is_lowercase_hex(b: u8) -> (valid: bool)
     ensures valid == lowercase_hex(b),
 { (48 <= b && b <= 57) || (97 <= b && b <= 102) }
 
+pub open spec fn git_oid(bytes: Seq<u8>) -> bool {
+    (bytes.len() == 40 || bytes.len() == 64)
+        && (forall|i: int| 0 <= i < bytes.len() ==> lowercase_hex(#[trigger] bytes[i]))
+        && (exists|i: int| 0 <= i < bytes.len() && #[trigger] bytes[i] != 48)
+}
+
 pub(crate) fn valid_git_oid(bytes: &[u8]) -> (valid: bool)
-    ensures valid == ((bytes.len() == 40 || bytes.len() == 64)
-        && (forall|i: int| 0 <= i < bytes.len() ==> lowercase_hex(#[trigger] bytes@[i]))
-        && (exists|i: int| 0 <= i < bytes.len() && #[trigger] bytes@[i] != 48)),
+    ensures valid == git_oid(bytes@),
 {
     if bytes.len() != 40 && bytes.len() != 64 { return false; }
     let mut nonzero = false;
@@ -368,6 +372,14 @@ pub(crate) fn valid_git_oid(bytes: &[u8]) -> (valid: bool)
         i += 1;
     }
     nonzero
+}
+
+pub(crate) fn full_oid(oid: &str) -> (out: Result<(), String>)
+    ensures if git_oid(oid.spec_bytes()) { out.is_ok() }
+        else { out.is_err() && out->Err_0@ == "expected full nonzero lowercase commit OID"@ },
+{
+    if valid_git_oid(oid.as_bytes()) { Ok(()) }
+    else { Err("expected full nonzero lowercase commit OID".to_string()) }
 }
 
 pub(crate) enum ParentLine<'a> { End, Other, Parent(&'a [u8]) }
@@ -415,24 +427,6 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) const LITERAL_PATHSPEC_CONTROLS: [&str; 4] = [
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-];
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 2d0b1f4d8474e7741641f99b389cb97e9ac73f83bd7f504dd70eb925f40674d1 Pass the original UTF-8 bytes to valid_git_oid with the existing Git diagnostic.
-pub(crate) fn full_oid(oid: &str) -> Result<(), String> {
-    if valid_git_oid(oid.as_bytes()) {
-        Ok(())
-    } else {
-        Err("expected full nonzero lowercase commit OID".into())
-    }
-}
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary c21cb664117ad54a44eb76e818a680ee7fd223420f62e20ee432e35aebc75e5e Classify each raw commit header with parent_header and validate its decoded parent through full_oid until the header terminator.

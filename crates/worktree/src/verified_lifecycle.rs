@@ -167,13 +167,14 @@ pub use crate::allocation::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::start::{
-    after_intent, prepare_report, publication_result, registered_policy_inputs, write_report,
+    GitRead, cached_input, check_identity_fields, check_untracked, checkout_lock, git_environment,
+    live_checkout, parse_inventory, paths as git_paths, pending_paths, registry_order, select_blob,
+    transport_receipt,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::start::{
-    cached_input, check_untracked, checkout_lock, live_checkout, parse_inventory,
-    paths as git_paths, select_blob,
+    after_intent, prepare_report, publication_result, registered_policy_inputs, write_report,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};

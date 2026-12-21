@@ -9407,7 +9407,95 @@ fn checkout_cache_never_publishes_a_failed_read_or_reopens_a_hit() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn git_transport_keeps_capture_failure_and_literal_overrides_separate() {
+    use policy::{GitRead, git_environment, transport_receipt};
+    let overrides = |mode: &GitRead| {
+        git_environment(mode, Vec::new(), |mut env, key, value| {
+            env.push((key, value));
+            env
+        })
+    };
+    assert_eq!(
+        overrides(&GitRead::Literal),
+        [
+            ("GIT_LITERAL_PATHSPECS", "0"),
+            ("GIT_GLOB_PATHSPECS", "0"),
+            ("GIT_NOGLOB_PATHSPECS", "0"),
+            ("GIT_ICASE_PATHSPECS", "0"),
+        ]
+    );
+    for mode in [
+        GitRead::Standard,
+        GitRead::Index(17),
+        GitRead::Immutable(Some(7)),
+    ] {
+        assert!(overrides(&mode).is_empty());
+    }
+    for failed in [false, true] {
+        for mode in [
+            GitRead::Standard,
+            GitRead::Literal,
+            GitRead::Immutable(None),
+        ] {
+            assert_eq!(transport_receipt(&mode, failed), None);
+        }
+        assert_eq!(
+            transport_receipt(&GitRead::Immutable(Some(7)), failed),
+            Some(("immutable_input_transport", 7))
+        );
+    }
+    assert_eq!(
+        transport_receipt(&GitRead::Index(17), false),
+        Some(("index_observation_transport", 17))
+    );
+    assert_eq!(
+        transport_receipt(&GitRead::Index(17), true),
+        Some(("immutable_input_transport", 17))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registry_rechecks_after_explicit_reads_and_preserves_request_order() {
+    use policy::{pending_paths, registry_order};
+    let paths = ["z", "cached", "explicit", "z"].map(String::from);
+    let first = pending_paths(&paths, |path| path == "cached");
+    assert_eq!(first, ["z", "explicit", "z"]);
+    let second = pending_paths(&first, |path| path == "explicit");
+    assert_eq!(second, ["z", "z"]);
+    assert_eq!(
+        registry_order(&paths, |p| p.len()),
+        [
+            ("z".to_string(), 1),
+            ("cached".to_string(), 6),
+            ("explicit".to_string(), 8),
+            ("z".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn checkout_identity_stops_before_later_git_and_filesystem_reads() {
+    let fields = ["root", "common", "git", COMMIT, "HEAD"];
+    assert_eq!(policy::check_identity_fields(&fields), Ok(()));
+    for i in 0..5 {
+        let mut bad = fields;
+        bad[3] = "bad";
+        bad[i] = "";
+        assert_eq!(
+            policy::check_identity_fields(&bad).unwrap_err(),
+            "invalid Git checkout identity observation"
+        );
+    }
+    assert_eq!(
+        policy::check_identity_fields(&fields[..4]).unwrap_err(),
+        "invalid Git checkout identity observation"
+    );
+    assert_eq!(
+        policy::check_identity_fields(&["r", "c", "g", "bad", "HEAD"]).unwrap_err(),
+        "expected full nonzero lowercase commit OID"
+    );
     use policy::{check_untracked, checkout_lock, live_checkout};
     assert!(checkout_lock(1, true, true, true, false));
     assert!(!checkout_lock(2, true, true, true, false));
@@ -9661,6 +9749,10 @@ fn gitlink_snapshot_requires_a_matching_index_and_an_empty_or_clean_checkout() {
     assert_eq!(observe_disk(true, &index), [name]);
     fs::create_dir_all(&module).unwrap();
     assert!(observe_disk(true, &index).is_empty());
+    assert_eq!(
+        checkout_changes(&root, &expected, index.as_bytes()).unwrap(),
+        [name]
+    );
     assert_eq!(observe_disk(false, &index), [name]);
     for staged in [
         String::new(),
@@ -12281,6 +12373,37 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         observation["error"],
         "remote observation failed: bad advertisement"
     );
+    let bad_oid = "expected full nonzero lowercase commit OID";
+    let wrong_name = "unexpected remote branch advertisement";
+    let bad_revision = in_topic("publish", &pub_args, 2, &[verify("HEAD^{commit}", " abc ")]);
+    assert_eq!(bad_revision["error"], bad_oid);
+    for (stdout, error) in [
+        (format!("{head} {REF}\n"), "invalid remote advertisement"),
+        ("bad\trefs/heads/other\n".to_owned(), wrong_name),
+        (format!("{head}\t{REF}\n{head}\t{REF}\n"), wrong_name),
+        (format!("{head}\t{REF}\n\n"), wrong_name),
+        (format!("{}\t{REF}", "0".repeat(40)), bad_oid),
+        (format!("{}\t{REF}\n", "A".repeat(64)), bad_oid),
+    ] {
+        let mut reply = advertise(&head);
+        reply["stdout"] = json!(stdout);
+        let rejected = in_topic(
+            "publish",
+            &pub_args,
+            2,
+            &[
+                verify("HEAD^{commit}", &head),
+                ref_format(),
+                ancestor(&head, "HEAD", 0),
+                push_url(&remote),
+                endpoint(&remote, &remote),
+                reply,
+            ],
+        );
+        assert_eq!(rejected["error"], error);
+        assert!(!remote_ref.exists());
+        assert_eq!(read_ref(&local_ref), head);
+    }
     for (destination, error) in [
         ("file:///repo%0", "invalid file remote encoding"),
         ("file:///repo%XZ", "invalid file remote encoding"),
@@ -12346,7 +12469,9 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             endpoint(&remote, &remote),
             advertise(&head),
         ];
-        if requested != head {
+        if requested == head {
+            steps.last_mut().unwrap()["stdout"] = json!(format!("{head}\t{REF}"));
+        } else {
             steps.push(fetch(&head));
             steps.push(ancestor(requested, &head, 0));
         }
@@ -13066,6 +13191,11 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             observation["index_observation_transport"]["stdout_limit_bytes"],
             16777216
         );
+        assert_eq!(
+            observation["index_observation_transport"]["stderr_limit_bytes"],
+            1048576
+        );
+        assert!(observation.get("immutable_input_transport").is_none());
     }
     assert!(!task.exists() && !task_admin.exists());
     let reference = result["items"][0]["retained_ignored_ref"].as_str().unwrap();
