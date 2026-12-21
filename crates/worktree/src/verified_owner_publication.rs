@@ -88,6 +88,29 @@ pub struct StageCheck {
     pub diagnostic: String,
 }
 
+pub fn stage_claim(checks:&mut Vec<StageCheck>,requirement:StageRequirement,diagnostic:String)
+    ensures final(checks)@ == old(checks)@.push(StageCheck{requirement,diagnostic}),
+{
+    checks.push(StageCheck{requirement,diagnostic});
+}
+
+pub fn stage_result(checks:&Vec<StageCheck>) -> (out:Result<(),String>)
+    ensures
+        out.is_ok() <==> forall|i:int| 0 <= i < checks.len() ==> stage_requirement(&checks[i].requirement),
+        out.is_err() ==> exists|i:int| 0 <= i < checks.len() &&
+            !stage_requirement(&checks[i].requirement) && out->Err_0@==checks[i].diagnostic@
+            && forall|j:int| 0 <= j < i ==> stage_requirement(&checks[j].requirement),
+{
+    match first_stage_failure(checks) {
+        Some(i)=>Err(checks[i].diagnostic.clone()),
+        None=>Ok(()),
+    }
+}
+
+pub fn relocation_allowed(setting:Option<bool>) -> (allow:bool)
+    ensures allow==(setting==Some(true)),
+{ matches!(setting,Some(true)) }
+
 pub open spec fn distinct_stage_names(names: Seq<String>, nonempty: bool) -> bool {
     (forall|i: int| 0 <= i < names.len() ==> (!nonempty || names[i]@ != ""@))
         && (forall|i: int, j: int| 0 <= i < j < names.len()

@@ -721,12 +721,12 @@ pub struct Runner {
     immutable_trees: BTreeMap<(PathBuf, String), Arc<facts::Tree>>,
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct CheckoutIdentity {
-    pub(crate) top: PathBuf,
-    pub(crate) common: PathBuf,
-    pub(crate) metadata: PathBuf,
-    pub(crate) head: String,
-    pub(crate) branch: String,
+pub struct CheckoutIdentity {
+    pub top: PathBuf,
+    pub common: PathBuf,
+    pub metadata: PathBuf,
+    pub head: String,
+    pub branch: String,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Runner {

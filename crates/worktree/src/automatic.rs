@@ -1363,8 +1363,8 @@ pub(crate) use owner_deployment::adopted_owner;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use owner_deployment::{
-    adopted_original, adoption_matches, inventory_entry, replace_prepared, selected_owner,
-    settle_adoption,
+    adopted_original, adoption_matches, inventory_entry, owner_binding, protect_adoption,
+    replace_prepared, selected_owner, settle_adoption, validate_stage,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "automatic/producer.rs"]
