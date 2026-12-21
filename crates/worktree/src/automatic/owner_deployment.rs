@@ -1111,7 +1111,7 @@ impl Manager {
         self.git_locks(entry, None)
     }
 
-    // verus-boundary 48a5676ce1662fd7d0a0ffcfdadca5c02b3180650bd04291ef88c45d04bae818 Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
+    // verus-boundary 51cda3ffe1528f7f95e5e3251e9de8769fa75712cd5bf668b1c7ad625570fdf1 Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
     pub(super) fn deploy_owner(
         &mut self,
         r: &mut Runner,
@@ -1128,6 +1128,7 @@ impl Manager {
             return Err("owner deployment requires the original kernel Git-main owner".into());
         }
         let i = self
+            .ledger
             .current_entry(root)
             .ok_or("owner deployment requires enrollment")?;
         let e = self.ledger.entries[i].clone();
@@ -1247,7 +1248,7 @@ impl Manager {
             recover_entries(&mut *r, exclusions.len(), |r, i| {
                 let (entry, checkout, lease) = &exclusions[i];
                 lease.stable()?;
-                self.birth_ready(entry)?;
+                self.originals().birth_ready(entry)?;
                 match checkout {
                     Some((head, _)) if entry.path == root => {
                         self.check_entry(r, entry, head, None)?

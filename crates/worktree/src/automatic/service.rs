@@ -1032,7 +1032,7 @@ fn round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 085cad8122441d2362de3aa175e697c0bb2224b1ec51b14ba80c31ff849330d7 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
+// verus-boundary 0d97d3ccdf78981306e0b7031774622503942addeea385ea36500a96528578bf Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
 fn linked_retention_status(
     r: &mut Runner,
     token: &str,
@@ -1071,7 +1071,7 @@ fn linked_retention_status(
         false,
     )?
     .ok_or("cleanup policy disappeared")?;
-    let Some(index) = owner.current_entry(path) else {
+    let Some(index) = owner.ledger.current_entry(path) else {
         return Ok("no-current-enrollment");
     };
     let head = r.oid(path, "HEAD")?;

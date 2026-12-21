@@ -265,7 +265,7 @@ impl Manager {
         })
     }
 
-    // verus-boundary c7d979cb17ad6c7ec1d8149bade1c09554d4b8ef9a7fb4d01559ec8b9855a8be Receipt decoding and ordered set observations for replay_entries, cache_receipt and extend_custody.
+    // verus-boundary 04355787c1a2c54804730d5da5af2d8e4b3dd25f3fcfa46a59abcbeb9aee5a2e Receipt decoding and ordered set observations for replay_entries, cache_receipt and extend_custody.
     pub(super) fn main_cache_owned(&self, e: &Entry) -> Result<BTreeSet<String>, String> {
         let initial: Vec<String> = serde_json::from_value(
             e.enrollment["main_cache_artifacts"].clone(),
@@ -286,7 +286,7 @@ impl Manager {
                 let selected: BTreeSet<_> = plan.artifacts.iter().cloned().collect();
                 let valid = cache_receipt(
                     record["schema"].as_str().unwrap_or_default(),
-                    record["binding"] == Self::birth_binding(e),
+                    record["binding"] == e.birth_binding(),
                     record["previous"] == value!(owned),
                     record["historical_producer_outcome"]
                         .as_str()
@@ -330,7 +330,7 @@ impl Manager {
         Ok(value!(kept))
     }
 
-    // verus-boundary 296dc47eded354f35f283a5f6ec6b465c5aa2b3a3c0593ccc29dbbbf50946178 Git, custody bytes, lease and ledger IO for disposable_selection, recheck_custody and publish_adoption.
+    // verus-boundary 2a748f1d02498cd66e2f9ca0c4e41d8ce07ae52bf56e14f358238c9ae473da17 Git, custody bytes, lease and ledger IO for disposable_selection, recheck_custody and publish_adoption.
     pub(super) fn adopt_main_cache(
         &mut self,
         r: &mut Runner,
@@ -339,6 +339,7 @@ impl Manager {
         report: &mut Value,
     ) -> Result<(), String> {
         let i = self
+            .ledger
             .current_entry(target)
             .ok_or("current custody requires main enrollment")?;
         let e = self.ledger.entries[i].clone();
@@ -409,7 +410,7 @@ impl Manager {
         let mut next = previous.clone();
         next.extend(newly_owned.into_iter().cloned());
         let record = value!({"schema":"chrono-main-cache-adoption/v1",
-            "binding":Self::birth_binding(&e), "previous":previous, "next":next,
+            "binding":e.birth_binding(), "previous":previous, "next":next,
             "custody":custody, "declaration_input":self.originals().retain_bytes(&bytes)?,
             "coordinator_commit":self.inputs.anchor_head, "policy_sha256":sha256(&self.inputs.policy_bytes),
             "registry_digest":self.inputs.registry_digest, "historical_producer_outcome":"unknown",

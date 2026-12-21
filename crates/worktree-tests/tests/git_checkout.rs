@@ -16611,3 +16611,296 @@ fn sealed_results_verify_nested_inputs_and_stop_before_publication_on_lease_loss
     assert_eq!(fs::read_dir(root.join(directory)).unwrap().count(), 1);
     assert_eq!(fs::read(root.join(path)).unwrap(), b"{");
 }
+
+#[cfg(not(verus_keep_ghost))]
+fn lifecycle_row() -> serde_json::Value {
+    serde_json::json!({
+        "path":"/checkout","branch":"refs/heads/dev","policy_sha256":"policy","status":"active",
+        "attachment":{"gitfile_sha256":"file","gitfile_id":"1","metadata":"/meta","metadata_id":"2"},
+        "enrollment":{"kind":"birth","observed_head":"start","policy_inputs":["p"],
+            "receipt":{"report_path":"report"}},"uses":[],"attempts":[]
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn terminal_generations_bind_handoff_and_release_only_the_terminal_reference() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory: ".chrono-harness/state/",
+        scope: root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let entry = |v: &Value| serde_json::from_value::<policy::LifecycleEntry>(v.clone()).unwrap();
+    let ledger = |v: &Value| {
+        serde_json::from_value::<policy::LifecycleLedger>(
+            json!({"schema":"ledger","coordinator_root":root,"common":root,"entries":[v]}),
+        )
+        .unwrap()
+    };
+    let paths = |v: &Value| store.original_paths(&ledger(v), |_| panic!("unexpected policy read"));
+    let mut row = lifecycle_row();
+    let source = json!({"path":"terminal","sha256":"hash"});
+    row["terminal"] = json!({"head":"head","retained_commit":"retained","dispose_evidence":false,
+        "artifacts_only":true,"receipt":source});
+    row["enrollment"]["pending_explicit_cleanup"] = json!({"path":"explicit"});
+    let mut expected = json!({"schema":"chrono-worktree-terminal-handoff/v1","path":"/checkout",
+        "attachment":row["attachment"],"head":"head","retained_commit":"retained",
+        "dispose_evidence":false,"artifacts_only":true,"source":source});
+    assert_eq!(entry(&row).terminal_handoff().unwrap(), None);
+    assert!(paths(&row).unwrap().contains("terminal"));
+    for generations in [None, Some(json!({})), Some(json!({"build":"v2"}))] {
+        if let Some(g) = generations {
+            row["terminal"]["artifact_generations"] = g.clone();
+            expected["artifact_generations"] = g;
+            assert!(paths(&row).is_err());
+        }
+        let hash = policy::digest(&expected).unwrap();
+        row["terminal"]["established"] = json!(hash);
+        let mut bound = expected.clone();
+        bound["established"] = json!(hash);
+        assert_eq!(entry(&row).terminal_handoff().unwrap(), Some(bound));
+        assert_eq!(
+            paths(&row).unwrap().into_iter().collect::<Vec<_>>(),
+            ["explicit", "report"]
+        );
+    }
+    row["terminal"]["artifact_generations"]["build"] = json!("v3");
+    assert_eq!(
+        paths(&row).unwrap_err(),
+        "terminal handoff binding changed; preserve originals"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn birth_receipts_bind_identity_and_resolve_sealed_before_recovered() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let directory = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(directory)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory,
+        scope: root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let entry = |v: &Value| serde_json::from_value::<policy::LifecycleEntry>(v.clone()).unwrap();
+    let mut row = lifecycle_row();
+    let mut expected = json!({"path":"/checkout","branch":"refs/heads/dev","policy_sha256":"policy",
+        "attachment":row["attachment"],"observed_head":"start","policy_inputs":["p"],
+        "original_receipt":{"report_path":"report"},"ownership":null});
+    assert_eq!(entry(&row).birth_binding(), expected);
+    assert_eq!(
+        store.birth_ready(&entry(&row)).unwrap_err(),
+        "birth has no completed original receipt; preserve it"
+    );
+    row["ownership"] = json!({"path":"lease","id":"inode","generation":2,"cache_pending":true});
+    row["creator_agent"] = json!({"id":"person","environment":"AGENT"});
+    expected["ownership"] = json!({"path":"lease","id":"inode"});
+    expected["creator_agent"] = row["creator_agent"].clone();
+    assert_eq!(entry(&row).birth_binding(), expected);
+    let recovered = store
+        .immutable(
+            "recovery",
+            &json!({"schema":"chrono-worktree-interrupted-birth/v2",
+        "binding":expected,"original_outcome":"not-established","terminal_handoff":"not-claimed"}),
+        )
+        .unwrap();
+    row["enrollment"]["recovered_receipt"] = json!(recovered);
+    row["ownership"]["generation"] = json!(3);
+    row["ownership"]["cache_pending"] = json!(false);
+    store.birth_ready(&entry(&row)).unwrap();
+    assert!(matches!(
+        store.birth_fact(&entry(&row)),
+        Ok(Some(policy::AdoptedBirth::InterruptedNotEstablished))
+    ));
+    for (key, field) in [
+        ("creator_agent", "id"),
+        ("ownership", "id"),
+        ("attachment", "metadata_id"),
+        ("enrollment", "observed_head"),
+    ] {
+        let mut changed = row.clone();
+        changed[key][field] = json!("changed");
+        assert_eq!(
+            store.birth_ready(&entry(&changed)).unwrap_err(),
+            "recovered birth receipt does not establish this enrollment"
+        );
+    }
+    row["enrollment"]["sealed_receipt"] = json!({});
+    assert_eq!(
+        store.birth_ready(&entry(&row)).unwrap_err(),
+        "birth has no completed original receipt; preserve it"
+    );
+    let sealed = store
+        .immutable(
+            "sealed",
+            &json!({"status":"created","destination":"/checkout","branch_ref":"refs/heads/dev"}),
+        )
+        .unwrap();
+    row["enrollment"]["sealed_receipt"] = json!(sealed);
+    assert!(matches!(
+        store.birth_fact(&entry(&row)),
+        Ok(Some(policy::AdoptedBirth::Established))
+    ));
+    row["branch"] = json!("refs/heads/other");
+    assert_eq!(
+        store.birth_ready(&entry(&row)).unwrap_err(),
+        "birth receipt does not establish this enrollment"
+    );
+    fs::remove_file(root.join(directory).join("sealed")).unwrap();
+    assert!(store.birth_ready(&entry(&row)).is_err());
+    row["adopted_birth"] = json!("established");
+    store.birth_ready(&entry(&row)).unwrap();
+    row["enrollment"]["kind"] = json!("import");
+    assert_eq!(
+        store.birth_ready(&entry(&row)).unwrap_err(),
+        "current birth fact belongs to another enrollment kind"
+    );
+    row["adopted_birth"] = Value::Null;
+    assert!(matches!(store.birth_fact(&entry(&row)), Ok(None)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cleanup_publication_requires_every_identity_and_an_active_path_stays_reserved() {
+    use serde_json::{Value, json};
+    use std::path::Path;
+    let attempt =
+        serde_json::from_value::<policy::CleanupAttempt>(json!({"path":"report","token":"owner"}))
+            .unwrap();
+    let original = json!({"schema":"chrono-worktree-report/v1","operation":"cleanup","automatic_cleanup":true,
+        "source_root":"/coordinator","config_path":"config","report_path":"report","lock_reason":"owner"});
+    let accepts = |report: &Value| {
+        policy::published_cleanup_receipt(
+            &attempt.cleanup_receipt_identity(report, Path::new("/coordinator"), "config"),
+            "cleaned",
+            Some(true),
+            false,
+        )
+    };
+    assert!(accepts(&original));
+    for key in original.as_object().unwrap().keys() {
+        let mut changed = original.clone();
+        changed[key] = if key == "automatic_cleanup" {
+            json!("true")
+        } else {
+            json!("other")
+        };
+        assert!(!accepts(&changed), "{key}");
+        changed.as_object_mut().unwrap().remove(key);
+        assert!(!accepts(&changed), "{key}");
+    }
+    let mut disposed = lifecycle_row();
+    disposed["status"] = json!("disposed");
+    let ledger = |entries: Value| {
+        serde_json::from_value::<policy::LifecycleLedger>(
+        json!({"schema":"ledger","coordinator_root":"/coordinator","common":"/common","entries":entries})).unwrap()
+    };
+    let target = Path::new("/checkout");
+    ledger(json!([disposed]))
+        .enrollment_available(target)
+        .unwrap();
+    let active = ledger(json!([disposed, lifecycle_row()]));
+    assert_eq!(
+        active.enrollment_available(target).unwrap_err(),
+        "path is already enrolled; preserve its original state"
+    );
+    active.enrollment_available(Path::new("/other")).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ledger_protection_sends_the_same_complete_set_after_successful_pruning() {
+    use serde_json::{Value, json};
+    let Some(root) =
+        retention_child("ledger_protection_sends_the_same_complete_set_after_successful_pruning")
+    else {
+        return;
+    };
+    let directory = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(directory)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let scope = root.join("other");
+    let store = policy::LifecycleOriginals {
+        root: &root,
+        directory,
+        scope: &scope,
+        namespace: &namespace,
+        gate: None,
+    };
+    let ledger = |v: &Value| {
+        serde_json::from_value::<policy::LifecycleLedger>(
+            json!({"schema":"ledger","coordinator_root":root,"common":root,"entries":[v]}),
+        )
+        .unwrap()
+    };
+    let protect = |v: &Value| store.protect_originals(&ledger(v), |_| panic!("unexpected import"));
+    let mut row = lifecycle_row();
+    row["uses"] = json!(["live"]);
+    row["enrollment"]["cache_release"] = json!({"path":"cache","sha256":"a"});
+    row["enrollment"]["completed_uses"] =
+        json!([{"path":"cache","sha256":"a"},{"path":"done","sha256":"b"}]);
+    row["attempts"] = json!([{"path":"old","token":"old","receipt":{"path":"old","sha256":"old"}},
+        {"path":"pending","token":"latest"}]);
+    let mut broken = row.clone();
+    broken["enrollment"]["sealed_receipt"] = json!({});
+    protect(&broken).unwrap();
+    let role = format!(
+        "worktree-enrollment:{}",
+        hex::encode(Sha256::digest(scope.as_os_str().as_encoded_bytes()))
+    );
+    let paths = [
+        ".chrono-harness/state/use-intent-live.json",
+        ".chrono-harness/state/use-live.json",
+        "cache",
+        "done",
+        "old",
+        "pending",
+        "report",
+    ];
+    let request =
+        json!({"operation":"inventory","fact":{"action":"references","role":role,"paths":paths}});
+    let mut prune = request.clone();
+    prune["fact"]["prune"] = json!(true);
+    let ok = json!({"Ok":null});
+    let exchanges = vec![
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (prune.clone(), json!({"Err":"prune denied"})),
+        (prune.clone(), ok.clone()),
+        (request.clone(), json!({"Err":"admit denied"})),
+        (prune, ok.clone()),
+        (request, ok),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let owner = policy::RetentionInventory::adopted(&root).unwrap().unwrap();
+    assert!(
+        protect(&broken)
+            .unwrap_err()
+            .starts_with("invalid enrollment sealed_receipt:")
+    );
+    assert_eq!(protect(&row).unwrap_err(), "prune denied");
+    assert_eq!(protect(&row).unwrap_err(), "admit denied");
+    protect(&row).unwrap();
+    drop(owner);
+}

@@ -1945,7 +1945,7 @@ impl Store {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
-    // verus-boundary 15adb08c0b6c989d0601a9daf5e652375ac1c89604524adaa9397ed7598917dc Bind partition_entry and find_producer_declaration to the coordinator, enrollment lease and Git checkout.
+    // verus-boundary f0c0bf3feb4b69cb5c8267ca9fa0a181059f9f5c93c5b3cf33b1d4935ff2098a Bind partition_entry and find_producer_declaration to the coordinator, enrollment lease and Git checkout.
     pub(in crate::automatic) fn partition_producer(
         &self,
         r: &mut Runner,
@@ -1954,7 +1954,7 @@ impl Manager {
         report: &mut Value,
     ) -> Result<(), String> {
         let i = partition_entry(target == self.inputs.policy.coordinator_root, || {
-            self.current_entry(target)
+            self.ledger.current_entry(target)
         })?;
         let entry = &self.ledger.entries[i];
         let lease = self

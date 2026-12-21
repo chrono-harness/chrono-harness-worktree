@@ -1294,7 +1294,7 @@ impl Manager {
         Ok((head, original_ref))
     }
 
-    // verus-boundary 3fce39a5028d7d13082e5b07814cd80763af7cb67efc98dc73b0086a4f1cf2ba Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
+    // verus-boundary 34893775d6c9ddd060703afec50d4d9371d701dad4ff0e5ce7de1046c1af0774 Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
@@ -1304,7 +1304,7 @@ impl Manager {
     ) -> Result<(), String> {
         let e = self.ledger.entries[i].clone();
         require_reuse_age(self.age_eligible(&e, false))?;
-        self.birth_ready(&e)?;
+        self.originals().birth_ready(&e)?;
         report["age_policy"] = value!(self.inputs.policy.age_policy);
         report["age_policy"]["clock"] = value!(if self.idle_mode(&e) {
             "continuous-idle"
@@ -1360,7 +1360,7 @@ impl Manager {
             AgeAction::Defer(error) => report["age_deletion_deferred"] = value!(error),
             AgeAction::Retire => {
                 let mut record = value!({
-                    "schema":"chrono-worktree-age-retirement/v1","binding":Self::birth_binding(&e),
+                    "schema":"chrono-worktree-age-retirement/v1","binding":e.birth_binding(),
                     "path":e.path,"attachment":e.attachment,
                     "head":head,"retained_ref":reference,"source_preservation":report["source_preservation"],
                     "task_completion":"not-claimed","age_policy":report["age_policy"],"prior_terminal":e.terminal
@@ -1421,7 +1421,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary ea7fc2bf0b732bc834f1bff7df174069109dd662e2a53a2870d93c23869f3400 Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary 9c7fd4c353fdea7555478902874d394b859de362a122b87f9bd309d723db48fe Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,
@@ -1440,7 +1440,7 @@ impl Manager {
             .ok_or("age retained branch missing")?;
         if !retirement_identity(
             intent["schema"].as_str(),
-            intent["binding"] == Self::birth_binding(&e),
+            intent["binding"] == e.birth_binding(),
             head,
             &receipt.path,
             e.terminal
