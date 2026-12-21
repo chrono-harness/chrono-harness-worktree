@@ -162,16 +162,19 @@ pub(crate) mod start_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::allocation::{
-    Rejection, acquire_pair, allocation_source, candidate_at, complete_preparation,
-    contributor_command, create_directory, disk_capacity, disk_pair, fresh_route, head_timestamp,
-    initialized, lease_result, new_space, notify_refusal, owned_resume, pending_retry, pool_busy,
-    pool_entry, preparation_result, prepare_step, prepared_identity, rejection,
-    release_reservation, request_mode, switch_checkout, vacant_target, valid_stale_key,
-    validate_preparation,
+    AllocationPolicy, Rejection, acquire_pair, allocation_source, candidate_at,
+    complete_preparation, contributor_command, create_directory, disk_capacity, disk_pair,
+    fresh_route, head_timestamp, initialized, lease_result, new_space, notify_refusal,
+    owned_resume, pending_retry, pool_busy, pool_entry, preparation_result, prepare_step,
+    prepared_identity, rejection, release_reservation, request_mode, switch_checkout,
+    vacant_target, valid_stale_key, validate_preparation,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_config::read_policy;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::ownership::{DirectoryLease, Lease};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::start::{

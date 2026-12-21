@@ -5288,6 +5288,199 @@ impl<E, A> policy::WaitSource<E, A> for Feed<E, A> {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error() {
+    use policy::{AllocationPolicy, Lease};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let allocation: AllocationPolicy = serde_json::from_value(serde_json::json!({
+        "namespace": "lane", "kinds": ["math"], "pins": [],
+        "stale_config_key": "worktreeStaleHead", "reuse_after_seconds": 4,
+        "maximum_age_seconds": 6, "minimum_available_percent": 0,
+        "maintenance_lock": "host/lock", "initialization_locks": "host/init"
+    }))
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let common = tmp.path();
+    let target = common.join(OsStr::from_bytes(b"checkout-\xff"));
+    let other = common.join(OsStr::from_bytes(b"checkout-\xfe"));
+    let coordinator = common.join("host/lock");
+    let init = common.join("host/init");
+    let digest = Sha256::digest(target.as_os_str().as_bytes());
+    let lock = init.join(format!("{digest:x}.lock"));
+    let acquire = |wait| allocation.checkout_leases(common, &target, wait);
+
+    fs::create_dir(common.join("host")).unwrap();
+    let busy = Lease::acquire(&coordinator, None, true, true, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(acquire(false).err().unwrap(), "host maintenance is busy");
+    assert!(!init.exists());
+    drop(busy);
+    let (first, second) = acquire(true).unwrap();
+    assert_eq!(
+        fs::metadata(&init).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for path in [&coordinator, &lock] {
+        assert!(
+            Lease::acquire(path, None, false, false, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(first);
+    assert_eq!(
+        acquire(false).err().unwrap(),
+        "checkout initialization is busy"
+    );
+    let independent = allocation.checkout_leases(common, &other, false).unwrap();
+    second.stable().unwrap();
+    drop(independent);
+    drop(second);
+    drop(acquire(false).unwrap());
+
+    let saved = common.join("saved");
+    fs::rename(&init, &saved).unwrap();
+    symlink(&saved, &init).unwrap();
+    assert_eq!(
+        acquire(false).err().unwrap(),
+        format!("symlink path is not allowed: {}", init.display())
+    );
+    fs::remove_file(&init).unwrap();
+    fs::write(&init, b"preserve").unwrap();
+    assert!(acquire(false).is_err());
+    assert_eq!(fs::read(&init).unwrap(), b"preserve");
+    assert!(
+        Lease::acquire(&coordinator, None, false, true, None)
+            .unwrap()
+            .is_some()
+    );
+    fs::remove_file(&coordinator).unwrap();
+    symlink(&init, &coordinator).unwrap();
+    assert_eq!(
+        acquire(true).err().unwrap(),
+        format!("symlink path is not allowed: {}", coordinator.display())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn file_leases_keep_the_open_inode_and_never_expire_a_live_reader() {
+    use policy::Lease;
+    use std::{os::unix::fs::MetadataExt, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("owner");
+    let acquire = |expected, create, exclusive, wait| {
+        Lease::acquire(&file, expected, create, exclusive, wait)
+    };
+    assert!(
+        acquire(None, false, false, None)
+            .err()
+            .unwrap()
+            .starts_with("ownership lease unavailable; preserve work")
+    );
+    assert!(!file.exists());
+    let reader = acquire(None, true, false, None).unwrap().unwrap();
+    let metadata = fs::metadata(&file).unwrap();
+    let id = format!("{}:{}", metadata.dev(), metadata.ino());
+    assert_eq!(reader.id(), id);
+    assert!(acquire(Some(&id), true, false, None).is_err());
+    assert_eq!(
+        acquire(Some("wrong"), false, false, None).err().unwrap(),
+        "ownership lease identity changed; preserve work"
+    );
+    let peer = acquire(Some(&id), false, false, None).unwrap().unwrap();
+    assert!(acquire(None, false, true, None).unwrap().is_none());
+    assert_eq!(
+        acquire(None, false, true, Some(Duration::from_millis(3)))
+            .err()
+            .unwrap(),
+        format!(
+            "ownership remains busy at {}; kernel ownership was not expired",
+            file.display()
+        )
+    );
+    drop(peer);
+    assert!(acquire(None, false, true, None).unwrap().is_none());
+    reader.stable().unwrap();
+    let original = tmp.path().join("original");
+    fs::rename(&file, &original).unwrap();
+    fs::write(&file, b"replacement").unwrap();
+    assert_eq!(reader.id(), id);
+    assert_eq!(
+        reader.stable().unwrap_err(),
+        "held ownership lease identity changed"
+    );
+    assert!(acquire(Some(&id), false, true, None).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"replacement");
+    drop(reader);
+    assert!(
+        Lease::acquire(&original, Some(&id), false, true, None)
+            .unwrap()
+            .is_some()
+    );
+    let link = tmp.path().join("link");
+    symlink(&original, &link).unwrap();
+    assert!(Lease::acquire(&link, None, false, true, None).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn directory_leases_share_only_the_original_physical_directory() {
+    use policy::DirectoryLease;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("stage");
+    let acquire = |exclusive, wait| DirectoryLease::acquire(&dir, exclusive, wait);
+    fs::create_dir(&dir).unwrap();
+    let held = DirectoryLease::shared(&dir).unwrap();
+    let peer = acquire(false, None).unwrap().unwrap();
+    assert!(acquire(true, None).unwrap().is_none());
+    drop(peer);
+    assert_eq!(
+        acquire(true, Some(Duration::ZERO)).err().unwrap(),
+        format!(
+            "ownership remains busy at {}; kernel ownership was not expired",
+            dir.display()
+        )
+    );
+    held.stable().unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        held.stable().unwrap_err(),
+        "held ownership lease identity changed"
+    );
+    assert!(acquire(true, None).unwrap().is_some());
+    assert!(
+        DirectoryLease::acquire(&moved, true, None)
+            .unwrap()
+            .is_none()
+    );
+    drop(held);
+    assert!(
+        DirectoryLease::acquire(&moved, true, None)
+            .unwrap()
+            .is_some()
+    );
+    fs::remove_dir(&dir).unwrap();
+    symlink(&moved, &dir).unwrap();
+    assert!(DirectoryLease::shared(&dir).is_err());
+    assert!(
+        acquire(false, None)
+            .err()
+            .unwrap()
+            .starts_with("directory ownership ")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn lease_wait_sleeps_only_on_contention_and_keeps_the_first_stop() {
     use policy::LeaseEvent::*;
     let mut io = Feed {

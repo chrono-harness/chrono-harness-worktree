@@ -14,6 +14,51 @@ pub(crate) fn lease_identity(expected: Option<&str>, observed: &str) -> (accepte
 {
     match expected { Some(value) => value == observed, None => true }
 }
+
+enum FileRequest<'a, W> {
+    Ordinary { expected: Option<&'a str>, create: bool, exclusive: bool, wait: Option<W> },
+    Private,
+}
+
+fn acquire_file<'a, F, W, T, O, L>(request: FileRequest<'a, W>, open: O, lock: L)
+    -> (out: Result<Option<T>, String>)
+    where O: FnOnce(Option<&'a str>, bool, u32) -> Result<F, String>,
+          L: FnOnce(F, Option<&'a str>, bool, bool, Option<W>) -> Result<Option<T>, String>,
+    requires
+        forall|id:Option<&'a str>, create:bool, mode:u32| open.requires((id,create,mode)),
+        forall|f:F, id:Option<&'a str>, x:bool, w:Option<W>| lock.requires((f,id,false,x,w)),
+    ensures match request {
+        FileRequest::Ordinary { expected, create, exclusive, wait } =>
+            (out.is_err() && open.ensures((expected,create,0o666),Err(out->Err_0))) ||
+            (exists|f:F| #[trigger] open.ensures((expected,create,0o666),Ok(f)) &&
+                lock.ensures((f,expected,false,exclusive,wait),out)),
+        FileRequest::Private =>
+            (out.is_err() && open.ensures((None,true,0o600),Err(out->Err_0))) ||
+            (exists|f:F| #[trigger] open.ensures((None,true,0o600),Ok(f)) &&
+                lock.ensures((f,None,false,true,None),out)),
+    },
+{
+    let (expected, create, mode, exclusive, wait) = match request {
+        FileRequest::Ordinary { expected, create, exclusive, wait } =>
+            (expected, create, 0o666u32, exclusive, wait),
+        FileRequest::Private => (None, true, 0o600u32, true, None),
+    };
+    let file = open(expected, create, mode)?;
+    assert(open.ensures((expected,create,mode),Ok(file)));
+    lock(file, expected, false, exclusive, wait)
+}
+
+fn acquire_directory<F, W, T, L>(opened: Result<F, String>, exclusive: bool, wait: Option<W>, lock: L)
+    -> (out: Result<Option<T>, String>)
+    where L: FnOnce(F, Option<&str>, bool, bool, Option<W>) -> Result<Option<T>, String>,
+    requires forall|f:F| lock.requires((f,None,true,exclusive,wait)),
+    ensures match opened {
+        Err(e) => out == Err(e),
+        Ok(f) => lock.ensures((f,None,true,exclusive,wait),out),
+    },
+{
+    lock(opened?, None, true, exclusive, wait)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -50,7 +95,7 @@ pub(crate) fn identity(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Lease {
+pub struct Lease {
     file: File,
     path: PathBuf,
     id: String,
@@ -148,22 +193,37 @@ impl Lease {
         policy::held_lease(lease, Lease::stable)
     }
 
-    // verus-boundary 12d221e4a58e0415d9d43754fd8e5a46e529c4020062cb715d336246329af0ec Open the regular-file mode with native permissions and forward expected identity, exclusivity and wait to lock.
-    pub(crate) fn acquire(
+    // verus-boundary f924be2500bfb781ba0de8d3697f891c0fae8b11c35dd3365e6751ac01044ab4 Open the regular-file mode with native permissions and forward expected identity, exclusivity and wait to lock.
+    pub fn acquire(
         path: &Path,
         expected: Option<&str>,
         create: bool,
         exclusive: bool,
         wait: Option<Duration>,
     ) -> Result<Option<Self>, String> {
-        let file = Self::open_lease_file(path, expected, create, 0o666)?;
-        Self::lock(file, path, expected, false, exclusive, wait)
+        acquire_file(
+            FileRequest::Ordinary {
+                expected,
+                create,
+                exclusive,
+                wait,
+            },
+            |id, create, mode| Self::open_lease_file(path, id, create, mode),
+            |file, id, directory, exclusive, wait| {
+                Self::lock(file, path, id, directory, exclusive, wait)
+            },
+        )
     }
 
-    // verus-boundary 8c1983b8b6b872df0a2bf8e28783762c43e41c5c6f79e8e578c2300144fa7cc8 Request a new private lease file with mode 0600 and immediate exclusive locking.
+    // verus-boundary a6a228579256876f3b85d3f00bac508d079f95352e9acf766131f1ea6e864752 Request a new private lease file with mode 0600 and immediate exclusive locking.
     pub(crate) fn private_file(path: &Path) -> Result<Option<Self>, String> {
-        let file = Self::open_lease_file(path, None, true, 0o600)?;
-        Self::lock(file, path, None, false, true, None)
+        acquire_file(
+            FileRequest::Private,
+            |id, create, mode| Self::open_lease_file(path, id, create, mode),
+            |file, id, directory, exclusive, wait| {
+                Self::lock(file, path, id, directory, exclusive, wait)
+            },
+        )
     }
 
     // verus-boundary 4de39a7e2c348c646222ae56a53efe54b313ebdcebf440b422ef6a7464ed793d Supply no-follow nonblocking OpenOptions, creation errors and original diagnostics to open_ownership.
@@ -214,8 +274,8 @@ impl Lease {
         Self::held(file, path, id, false)
     }
 
-    // verus-boundary fea1aacb90ba2a671e50bee9583ccd257f5a1cd2749ac2da1f984924211049be Supply native path metadata and device/inode rendering to stable_ownership.
-    pub(crate) fn stable(&self) -> Result<(), String> {
+    // verus-boundary 441c4b523e025fb10f985f6de4a93d6a692c7e9eb1e386529391e631312bf699 Supply native path metadata and device/inode rendering to stable_ownership.
+    pub fn stable(&self) -> Result<(), String> {
         let metadata = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
         policy::stable_ownership(
             self.directory,
@@ -233,14 +293,14 @@ impl Lease {
         })
     }
 
-    // verus-boundary f3ab83f0336b4c367937f8d09bd35926d8a7f52b4a23fc5ecc885be4d61e33a2 Borrow the native identity captured at lock acquisition.
-    pub(crate) fn id(&self) -> &str {
+    // verus-boundary dbfc085872b18b5a5a6afc0af08f69f0b2cc4d34f68e426962eab4195d1bfe27 Borrow the native identity captured at lock acquisition.
+    pub fn id(&self) -> &str {
         &self.id
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct DirectoryLease(Lease);
+pub struct DirectoryLease(Lease);
 
 #[cfg(not(verus_keep_ghost))]
 impl DirectoryLease {
@@ -254,8 +314,8 @@ impl DirectoryLease {
         })
     }
 
-    // verus-boundary 576ea009032ea53f5edf64e6c305bc8905dd1acb22d10b05997fd7e38beb4c83 Pass the native directory to the shared blocking lock.
-    pub(crate) fn shared(path: &Path) -> Result<Self, String> {
+    // verus-boundary a23005c4b21e804b66174a7bb8313dae984d133297b27a65607e7bdcd80931e0 Pass the native directory to the shared blocking lock.
+    pub fn shared(path: &Path) -> Result<Self, String> {
         Self::blocking(path, false)
     }
     // verus-boundary a33481d3e8300bc44098bf0c33cf3d1eae0fd162ecf7d9033d8163794f707e97 Open the no-follow directory, use locking_mode and pass the acquired directory to Lease::held.
@@ -271,8 +331,8 @@ impl DirectoryLease {
         Lease::held(file, path, id, true).map(Self)
     }
 
-    // verus-boundary bd82c334a19754d23e7cf82965b050a4d36b2e200bd2288a37470a1a7ebc47be Supply a no-follow directory handle and caller wait policy to the kernel lease loop.
-    pub(crate) fn acquire(
+    // verus-boundary 99420fd6e813a815609aa4b6b7ae33858b773d794840d78de0496a7673d10706 Supply a no-follow directory handle and caller wait policy to the kernel lease loop.
+    pub fn acquire(
         path: &Path,
         exclusive: bool,
         wait: Option<Duration>,
@@ -281,12 +341,18 @@ impl DirectoryLease {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
-            .map_err(|e| format!("directory ownership {}: {e}", path.display()))?;
-        Lease::lock(directory, path, None, true, exclusive, wait).map(|lease| lease.map(Self))
+            .map_err(|e| format!("directory ownership {}: {e}", path.display()));
+        acquire_directory(
+            directory,
+            exclusive,
+            wait,
+            |file, id, dir, exclusive, wait| Lease::lock(file, path, id, dir, exclusive, wait),
+        )
+        .map(|lease| lease.map(Self))
     }
 
-    // verus-boundary b659062afe0f74711eae102225906973fe7d5ffb25360c9f0103caa0cca6e230 Forward the held directory lease to the native path stability check.
-    pub(crate) fn stable(&self) -> Result<(), String> {
+    // verus-boundary aa56993a7b36aaa14e4848777d583be15ebb1a7c47471b1da16b1528d8551335 Forward the held directory lease to the native path stability check.
+    pub fn stable(&self) -> Result<(), String> {
         self.0.stable()
     }
 }

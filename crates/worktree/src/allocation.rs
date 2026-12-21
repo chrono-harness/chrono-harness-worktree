@@ -627,6 +627,32 @@ pub fn initialized<T,F>(valid:bool, child:F) -> (out:Result<T,String>)
     child()
 }
 
+fn initialization_name(directory:&str, digest:&str) -> (name:String)
+    ensures name@ == directory@ + "/"@ + digest@ + ".lock"@,
+{
+    let mut name = directory.to_string();
+    name.push_str("/");
+    name.push_str(digest);
+    name.push_str(".lock");
+    name
+}
+
+fn lock_parent<P,M>(parent:Option<P>, private:bool, make:M) -> (out:Result<(),String>)
+    where M:FnOnce(P,u32)->Result<(),String>,
+    requires parent.is_some() ==> make.requires((parent->Some_0,if private {0o700u32} else {0o777u32})),
+    ensures match parent {
+        None => out.is_err() && (out->Err_0)@ ==
+            if private { "invalid host lease parent"@ } else { "invalid lock parent"@ },
+        Some(p) => make.ensures((p,if private {0o700u32} else {0o777u32}),out),
+    },
+{
+    match parent {
+        None => Err(if private { "invalid host lease parent".to_string() }
+            else { "invalid lock parent".to_string() }),
+        Some(p) => make(p,if private {0o700u32} else {0o777u32}),
+    }
+}
+
 pub fn acquire_pair<T,W,C,I>(wait:bool, blocking:W, attempt:C, initialize:I) -> (out:Result<(T,T),String>)
     where W:FnOnce()->Result<T,String>, C:FnOnce()->Result<Option<T>,String>, I:FnOnce()->Result<Option<T>,String>,
     requires wait ==> blocking.requires(()), !wait ==> attempt.requires(()), initialize.requires(()),
@@ -807,7 +833,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-pub use native::head_timestamp;
+pub use native::{Policy as AllocationPolicy, head_timestamp};
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
@@ -836,7 +862,7 @@ mod native {
 
     #[derive(Clone, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Policy {
+    pub struct Policy {
         namespace: String,
         pub(crate) kinds: Vec<String>,
         pins: Vec<String>,
@@ -1564,12 +1590,21 @@ mod native {
         )
     }
 
-    // verus-boundary 9eca61b11dea53cf01b63011c9b35c735008b0b811a493707b504f5866dccdfe Create the parent of the no_symlink_parents result using the native filesystem.
+    // verus-boundary 1c6b63293a9b86ae4537dfff1d4931d3a080994907039f9b9a20b8cddf45f5c4 Supply the checked parent and recursive Unix creation to lock_parent for the ordinary lock.
     pub(crate) fn lock_path(common: &Path, relative: &str) -> Result<PathBuf, String> {
         let path = no_symlink_parents(common, relative)?;
-        fs::create_dir_all(path.parent().ok_or("invalid lock parent")?)
-            .map_err(|e| e.to_string())?;
+        super::lock_parent(path.parent(), false, create_parent)?;
         Ok(path)
+    }
+
+    // verus-boundary 42cad7a744084033b86262b57eaebbbcefbd1ae0bd9d37a0090db88e77c8368e Create the native directory tree with the requested mode subject to umask.
+    fn create_parent(dir: &Path, mode: u32) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(mode)
+            .create(dir)
+            .map_err(|e| e.to_string())
     }
 
     // verus-boundary d49d0b24f411eda9facdc6edd5c53b66a1e3423f5bc7f867149d65fe18ffc2b0 Pass the validated lock path to the existing nonblocking Lease acquisition.
@@ -1577,9 +1612,9 @@ mod native {
         Lease::acquire(&lock_path(common, relative)?, None, true, true, None)
     }
 
-    // verus-boundary 4c31a8dc3098e3193f85ae704f781c2d8dc03d4dc286715d5dadf4c2c8b36cc2 Encode SHA256 of the native path bytes in the declared lock directory.
+    // verus-boundary 03f25e77851d4495bff6d3f50a9595420ee763e94eb4b11e8783544ce67cda7d Encode SHA256 of the native path bytes in the declared lock directory.
     fn initialization_relative(directory: &str, path: &Path) -> String {
-        format!("{}/{}.lock", directory, sha256(path.as_os_str().as_bytes()))
+        super::initialization_name(directory, &sha256(path.as_os_str().as_bytes()))
     }
 
     // verus-boundary 3c69fab388b8d5224416f2047923c954bcf36a207f7f9eec168dc3b6a048dedc Resolve the per-path lock with initialization_relative and private_lease.
@@ -1591,16 +1626,11 @@ mod native {
         private_lease(common, &initialization_relative(directory, path))
     }
 
-    // verus-boundary 19c99228479d50afee26b3244256627a1aea69804b1b89bb30a6cae97c1cdbc4 Create the private parent with mode 0700 below no_symlink_parents and acquire the native private file lease.
+    // verus-boundary ccb9ce0f154bbdddd930d8eb4d22b5057527ad710c1a13f4ecfb68c82b18e994 Create the private parent with mode 0700 below no_symlink_parents and acquire the native private file lease.
     fn private_lease(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
-        use std::os::unix::fs::DirBuilderExt;
-        let lock = no_symlink_parents(common, relative)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(lock.parent().ok_or("invalid host lease parent")?)
-            .map_err(|e| e.to_string())?;
-        Lease::private_file(&lock)
+        let path = no_symlink_parents(common, relative)?;
+        super::lock_parent(path.parent(), true, create_parent)?;
+        Lease::private_file(&path)
     }
 
     impl Policy {
@@ -1621,8 +1651,8 @@ mod native {
         ) -> Result<Option<Lease>, String> {
             initialization_lock(common, &self.initialization_locks, path)
         }
-        // verus-boundary 385efca531372c0ed63b71bae1074cef03b0ce3cfbb71bb3d7ed1e998287e1dc Supply blocking, nonblocking and physical checkout lease calls to acquire_pair.
-        pub(crate) fn checkout_leases(
+        // verus-boundary 4610ed964eb7a87a2f19fc079a47cd7ba527cf022634a346b17a5a4468c51088 Supply blocking, nonblocking and physical checkout lease calls to acquire_pair.
+        pub fn checkout_leases(
             &self,
             common: &Path,
             path: &Path,
