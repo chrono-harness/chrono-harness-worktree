@@ -668,7 +668,7 @@ pub fn cleanup_policy<F>(observed:&[u8], expected:&[u8], base:Option<&str>, conf
         out.is_err() && out->Err_0@=="cleanup checkout or committed policy changed"@
     } else { match base { None => out==Ok(()), Some(b)=>confirm.ensures((b,),out) } },
 {
-    if !crate::facts::equal_bytes(observed,expected) {
+    if !super::facts::equal_bytes(observed,expected) {
         return Err("cleanup checkout or committed policy changed".to_string());
     }
     match base { None=>Ok(()), Some(b)=>confirm(b) }
