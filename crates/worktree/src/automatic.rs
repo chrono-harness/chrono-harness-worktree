@@ -7057,8 +7057,8 @@ impl ExplicitCleanup {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5b18bd702da036a1ea969a2d4ea7e6f1de05a283f46132ee7518687d8d09177 Write the admitted disposal time, status, owner cache release and cleanup path into the native ledger.
-fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
+// verus-boundary 547da9aab64465f3559a5e388a14931bd9b2b7c22e3552afe746d51db823ec48 Write the admitted disposal time, status, owner cache release and cleanup path into the native ledger.
+pub fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
     entry.disposed_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -16883,6 +16883,22 @@ fn lifecycle_row() -> serde_json::Value {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn missing_explicit_owner_preserves_the_entire_terminal_entry() {
+    let mut row = lifecycle_row();
+    row["status"] = serde_json::json!("terminal");
+    row["enrollment"]["pending_explicit_cleanup"] =
+        serde_json::json!({"path":"original","token":"token","terminal":"binding"});
+    let mut entry: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
+    let before = serde_json::to_value(&entry).unwrap();
+    assert_eq!(
+        policy::mark_explicit_disposed(&mut entry, "original"),
+        Err("missing enrollment owner".into())
+    );
+    assert_eq!(serde_json::to_value(&entry).unwrap(), before);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn terminal_generations_bind_handoff_and_release_only_the_terminal_reference() {
     use serde_json::{Value, json};
     let tmp = tempfile::tempdir().unwrap();
