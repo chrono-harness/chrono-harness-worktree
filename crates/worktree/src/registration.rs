@@ -2,6 +2,70 @@
 use vstd::prelude::*;
 
 verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+pub enum ClientMode<R> {
+    Standalone,
+    Registered(R),
+}
+
+impl<R> ClientMode<R> {
+    pub(crate) fn registered(&self) -> (out: Option<&R>)
+        ensures match self {
+            Self::Standalone => out == None,
+            Self::Registered(client) => out == Some(client),
+        },
+    {
+        match self {
+            Self::Standalone => None,
+            Self::Registered(client) => Some(client),
+        }
+    }
+}
+
+/// The entry can be a selector. Keep it separate from the selected configuration.
+pub struct RegistryInputs<C,V> {
+    pub(crate) client: C,
+    entry: String,
+    config: V,
+    filemap: V,
+    projects: V,
+    workflow: V,
+}
+
+impl<C,V> RegistryInputs<C,V> {
+    pub closed spec fn documents(&self) -> (String,V,V,V,V) {
+        (self.entry, self.config, self.filemap, self.projects, self.workflow)
+    }
+
+    fn from_documents(client: C, entry: &str, filemap: V, documents: (V,V,V)) -> (out: Self)
+        ensures out.client == client, out.documents().0@ == entry@, out.documents().2 == filemap,
+            out.documents().1 == documents.0, out.documents().3 == documents.1, out.documents().4 == documents.2,
+    {
+        let (config, projects, workflow) = documents;
+        Self { client, entry: entry.to_string(), config, filemap, projects, workflow }
+    }
+
+    pub fn entry_path(&self) -> (out: &str)
+        ensures out@ == self.documents().0@,
+    { self.entry.as_str() }
+
+    pub fn config(&self) -> (out: &V)
+        ensures *out == self.documents().1,
+    { &self.config }
+
+    pub fn filemap(&self) -> (out: &V)
+        ensures *out == self.documents().2,
+    { &self.filemap }
+
+    pub fn projects(&self) -> (out: &V)
+        ensures *out == self.documents().3,
+    { &self.projects }
+
+    pub fn workflow(&self) -> (out: &V)
+        ensures *out == self.documents().4,
+    { &self.workflow }
+}
+
 pub(crate) fn same_config(selected: &str, reply: &str) -> (same: bool)
     ensures same == (selected@ == reply@),
 {
@@ -57,15 +121,11 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone)]
-pub(crate) enum Client {
-    Standalone,
-    Registered(Registered),
-}
+pub type Client = ClientMode<Registered>;
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone)]
-pub(crate) struct Registered {
+pub struct Registered {
     root: PathBuf,
     command: CommandSpec,
     digest: String,
@@ -124,14 +184,6 @@ impl Client {
                 }))
             },
         )
-    }
-
-    // verus-boundary 64cbe607c5f40d4fc9e25465fac669ea084979606964d29fef8b6c27664edf29 Borrow the registered variant payload as an optional reference for registration_route.
-    fn registered(&self) -> Option<&Registered> {
-        match self {
-            Self::Standalone => None,
-            Self::Registered(client) => Some(client),
-        }
     }
 
     // verus-boundary 288e94b8f2cbf8804e3a350f70f7b3226b690e289588e284bdabf83e9b33594e Supply JSON rows, component splitting and relative path observations to recover_entries, artifact_directory and register_directory.
@@ -307,18 +359,11 @@ impl Registered {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Registrations {
-    pub(crate) client: Arc<Client>,
-    entry: String,
-    config: Value,
-    filemap: Value,
-    projects: Value,
-    workflow: Value,
-}
+pub type Registrations = RegistryInputs<Arc<Client>, Value>;
 
 #[cfg(not(verus_keep_ghost))]
 impl Registrations {
-    // verus-boundary 0085e4fe47599d1e777c03561c7c5d44c45524cd1c58d55f05d56262fe9ce872 Supply native document lookups, snapshot query and JSON registry fields to registration_route, load_registries and registry_document.
+    // verus-boundary 28d6859c7a01f20540d0c6bd68d55db74aa60c82c8549574f66a6f1c18912a26 Bind the native snapshot query and JSON lookups to registration_route and load_registries, retaining the returned FILEMAP in from_documents.
     pub(crate) fn load(
         client: Arc<Client>,
         mut documents: BTreeMap<String, Value>,
@@ -358,7 +403,7 @@ impl Registrations {
                 )?)
             },
         )?;
-        let (config, projects, workflow) = policy::load_registries(
+        let documents = policy::load_registries(
             &mut documents,
             selected,
             &view.effective_config,
@@ -372,33 +417,6 @@ impl Registrations {
                 Ok((documents, value))
             },
         )?;
-        Ok(Self {
-            client,
-            entry: entry.into(),
-            config,
-            filemap: view.filemap,
-            projects,
-            workflow,
-        })
-    }
-    // verus-boundary e7bbd7bbd84fe63772e719df9127c4a66879975750405d1035a7239db94f2dec Borrow the selected entry path from the native snapshot.
-    pub(crate) fn entry_path(&self) -> &str {
-        &self.entry
-    }
-    // verus-boundary babdffa4bca8da01589229099d48d152bed26c4092448f7ccbe9edee150f4791 Borrow the validated configuration JSON document.
-    pub(crate) fn config(&self) -> &Value {
-        &self.config
-    }
-    // verus-boundary 7922d11fb99a658060b902a7811150ab9d554c19e5935939a1487ec65271baef Borrow the fixed FILEMAP JSON document.
-    pub(crate) fn filemap(&self) -> &Value {
-        &self.filemap
-    }
-    // verus-boundary 2f2404fdefd8a9ec71bf7e51e901eeb166d9c079ab89b8f09c34719e732c3b25 Borrow the projects JSON document consumed by load_registries.
-    pub(crate) fn projects(&self) -> &Value {
-        &self.projects
-    }
-    // verus-boundary 255c63273aa381f1e645331f1ea40c64cdd0dcb6aca467eed1aa0a8ef20c8ced Borrow the workflow JSON document consumed by load_registries.
-    pub(crate) fn workflow(&self) -> &Value {
-        &self.workflow
+        Ok(Self::from_documents(client, entry, view.filemap, documents))
     }
 }

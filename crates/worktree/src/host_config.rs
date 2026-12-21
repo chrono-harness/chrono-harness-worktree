@@ -2,6 +2,20 @@
 use vstd::prelude::*;
 
 verus! {
+fn selected_document<'a,V,F>(selected: &'a str, take: F) -> (out: Result<V,String>)
+    where F: FnOnce(&'a str) -> Option<V>,
+    requires take.requires((selected,)),
+    ensures match out {
+        Ok(value) => take.ensures((selected,),Some(value)),
+        Err(error) => take.ensures((selected,),None) && error@ == "missing selected configuration"@,
+    },
+{
+    match take(selected) {
+        Some(value) => Ok(value),
+        None => Err("missing selected configuration".to_string()),
+    }
+}
+
 pub(crate) fn direct_target(selector_field: bool, schema_version: Option<u64>, historical: bool) -> (valid: bool)
     ensures valid == (!selector_field && (schema_version == Some(5u64)
         || (historical && (schema_version == Some(3u64) || schema_version == Some(4u64))))),
@@ -175,17 +189,15 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Resolved {
+pub struct Resolved {
     pub(crate) selected: String,
     pub(crate) values: BTreeMap<String, Value>,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Resolved {
-    // verus-boundary 6e6da1e3851911b3e90978be28e378ab0fc1901114b88bc324dbdb0b5cc7e1a5 Remove the selected JSON document from the fixed native map.
-    pub(crate) fn into_selected(mut self) -> Result<Value, String> {
-        self.values
-            .remove(&self.selected)
-            .ok_or("missing selected configuration".into())
+    // verus-boundary f4ee40aa224efcfdefce8a519729b3ebafd7131dbfab74f3d686c688abdd14f3 Supply the fixed native map removal to selected_document.
+    pub fn into_selected(mut self) -> Result<Value, String> {
+        selected_document(&self.selected, |path| self.values.remove(path))
     }
 }
 
@@ -242,8 +254,8 @@ fn select(entry: &str, policy: &Value) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 819d7bd1997231c3027b8280cd9376a8fcd215ab41340abac649489d0ed0aa24 Read and decode the entry and optional policy_target document, store their JSON values and supply the selected schema to direct_policy.
-pub(crate) fn read_policy(
+// verus-boundary f92b568b6b4858cb4434fde814e6671cd7dfaf18b740a6c07a56c048e7d8bb6a Read and decode the entry and optional policy_target document, store their JSON values and supply the selected schema to direct_policy.
+pub fn read_policy(
     entry: &str,
     historical: bool,
     mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,

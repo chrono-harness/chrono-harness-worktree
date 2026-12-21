@@ -20,7 +20,12 @@ use std::{
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
-    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let home = if env::args().nth(1).as_deref() == Some("worktree-inputs-v1") {
+        // Registration receives PATH only. Its fixed root is the mock's host directory.
+        env::current_dir().unwrap()
+    } else {
+        PathBuf::from(env::var_os("HOME").unwrap())
+    };
     let plan: Vec<Value> =
         serde_json::from_slice(&fs::read(home.join("git-plan")).unwrap()).unwrap();
     let mut stdin = String::new();
