@@ -26,6 +26,363 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn service_queue_retries_interruptions_and_stops_at_the_first_failure() {
+    use policy::{Hint::*, service_queue};
+    struct Socket {
+        events: std::collections::VecDeque<policy::Hint>,
+        batches: Vec<usize>,
+        fail_round: bool,
+    }
+    impl policy::QueueIo for Socket {
+        fn read_hint(&mut self, peek: bool) -> policy::Hint {
+            if peek {
+                return Received;
+            }
+            self.events.pop_front().expect("read beyond first stop")
+        }
+        fn execute_round(&mut self, batch: usize) -> Result<(), String> {
+            self.batches.push(batch);
+            if self.fail_round {
+                Err("round".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut socket = Socket {
+        events: [
+            Interrupted,
+            Received,
+            Interrupted,
+            Empty,
+            Received,
+            Failed("socket".into()),
+            Received,
+            Empty,
+            Empty,
+        ]
+        .into(),
+        batches: Vec::new(),
+        fail_round: false,
+    };
+    assert_eq!(service_queue(&mut socket, true), Ok(true));
+    assert!(socket.batches.is_empty());
+    assert_eq!(service_queue(&mut socket, false), Err("socket".into()));
+    assert_eq!(socket.batches, [1]);
+    assert_eq!(socket.events.len(), 3);
+    socket.fail_round = true;
+    assert_eq!(service_queue(&mut socket, false), Err("round".into()));
+    assert_eq!(socket.events.len(), 1);
+    assert_eq!(socket.batches, [1, 1]);
+    let (receiver, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    sender.send(&[]).unwrap();
+    let mut rounds = 0;
+    chrono_worktree::serve_maintenance_socket(&receiver, || {
+        rounds += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rounds, 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_checks_descriptor_and_queue_before_waiting() {
+    use policy::{inherited_socket, launch_descriptors, queued_service, secure_socket};
+    assert_eq!(
+        launch_descriptors(5, false, 0),
+        Err("launch_activate_socket failed")
+    );
+    assert_eq!(
+        launch_descriptors(0, false, 1),
+        Err("activation returned no socket descriptors")
+    );
+    for n in [0, 2] {
+        assert!(launch_descriptors(0, true, n).is_err());
+    }
+    assert_eq!(launch_descriptors(0, true, 1), Ok(()));
+    assert_eq!(inherited_socket(Some(17), 17, Some("1")), Ok(3));
+    for (pid, n) in [
+        (None, Some("1")),
+        (Some(18), Some("1")),
+        (Some(17), Some("2")),
+        (Some(17), None),
+    ] {
+        assert!(inherited_socket(pid, 17, n).is_err());
+    }
+    assert_eq!(
+        secure_socket(-1, || panic!("set flags"), || "get".into()),
+        Err("get".into())
+    );
+    assert_eq!(secure_socket(0, || -1, || "set".into()), Err("set".into()));
+    assert_eq!(
+        queued_service(
+            Ok(7),
+            |_| Err("invalid".into()),
+            |_| panic!("peek"),
+            |_| panic!("wait")
+        ),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        queued_service(Ok(7), |_| Ok(()), |_| Ok(false), |_| panic!("empty")),
+        Ok(())
+    );
+    assert_eq!(
+        queued_service(Ok(7), |_| Ok(()), |_| Ok(true), |_| Err("lease".into())),
+        Err("lease".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_arguments_and_lease_preserve_the_first_error() {
+    use policy::{round_executor, service_binding, service_options, wake_result};
+    let args = ["service", "--config", "c", "--host-root", "root"].map(String::from);
+    assert_eq!(
+        service_options(&args, 1, (None, None)),
+        Ok((Some(&args[4]), Some(&args[2])))
+    );
+    for (suffix, error) in [
+        (&["--unknown"][..], "invalid service argument"),
+        (&["--unknown", "x"][..], "unknown service argument"),
+        (&["--config", "d"][..], "invalid service argument"),
+    ] {
+        let mut input = args.to_vec();
+        input.extend(suffix.iter().map(|s| s.to_string()));
+        assert_eq!(service_options(&input, 1, (None, None)), Err(error));
+    }
+    assert_eq!(
+        service_binding(Err("registration".into()), 1, || panic!("blob"), true),
+        Err("registration".into())
+    );
+    for (bytes, state) in [(true, false), (false, true)] {
+        assert!(service_binding(Ok(()), 1, || Ok(bytes), state).is_err());
+    }
+    assert_eq!(
+        round_executor(
+            Some(7),
+            true,
+            |_| Err("lease".into()),
+            || -> Result<Option<u8>, _> { panic!("reacquire") }
+        ),
+        Err("lease".into())
+    );
+    assert!(round_executor(Some(7), false, |_| panic!("stable"), || Ok(Some(1))).is_err());
+    let (hint, round) = wake_result(Err("offline".into()));
+    assert_eq!(hint.as_deref(), Some("offline"));
+    assert!(round.is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_retry_needs_every_field_of_the_failed_locked_cleanup() {
+    use policy::{locked_cleanup, retry_attachment, terminal_binding};
+    for invalid in 0..=14 {
+        let ok = locked_cleanup(
+            invalid != 0,
+            if invalid == 1 {
+                "old"
+            } else {
+                "chrono-worktree-report/v1"
+            },
+            if invalid == 2 { "start" } else { "cleanup" },
+            if invalid == 3 { "success" } else { "failed" },
+            invalid != 4,
+            invalid != 5,
+            invalid != 6,
+            invalid != 7,
+            invalid != 8,
+            invalid != 9,
+            invalid != 10,
+            invalid != 11,
+            invalid != 12,
+            invalid != 13,
+        );
+        let outcome = retry_attachment(
+            Err("unlocked".into()),
+            Some(1),
+            Some(2),
+            Some(3),
+            |t, a, r| {
+                assert_eq!((t, a, r), (1, 2, 3));
+                Ok(ok)
+            },
+            |a| {
+                assert_eq!(invalid, 14);
+                assert_eq!(a, 2);
+                Err("retry".into())
+            },
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            if invalid == 14 { "retry" } else { "unlocked" }
+        );
+    }
+    for (terminal, attempt, receipt) in [
+        (None, Some(2), Some(3)),
+        (Some(1), None, Some(3)),
+        (Some(1), Some(2), None),
+    ] {
+        assert_eq!(
+            retry_attachment(
+                Err("unlocked".into()),
+                terminal,
+                attempt,
+                receipt,
+                |_, _, _| panic!("read"),
+                |_| panic!("retry")
+            ),
+            Err("unlocked".into())
+        );
+    }
+    assert_eq!(
+        terminal_binding(true, || Err("handoff".into()), || panic!("fallback")),
+        Err("handoff".into())
+    );
+    assert_eq!(
+        terminal_binding(false, || panic!("handoff"), || true),
+        Ok(true)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_reprotects_the_failed_address_before_observing_the_next() {
+    use policy::{cleanup_disposition, drain_address, drain_enrollments};
+    let calls = drain_enrollments(
+        Vec::new(),
+        3,
+        |mut v, i| {
+            v.push((i, "observe"));
+            v
+        },
+        |mut v, i| {
+            v.push((i, "reopen"));
+            (v, if i == 1 { Err("failed".into()) } else { Ok(()) })
+        },
+        |mut v, i, e| {
+            assert_eq!(e, "failed");
+            v.push((i, "protect"));
+            v
+        },
+    );
+    assert_eq!(
+        calls,
+        [
+            (0, "observe"),
+            (0, "reopen"),
+            (1, "observe"),
+            (1, "reopen"),
+            (1, "protect"),
+            (2, "observe"),
+            (2, "reopen")
+        ]
+    );
+    assert_eq!(
+        drain_address(
+            0,
+            Err("restore".into()),
+            |_| panic!("drain"),
+            |_| panic!("retire")
+        ),
+        Err("restore".into())
+    );
+    assert_eq!(
+        drain_address(0, Ok(()), |_| Err("drain".into()), |_| panic!("retire")),
+        Err("drain".into())
+    );
+    assert_eq!(
+        drain_address(
+            0,
+            Ok(()),
+            |i| Ok((i + 1, vec![])),
+            |i| {
+                assert_eq!(i, 1);
+                Err("retire".into())
+            }
+        ),
+        Err("retire".into())
+    );
+    assert_eq!(
+        cleanup_disposition(true, false, false),
+        ("preserved", false, true)
+    );
+    assert_eq!(
+        cleanup_disposition(false, true, true),
+        ("preserved", false, false)
+    );
+    assert_eq!(
+        cleanup_disposition(false, false, false),
+        ("failed", true, true)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_preserves_unsafe_stores_and_runs_independent_owners_in_order() {
+    use policy::{
+        host_maintenance, linked_access, linked_probe, linked_result, linked_sweep,
+        physical_retention, producer_receipt,
+    };
+    assert!(physical_retention(Ok(false)).is_err());
+    assert_eq!(physical_retention(Err((true, "gone".into()))), Ok(false));
+    assert_eq!(
+        linked_probe(Ok(()), || Ok(false), || Ok(false)),
+        Ok(Some("not-adopted"))
+    );
+    assert_eq!(linked_probe(Ok(()), || Ok(false), || Ok(true)), Ok(None));
+    assert_eq!(
+        linked_probe(Ok(()), || Err("probe".into()), || panic!("workspace")),
+        Err("probe".into())
+    );
+    assert_eq!(linked_access(true, || panic!("probe")), Ok(None));
+    assert_eq!(linked_result("absent", || panic!("sweep")), Ok("absent"));
+    let (calls, result) = linked_sweep(
+        Vec::new(),
+        |mut v| {
+            v.push("captures");
+            v
+        },
+        |mut v| {
+            v.push("logs");
+            v
+        },
+        |mut v| {
+            v.push("retention");
+            (v, Ok(false))
+        },
+    );
+    assert_eq!(calls, ["captures", "logs", "retention"]);
+    assert_eq!(linked_result("ready", || result), Ok("no-adopted-storage"));
+    assert_eq!(
+        linked_result("ready", || Err("store".into())),
+        Err("store".into())
+    );
+    assert_eq!(
+        host_maintenance(0, || panic!("stable"), || panic!("run")),
+        Ok(())
+    );
+    assert_eq!(
+        host_maintenance(1, || Err("changed".into()), || panic!("run")),
+        Err("changed".into())
+    );
+    let recorded = std::cell::Cell::new(false);
+    assert_eq!(
+        producer_receipt(
+            "failed",
+            || recorded.set(true),
+            || {
+                assert!(recorded.get());
+                "producer".into()
+            }
+        ),
+        Err("producer".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn inventory_writes_charge_the_newline_and_commit_only_complete_rows() {
     use chrono_worktree::write_inventory_record as record;
     use serde_json::json;

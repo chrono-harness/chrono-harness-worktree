@@ -271,6 +271,573 @@ pub fn validate_activation_sequence<S, T, Q, E, A, M, U, B, D>(source: S,
     };
     check_activation_path(state, named, value, metadata, user, binding, describe)
 }
+
+pub enum Hint { Received, Interrupted, Empty, Failed(String) }
+#[cfg(verus_keep_ghost)]
+pub enum QueueOp { Read(bool,Hint), Execute(usize,Result<(),String>) }
+#[cfg(verus_keep_ghost)]
+pub enum QueueState { Pending(usize), Due(usize), Stop(Result<bool,String>), Invalid }
+
+/// The ghost history records observations and the actual owner results. A
+/// finite run has finitely many datagrams and interruptions before it stops.
+/// No wall-clock bound or termination of an unending sender is assumed.
+pub trait QueueIo {
+    spec fn history(&self) -> Seq<QueueOp>;
+    spec fn remaining(&self) -> nat;
+
+    fn read_hint(&mut self, peek: bool) -> (event: Hint)
+        ensures final(self).history() == old(self).history().push(QueueOp::Read(peek,event)),
+            final(self).remaining() <= old(self).remaining(),
+            event is Received || event is Interrupted ==> final(self).remaining() < old(self).remaining();
+
+    fn execute_round(&mut self, batch: usize) -> (out: Result<(),String>)
+        requires 0 < batch <= 64,
+        ensures final(self).history() == old(self).history().push(QueueOp::Execute(batch,out)),
+            final(self).remaining() <= old(self).remaining();
+}
+
+pub open spec fn queue_transition(state: QueueState, op: QueueOp, peek: bool) -> QueueState {
+    match (state,op) {
+        (QueueState::Pending(n), QueueOp::Read(mode,hint)) if mode == peek => match hint {
+            Hint::Received => if peek { QueueState::Stop(Ok(true)) }
+                else if n == 63 { QueueState::Due(64) } else { QueueState::Pending((n+1) as usize) },
+            Hint::Interrupted => QueueState::Pending(n),
+            Hint::Empty => if n == 0 { QueueState::Stop(Ok(false)) } else { QueueState::Due(n) },
+            Hint::Failed(e) => QueueState::Stop(Err(e)),
+        },
+        (QueueState::Due(n), QueueOp::Execute(m,out)) if n == m => match out {
+            Ok(()) => QueueState::Pending(0),
+            Err(e) => QueueState::Stop(Err(e)),
+        },
+        _ => QueueState::Invalid,
+    }
+}
+
+pub open spec fn replay_queue(history: Seq<QueueOp>, start: int, peek: bool) -> QueueState
+    decreases history.len(),
+{
+    if history.len() == 0 || history.len() <= start { QueueState::Pending(0) }
+    else { queue_transition(replay_queue(history.drop_last(),start,peek),history.last(),peek) }
+}
+
+proof fn queue_append(history: Seq<QueueOp>, op: QueueOp, start: int, peek: bool)
+    requires start <= history.len(),
+    ensures replay_queue(history.push(op),start,peek) ==
+        queue_transition(replay_queue(history,start,peek),op,peek),
+{
+    assert(history.push(op).drop_last() =~= history);
+    assert(history.push(op).last() == op);
+}
+
+pub fn service_queue<I:QueueIo>(io: &mut I, peek: bool) -> (out: Result<bool,String>)
+    ensures replay_queue(final(io).history(),old(io).history().len() as int,peek) == QueueState::Stop(out),
+        final(io).history().take(old(io).history().len() as int) == old(io).history(),
+        final(io).history().len() > old(io).history().len(),
+        !peek ==> out != Ok(true),
+{
+    let ghost initial = io.history();
+    let ghost start = initial.len() as int;
+    let mut received = 0usize;
+    assert(initial.take(start) =~= initial);
+    loop
+        invariant received < 64, peek ==> received == 0,
+            initial == old(io).history(), start == initial.len(), start <= io.history().len(),
+            io.history().take(start) == initial,
+            replay_queue(io.history(),start,peek) == QueueState::Pending(received),
+        decreases io.remaining(), received,
+    {
+        let ghost before = io.history();
+        let hint = io.read_hint(peek);
+        proof {
+            queue_append(before,QueueOp::Read(peek,hint),start,peek);
+            assert(io.history().take(start) =~= initial);
+        }
+        match hint {
+            Hint::Interrupted => continue,
+            Hint::Failed(e) => return Err(e),
+            Hint::Empty => if !maintenance_has_events(received) { return Ok(false); },
+            Hint::Received => {
+                if peek { return Ok(true); }
+                received += 1;
+                if received < 64 { continue; }
+            },
+        }
+        let ghost batch = io.history();
+        assert(replay_queue(batch,start,peek) == QueueState::Due(received));
+        let result = io.execute_round(received);
+        proof {
+            queue_append(batch,QueueOp::Execute(received,result),start,peek);
+            assert(io.history().take(start) =~= initial);
+        }
+        result?;
+        received = 0;
+    }
+}
+
+pub fn launch_descriptors(result: i32, provided: bool, count: usize)
+    -> (out: Result<(),&'static str>)
+    ensures out == if result != 0 { Err("launch_activate_socket failed") }
+        else if !provided { Err("activation returned no socket descriptors") }
+        else if count != 1 { Err("maintenance activation requires exactly one socket") }
+        else { Ok(()) },
+{
+    if result != 0 { return Err("launch_activate_socket failed"); }
+    if !provided { return Err("activation returned no socket descriptors"); }
+    if count != 1 { return Err("maintenance activation requires exactly one socket"); }
+    Ok(())
+}
+
+pub fn inherited_socket(pid: Option<u32>, own: u32, fds: Option<&str>)
+    -> (out: Result<i32,String>)
+    ensures if pid == Some(own) && fds.is_some() && fds.unwrap()@ == "1"@ { out == Ok(3) }
+        else { out.is_err() && out.unwrap_err()@ == "service requires one OS-owned activation socket"@ },
+{
+    if pid == Some(own) {
+        if let Some(count) = fds {
+            if count == "1" { return Ok(3); }
+        }
+    }
+    Err("service requires one OS-owned activation socket".to_string())
+}
+
+pub fn secure_socket<S,E>(flags: i32, set: S, error: E) -> (out: Result<(),String>)
+    where S: FnOnce() -> i32, E: FnOnce() -> String,
+    requires set.requires(()), error.requires(()),
+    ensures match out {
+        Ok(()) => flags != -1 && exists|rc:i32| #[trigger] set.ensures((),rc) && rc != -1,
+        Err(e) => error.ensures((),e) && (flags == -1 || set.ensures((),(-1) as i32)),
+    },
+{
+    if flags == -1 || set() == -1 { return Err(error()); }
+    Ok(())
+}
+
+pub fn queued_service<T,V,P,R>(socket: Result<T,String>, validate: V, pending: P, run: R)
+    -> (out: Result<(),String>)
+    where V: FnOnce(&T) -> Result<(),String>, P: FnOnce(&T) -> Result<bool,String>,
+        R: FnOnce(&T) -> Result<(),String>,
+    requires forall|s:&T| validate.requires((s,)) && pending.requires((s,)) && run.requires((s,)),
+    ensures match socket {
+        Err(e) => out == Err(e),
+        Ok(s) => (out.is_err() && validate.ensures((&s,),out)) ||
+            (validate.ensures((&s,),Ok(())) && (
+                (out.is_err() && pending.ensures((&s,),Err(out->Err_0))) ||
+                (pending.ensures((&s,),Ok(false)) && out == Ok(())) ||
+                (pending.ensures((&s,),Ok(true)) && run.ensures((&s,),out)))),
+    },
+{
+    let s = socket?;
+    validate(&s)?;
+    if pending(&s)? { run(&s)?; }
+    Ok(())
+}
+
+pub fn round_reference<E: FnOnce() -> String>(emitted: Result<(),String>, status: &str, failure: E)
+    -> (out: Result<(),String>)
+    requires failure.requires(()),
+    ensures match emitted {
+        Err(e) => out == Err(e),
+        Ok(()) => if status@ == "maintained"@ { out == Ok(()) }
+            else { out.is_err() && failure.ensures((),out->Err_0) },
+    },
+{
+    emitted?;
+    if status != "maintained" { return Err(failure()); }
+    Ok(())
+}
+
+pub type ServiceOptions<'a> = (Option<&'a String>,Option<&'a String>);
+
+pub open spec fn service_arguments<'a>(args: Seq<String>, i: nat, previous: ServiceOptions<'a>)
+    -> Result<ServiceOptions<'a>,&'static str>
+    decreases args.len() - i,
+{
+    if i >= args.len() { Ok(previous) }
+    else if i + 1 == args.len() { Err("invalid service argument") }
+    else if args[i as int]@ == "--host-root"@ {
+        if previous.0.is_some() { Err("invalid service argument") }
+        else { service_arguments(args,i+2,(Some(&args[(i+1) as int]),previous.1)) }
+    } else if args[i as int]@ == "--config"@ {
+        if previous.1.is_some() { Err("invalid service argument") }
+        else { service_arguments(args,i+2,(previous.0,Some(&args[(i+1) as int]))) }
+    } else { Err("unknown service argument") }
+}
+
+/// At most two successful steps, regardless of input length.
+pub fn service_options<'a>(args: &'a [String], i: usize, previous: ServiceOptions<'a>)
+    -> (out: Result<ServiceOptions<'a>,&'static str>)
+    ensures out == service_arguments(args@,i as nat,previous),
+    decreases args.len() - i,
+{
+    if i >= args.len() { return Ok(previous); }
+    if i + 1 == args.len() { return Err("invalid service argument"); }
+    let key = args[i].as_str();
+    let value = &args[i+1];
+    let next = if key == "--host-root" {
+        if previous.0.is_some() { return Err("invalid service argument"); }
+        (Some(value),previous.1)
+    } else if key == "--config" {
+        if previous.1.is_some() { return Err("invalid service argument"); }
+        (previous.0,Some(value))
+    } else { return Err("unknown service argument"); };
+    service_options(args,i+2,next)
+}
+
+pub fn service_binding<T,F:FnOnce() -> Result<bool,String>>(registered: Result<(),String>, policy: T, committed: F, same_state: bool)
+    -> (out: Result<Option<T>,String>)
+    requires committed.requires(()),
+    ensures match registered {
+        Err(e) => out == Err(e),
+        Ok(()) => match out {
+            Ok(Some(p)) => committed.ensures((),Ok(true)) && same_state && p == policy,
+            Ok(None) => false,
+            Err(e) => committed.ensures((),Err(e)) ||
+                ((committed.ensures((),Ok(false)) || (committed.ensures((),Ok(true)) && !same_state))
+                    && e@ == "maintenance policy differs from committed coordinator ownership"@),
+        },
+    },
+{
+    registered?;
+    if !committed()? || !same_state {
+        return Err("maintenance policy differs from committed coordinator ownership".to_string());
+    }
+    Ok(Some(policy))
+}
+
+/// Absent policy alone is insufficient: input workspaces also need a sweep.
+pub fn linked_probe<P,W>(root: Result<(),(bool,String)>, policy: P, workspaces: W)
+    -> (out: Result<Option<&'static str>,String>)
+    where P: FnOnce() -> Result<bool,String>, W: FnOnce() -> Result<bool,String>,
+    requires policy.requires(()), workspaces.requires(()),
+    ensures match root {
+        Err((absent,e)) => out == if absent { Ok(Some("absent")) } else { Err(e) },
+        Ok(()) => match out {
+            Err(e) => policy.ensures((),Err(e)) ||
+                (policy.ensures((),Ok(false)) && workspaces.ensures((),Err(e))),
+            Ok(None) => policy.ensures((),Ok(true)) ||
+                (policy.ensures((),Ok(false)) && workspaces.ensures((),Ok(true))),
+            Ok(Some(s)) => s@ == "not-adopted"@ && policy.ensures((),Ok(false)) && workspaces.ensures((),Ok(false)),
+        },
+    },
+{
+    match root {
+        Err((true,_)) => return Ok(Some("absent")),
+        Err((false,e)) => return Err(e),
+        Ok(()) => (),
+    }
+    if !policy()? && !workspaces()? { return Ok(Some("not-adopted")); }
+    Ok(None)
+}
+
+/// Check every field used to re-open an attachment with a failed cleanup's lock.
+pub fn locked_cleanup(receipt_path: bool, schema: &str, operation: &str, status: &str,
+    automatic: bool, coordinator: bool, config: bool, destination: bool, branch: bool,
+    base: bool, head: bool, report_path: bool, token: bool, terminal: bool)
+    -> (valid: bool)
+    ensures valid == (receipt_path && schema@ == "chrono-worktree-report/v1"@ &&
+        operation@ == "cleanup"@ && status@ == "failed"@ && automatic && coordinator && config &&
+        destination && branch && base && head && report_path && token && terminal),
+{
+    receipt_path && schema == "chrono-worktree-report/v1" && operation == "cleanup"
+        && status == "failed" && automatic && coordinator && config && destination
+        && branch && base && head && report_path && token && terminal
+}
+
+pub fn terminal_binding<H:FnOnce() -> Result<bool,String>,R:FnOnce() -> bool>(
+    handoff: bool, verify: H, receipt: R) -> (out: Result<bool,String>)
+    requires verify.requires(()), receipt.requires(()),
+    ensures if handoff { verify.ensures((),out) }
+        else { out.is_ok() && receipt.ensures((),out->Ok_0) },
+{
+    if handoff { verify() } else { Ok(receipt()) }
+}
+
+pub fn retry_attachment<T,A,R,V,F>(unlocked: Result<(),String>, terminal: Option<T>,
+    attempt: Option<A>, receipt: Option<R>, verify: V, retry: F)
+    -> (out: Result<(),String>)
+    where A: Copy, V: FnOnce(T,A,R) -> Result<bool,String>, F: FnOnce(A) -> Result<(),String>,
+    requires forall|t:T,a:A,r:R| verify.requires((t,a,r)), forall|a:A| retry.requires((a,)),
+    ensures match unlocked {
+        Ok(()) => out == Ok(()),
+        Err(e) => match (terminal,attempt,receipt) {
+            (Some(t),Some(a),Some(r)) =>
+                (out == Err(e) && verify.ensures((t,a,r),Ok(false))) ||
+                (out.is_err() && verify.ensures((t,a,r),Err(out->Err_0))) ||
+                (verify.ensures((t,a,r),Ok(true)) && retry.ensures((a,),out)),
+            _ => out == Err(e),
+        },
+    },
+{
+    let Err(error) = unlocked else { return Ok(()); };
+    let (Some(t),Some(a),Some(r)) = (terminal,attempt,receipt) else { return Err(error); };
+    if !verify(t,a,r)? { return Err(error); }
+    retry(a)
+}
+
+pub fn physical_retention(root: Result<bool,(bool,String)>) -> (out: Result<bool,String>)
+    ensures match root {
+        Ok(true) => out == Ok(true),
+        Ok(false) => out.is_err() && (out->Err_0)@ == "retention root is not a physical directory; preserve it"@,
+        Err((absent,e)) => out == if absent { Ok(false) } else { Err(e) },
+    },
+{
+    match root {
+        Ok(true) => Ok(true),
+        Ok(false) => Err("retention root is not a physical directory; preserve it".to_string()),
+        Err((true,_)) => Ok(false),
+        Err((false,e)) => Err(e),
+    }
+}
+
+pub fn scoped_coordinator(scoped: bool, primary: bool) -> (out: Result<(),String>)
+    ensures if scoped && !primary { out.is_err() && (out->Err_0)@ == "scoped maintenance requires a physical primary"@ }
+        else { out == Ok(()) },
+{
+    if scoped && !primary { Err("scoped maintenance requires a physical primary".to_string()) }
+    else { Ok(()) }
+}
+
+pub fn round_executor<T,L,S,A>(held: Option<L>, primary: bool, stable: S, acquire: A)
+    -> (out: Result<Option<T>,String>)
+    where S:FnOnce(L) -> Result<(),String>, A:FnOnce() -> Result<Option<T>,String>,
+    requires forall|l:L| stable.requires((l,)), acquire.requires(()),
+    ensures match held {
+        None => acquire.ensures((),out),
+        Some(l) => if !primary {
+            out.is_err() && (out->Err_0)@ == "maintenance service must run at the physical coordinator"@
+        } else { match out {
+            Ok(None) => stable.ensures((l,),Ok(())),
+            Err(e) => stable.ensures((l,),Err(e)),
+            _ => false,
+        } },
+    },
+{
+    if let Some(l) = held {
+        if !primary { return Err("maintenance service must run at the physical coordinator".to_string()); }
+        stable(l)?;
+        Ok(None)
+    } else { acquire() }
+}
+
+pub fn round_started(held: bool, acquired: bool) -> (out: bool)
+    ensures out == (held || acquired),
+{
+    held || acquired
+}
+
+pub fn wake_result(sent: Result<(),String>) -> (out: (Option<String>,Result<(),String>))
+    ensures match sent {
+        Ok(()) => out == (None::<String>,Ok::<(),String>(())),
+        Err(e) => out.0 == Some(e) && out.1.is_err() &&
+            (out.1->Err_0)@ == "maintenance executor busy; activation was not accepted; existing responsibilities retained"@,
+    },
+{
+    match sent {
+        Ok(()) => (None,Ok(())),
+        Err(e) => (Some(e),Err("maintenance executor busy; activation was not accepted; existing responsibilities retained".to_string())),
+    }
+}
+
+pub fn maintenance_attempt<T,E:FnOnce(&String) -> T>(result: Result<(T,Option<String>),String>, failed: E)
+    -> (out: (T,Option<String>))
+    requires forall|e:&String| failed.requires((e,)),
+    ensures match result {
+        Ok(pair) => out == pair,
+        Err(e) => failed.ensures((&e,),out.0) && out.1 == Some(e),
+    },
+{
+    match result { Ok(pair) => pair, Err(e) => (failed(&e),Some(e)) }
+}
+
+pub fn preserve_failures(failures: &mut Vec<String>, outcome: Result<Vec<String>,String>)
+    ensures final(failures)@ == match outcome {
+        Ok(errors) => old(failures)@ + errors@,
+        Err(e) => old(failures)@.push(e),
+    },
+{
+    match outcome {
+        Ok(mut errors) => failures.append(&mut errors),
+        Err(e) => failures.push(e),
+    }
+}
+
+pub fn maintenance_result<F:FnOnce() -> String>(count: usize, diagnostic: F) -> (out: Result<(),String>)
+    requires diagnostic.requires(()),
+    ensures if count == 0 { out == Ok(()) } else { out.is_err() && diagnostic.ensures((),out->Err_0) },
+{
+    if maintenance_complete(count) { Ok(()) } else { Err(diagnostic()) }
+}
+
+#[verifier::prophetic]
+pub open spec fn enrollment_step<S,O,D,P>(state: S, i: usize, observe: O, drain: D, protect: P, next: S) -> bool
+    where O:Fn(S,usize) -> S, D:Fn(S,usize) -> (S,Result<(),String>), P:Fn(S,usize,String) -> S,
+{
+    exists|seen:S,attempted:S,result:Result<(),String>|
+        #[trigger] observe.ensures((state,i),seen) && #[trigger] drain.ensures((seen,i),(attempted,result))
+        && match result {
+            Ok(()) => next == attempted,
+            Err(e) => protect.ensures((attempted,i,e),next),
+        }
+}
+
+/// Observation grants no effect authority. Always reopen for the actual drain;
+/// only a failed drain requires another current-ledger protection attempt.
+pub fn drain_enrollments<S,O,D,P>(initial: S, count: usize, observe: O, drain: D, protect: P)
+    -> (out: S)
+    where O:Fn(S,usize) -> S, D:Fn(S,usize) -> (S,Result<(),String>), P:Fn(S,usize,String) -> S,
+    requires forall|s:S,i:usize| i < count ==> observe.requires((s,i)) && drain.requires((s,i)),
+        forall|s:S,i:usize,e:String| i < count ==> protect.requires((s,i,e)),
+    ensures exists|states:Seq<S>| states.len() == count + 1 && states[0] == initial && states[count as int] == out &&
+        forall|i:usize| i < count ==> #[trigger] enrollment_step(states[i as int],i,observe,drain,protect,states[i as int+1]),
+{
+    let mut state = initial;
+    let mut i = 0usize;
+    let ghost mut states = seq![initial];
+    while i < count
+        invariant i <= count, states.len() == i + 1, states[0] == initial, states[i as int] == state,
+            forall|s:S,j:usize| j < count ==> observe.requires((s,j)) && drain.requires((s,j)),
+            forall|s:S,j:usize,e:String| j < count ==> protect.requires((s,j,e)),
+            forall|j:usize| j < i ==> #[trigger] enrollment_step(states[j as int],j,observe,drain,protect,states[j as int+1]),
+        decreases count - i,
+    {
+        let seen = observe(state,i);
+        let ghost observed = seen;
+        let (attempt,result) = drain(seen,i);
+        let ghost tried = attempt;
+        let ghost original = result;
+        assert(observe.ensures((state,i),observed));
+        assert(drain.ensures((observed,i),(tried,original)));
+        state = match result {
+            Ok(()) => attempt,
+            Err(e) => protect(attempt,i,e),
+        };
+        proof {
+            let prev = states;
+            assert(enrollment_step(prev[i as int],i,observe,drain,protect,state));
+            states = states.push(state);
+            assert forall|j:usize| j <= i implies
+                #[trigger] enrollment_step(states[j as int],j,observe,drain,protect,states[j as int+1]) by {
+                if j < i { assert(enrollment_step(prev[j as int],j,observe,drain,protect,prev[j as int+1])); }
+            }
+        }
+        i = next_enrollment(i,count).unwrap();
+    }
+    state
+}
+
+pub fn linked_candidate(coordinator: bool, entries: usize) -> (out: bool)
+    ensures out == (!coordinator && entries != 0),
+{
+    !coordinator && entries > 0
+}
+
+pub fn cleanup_disposition(busy: bool, remains_busy: bool, protected: bool)
+    -> (out: (&'static str,bool,bool))
+    ensures out.0@ == if busy || remains_busy { "preserved"@ } else { "failed"@ },
+        out.1 == (!busy && !remains_busy), out.2 == !protected,
+{
+    let defer = busy || remains_busy;
+    (if defer { "preserved" } else { "failed" }, !defer, !protected)
+}
+
+pub fn drain_address<S,D,R>(owner: S, restored: Result<(),String>, drain: D, retire: R)
+    -> (out: Result<Vec<String>,String>)
+    where D:FnOnce(S) -> Result<(S,Vec<String>),String>, R:FnOnce(S) -> Result<(),String>,
+    requires drain.requires((owner,)), forall|s:S| retire.requires((s,)),
+    ensures match restored {
+        Err(e) => out == Err(e),
+        Ok(()) => (out.is_err() && drain.ensures((owner,),Err(out->Err_0))) ||
+            (exists|s:S,errors:Vec<String>,r:Result<(),String>|
+                #[trigger] drain.ensures((owner,),Ok((s,errors))) && #[trigger] retire.ensures((s,),r) &&
+                out == match r { Ok(()) => Ok(errors), Err(e) => Err(e) }),
+    },
+{
+    restored?;
+    let (s,errors) = drain(owner)?;
+    assert(drain.ensures((owner,),Ok((s,errors))));
+    let result = retire(s);
+    assert(retire.ensures((s,),result));
+    result?;
+    Ok(errors)
+}
+
+pub fn linked_access<F: FnOnce() -> Result<&'static str,String>>(unprotected: bool, probe: F)
+    -> (out: Result<Option<&'static str>,String>)
+    requires !unprotected ==> probe.requires(()),
+    ensures if unprotected { out == Ok(None) } else { match out {
+        Ok(Some(s)) => probe.ensures((),Ok(s)),
+        Err(e) => probe.ensures((),Err(e)),
+        _ => false,
+    } },
+{
+    if unprotected { return Ok(None); }
+    Ok(Some(probe()?))
+}
+
+pub fn linked_sweep<S,A,L,R>(state: S, captures: A, logs: L, retention: R)
+    -> (out: (S,Result<bool,String>))
+    where A:FnOnce(S) -> S, L:FnOnce(S) -> S, R:FnOnce(S) -> (S,Result<bool,String>),
+    requires captures.requires((state,)), forall|s:S| logs.requires((s,)) && retention.requires((s,)),
+    ensures exists|c:S,l:S| #[trigger] captures.ensures((state,),c) &&
+        #[trigger] logs.ensures((c,),l) && retention.ensures((l,),out),
+{
+    let c = captures(state);
+    let ghost saved = c;
+    let l = logs(c);
+    let ghost logged = l;
+    let out = retention(l);
+    assert(captures.ensures((state,),saved));
+    assert(logs.ensures((saved,),logged));
+    assert(retention.ensures((logged,),out));
+    out
+}
+
+pub fn linked_result<F:FnOnce() -> Result<bool,String>>(status: &'static str, sweep: F)
+    -> (out: Result<&'static str,String>)
+    requires sweep.requires(()),
+    ensures if status@ != "ready"@ { out == Ok(status) }
+        else { match out {
+            Err(e) => sweep.ensures((),Err(e)),
+            Ok(s) => (s@ == "reported"@ && sweep.ensures((),Ok(true))) ||
+                (s@ == "no-adopted-storage"@ && sweep.ensures((),Ok(false))),
+        } },
+{
+    if status != "ready" { return Ok(status); }
+    if sweep()? { Ok("reported") } else { Ok("no-adopted-storage") }
+}
+
+pub fn producer_receipt<P:FnOnce() -> (),E:FnOnce() -> String>(status: &str, publish: P, failure: E)
+    -> (out: Result<(),String>)
+    requires publish.requires(()), failure.requires(()),
+    ensures publish.ensures((),()), if status@ == "cleaned"@ { out == Ok(()) }
+        else { out.is_err() && failure.ensures((),out->Err_0) },
+{
+    publish();
+    if status != "cleaned" { return Err(failure()); }
+    Ok(())
+}
+
+pub fn host_maintenance<V:FnOnce() -> Result<(),String>,R:FnOnce() -> ()>(
+    count: usize, stable: V, run: R) -> (out: Result<(),String>)
+    requires stable.requires(()), run.requires(()),
+    ensures if count == 0 { out == Ok(()) } else {
+        stable.ensures((),out) && (out == Ok(()) ==> run.ensures((),()))
+    },
+{
+    if count > 0 { stable()?; run(); }
+    Ok(())
+}
+
+pub fn enrollment_paths<T,F:FnOnce(&T) -> bool>(paths: Result<T,String>, complete: bool, includes: F)
+    -> (out: (Result<T,String>,bool,bool))
+    requires forall|t:&T| includes.requires((t,)),
+    ensures out.0 == paths, out.1 == (paths.is_ok() && complete),
+        match paths { Err(_) => out.2, Ok(p) => includes.ensures((&p,),!out.2) },
+{
+    let add_root = match &paths { Ok(p) => !includes(p), Err(_) => true };
+    let known = complete && paths.is_ok();
+    (paths,known,add_root)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -285,6 +852,7 @@ use std::os::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c5cab098e968ad8d60ef52b8512521ca8c444df04bce7304cc6469c11cb14ea5 Render the request-only JSON envelope with the coordinator path and caller reason.
 pub(super) fn handoff(inputs: &PolicyInputs, reason: &str) -> Value {
     value!({"schema":"chrono-maintenance-handoff/v1","reason":reason,
         "coordinator_root":inputs.policy.coordinator_root,"responsibility":"existing-owner-state",
@@ -293,12 +861,13 @@ pub(super) fn handoff(inputs: &PolicyInputs, reason: &str) -> Value {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f9610348ed7a3bd328dc4743ad960237ab2c04364d4529b580c57d33a4d79191 Bind adopted policy bytes, registration and the committed Git blob to service_binding.
 fn service_policy(r: &mut Runner, inputs: &PolicyInputs) -> Result<Option<ServicePolicy>, String> {
     let root = &inputs.policy.coordinator_root;
     let Some((policy, bytes)) = signal::adopted(root)? else {
         return Ok(None);
     };
-    start::registered_policy(
+    let registered = start::registered_policy(
         &start::registrations(
             r,
             root,
@@ -308,17 +877,22 @@ fn service_policy(r: &mut Runner, inputs: &PolicyInputs) -> Result<Option<Servic
         .0,
         signal::POLICY_PATH,
         &inputs.policy.state_directory,
-    )?;
-    if r.blob(root, &inputs.anchor_head, signal::POLICY_PATH)? != bytes
-        || policy.state_directory != inputs.anchor_policy.state_directory
-    {
-        return Err("maintenance policy differs from committed coordinator ownership".into());
-    }
-    Ok(Some(policy))
+    );
+    let same_state = policy.state_directory == inputs.anchor_policy.state_directory;
+    service_binding(
+        registered,
+        policy,
+        || {
+            r.blob(root, &inputs.anchor_head, signal::POLICY_PATH)
+                .map(|blob| blob == bytes)
+        },
+        same_state,
+    )
 }
 
 /// Singleton is independent of enrollment metadata and is never acquired by business.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 782cc8ab10a1126d44e848fdac87f5cdd275a65c175dba1f3fef70b21ef38e9f Create the validated native directory and join its maintenance lease filename.
 fn singleton_path(root: &Path, directory: &str) -> Result<PathBuf, String> {
     let directory = no_symlink_parents(root, directory.trim_end_matches('/'))?;
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -326,6 +900,7 @@ fn singleton_path(root: &Path, directory: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d38853ec3be456822e6f3ad326d0190dd7e38cc536adf71e2848e98d5bb6b59 Forward the explicit caller's root, trigger and optional consumer to round.
 pub(super) fn maintain(
     root: &Path,
     config_path: &str,
@@ -336,6 +911,7 @@ pub(super) fn maintain(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c94b34938293019e310936f60496e97c2a19001f9ee2029707e8f8037b5876d1 Forward the frozen scoped owner, scan and configuration bytes to round.
 pub(super) fn scoped_round(
     root: &Path,
     config_path: &str,
@@ -354,6 +930,7 @@ pub(super) fn scoped_round(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 10b49618ead69614866f4dd164edb0e1c40342128ddb40b48400ddc8e43ceef4 Bind report callbacks, native lease storage and scope paths to round_executor, wake_result and recover_entries.
 fn round(
     root: &Path,
     config_path: &str,
@@ -381,30 +958,30 @@ fn round(
         |r, report| {
             let inputs = PolicyInputs::load(r, root, config_path, &bytes)?
                 .ok_or("automatic cleanup is not opted in")?;
-            if scoped.is_some() && root != inputs.policy.coordinator_root {
-                return Err("scoped maintenance requires a physical primary".into());
-            }
+            let primary = root == inputs.policy.coordinator_root;
+            scoped_coordinator(scoped.is_some(), primary)?;
             let policy = service_policy(r, &inputs)?;
             report["maintenance_policy"] = value!(policy);
-            if let Some(held) = held {
-                if root != inputs.policy.coordinator_root.as_path() {
-                    return Err("maintenance service must run at the physical coordinator".into());
-                }
-                held.stable()?;
-            } else {
-                let lease_path = singleton_path(
-                    &inputs.policy.coordinator_root,
-                    &inputs.policy.state_directory,
-                )?;
-                *executor.borrow_mut() = Lease::acquire(&lease_path, None, true, true, None)?;
-            }
+            let acquired = round_executor(
+                held,
+                primary,
+                |lease| lease.stable(),
+                || {
+                    let lease_path = singleton_path(
+                        &inputs.policy.coordinator_root,
+                        &inputs.policy.state_directory,
+                    )?;
+                    Lease::acquire(&lease_path, None, true, true, None)
+                },
+            )?;
+            *executor.borrow_mut() = acquired;
             Ok((inputs.policy.coordinator_root.clone(), inputs))
         },
         |r, token, report, inputs| {
             inputs.report_source(report);
             report["invoking_root"] = value!(root);
             report["maintenance_trigger"] = value!(trigger);
-            if held.is_none() && executor.borrow().is_none() {
+            if !round_started(held.is_some(), executor.borrow().is_some()) {
                 // Do not claim a round or wait for the current executor.
                 // Suppression applies only to actual rounds, not this external hint.
                 report["round_started"] = value!(false);
@@ -412,19 +989,16 @@ fn round(
                     .ok_or("maintenance executor busy without adopted activation")?
                     .0
                     .socket_path(&inputs.policy.coordinator_root)?;
-                let sent = signal::send(&socket, b"explicit");
-                report["maintenance_request"] = match sent {
-                    Ok(()) => {
+                let (failure, result) = wake_result(signal::send(&socket, b"explicit"));
+                report["maintenance_request"] = match failure {
+                    None => {
                         value!({"accepted":true,"status":"requested","round_completion":"not-established"})
                     }
-                    Err(error) => {
+                    Some(error) => {
                         value!({"accepted":false,"status":"wake-failed","error":error,"round_completion":"not-established"})
                     }
                 };
-                if report["maintenance_request"]["accepted"] != true {
-                    return Err("maintenance executor busy; activation was not accepted; existing responsibilities retained".into());
-                }
-                return Ok(());
+                return result;
             }
             report["round_started"] = value!(true);
             if let Some((owner, scan, _)) = &scoped {
@@ -436,13 +1010,14 @@ fn round(
                     directory: &directory,
                     scope: root,
                 };
-                let mut paths = observation.enrollment_paths()?;
-                for row in r.inventory(root)? {
-                    paths.push(PathBuf::from(&row["worktree"]));
-                }
-                for path in paths {
-                    scan.admit(root, &path)?;
-                }
+                let paths = observation.enrollment_paths()?;
+                let registered = r.inventory(root)?;
+                crate::verified_lifecycle::recover_entries((), paths.len(), |(), i| {
+                    scan.admit(root, &paths[i])
+                })?;
+                crate::verified_lifecycle::recover_entries((), registered.len(), |(), i| {
+                    scan.admit(root, &PathBuf::from(&registered[i]["worktree"]))
+                })?;
             }
             run_round(
                 r,
@@ -457,29 +1032,32 @@ fn round(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e7aae57938e8ef62378f40550ce0af55ee34fd3a8907b320d777faaece57c5c8 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
 fn linked_retention_status(
     r: &mut Runner,
     token: &str,
     inputs: &PolicyInputs,
     path: &Path,
 ) -> Result<&'static str, String> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok("absent"),
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => {}
-    }
-    // Opening Inventory can create its namespace. Only inspect adoption here;
-    // absent policies need no attachment probes, and foreign roots get no writes.
-    let policy = no_symlink_parents(path, crate::retention::POLICY_PATH)?;
-    match fs::symlink_metadata(policy) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let stages = no_symlink_parents(path, crate::check_inputs::local_pair::WORKSPACES)?;
-            if !stages.try_exists().map_err(|e| e.to_string())? {
-                return Ok("not-adopted");
-            }
-        }
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => {}
+    let exists = |relative| {
+        no_symlink_parents(path, relative).and_then(|p| p.try_exists().map_err(|e| e.to_string()))
+    };
+    let probe = linked_probe(
+        fs::symlink_metadata(path)
+            .map(|_| ())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        || {
+            let policy = no_symlink_parents(path, crate::retention::POLICY_PATH)?;
+            crate::verified_lifecycle::removal_policy(
+                fs::symlink_metadata(policy)
+                    .map(|_| ())
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+            )
+        },
+        || exists(crate::check_inputs::local_pair::WORKSPACES),
+    )?;
+    if let Some(status) = probe {
+        return Ok(status);
     }
     let owner = Manager::open_metadata(
         r,
@@ -498,47 +1076,44 @@ fn linked_retention_status(
     };
     let head = r.oid(path, "HEAD")?;
     let entry = &owner.ledger.entries[index];
-    if let Err(unlocked_error) = owner.check_attachment(r, entry, &head, None) {
-        // A failed terminal disposal keeps its Git lock for the next recovery.
-        // The same enrolled checkout still needs its own retention sweep.
-        let Some(terminal) = entry.terminal.as_ref().filter(|t| t.head == head) else {
-            return Err(unlocked_error);
-        };
-        let Some(attempt) = entry.attempts.last() else {
-            return Err(unlocked_error);
-        };
-        let Some(receipt) = &attempt.receipt else {
-            return Err(unlocked_error);
-        };
-        let original = crate::document::decode::<Value>(&owner.receipt(receipt)?)?;
-        let terminal_matches = if let Some(handoff) = original.get("terminal_handoff") {
-            entry.terminal_handoff()?.as_ref() == Some(handoff)
-        } else {
-            original["terminal_receipt"] == value!(terminal.receipt)
-        };
-        if receipt.path != attempt.path
-            || original["schema"] != "chrono-worktree-report/v1"
-            || original["operation"] != "cleanup"
-            || original["status"] != "failed"
-            || original["automatic_cleanup"] != true
-            || original["source_root"] != value!(inputs.policy.coordinator_root)
-            || original["config_path"] != inputs.config_path
-            || original["destination"] != value!(path)
-            || original["branch_ref"] != entry.current_branch()
-            || original["base"] != head
-            || original["head"] != head
-            || original["report_path"] != attempt.path
-            || original["lock_reason"] != attempt.token
-            || !terminal_matches
-        {
-            return Err(unlocked_error);
-        }
-        owner.check_attachment(r, entry, &head, Some(&attempt.token))?;
-    }
+    let attempt = entry.attempts.last();
+    retry_attachment(
+        owner.check_attachment(r, entry, &head, None),
+        entry.terminal.as_ref().filter(|t| t.head == head),
+        attempt,
+        attempt.and_then(|a| a.receipt.as_ref()),
+        |terminal, attempt, receipt| {
+            let original = crate::document::decode::<Value>(&owner.receipt(receipt)?)?;
+            let handoff = original.get("terminal_handoff");
+            let terminal_matches = terminal_binding(
+                handoff.is_some(),
+                || Ok(entry.terminal_handoff()?.as_ref() == handoff),
+                || original["terminal_receipt"] == value!(terminal.receipt),
+            )?;
+            Ok(locked_cleanup(
+                receipt.path == attempt.path,
+                original["schema"].as_str().unwrap_or_default(),
+                original["operation"].as_str().unwrap_or_default(),
+                original["status"].as_str().unwrap_or_default(),
+                original["automatic_cleanup"] == true,
+                original["source_root"] == value!(inputs.policy.coordinator_root),
+                original["config_path"] == inputs.config_path,
+                original["destination"] == value!(path),
+                original["branch_ref"] == entry.current_branch(),
+                original["base"] == head,
+                original["head"] == head,
+                original["report_path"] == attempt.path,
+                original["lock_reason"] == attempt.token,
+                terminal_matches,
+            ))
+        },
+        |attempt| owner.check_attachment(r, entry, &head, Some(&attempt.token)),
+    )?;
     Ok("ready")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 146568f76afa858cb26057de9cae48d7b26ae0d0dd350952745decd2871db0d3 Adapt native diagnostics IO and per-error JSON to removal_policy and inventory_pass.
 fn maintain_logs(
     r: &Runner,
     coordinator: &Path,
@@ -549,10 +1124,13 @@ fn maintain_logs(
 ) {
     let scope = format!("runtime logs: {}", root.display());
     let expiry = (|| {
-        match fs::symlink_metadata(root.join(".chrono-harness/logging.json")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-            Ok(_) => (),
+        let adopted = crate::verified_lifecycle::removal_policy(
+            fs::symlink_metadata(root.join(".chrono-harness/logging.json"))
+                .map(|_| ())
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?;
+        if !adopted {
+            return Ok(None);
         }
         let selected = r
             .config
@@ -582,10 +1160,16 @@ fn maintain_logs(
     let result = match expiry {
         Ok(None) => return,
         Ok(Some(result)) => {
-            for error in &result.errors {
-                inventory.error(&scope, error);
-                failures.push(format!("{scope}: {error}"));
-            }
+            let _ = inventory::inventory_pass(
+                (inventory, failures),
+                result.errors.len(),
+                |(inventory, failures), i| {
+                    let error = &result.errors[i];
+                    inventory.error(&scope, error);
+                    failures.push(format!("{scope}: {error}"));
+                    (inventory, failures)
+                },
+            );
             value!({"source_root":root.to_str(),"log_retention":result})
         }
         Err(error) => {
@@ -599,31 +1183,33 @@ fn maintain_logs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 33d9607e93189a461bf44b9dc83a28f87be151edcdf83db2c571d83d76883142 Bind physical_retention and removal_policy to lstat and the streaming retention session.
 fn maintain_retention_inventory(
     root: &Path,
     inventory: &mut inventory::Report,
     owner: Option<&scope::Owner>,
 ) -> Result<Option<Value>, String> {
-    match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err("retention root is not a physical directory; preserve it".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            inventory.retention(root, value!({"kind":"source-result","status":"absent"}));
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
+    let present = physical_retention(
+        fs::symlink_metadata(root)
+            .map(|m| m.is_dir())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+    )?;
+    if !present {
+        inventory.retention(root, value!({"kind":"source-result","status":"absent"}));
+        return Ok(None);
     }
     let root = absolute(root, false)?;
-    match fs::symlink_metadata(root.join(".chrono-harness/retention.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            inventory.retention(
-                &root,
-                value!({"kind":"source-result","status":"not-adopted"}),
-            );
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => {}
+    let adopted = crate::verified_lifecycle::removal_policy(
+        fs::symlink_metadata(root.join(".chrono-harness/retention.json"))
+            .map(|_| ())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+    )?;
+    if !adopted {
+        inventory.retention(
+            &root,
+            value!({"kind":"source-result","status":"not-adopted"}),
+        );
+        return Ok(None);
     }
     let request = owner
         .map(scope::Owner::request)
@@ -641,6 +1227,7 @@ fn maintain_retention_inventory(
 /// Operations use the coordinator's committed configuration and execute directly
 /// with its process bounds. A failed owner cannot prevent subsequent owners.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 01968a89434f0ec69748561aebe1f403dd14964a65ec08611e040e7aa35d8184 Supply the ordered configuration map and bounded process observations to inventory_pass and maintenance_attempt.
 pub fn maintain_host_operations(
     root: &Path,
     config: &crate::Config,
@@ -650,47 +1237,56 @@ pub fn maintain_host_operations(
     if config.maintenance_operations.is_empty() {
         return;
     }
-    let mut results = serde_json::Map::new();
-    for (name, operation) in &config.maintenance_operations {
-        let attempt = (|| {
-            crate::document::relative_path(&operation.program)?;
-            let program = root.join(&operation.program);
-            let (digest, _) = crate::document::file_identity(&program)?;
-            let command = crate::process::CommandSpec {
-                program: program
-                    .to_str()
-                    .ok_or("maintenance executable path is not UTF-8")?
-                    .into(),
-                args: operation.args.clone(),
-                env: crate::start::environment(config)?.1,
-                timeout_seconds: config.timeout_seconds,
-                output_limit_bytes: config.output_limit_bytes,
-            };
-            let _custody = crate::retention::forward_scope()?;
-            let result = crate::process::run_process_observed(root, &command, &[], &digest)?;
-            let failure = match super::process_outcome(result.failure.as_ref(), result.exit_code) {
-                super::ProcessOutcome::Succeeded => None,
-                super::ProcessOutcome::Failed(error) => Some(error.clone()),
-                super::ProcessOutcome::NonzeroExit => Some(format!(
-                    "exit {} (signal {:?})",
-                    result.exit_code, result.exit_signal
-                )),
-            };
-            Ok::<_, String>((result.compact()?, failure))
-        })();
-        let (observation, failure) = match attempt {
-            Ok(result) => result,
-            Err(error) => (value!({"error":error}), Some(error)),
-        };
-        if let Some(error) = failure {
-            failures.push(format!("host operation {name}: {error}"));
-        }
-        results.insert(name.clone(), observation);
-    }
+    let (results, _, _) = inventory::inventory_pass(
+        (
+            serde_json::Map::new(),
+            failures,
+            config.maintenance_operations.iter(),
+        ),
+        config.maintenance_operations.len(),
+        |(mut results, failures, mut iter), _| {
+            let (name, operation) = iter.next().expect("fixed host operation map");
+            let attempt = (|| {
+                crate::document::relative_path(&operation.program)?;
+                let program = root.join(&operation.program);
+                let (digest, _) = crate::document::file_identity(&program)?;
+                let command = crate::process::CommandSpec {
+                    program: program
+                        .to_str()
+                        .ok_or("maintenance executable path is not UTF-8")?
+                        .into(),
+                    args: operation.args.clone(),
+                    env: crate::start::environment(config)?.1,
+                    timeout_seconds: config.timeout_seconds,
+                    output_limit_bytes: config.output_limit_bytes,
+                };
+                let _custody = crate::retention::forward_scope()?;
+                let result = crate::process::run_process_observed(root, &command, &[], &digest)?;
+                let failure =
+                    match super::process_outcome(result.failure.as_ref(), result.exit_code) {
+                        super::ProcessOutcome::Succeeded => None,
+                        super::ProcessOutcome::Failed(error) => Some(error.clone()),
+                        super::ProcessOutcome::NonzeroExit => Some(format!(
+                            "exit {} (signal {:?})",
+                            result.exit_code, result.exit_signal
+                        )),
+                    };
+                Ok::<_, String>((result.compact()?, failure))
+            })();
+            let (observation, failure) =
+                maintenance_attempt(attempt, |error| value!({"error":error}));
+            if let Some(error) = failure {
+                failures.push(format!("host operation {name}: {error}"));
+            }
+            results.insert(name.clone(), observation);
+            (results, failures, iter)
+        },
+    );
     report["maintenance_operations"] = Value::Object(results);
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4801c24574431f1eae0383eba043968d8e52a6a628971251766890296b16f342 Bind native owner leases and report fields to drain_enrollments, drain_address, retention phases, linked_sweep and host_maintenance.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -725,19 +1321,21 @@ fn run_round(
     }
     let mut unprotected = Vec::new();
     let mut linked_retention_roots = BTreeSet::new();
-    match retirement::resume_retired_addresses(inputs, &directory, &namespace, r, report) {
-        Ok(errors) => failures.extend(errors),
-        Err(error) => failures.push(error),
-    }
+    preserve_failures(
+        &mut failures,
+        retirement::resume_retired_addresses(inputs, &directory, &namespace, r, report),
+    );
     // Enumeration errors do not silently omit members or prevent independent producers.
     let mut namespace_complete = true;
-    let mut paths = match observation.enrollment_paths_observed(|row| {
+    let observed = observation.enrollment_paths_observed(|row| {
         namespace_complete = false;
         inventory.error("enrollment-namespace", row);
-    }) {
+    });
+    let (paths, namespace_complete, add_root) =
+        enrollment_paths(observed, namespace_complete, |paths| paths.contains(root));
+    let mut paths = match paths {
         Ok(paths) => paths,
         Err(error) => {
-            namespace_complete = false;
             inventory.error("enrollment-namespace", &error);
             failures.push(error);
             vec![]
@@ -745,74 +1343,25 @@ fn run_round(
     };
     // The committed coordinator policy declares its artifacts even before a
     // cache enrollment exists. Keep the original explicit-maintain observation.
-    if !paths.contains(root) {
+    if add_root {
         paths.push(root.clone());
         paths.sort();
     }
-    let mut position = 0;
-    while let Some(next) = next_enrollment(position, paths.len()) {
-        let path = &paths[position];
-        position = next;
-        // Observe adopted declarations, then DROP enrollment exclusion before footprint IO.
-        let snapshot = (|| {
-            let mut owner = Manager::open_metadata(
-                r,
-                root,
-                &inputs.config_path,
-                &inputs.anchor_config_bytes,
-                token,
-                path,
-                false,
-                false,
-                true,
-            )?
-            .ok_or("cleanup policy disappeared")?;
-            // A verified enrollment is the association; an empty admission or
-            // an inventory-only address cannot authorize a foreign store.
-            if path != root && !owner.ledger.entries.is_empty() {
-                linked_retention_roots.insert(path.clone());
-            }
-            owner.restore_absent_policy(r)?;
-            if crate::verified_lifecycle::enrolled_policy_required(owner.ledger.entries.len()) {
-                owner.adopt_cleanup_policy(r, true)?;
-            }
-            Ok::<_, String>(inventory::ArtifactSnapshot::from_owner(&owner))
-        })();
-        match snapshot {
-            Ok(snapshot) => inventory.artifacts(&snapshot),
-            Err(error) => {
-                inventory.error(&path.to_string_lossy(), &error);
-            }
-        }
-        // Every actual effect reopens the original owner and validates current identity,
-        // policy, lease, generation and source custody. Snapshots grant no permission.
-        let result = (|| {
-            let mut owner = Manager::open_metadata(
-                r,
-                root,
-                &inputs.config_path,
-                &inputs.anchor_config_bytes,
-                token,
-                path,
-                false,
-                false,
-                true,
-            )?
-            .ok_or("cleanup policy disappeared")?;
-            owner.restore_absent_policy(r)?;
-            observe_boundary("disposition", path);
-            let errors = owner.drain_entries(r, &exclude, report, true)?;
-            owner.retire_empty_address(r, report)?;
-            Ok::<_, String>(errors)
-        })();
-        match result {
-            Ok(errors) => failures.extend(errors),
-            Err(error) => {
-                // Reopen CURRENT durable metadata under its own lease. This
-                // validates identity and protects every declared original before
-                // returning, without interpreting the checkout's cleanup policy.
-                // A pre-drain ledger or footprint snapshot cannot establish that.
-                let protection = Manager::open_metadata(
+    let _ = drain_enrollments(
+        (
+            &mut *r,
+            &mut *report,
+            &mut inventory,
+            &mut failures,
+            &mut linked_retention_roots,
+            &mut unprotected,
+        ),
+        paths.len(),
+        |(r, report, inventory, failures, linked, unprotected), i| {
+            let path = &paths[i];
+            // Observe adopted declarations, then DROP enrollment exclusion before footprint IO.
+            let snapshot = (|| {
+                let mut owner = Manager::open_metadata(
                     r,
                     root,
                     &inputs.config_path,
@@ -821,69 +1370,154 @@ fn run_round(
                     path,
                     false,
                     false,
-                    false,
-                )
-                .and_then(|owner| owner.ok_or("cleanup policy disappeared".into()));
-                let original_protection = match protection {
-                    Ok(_) => value!({"status":"protected","source":"current-enrollment-ledger"}),
-                    Err(protection_error) => {
-                        unprotected.push(path.clone());
-                        value!({"status":"unknown","error":protection_error})
-                    }
-                };
-                let busy =
-                    error.contains("metadata is busy") || error.contains("metadata remains busy");
-                report["drain"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(value!({"path":path,
-                    "status":if busy {"preserved"} else {"failed"},"error":error,
-                    "original_protection":original_protection}));
-                if !busy {
-                    failures.push(format!("{}: {error}", path.display()));
+                    true,
+                )?
+                .ok_or("cleanup policy disappeared")?;
+                // A verified enrollment is the association; an empty admission or
+                // an inventory-only address cannot authorize a foreign store.
+                if linked_candidate(path == root, owner.ledger.entries.len()) {
+                    linked.insert(path.clone());
+                }
+                owner.restore_absent_policy(r)?;
+                if crate::verified_lifecycle::enrolled_policy_required(owner.ledger.entries.len()) {
+                    owner.adopt_cleanup_policy(r, true)?;
+                }
+                Ok::<_, String>(inventory::ArtifactSnapshot::from_owner(&owner))
+            })();
+            match snapshot {
+                Ok(snapshot) => inventory.artifacts(&snapshot),
+                Err(error) => {
+                    inventory.error(&path.to_string_lossy(), &error);
                 }
             }
-        }
-    }
-    for producer in inputs.anchor_policy.retained_producers.clone() {
-        // No enrollment metadata is held during producer IO or its full observation.
-        observe_boundary("producer", root);
-        producer.observe_inventory(inputs, &mut inventory);
-        let attempt = (|| {
-            let (config, bytes) = crate::configuration(root, &inputs.config_path)?;
-            let result = start::with_report(
+            (r, report, inventory, failures, linked, unprotected)
+        },
+        |(r, report, inventory, failures, linked, unprotected), i| {
+            let path = &paths[i];
+            // Every actual effect reopens the original owner and validates current identity,
+            // policy, lease, generation and source custody. Snapshots grant no permission.
+            let result = (|| {
+                let mut owner = Manager::open_metadata(
+                    r,
+                    root,
+                    &inputs.config_path,
+                    &inputs.anchor_config_bytes,
+                    token,
+                    path,
+                    false,
+                    false,
+                    true,
+                )?
+                .ok_or("cleanup policy disappeared")?;
+                let restored = owner.restore_absent_policy(r);
+                drain_address(
+                    (&mut owner, &mut *r, &mut *report),
+                    restored,
+                    |(owner, r, report)| {
+                        observe_boundary("disposition", path);
+                        let errors = owner.drain_entries(r, &exclude, report, true)?;
+                        Ok(((owner, r, report), errors))
+                    },
+                    |(owner, r, report)| owner.retire_empty_address(r, report),
+                )
+            })();
+            let outcome = result.map(|errors| failures.extend(errors));
+            (
+                (r, report, inventory, failures, linked, unprotected),
+                outcome,
+            )
+        },
+        |(r, report, inventory, failures, linked, unprotected), i, error| {
+            let path = &paths[i];
+            // Reopen CURRENT durable metadata under its own lease. This
+            // validates identity and protects every declared original before
+            // returning, without interpreting the checkout's cleanup policy.
+            // A pre-drain ledger or footprint snapshot cannot establish that.
+            let protection = Manager::open_metadata(
+                r,
                 root,
                 &inputs.config_path,
-                config,
-                &bytes,
-                "producer-cleanup",
-                "cleaned",
-                |r, _, report| {
-                    report["producer_objects"] = value!([]);
-                    producer.drain(inputs, r, report)
-                },
-            )?;
-            let path = result["report_path"]
-                .as_str()
-                .ok_or("producer drain report path")?;
-            let bytes = crate::recovery::state_bytes(root, path)?;
-            report["producer_drains"]
+                &inputs.anchor_config_bytes,
+                token,
+                path,
+                false,
+                false,
+                false,
+            )
+            .and_then(|owner| owner.ok_or("cleanup policy disappeared".into()));
+            let (status, failed, preserve) = cleanup_disposition(
+                error.contains("metadata is busy"),
+                error.contains("metadata remains busy"),
+                protection.is_ok(),
+            );
+            if preserve {
+                unprotected.push(path.clone());
+            }
+            let original_protection = match protection {
+                Ok(_) => value!({"status":"protected","source":"current-enrollment-ledger"}),
+                Err(protection_error) => {
+                    value!({"status":"unknown","error":protection_error})
+                }
+            };
+            report["drain"]
                 .as_array_mut()
                 .unwrap()
-                .push(value!({"producer":producer.id,
+                .push(value!({"path":path,
+                    "status":status,"error":error,
+                    "original_protection":original_protection}));
+            if failed {
+                failures.push(format!("{}: {error}", path.display()));
+            }
+            (r, report, inventory, failures, linked, unprotected)
+        },
+    );
+    let producers = &inputs.anchor_policy.retained_producers;
+    let _ = inventory::inventory_pass(
+        (&mut *report, &mut inventory, &mut failures),
+        producers.len(),
+        |(report, inventory, failures), i| {
+            let producer = &producers[i];
+            // No enrollment metadata is held during producer IO or its full observation.
+            observe_boundary("producer", root);
+            producer.observe_inventory(inputs, inventory);
+            let attempt = (|| {
+                let (config, bytes) = crate::configuration(root, &inputs.config_path)?;
+                let result = start::with_report(
+                    root,
+                    &inputs.config_path,
+                    config,
+                    &bytes,
+                    "producer-cleanup",
+                    "cleaned",
+                    |r, _, report| {
+                        report["producer_objects"] = value!([]);
+                        producer.drain(inputs, r, report)
+                    },
+                )?;
+                let path = result["report_path"]
+                    .as_str()
+                    .ok_or("producer drain report path")?;
+                let bytes = crate::recovery::state_bytes(root, path)?;
+                producer_receipt(
+                    result["status"].as_str().unwrap_or_default(),
+                    || {
+                        report["producer_drains"].as_array_mut().unwrap().push(
+                            value!({"producer":producer.id,
                 "status":result["status"],"error":result["error"],
                 "receipt":{"path":path,"sha256":sha256(&bytes)},
-                "input":crate::recovery::retained_input(root, path, &bytes, "receipt")}));
-            if result["status"] != "cleaned" {
-                return Err(format!("producer {}: {}", producer.id, result["error"]));
+                "input":crate::recovery::retained_input(root, path, &bytes, "receipt")}),
+                        );
+                    },
+                    || format!("producer {}: {}", producer.id, result["error"]),
+                )
+            })();
+            if let Err(error) = attempt {
+                inventory.error(&producer.id, &error);
+                failures.push(error);
             }
-            Ok::<_, String>(())
-        })();
-        if let Err(error) = attempt {
-            inventory.error(&producer.id, &error);
-            failures.push(error);
-        }
-    }
+            (report, inventory, failures)
+        },
+    );
     let (_, retention) = maintenance_retention_phase(
         (&mut inventory, &mut failures),
         namespace_complete,
@@ -927,7 +1561,10 @@ fn run_round(
         .as_ref()
         .map_or(86_400, |h| h.keep_seconds);
     let mut captures = Vec::new();
-    let mut expire_captures = |r: &mut Runner, path: &Path, failures: &mut Vec<String>| {
+    let expire_captures = |r: &mut Runner,
+                           path: &Path,
+                           failures: &mut Vec<String>,
+                           captures: &mut Vec<Value>| {
         match crate::check_inputs::local_pair::expire_input_workspaces(path, keep, |name| {
             inputs.anchor_stable(r)?;
             crate::artifact_disposal::source_safe(r, path, name)
@@ -937,7 +1574,7 @@ fn run_round(
             Err(error) => failures.push(format!("input workspaces {}: {error}", path.display())),
         }
     };
-    expire_captures(r, root, &mut failures);
+    expire_captures(r, root, &mut failures, &mut captures);
     let mut linked_retention = Vec::new();
     let mut runtime_logs = Vec::new();
     maintain_logs(
@@ -948,54 +1585,90 @@ fn run_round(
         &mut failures,
         &mut runtime_logs,
     );
-    for path in linked_retention_roots {
-        if unprotected.contains(&path) {
-            inventory.retention(
-                &path,
-                value!({"kind":"source-result","status":"preserved",
+    let count = linked_retention_roots.len();
+    let _ = inventory::inventory_pass(
+        (
+            linked_retention_roots.into_iter(),
+            &mut *r,
+            &mut inventory,
+            &mut failures,
+            &mut captures,
+            &mut runtime_logs,
+            &mut linked_retention,
+        ),
+        count,
+        |(mut iter, r, inventory, failures, captures, runtime_logs, linked_retention), _| {
+            let path = iter.next().expect("fixed linked roots");
+            let access = linked_access(unprotected.contains(&path), || {
+                linked_retention_status(r, token, inputs, &path)
+            });
+            if let Ok(None) = access {
+                inventory.retention(
+                    &path,
+                    value!({"kind":"source-result","status":"preserved",
                 "reason":"current enrollment original protection unavailable"}),
-            );
-            linked_retention.push(value!({"source_root":path,"status":"preserved",
+                );
+                linked_retention.push(value!({"source_root":path,"status":"preserved",
                 "reason":"current enrollment original protection unavailable"}));
-            continue;
-        }
-        // The linked owner protects its own outputs. Unknown coordinator
-        // originals defer the coordinator store, not independent linked stores.
-        // No enrollment metadata lease spans this retention IO.
-        let result = (|| {
-            let status = linked_retention_status(r, token, inputs, &path)?;
-            if status != "ready" {
-                inventory.retention(&path, value!({"kind":"source-result","status":status}));
-                return Ok(status);
+                return (
+                    iter,
+                    r,
+                    inventory,
+                    failures,
+                    captures,
+                    runtime_logs,
+                    linked_retention,
+                );
             }
-            expire_captures(r, &path, &mut failures);
-            maintain_logs(
-                r,
-                root,
-                &path,
-                &mut inventory,
-                &mut failures,
-                &mut runtime_logs,
-            );
-            let result = maintain_retention_inventory(&path, &mut inventory, None)?;
-            Ok::<_, String>(if result.is_some() {
-                "reported"
-            } else {
-                "no-adopted-storage"
-            })
-        })();
-        match result {
-            Ok(status) => linked_retention.push(value!({"source_root":path,
+            // Unknown coordinator originals do not block an independent linked store.
+            let result = access.and_then(|allowed| {
+                let status = allowed.expect("preserved address already returned");
+                if status != "ready" {
+                    inventory.retention(&path, value!({"kind":"source-result","status":status}));
+                }
+                linked_result(status, || {
+                    let (_, result) = linked_sweep(
+                        (&mut *r, &mut *inventory, &mut *failures),
+                        |(r, inventory, failures)| {
+                            expire_captures(r, &path, failures, captures);
+                            (r, inventory, failures)
+                        },
+                        |(r, inventory, failures)| {
+                            maintain_logs(r, root, &path, inventory, failures, runtime_logs);
+                            (r, inventory, failures)
+                        },
+                        |(r, inventory, failures)| {
+                            let result = maintain_retention_inventory(&path, inventory, None)
+                                .map(|v| v.is_some());
+                            ((r, inventory, failures), result)
+                        },
+                    );
+                    result
+                })
+            });
+            match result {
+                Ok(status) => linked_retention.push(value!({"source_root":path,
                 "status":status,
                 "original":"see complete_inventory"})),
-            Err(error) => {
-                let scope = format!("retention:{}", path.display());
-                inventory.error(&scope, &error);
-                failures.push(format!("{scope}: {error}"));
-                linked_retention.push(value!({"source_root":path,"status":"failed","error":error}));
+                Err(error) => {
+                    let scope = format!("retention:{}", path.display());
+                    inventory.error(&scope, &error);
+                    failures.push(format!("{scope}: {error}"));
+                    linked_retention
+                        .push(value!({"source_root":path,"status":"failed","error":error}));
+                }
             }
-        }
-    }
+            (
+                iter,
+                r,
+                inventory,
+                failures,
+                captures,
+                runtime_logs,
+                linked_retention,
+            )
+        },
+    );
     report["linked_output_retention"] = value!(linked_retention);
     report["input_workspace_retention"] = value!(captures);
     report["runtime_logs"] = value!(runtime_logs);
@@ -1007,11 +1680,12 @@ fn run_round(
         }
     }
     let coordinator_config: crate::Config = decode(&inputs.anchor_config_bytes)?;
-    if !coordinator_config.maintenance_operations.is_empty() {
-        match inputs.anchor_stable(r) {
-            Ok(()) => maintain_host_operations(root, &coordinator_config, report, &mut failures),
-            Err(error) => failures.push(format!("host maintenance configuration: {error}")),
-        }
+    if let Err(error) = host_maintenance(
+        coordinator_config.maintenance_operations.len(),
+        || inputs.anchor_stable(r),
+        || maintain_host_operations(root, &coordinator_config, report, &mut failures),
+    ) {
+        failures.push(format!("host maintenance configuration: {error}"));
     }
     inventory.worktrees(&observation, r, report, "after");
     if let Err(error) = inventory.finish(report) {
@@ -1019,15 +1693,14 @@ fn run_round(
     }
     report["cleanup_failures"] = value!(failures);
     report["owned_work_joined"] = value!(true); // All work above is synchronous; no children are detached.
-    if maintenance_complete(failures.len()) {
-        Ok(())
-    } else {
-        Err(format!("maintenance incomplete: {}", failures.join("; ")))
-    }
+    maintenance_result(failures.len(), || {
+        format!("maintenance incomplete: {}", failures.join("; "))
+    })
 }
 
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92e37ffb10bb2e403fb022a33cb548f9c27578b2eab360cb8264c67e5e589461 Bind launchd allocation and raw descriptor ownership or LISTEN environment to launch_descriptors and inherited_socket.
 fn activated_socket() -> Result<UnixDatagram, String> {
     #[cfg(target_os = "macos")]
     {
@@ -1042,25 +1715,23 @@ fn activated_socket() -> Result<UnixDatagram, String> {
         let mut count = 0;
         let result =
             unsafe { launch_activate_socket(c"Maintenance".as_ptr(), &mut fds, &mut count) };
-        if result != 0 {
-            return Err(format!("launch_activate_socket failed: {result}"));
-        }
-        if fds.is_null() {
-            return Err("activation returned no socket descriptors".into());
-        }
-        let descriptors = unsafe { std::slice::from_raw_parts(fds, count) };
-        if count != 1 {
-            for fd in descriptors {
+        let selection = launch_descriptors(result, !fds.is_null(), count);
+        if let Err(error) = selection {
+            if result != 0 {
+                return Err(format!("{error}: {result}"));
+            }
+            if !fds.is_null() {
+                let descriptors = unsafe { std::slice::from_raw_parts(fds, count) };
+                inventory::inventory_pass((), count, |(), i| unsafe {
+                    libc::close(descriptors[i]);
+                });
                 unsafe {
-                    libc::close(*fd);
+                    libc::free(fds.cast());
                 }
             }
-            unsafe {
-                libc::free(fds.cast());
-            }
-            return Err("maintenance activation requires exactly one socket".into());
+            return Err(error.into());
         }
-        let fd = descriptors[0];
+        let fd = unsafe { *fds };
         unsafe {
             libc::free(fds.cast());
         }
@@ -1069,15 +1740,14 @@ fn activated_socket() -> Result<UnixDatagram, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if std::env::var("LISTEN_PID")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            != Some(std::process::id())
-            || std::env::var("LISTEN_FDS").ok().as_deref() != Some("1")
-        {
-            return Err("service requires one OS-owned activation socket".into());
-        }
-        Ok(unsafe { UnixDatagram::from_raw_fd(3) })
+        let fd = inherited_socket(
+            std::env::var("LISTEN_PID")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            std::process::id(),
+            std::env::var("LISTEN_FDS").ok().as_deref(),
+        )?;
+        Ok(unsafe { UnixDatagram::from_raw_fd(fd) })
     }
 }
 
@@ -1085,6 +1755,7 @@ fn activated_socket() -> Result<UnixDatagram, String> {
 /// The supplied round must join its work; this function owns no detached tasks.
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 30051a4f9df1c75fa02ab6b1747740413a98fbcddcb06f8d4e48d02087e84725 Adapt Unix socket flags and the synchronous round callback to secure_socket and service_queue.
 pub fn serve(
     socket: &UnixDatagram,
     mut execute: impl FnMut() -> Result<(), String>,
@@ -1092,49 +1763,68 @@ pub fn serve(
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let descriptor = socket.as_raw_fd();
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    if flags == -1
-        || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
-    {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let mut bytes = [0u8; 64];
-    loop {
-        // Bound each batch so sustained senders cannot starve the actual round.
-        let mut received = 0;
-        while received < 64 {
-            match socket.recv(&mut bytes) {
-                Ok(_) => received += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.to_string()),
+    secure_socket(
+        flags,
+        || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+        || std::io::Error::last_os_error().to_string(),
+    )?;
+    service_queue(
+        &mut SocketQueue {
+            socket,
+            execute: &mut execute,
+        },
+        false,
+    )
+    .map(|_| ())
+}
+
+#[cfg(all(unix, not(verus_keep_ghost)))]
+struct SocketQueue<'a> {
+    socket: &'a UnixDatagram,
+    execute: &'a mut dyn FnMut() -> Result<(), String>,
+}
+
+#[cfg(all(unix, not(verus_keep_ghost)))]
+impl QueueIo for SocketQueue<'_> {
+    // verus-boundary 79e91f10d929eed3a9a4723efd6774eec0352afd2180ce07fda4fd01bcc0af4a Translate one kernel peek or receive and its errno to a Hint. Finite input is an external assumption.
+    fn read_hint(&mut self, peek: bool) -> Hint {
+        let result = if peek {
+            let mut byte = 0u8;
+            let count = unsafe {
+                libc::recv(
+                    self.socket.as_raw_fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if count >= 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
             }
+        } else {
+            self.socket.recv(&mut [0u8; 64]).map(|_| ())
+        };
+        match result {
+            Ok(()) => Hint::Received,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Hint::Empty,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Hint::Interrupted,
+            Err(error) => Hint::Failed(error.to_string()),
         }
-        if !maintenance_has_events(received) {
-            // A racing datagram stays on the OS-owned socket for the next activation.
-            return Ok(());
-        }
-        execute()?;
+    }
+    // verus-boundary 7defcf389e537da48ff4d583607d1b91d84d2deeaad676a13ba8079d5f17f1fa Invoke the synchronous native owner once and return its original result.
+    fn execute_round(&mut self, _batch: usize) -> Result<(), String> {
+        (self.execute)()
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d0c77e2a2b2381204e9ceac6e44a4a3c3337621bc29dc2dbe69756b4ba30c01d Resolve default paths and canonicalize service_options output before OS activation.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
-    let mut root = PathBuf::from(".");
-    let mut config_path = ".chrono-harness/worktree.json".to_string();
-    let mut seen = BTreeSet::new();
-    let mut index = 1;
-    while index < args.len() {
-        let key = args[index].as_str();
-        if index + 1 == args.len() || !seen.insert(key) {
-            return Err("invalid service argument".into());
-        }
-        match key {
-            "--host-root" => root = args[index + 1].clone().into(),
-            "--config" => config_path = args[index + 1].clone(),
-            _ => return Err("unknown service argument".into()),
-        }
-        index += 2;
-    }
+    let (root, config) = service_options(args, 1, (None, None))?;
+    let root = root.map_or(Path::new("."), |p| Path::new(p));
+    let config_path = config.map_or(".chrono-harness/worktree.json", String::as_str);
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -1155,31 +1845,20 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
 /// executor or a replacement process. Only a real event may wait for the lease.
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e360e0c43e77288ea3fce13bfcfcdad2b93600b2f1022efac18336be8902fac9 Bind non-consuming OS observation to the peek mode of service_queue.
 fn event_pending(socket: &UnixDatagram) -> Result<bool, String> {
-    let mut byte = 0u8;
-    loop {
-        let count = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                (&mut byte as *mut u8).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if count >= 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        match error.kind() {
-            std::io::ErrorKind::Interrupted => continue,
-            std::io::ErrorKind::WouldBlock => return Ok(false),
-            _ => return Err(error.to_string()),
-        }
-    }
+    service_queue(
+        &mut SocketQueue {
+            socket,
+            execute: &mut || unreachable!("peek cannot execute a round"),
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 746762f1ea91af04a7e212537021ca4d7c099b57c894a74585e625907420f194 Bind adopted socket policy, activation and lease request to queued_service.
 fn run_service(
     root: &Path,
     config_path: &str,
@@ -1187,16 +1866,18 @@ fn run_service(
     activate: impl FnOnce() -> Result<UnixDatagram, String>,
 ) -> Result<Value, String> {
     let (policy, _) = signal::adopted(&root)?.ok_or("maintenance service policy is not adopted")?;
-    let socket = activate()?;
-    validate_activation(&socket, &policy.socket_path(&root)?, named_activation)?;
-    if event_pending(&socket)? {
-        run_queued_events(root, config_path, &policy, &socket)?;
-    }
+    queued_service(
+        activate(),
+        |socket| validate_activation(socket, &policy.socket_path(root)?, named_activation),
+        event_pending,
+        |socket| run_queued_events(root, config_path, &policy, socket),
+    )?;
     Ok(value!({"status":"maintenance-queue-empty","owned_work_joined":true}))
 }
 
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary da53b2fe173e5caf539c2f811573300b92e42f8181e50ea651d16f5d051749b9 Hold machine and executor leases through serve and emit each original path via round_reference.
 fn run_queued_events(
     root: &Path,
     config_path: &str,
@@ -1212,20 +1893,22 @@ fn run_queued_events(
     serve(socket, || {
         let report = round(root, config_path, "event", Some(&executor), None, None)?;
         // Each round already has its own retained original. Do not accumulate reports.
-        eprintln!(
-            "{}",
+        let emitted =
             serde_json::to_string(&value!({"schema":"chrono-maintenance-round-reference/v1",
             "source_root":root,"report_path":report["report_path"],"status":report["status"],
             "trigger":"event"}))
-            .map_err(|e| e.to_string())?
-        );
-        if report["status"] != "maintained" {
-            return Err(format!(
-                "maintenance round {} failed: {}",
-                report["report_path"], report["error"]
-            ));
-        }
-        Ok(())
+            .map(|line| eprintln!("{line}"))
+            .map_err(|e| e.to_string());
+        round_reference(
+            emitted,
+            report["status"].as_str().unwrap_or_default(),
+            || {
+                format!(
+                    "maintenance round {} failed: {}",
+                    report["report_path"], report["error"]
+                )
+            },
+        )
     })
 }
 
@@ -1233,6 +1916,7 @@ fn run_queued_events(
 /// descriptor is selected by the job's Maintenance entry, not getsockname text.
 #[cfg(unix)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 17b0cc0ea90772fd683b853336ed126c524b6ac1106c851e9c4ca6d45694d95f Supply native socket options, address, lstat and effective UID to validate_activation_sequence.
 pub fn validate_activation(
     socket: &UnixDatagram,
     expected: &Path,
@@ -1287,6 +1971,7 @@ pub fn validate_activation(
 /// Rust OS-provider mock exercises the production singleton and round path.
 #[cfg(all(unix, feature = "producer-birth-test"))]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1f0715b616d32def34a845ebd3155f9a11d8221c51f3d8fd6b0d58d3f42e9baa Canonicalize the test root and supply the test provider's Unix socket.
 pub fn run_with_socket(
     root: &Path,
     config_path: &str,
@@ -1303,9 +1988,11 @@ pub fn run_with_socket(
 }
 #[cfg(feature = "producer-birth-test")]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b84fcc941943ac4763c87060a7a8a3f2dc5280421da7742fbc5741c511d3eac3 Install the feature-gated thread-local test probe for the lifetime of its reset guard.
 pub fn with_observer<T>(observer: impl FnMut(&str, &Path) + 'static, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
+        // verus-boundary 4c1ddbc38deac72eda18877d6400d93ff1f728e50a5994a0a2b926992b8f9bf3 Remove the feature-gated thread-local probe during native unwinding.
         fn drop(&mut self) {
             BOUNDARY.with(|slot| {
                 slot.borrow_mut().take();
@@ -1320,6 +2007,7 @@ pub fn with_observer<T>(observer: impl FnMut(&str, &Path) + 'static, run: impl F
     run()
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a5089151364a2e3b9adac9868c6149aca045e090ef337e03d31c91e8b2826f42 Notify the feature-gated native observer at the real IO boundary.
 pub(super) fn observe_boundary(kind: &str, path: &Path) {
     #[cfg(feature = "producer-birth-test")]
     BOUNDARY.with(|slot| {
