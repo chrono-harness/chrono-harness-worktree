@@ -3,6 +3,66 @@
 use vstd::prelude::*;
 
 verus! {
+
+pub(crate) fn custody_path<T,F>(relative:Result<(),String>, in_state:bool, resolve:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires relative.is_ok() && in_state ==> resolve.requires(()),
+    ensures match relative {
+        Err(e)=>out==Err::<T,String>(e),
+        Ok(())=>if in_state { resolve.ensures((),out) } else {
+            out.is_err() && out->Err_0@=="file custody selects only declared evidence state members"@
+        },
+    },
+{
+    relative?;
+    if !in_state { return Err("file custody selects only declared evidence state members".to_string()); }
+    resolve()
+}
+
+/// A descriptor or pathname mismatch has the same diagnostic as wrong content.
+/// A failed observation retains its own error and prevents all later probes.
+pub(crate) fn stable_evidence<D,P,E>(content:bool, descriptor:D, path:P, mismatch:E)
+    -> (out:Result<(),String>)
+    where D:FnOnce()->Result<bool,String>, P:FnOnce()->Result<bool,String>, E:FnOnce()->String,
+    requires content ==> descriptor.requires(()),
+        content && descriptor.ensures((),Ok(true)) ==> path.requires(()), mismatch.requires(()),
+    ensures
+        out.is_ok() ==> content && descriptor.ensures((),Ok(true)) && path.ensures((),Ok(true)),
+        out.is_err() ==> (
+            (content && descriptor.ensures((),Err(out->Err_0))) ||
+            (content && descriptor.ensures((),Ok(true)) && path.ensures((),Err(out->Err_0))) ||
+            (mismatch.ensures((),out->Err_0) && (!content ||
+                descriptor.ensures((),Ok(false)) ||
+                (descriptor.ensures((),Ok(true)) && path.ensures((),Ok(false)))))),
+{
+    if content && descriptor()? && path()? { Ok(()) } else { Err(mismatch()) }
+}
+
+pub(crate) fn read_evidence<T,R,E>(same:bool, read:R, changed:E) -> (out:Result<T,String>)
+    where R:FnOnce()->Result<T,String>, E:FnOnce()->String,
+    requires same ==> read.requires(()), !same ==> changed.requires(()),
+    ensures if same { read.ensures((),out) } else { out.is_err() && changed.ensures((),out->Err_0) },
+{
+    if !same { return Err(changed()); }
+    read()
+}
+
+pub(crate) fn finish_journal<S,W,F>(record:Result<S,String>, newline:W, sync:F)
+    -> (out:Result<(),String>)
+    where W:FnOnce(S)->Result<S,String>, F:FnOnce(S)->Result<(),String>,
+    requires record.is_ok() ==> newline.requires((record->Ok_0,)),
+        forall|s:S| sync.requires((s,)),
+    ensures match record {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(file)=>(out.is_err() && newline.ensures((file,),Err(out->Err_0))) ||
+            exists|s:S| #[trigger] newline.ensures((file,),Ok(s)) && sync.ensures((s,),out),
+    },
+{
+    let file=newline(record?)?;
+    sync(file)
+}
+
 pub(crate) struct FileSignature {
     pub(crate) device: u64,
     pub(crate) inode: u64,
@@ -283,6 +343,7 @@ pub(crate) struct Custody {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5493cc281d8ab5fa0d568c818448372d392323e5df7ebc662c93052bd460064f Feed literal metadata and the OS NotFound classification to observed_presence.
 pub(crate) fn present(path: &Path) -> Result<bool, String> {
     let metadata = fs::symlink_metadata(path);
     let missing = matches!(&metadata, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -290,12 +351,13 @@ pub(crate) fn present(path: &Path) -> Result<bool, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1689bf5deae03221cfe09eaef85ec0c501e83871e48facc0ad2e4f574013df78 Bind relative_path and has_prefix to custody_path and resolve symlink-free state members.
 fn state_member(root: &Path, path: &str) -> Result<PathBuf, String> {
-    relative_path(path)?;
-    if !has_prefix(path.as_bytes(), b".chrono-harness/state/") {
-        return Err("file custody selects only declared evidence state members".into());
-    }
-    no_symlink_parents(root, path)
+    custody_path(
+        relative_path(path),
+        has_prefix(path.as_bytes(), b".chrono-harness/state/"),
+        || no_symlink_parents(root, path),
+    )
 }
 /// Compare names within the actual parent directory. Two hard links may share
 /// every file metadata field and still be independently removable names.
@@ -396,6 +458,7 @@ fn directory_spelling(
 
 #[cfg(not(verus_keep_ghost))]
 impl FileSignature {
+    // verus-boundary 2829fd4d739ca52675f0770d5793a767fad1cc3db53d210ec95deac254d97437 Render the eight native signature fields in the existing colon-delimited journal format.
     fn journal_identity(&self) -> String {
         format!(
             "{}:{}:{}:{}:{}:{}:{}:{}",
@@ -412,6 +475,7 @@ impl FileSignature {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4aaf67591e39a810611d28aa1463c8d39541083966078d7bd40d07d767f533b3 Supply evidence_file with literal regular-file and symlink flags and extract the native Unix signature fields.
 fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
     if !evidence_file(meta.is_file(), meta.file_type().is_symlink()) {
         return Err("evidence member must be a physical regular file".into());
@@ -436,6 +500,7 @@ fn signature(meta: &fs::Metadata) -> Result<FileSignature, String> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7e3bc157472d1fd1f8f5015d143d216fdf32d36f836441111a8825e6b5e79d4b Bind same_signature, read_evidence, content_identity and stable_evidence to the opened handle, streamed bytes and pathname observations.
 fn verified(
     root: &Path,
     path: &str,
@@ -444,33 +509,40 @@ fn verified(
     let physical = state_member(root, path)?;
     let before = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
     let file = fs::File::open(&physical).map_err(|e| e.to_string())?;
-    if !same_signature(
-        &signature(&file.metadata().map_err(|e| e.to_string())?)?,
-        &before,
-    ) {
-        return Err(format!("evidence file changed before read: {path}"));
-    }
-    let (digest, length) = crate::document::copy_hashed(&file, std::io::sink())?;
-    let content_matches = content_identity(&digest, length, &expected.sha256, expected.length);
-    let descriptor_stable = continue_binding(content_matches, || {
-        let current = signature(&file.metadata().map_err(|e| e.to_string())?)?;
-        Ok(same_signature(&current, &before))
-    })?;
-    if !continue_binding(descriptor_stable, || {
-        let current = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
-        Ok(same_signature(&current, &before))
-    })? {
-        return Err(format!(
-            "evidence identity or read stability mismatch: {path}"
-        ));
-    }
+    let (digest, length) = read_evidence(
+        same_signature(
+            &signature(&file.metadata().map_err(|e| e.to_string())?)?,
+            &before,
+        ),
+        || crate::document::copy_hashed(&file, std::io::sink()),
+        || format!("evidence file changed before read: {path}"),
+    )?;
+    stable_evidence(
+        content_identity(&digest, length, &expected.sha256, expected.length),
+        || {
+            let current = signature(&file.metadata().map_err(|e| e.to_string())?)?;
+            Ok(same_signature(&current, &before))
+        },
+        || {
+            let current = signature(&fs::symlink_metadata(&physical).map_err(|e| e.to_string())?)?;
+            Ok(same_signature(&current, &before))
+        },
+        || format!("evidence identity or read stability mismatch: {path}"),
+    )?;
     Ok((physical, before))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fc104de79f2be27e767500bf01e71b612a893a9d0d8a22ee8ef0812f5797e8b7 Supply JSON writer, newline and filesystem sync results to finish_journal on the same native handle.
 fn journal(file: &mut fs::File, record: &Value) -> Result<(), String> {
-    serde_json::to_writer(&mut *file, record).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
+    let written = serde_json::to_writer(&mut *file, record).map_err(|e| e.to_string());
+    finish_journal(
+        written.map(|()| file),
+        |file| {
+            file.write_all(b"\n").map_err(|e| e.to_string())?;
+            Ok(file)
+        },
+        |file| file.sync_all().map_err(|e| e.to_string()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 impl Custody {

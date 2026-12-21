@@ -26,6 +26,141 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn document_stream_retries_interrupts_and_stops_at_the_first_error() {
+    use std::io::{self, Read, Write};
+
+    struct Source<'a> {
+        rest: &'a [u8],
+        calls: usize,
+        fail: bool,
+    }
+    impl Read for Source<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 2 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.rest.is_empty() && self.fail {
+                return Err(io::Error::other("read failure"));
+            }
+            self.rest.read(buf)
+        }
+    }
+
+    struct Destination(Vec<u8>, Option<usize>);
+    impl Write for Destination {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.1 == Some(self.0.len()) {
+                return Err(io::Error::other("write failure"));
+            }
+            let n = buf.len().min(13);
+            self.0.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("copy does not flush the caller's sink")
+        }
+    }
+
+    let bytes: Vec<_> = (0..65539).map(|n| n as u8).collect();
+    let source = |fail| Source {
+        rest: &bytes,
+        calls: 0,
+        fail,
+    };
+    let mut output = Destination(Vec::new(), None);
+    assert_eq!(
+        policy::copy_hashed(source(false), &mut output),
+        Ok((hex::encode(Sha256::digest(&bytes)), 65539))
+    );
+    assert_eq!(output.0, bytes);
+    assert_eq!(
+        policy::copy_hashed(&[][..], io::sink()),
+        Ok((hex::encode(Sha256::digest([])), 0))
+    );
+    let mut partial = Vec::new();
+    assert_eq!(
+        policy::copy_hashed(source(true), &mut partial),
+        Err("read failure".into())
+    );
+    assert_eq!(partial, bytes);
+    let mut input = source(true);
+    let mut failed = Destination(Vec::new(), Some(13));
+    assert_eq!(
+        policy::copy_hashed(&mut input, &mut failed),
+        Err("write failure".into())
+    );
+    assert_eq!(failed.0, bytes[..13]);
+    assert_eq!(input.calls, 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn document_keys_and_canonical_bytes_bind_one_complete_value() {
+    use serde_json::Value;
+    let value = policy::decode::<Value>(br#"{"z":0,"a":[true]}  "#).unwrap();
+    assert_eq!(
+        policy::digest(&value).unwrap(),
+        hex::encode(Sha256::digest(br#"{"a":[true],"z":0}"#))
+    );
+    assert!(
+        policy::decode::<Value>(br#"{"x":{"a":0,"a":1}}"#)
+            .unwrap_err()
+            .starts_with("duplicate JSON member a at line 1")
+    );
+    assert!(
+        policy::decode::<Value>(b"[]{}")
+            .unwrap_err()
+            .contains("trailing")
+    );
+    assert!(
+        policy::decode::<u64>(b"false")
+            .unwrap_err()
+            .contains("invalid type")
+    );
+    assert!(policy::decode::<Value>(b"{").unwrap_err().contains("EOF"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rebind_snapshot_keeps_raw_link_targets_and_skips_only_root_gitfile() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let nested = root.join("a");
+    fs::create_dir(&nested).unwrap();
+    fs::write(root.join(".git"), b"ignore").unwrap();
+    fs::write(nested.join(".git"), b"a\0b").unwrap();
+    symlink("a/.git", root.join("b")).unwrap();
+    let hash = hex::encode(Sha256::digest(b"a\0b"));
+    assert_eq!(
+        policy::file_identity(&root.join("b")),
+        Ok((hash.clone(), 3))
+    );
+    assert!(
+        policy::file_identity(root)
+            .unwrap_err()
+            .starts_with("not a regular input file")
+    );
+    let snapshot = policy::snapshot(root, true).unwrap();
+    let rows = snapshot["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["path_bytes"], json!([]));
+    assert_eq!(rows[1]["kind"], "directory");
+    assert_eq!(rows[2]["path_bytes"], json!(b"a/.git"));
+    assert_eq!(rows[2]["sha256"], hash);
+    assert_eq!(rows[2]["size"], 3);
+    assert_eq!(rows[3]["kind"], "symlink");
+    assert_eq!(rows[3]["target_bytes"], json!(b"a/.git"));
+    assert_eq!(snapshot["sha256"], policy::digest(rows).unwrap());
+    assert_eq!(
+        policy::snapshot(root, false).unwrap()["entries"][1]["path_bytes"],
+        json!(b".git")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn worker_identity_and_source_lock_precede_publication() {
     use policy::enroll::*;
     let tool = Some("chrono-worktree");
