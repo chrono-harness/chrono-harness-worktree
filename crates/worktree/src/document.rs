@@ -2,6 +2,131 @@
 use vstd::prelude::*;
 
 verus! {
+
+pub(crate) fn consume_value<T,U,E,F>(parsed:Result<T,E>, consume:F) -> (out:Result<U,E>)
+    where F:FnOnce(T)->Result<U,E>,
+    requires parsed.is_ok() ==> consume.requires((parsed->Ok_0,)),
+    ensures match parsed { Err(e)=>out==Err::<U,E>(e), Ok(v)=>consume.ensures((v,),out) },
+{
+    match parsed { Err(e)=>Err(e), Ok(v)=>consume(v) }
+}
+
+pub(crate) fn duplicate_diagnostic<T,E,F>(error:E, fields:Option<T>, render:F) -> (out:E)
+    where F:FnOnce(T)->Option<E>,
+    requires fields.is_some() ==> render.requires((fields->Some_0,)),
+    ensures match fields {
+        None=>out==error,
+        Some(pair)=>render.ensures((pair,),Some(out)) || (render.ensures((pair,),None) && out==error),
+    },
+{
+    if let Some(pair)=fields {
+        if let Some(message)=render(pair) { return message; }
+    }
+    error
+}
+
+pub(crate) fn single_value<T,E,F>(parsed:Result<T,E>, end:F) -> (out:Result<T,E>)
+    where F:FnOnce()->Result<(),E>,
+    requires parsed.is_ok() ==> end.requires(()),
+    ensures match parsed {
+        Err(e)=>out==Err::<T,E>(e),
+        Ok(v)=> (out==Ok::<T,E>(v) && end.ensures((),Ok(()))) ||
+            (out.is_err() && end.ensures((),Err(out->Err_0))),
+    },
+{
+    let value=parsed?;
+    end()?;
+    Ok(value)
+}
+
+pub(crate) fn bound_file<T,F,N,C>(regular:bool, device:u64, inode:u64, open:F, invalid:N, changed:C)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Result<(T,bool,u64,u64),String>, N:FnOnce()->String, C:FnOnce()->String,
+    requires regular ==> open.requires(()), !regular ==> invalid.requires(()), regular ==> changed.requires(()),
+    ensures if !regular { out.is_err() && invalid.ensures((),out->Err_0) }
+        else {
+            (out.is_err() && open.ensures((),Err(out->Err_0))) ||
+            (exists|file:T, valid:bool, dev:u64, ino:u64| #[trigger] open.ensures((),Ok((file,valid,dev,ino))) &&
+                if valid && device==dev && inode==ino { out==Ok::<T,String>(file) }
+                else { out.is_err() && changed.ensures((),out->Err_0) })
+        },
+{
+    if !regular { return Err(invalid()); }
+    let (file, valid, dev, ino)=open()?;
+    if !valid || device!=dev || inode!=ino { return Err(changed()); }
+    Ok(file)
+}
+
+
+pub(crate) fn read_event<E>(read: Result<usize,E>, interrupted: bool)
+    -> (event: Option<Result<usize,E>>)
+    ensures event == if read.is_err() && interrupted { None } else { Some(read) },
+{
+    if read.is_err() && interrupted { None } else { Some(read) }
+}
+
+/// A prefix contains only positive reads, each fully written before the same
+/// number of bytes is fed to the digest. S carries the buffer and all handles.
+#[verifier::prophetic]
+pub(crate) open spec fn copied<S,R,W,H>(start:S, state:S, total:u64, read:R, write:W, hash:H) -> bool
+    where R:Fn(S)->Result<(S,usize),String>, W:Fn(S,usize)->Result<S,String>, H:Fn(S,usize)->S,
+    decreases total,
+{
+    if total == 0 { start == state } else {
+        exists|prev:S, block:S, n:usize, written:S|
+            0 < n <= total &&
+            #[trigger] read.ensures((prev,), Ok((block,n))) &&
+            #[trigger] write.ensures((block,n), Ok(written)) &&
+            #[trigger] hash.ensures((written,n),state) &&
+            copied(start,prev,(total-n) as u64,read,write,hash)
+    }
+}
+
+pub(crate) fn copy_blocks<S,R,W,H>(initial:S, read:R, write:W, hash:H)
+    -> (out:Result<(S,u64),String>)
+    where R:Fn(S)->Result<(S,usize),String>, W:Fn(S,usize)->Result<S,String>, H:Fn(S,usize)->S,
+    requires forall|s:S| read.requires((s,)),
+        forall|s:S,n:usize| n>0 ==> write.requires((s,n)),
+        forall|s:S,n:usize| n>0 ==> hash.requires((s,n)),
+    ensures exists|s:S, total:u64| #[trigger] copied(initial,s,total,read,write,hash) &&
+        match out {
+            Ok((last,len))=>len==total && read.ensures((s,),Ok((last,0usize))),
+            Err(e)=>read.ensures((s,),Err(e)) ||
+                exists|block:S,n:usize| n>0 && #[trigger] read.ensures((s,),Ok((block,n))) &&
+                    (write.ensures((block,n),Err(e)) ||
+                        (total + n > u64::MAX && e@ == "file length overflow"@ &&
+                         exists|w:S| write.ensures((block,n),Ok(w)))),
+        },
+{
+    let mut state=initial;
+    let mut total=0u64;
+    loop
+        invariant
+            copied(initial,state,total,read,write,hash),
+            forall|s:S| read.requires((s,)),
+            forall|s:S,n:usize| n>0 ==> write.requires((s,n)),
+            forall|s:S,n:usize| n>0 ==> hash.requires((s,n)),
+        decreases u64::MAX - total,
+    {
+        let (block,n) = read(state)?;
+        if n==0 { return Ok((block,total)); }
+        let written = write(block,n)?;
+        let next = hash(written,n);
+        let Some(len) = add_stream_bytes(total,n as u64) else {
+            return Err("file length overflow".to_string());
+        };
+        assert(copied(initial,next,len,read,write,hash)) by {
+            reveal_with_fuel(copied, 2);
+            assert(total < len && total + n == len);
+            assert(read.ensures((state,), Ok((block,n))));
+            assert(write.ensures((block,n), Ok(written)));
+            assert(hash.ensures((written,n),next));
+        }
+        state=next;
+        total=len;
+    }
+}
+
 pub open spec fn clean_byte(b:u8) -> bool {
     b!=0 && b!=10 && b!=13 && b!=92
 }
@@ -87,16 +212,19 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5fc664e9923fc04df0b487c9dbd603d4f295389ce30693b36150c2611cf7d618 Use the native SHA-256 implementation and lowercase hex encoder on the original bytes.
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
 /// Canonical JSON is part of the on-disk worktree registration and receipt identity.
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn digest<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_jcs::to_vec(value)
-        .map(|bytes| sha256(&bytes))
-        .map_err(|e| e.to_string())
+// verus-boundary 39d4dfec8e780d3e7c068df618701da1606c254750f4e57076e3ea57f216c699 Pass native JCS serialization and its error to consume_value before hashing canonical bytes.
+pub fn digest<T: Serialize>(value: &T) -> Result<String, String> {
+    consume_value(
+        serde_jcs::to_vec(value).map_err(|e| e.to_string()),
+        |bytes| Ok(sha256(&bytes)),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -115,37 +243,44 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ade6b6cdd358b273326ae4e92991b8a4f62e3b22998453136e3140a8793b74dd Bind the strict deserializer, key literal parser and JSON conversion to duplicate_diagnostic and consume_value.
 pub(crate) fn strict_json_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
-    let strict = serde_yaml_ng::Value::deserialize(d).map_err(|error| {
+    let parsed = serde_yaml_ng::Value::deserialize(d).map_err(|error| {
         let message = error.to_string();
-        if let Some((quoted, location)) = message
+        let fields = message
             .strip_prefix("duplicate entry with key ")
-            .and_then(|tail| tail.rsplit_once(" at line "))
-        {
-            if let Ok(key) = litrs::StringLit::parse(quoted) {
-                return D::Error::custom(format!(
-                    "duplicate JSON member {} at line {location}",
-                    key.value()
-                ));
-            }
-        }
-        error
-    })?;
-    serde_json::to_value(strict).map_err(D::Error::custom)
+            .and_then(|tail| tail.rsplit_once(" at line "));
+        duplicate_diagnostic(error, fields, |(quoted, location)| {
+            let key = litrs::StringLit::parse(quoted).ok()?;
+            Some(D::Error::custom(format!(
+                "duplicate JSON member {} at line {location}",
+                key.value()
+            )))
+        })
+    });
+    consume_value(parsed, |strict| {
+        serde_json::to_value(strict).map_err(D::Error::custom)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1fe3d6b01789e685f20f31226eb3782e7782cf4189f8def50f46ca1d0902536c Bind the borrowed JSON parser and end-of-input check to single_value.
 pub(crate) fn json(bytes: &[u8]) -> Result<Value, String> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let value = strict_json_value(&mut input).map_err(|error| error.to_string())?;
-    input.end().map_err(|error| error.to_string())?;
-    Ok(value)
+    single_value(
+        strict_json_value(&mut input).map_err(|error| error.to_string()),
+        || input.end().map_err(|error| error.to_string()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_value(json(bytes)?).map_err(|error| error.to_string())
+// verus-boundary 66299f00e10e1891cca4df2f2b1410732d145bd174e947bad01a14682f2e0b2e Feed a complete JSON document to consume_value before native typed deserialization.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    consume_value(json(bytes), |value| {
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5e4227557d7b941ef62e36d0ad6fa33d0b2c27ae4cc967e70ae426a680387e39 Pass the original UTF-8 bytes to valid_stage_digest.
 pub(crate) fn valid_digest(text: &str) -> bool {
     crate::verified_owner_publication::valid_stage_digest(text.as_bytes())
 }
@@ -229,40 +364,49 @@ pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf,
     Ok(current)
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn copy_hashed(
-    mut input: impl Read,
-    mut output: impl Write,
-) -> Result<(String, u64), String> {
+// verus-boundary e01f6d592105be67ce65ca80552a5435e0b441f5df8ead456eddd5e7feb8c2e3 Supply read_event with OS interruptions and copy_blocks with the shared buffer, write_all sink and native SHA-256 state. Repeated interruptions can delay progress.
+pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, u64), String> {
     let mut digest = Sha256::new();
-    let mut length = 0u64;
     let mut buffer = [0u8; 65536];
-    loop {
-        let n = match input.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        };
-        output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
-        digest.update(&buffer[..n]);
-        length = add_stream_bytes(length, n as u64).ok_or("file length overflow")?;
-    }
+    let (_, length) = copy_blocks(
+        (&mut input, &mut output, &mut digest, &mut buffer),
+        |state| loop {
+            let read = state.0.read(state.3);
+            let interrupted = matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+            if let Some(result) = read_event(read, interrupted) {
+                return result.map(|n| (state, n)).map_err(|e| e.to_string());
+            }
+        },
+        |state, n| {
+            state
+                .1
+                .write_all(&state.3[..n])
+                .map_err(|e| e.to_string())?;
+            Ok(state)
+        },
+        |state, n| {
+            state.2.update(&state.3[..n]);
+            state
+        },
+    )?;
     Ok((hex::encode(digest.finalize()), length))
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn file_identity(path: &Path) -> Result<(String, u64), String> {
+// verus-boundary f72a354becbbd3ac6297799daa66be2f24777345f8d408f40320c5763581aefd Supply native stat and open results to bound_file and stream the admitted handle to copy_hashed before recording test observations.
+pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("not a regular input file: {}", path.display()));
-    }
-    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let opened = file.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() || (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
-        return Err(format!(
-            "input file changed before open: {}",
-            path.display()
-        ));
-    }
+    let file = bound_file(
+        metadata.is_file(),
+        metadata.dev(),
+        metadata.ino(),
+        || {
+            let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let opened = file.metadata().map_err(|e| e.to_string())?;
+            Ok((file, opened.is_file(), opened.dev(), opened.ino()))
+        },
+        || format!("not a regular input file: {}", path.display()),
+        || format!("input file changed before open: {}", path.display()),
+    )?;
     let result = copy_hashed(file, io::sink())?;
     #[cfg(feature = "remote-observation-test")]
     IDENTITY_READS.with(|reads| reads.borrow_mut().push((path.to_owned(), result.1)));

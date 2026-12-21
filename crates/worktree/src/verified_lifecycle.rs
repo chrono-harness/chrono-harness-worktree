@@ -479,7 +479,9 @@ pub use publication::{
 mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::document::{checked_component, path_segment, relative_input};
+pub use crate::document::{
+    checked_component, copy_hashed, decode, digest, file_identity, path_segment, relative_input,
+};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_cleanup::{
@@ -508,6 +510,9 @@ pub use crate::host_service::{
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::host_service::{service_record_matches, service_update_allowed};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::rebind_inputs::snapshot;
 #[cfg(verus_keep_ghost)]
 pub use host_service::{service_record_matches, service_update_allowed};
 

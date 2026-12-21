@@ -10,6 +10,85 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Normal components extend the pointer. A parent may only cancel a name.
+pub(crate) fn pointer_step<T>(parts:&mut Vec<T>, name:Option<T>) -> (out:Result<(), &'static str>)
+    ensures match name {
+        Some(item)=>out.is_ok() && final(parts)@ == old(parts)@.push(item),
+        None=>if old(parts)@.len()==0 {
+            out==Err::<(), &str>("Git pointer escapes filesystem root") && final(parts)@ == old(parts)@
+        } else { out.is_ok() && final(parts)@ == old(parts)@.drop_last() },
+    },
+{
+    match name {
+        Some(item)=>{ parts.push(item); Ok(()) },
+        None=>pop_pointer_parent(parts),
+    }
+}
+
+
+pub(crate) fn optional_input<T,R,E>(input:PhysicalInput, read:R, reject:E)
+    -> (out:Result<Option<T>,String>)
+    where R:FnOnce()->Result<T,String>, E:FnOnce()->String,
+    requires input is Use ==> read.requires(()), input is Reject ==> reject.requires(()),
+    ensures match input {
+        PhysicalInput::Missing=>out==Ok::<Option<T>,String>(None),
+        PhysicalInput::Reject=>out.is_err() && reject.ensures((),out->Err_0),
+        PhysicalInput::Use=>match out {
+            Ok(Some(value))=>read.ensures((),Ok(value)), Ok(None)=>false,
+            Err(e)=>read.ensures((),Err(e)),
+        },
+    },
+{
+    match input {
+        PhysicalInput::Missing=>Ok(None),
+        PhysicalInput::Reject=>Err(reject()),
+        PhysicalInput::Use=>Ok(Some(read()?)),
+    }
+}
+
+pub(crate) fn snapshot_row<T,L,F,D>(kind:&RebindEntry, link:L, file:F, directory:D)
+    -> (out:Result<T,String>)
+    where L:FnOnce()->Result<T,String>, F:FnOnce()->Result<T,String>, D:FnOnce()->T,
+    requires kind is Symlink ==> link.requires(()), kind is File ==> file.requires(()),
+        kind is Directory ==> directory.requires(()),
+    ensures match kind {
+        RebindEntry::Symlink=>link.ensures((),out),
+        RebindEntry::File=>file.ensures((),out),
+        RebindEntry::Directory=>out.is_ok() && directory.ensures((),out->Ok_0),
+        RebindEntry::Unsupported=>out.is_err() &&
+            out->Err_0@=="rebind scope contains an unsupported special file"@,
+    },
+{
+    match kind {
+        RebindEntry::Symlink=>link(),
+        RebindEntry::File=>file(),
+        RebindEntry::Directory=>Ok(directory()),
+        RebindEntry::Unsupported=>Err("rebind scope contains an unsupported special file".to_string()),
+    }
+}
+
+pub(crate) fn append_entry<S,T,A,D>(rows:S, row:Result<T,String>, kind:RebindEntry, append:A, descend:D)
+    -> (out:Result<(),String>)
+    where A:FnOnce(S,T)->S, D:FnOnce(S)->Result<(),String>,
+    requires row.is_ok() ==> append.requires((rows,row->Ok_0)),
+        forall|s:S| kind is Directory ==> descend.requires((s,)),
+    ensures match row {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(value)=>exists|s:S| #[trigger] append.ensures((rows,value),s) &&
+            if kind is Directory { descend.ensures((s,),out) } else { out==Ok::<(),String>(()) },
+    },
+{
+    let next=append(rows,row?);
+    if matches!(kind,RebindEntry::Directory) { descend(next) } else { Ok(()) }
+}
+
+pub(crate) fn input_identity(hash:String, size:u64, mode:u32) -> (id:FileIdentity)
+    ensures id.sha256==hash, id.size==size, id.mode==mode & 0o7777u32,
+{
+    FileIdentity {sha256:hash, size, mode:mode & 0o7777}
+}
+
+
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub(crate) struct FileIdentity {
@@ -163,6 +242,7 @@ pub(crate) struct Observation {
     pub(crate) metadata: Option<Value>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f46a0ec99c13fa3eb73494dc16f08bdc1f1b14899349348c95f8848bea431fd8 Supply symlink_metadata and the OS NotFound classification to physical_observation.
 pub(crate) fn physical_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     let observed = fs::symlink_metadata(path);
     let missing = matches!(&observed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -170,6 +250,7 @@ pub(crate) fn physical_metadata(path: &Path) -> Result<Option<fs::Metadata>, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 073a5413aa70759ace7cce43654a2a79da80a336f47ef1bd057e6f1c8f0761e8 Feed literal filesystem types to rebind_entry and admit_physical.
 pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) -> PhysicalInput {
     admit_physical(
         role,
@@ -178,6 +259,7 @@ pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) ->
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d892440e2d07bbeb9fab25035c994bb61bef479dd16d52a13ea00b32c0a0b2b8 Supply native components to pointer_step and assemble the resulting names under the platform root.
 pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
     let joined = base.join(value);
     let mut path = PathBuf::new();
@@ -185,8 +267,8 @@ pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
     for part in joined.components() {
         match part {
             Component::CurDir => (),
-            Component::ParentDir => pop_pointer_parent(&mut parts)?,
-            Component::Normal(name) => parts.push(name),
+            Component::ParentDir => pointer_step(&mut parts, None)?,
+            Component::Normal(name) => pointer_step(&mut parts, Some(name))?,
             Component::Prefix(_) | Component::RootDir => path.push(part.as_os_str()),
         }
     }
@@ -194,49 +276,59 @@ pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, String> {
+// verus-boundary d32149636a196d9035bc8a3cf156d275978f4846c1db54f57f6c7ec624281587 Serialize the visited rows and their canonical document digest using the native JSON representation.
+pub fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, String> {
+    // verus-boundary 7cbffd890e4253a181e60cecb300ba9bfe00fd5fc8731b3e20f6c595dc3ae325 Bind exclude_git_entry, snapshot_row and append_entry to Unix observations and JSON, visiting byte-sorted children through recover_entries.
     fn visit(root: &Path, path: &Path, exclude: bool, rows: &mut Vec<Value>) -> Result<(), String> {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         if exclude_git_entry(exclude, relative.as_os_str().as_bytes()) {
             return Ok(());
         }
         let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        let mut row = value!({"path_bytes":relative.as_os_str().as_bytes(),"mode":metadata.permissions().mode() & 0o7777});
+        let row = |kind| value!({"path_bytes":relative.as_os_str().as_bytes(),"mode":metadata.permissions().mode() & 0o7777, "kind":kind});
         let kind = rebind_entry(metadata.is_symlink(), metadata.is_file(), metadata.is_dir());
-        match kind {
-            RebindEntry::Symlink => {
-                row["kind"] = value!("symlink");
-                row["target_bytes"] = value!(
+        let entry = snapshot_row(
+            &kind,
+            || {
+                let mut link = row("symlink");
+                link["target_bytes"] = value!(
                     fs::read_link(path)
                         .map_err(|e| e.to_string())?
                         .as_os_str()
                         .as_bytes()
                 );
-            }
-            RebindEntry::File => {
+                Ok(link)
+            },
+            || {
                 let (hash, size) = file_identity(path)?;
-                row["kind"] = value!("file");
-                row["sha256"] = value!(hash);
-                row["size"] = value!(size);
-            }
-            RebindEntry::Directory => row["kind"] = value!("directory"),
-            RebindEntry::Unsupported => {
-                return Err("rebind scope contains an unsupported special file".into());
-            }
-        }
-        rows.push(row);
-        if matches!(kind, RebindEntry::Directory) {
-            let mut children = fs::read_dir(path)
-                .map_err(|e| e.to_string())?
-                .map(|e| e.map(|e| e.path()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            children.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
-            for child in children {
-                visit(root, &child, exclude, rows)?;
-            }
-        }
-        Ok(())
+                let mut file = row("file");
+                file["sha256"] = value!(hash);
+                file["size"] = value!(size);
+                Ok(file)
+            },
+            || row("directory"),
+        );
+        append_entry(
+            rows,
+            entry,
+            kind,
+            |rows, entry| {
+                rows.push(entry);
+                rows
+            },
+            |rows| {
+                let mut children = fs::read_dir(path)
+                    .map_err(|e| e.to_string())?
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                children.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
+                crate::verified_lifecycle::recover_entries(rows, children.len(), |rows, i| {
+                    visit(root, &children[i], exclude, rows)?;
+                    Ok(rows)
+                })
+            },
+        )
     }
     let mut rows = Vec::new();
     visit(root, root, exclude_gitfile, &mut rows)?;
@@ -244,41 +336,30 @@ pub(crate) fn snapshot(root: &Path, exclude_gitfile: bool) -> Result<Value, Stri
     Ok(value!({"sha256":wire::digest(&entries)?,"entries":entries}))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d941ba0ce602892693601a8b94be785f12e7cc11d8704ed95c7b1658fd47451f Use optional_input for the pointer and metadata, binding input_identity and visible snapshot digests to native JSON.
 pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, String> {
     let gitfile = target.join(".git");
     let observed = physical_metadata(&gitfile)?;
-    let (identity, bytes) = match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
-        PhysicalInput::Missing => (None, None),
-        PhysicalInput::Use => {
+    let pointer = optional_input(
+        physical_input(PhysicalRole::Gitfile, observed.as_ref()),
+        || {
             let m = observed.unwrap();
             let bytes = fs::read(&gitfile).map_err(|e| e.to_string())?;
-            let mode = m.permissions().mode() & 0o7777;
-            (
-                Some(FileIdentity {
-                    sha256: sha256(&bytes),
-                    size: bytes.len() as u64,
-                    mode,
-                }),
-                Some(bytes),
-            )
-        }
-        PhysicalInput::Reject => {
-            return Err(
-                "rebind requires an absent or regular .git file, never a directory or symlink"
-                    .into(),
-            );
-        }
-    };
-    let metadata = match physical_input(
-        PhysicalRole::Metadata,
-        physical_metadata(metadata)?.as_ref(),
-    ) {
-        PhysicalInput::Missing => None,
-        PhysicalInput::Use => Some(snapshot(metadata, false)?),
-        PhysicalInput::Reject => {
-            return Err("selected worktree metadata is not a real directory".into());
-        }
-    };
+            let identity =
+                input_identity(sha256(&bytes), bytes.len() as u64, m.permissions().mode());
+            Ok((identity, bytes))
+        },
+        || "rebind requires an absent or regular .git file, never a directory or symlink".into(),
+    )?;
+    let (identity, bytes) = pointer.unzip();
+    let metadata = optional_input(
+        physical_input(
+            PhysicalRole::Metadata,
+            physical_metadata(metadata)?.as_ref(),
+        ),
+        || snapshot(metadata, false),
+        || "selected worktree metadata is not a real directory".into(),
+    )?;
     let visible = snapshot(target, true)?;
     Ok(Observation {
         expected: Expected {
@@ -296,22 +377,16 @@ pub(crate) fn observe(target: &Path, metadata: &Path) -> Result<Observation, Str
 
 /// Literal optional regular-file identity; absence never includes a dangling link.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 81576e84c4221f937c174eda72ff2114d3d699830d37b57cac45e1cba75695ee Use optional_input and input_identity for the observed mode and streamed regular-file identity.
 pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, String> {
     let observed = physical_metadata(path)?;
-    match physical_input(PhysicalRole::Gitfile, observed.as_ref()) {
-        PhysicalInput::Missing => Ok(None),
-        PhysicalInput::Use => {
+    optional_input(
+        physical_input(PhysicalRole::Gitfile, observed.as_ref()),
+        || {
             let m = observed.unwrap();
             let (sha256, size) = file_identity(path)?;
-            Ok(Some(FileIdentity {
-                sha256,
-                size,
-                mode: m.permissions().mode() & 0o7777,
-            }))
-        }
-        PhysicalInput::Reject => Err(format!(
-            "expected an absent or regular file: {}",
-            path.display()
-        )),
-    }
+            Ok(input_identity(sha256, size, m.permissions().mode()))
+        },
+        || format!("expected an absent or regular file: {}", path.display()),
+    )
 }
