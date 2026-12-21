@@ -14,6 +14,76 @@ use byte_prefix::{has_prefix, prefix};
 
 verus! {
 
+pub(crate) fn unoccupied<F>(present:bool, conflict:F) -> (out:Result<(),String>)
+    where F:FnOnce()->String,
+    requires present ==> conflict.requires(()),
+    ensures if present { out.is_err() && conflict.ensures((),out->Err_0) } else { out.is_ok() },
+{
+    if present { Err(conflict()) } else { Ok(()) }
+}
+
+pub(crate) fn fresh_output<F>(resuming:bool, absent:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires !resuming ==> absent.requires(()),
+    ensures if resuming { out.is_ok() } else { absent.ensures((),out) },
+{
+    if resuming { Ok(()) } else { absent() }
+}
+
+pub(crate) fn check_inventory_row(row:usize, resuming:bool, target:bool, donor:bool,
+    target_overlap:bool, donor_overlap:bool, owns:bool) -> (out:Result<(), &'static str>)
+    ensures if row==0 && target { out.is_err() && out->Err_0@=="cannot rebind main worktree"@ }
+        else if (donor_overlap && !(resuming && donor)) ||
+            (!target && (target_overlap || (owns && !(resuming && donor)))) {
+            out.is_err() && out->Err_0@=="rebind path or branch belongs to another worktree"@
+        } else { out.is_ok() },
+{
+    if main_target(row,target) { return Err("cannot rebind main worktree"); }
+    if rebind_inventory_conflict(resuming,target,donor,target_overlap,donor_overlap,owns) {
+        return Err("rebind path or branch belongs to another worktree");
+    }
+    Ok(())
+}
+
+pub(crate) enum ObservationAction { Propose, Publish }
+pub(crate) fn observation_action<F>(inspect:bool, matches:F)
+    -> (out:Result<ObservationAction,&'static str>)
+    where F:FnOnce()->bool,
+    requires !inspect ==> matches.requires(()),
+    ensures match out {
+        Ok(ObservationAction::Propose)=>inspect,
+        Ok(ObservationAction::Publish)=>!inspect && matches.ensures((),true),
+        Err(e)=>!inspect && matches.ensures((),false) && e@=="rebind inputs changed since explicit observation"@,
+    },
+{
+    if inspect { Ok(ObservationAction::Propose) }
+    else if matches() { Ok(ObservationAction::Publish) }
+    else { Err("rebind inputs changed since explicit observation") }
+}
+
+pub(crate) fn preflight<F>(continuation:Option<Result<(),String>>, source:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires source.requires(()),
+    ensures match continuation {
+        Some(Err(e))=>out==Err::<(),String>(e),
+        _=>source.ensures((),out),
+    },
+{
+    if let Some(check)=continuation { check?; }
+    source()
+}
+
+pub(crate) fn confirm_observation<F>(same:bool, source:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires same ==> source.requires(()),
+    ensures if same { source.ensures((),out) }
+        else { out.is_err() && out->Err_0@=="rebind inputs changed before preservation"@ },
+{
+    if same { source() } else { Err("rebind inputs changed before preservation".to_string()) }
+}
+
+
 pub fn registered_branch(branch: &[u8], feature: Option<&[u8]>, integration: Option<&[u8]>) -> (ok: bool)
     ensures ok == ((feature matches Some(p) && prefix(branch@, p@)) || (integration matches Some(p) && prefix(branch@, p@))),
 {
@@ -158,28 +228,29 @@ pub(crate) struct Binding {
     pub(crate) expected: Option<Expected>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 48e4ffb84c6c75de2ac175ac1fcfb9edc96913b74ee60f3f9a606dfa6c934651 Feed literal filesystem presence to unoccupied using the original path diagnostic.
 fn absent(path: &Path) -> Result<(), String> {
-    match rebind_inputs::physical_metadata(path)? {
-        None => Ok(()),
-        Some(_) => Err(format!("rebind output already exists: {}", path.display())),
-    }
+    unoccupied(rebind_inputs::physical_metadata(path)?.is_some(), || {
+        format!("rebind output already exists: {}", path.display())
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> {
+// verus-boundary a15a50b5f7449833033569533ff17f46e15f2c4d6f2be9b3ebe2ef0911d86988 Use native path resolution and fresh_output to check new donor locations before use.
+pub fn new_path(root: &Path, path: &str, resuming: bool) -> Result<PathBuf, String> {
     let path = root.join(path);
     let parent = fs::canonicalize(path.parent().ok_or("rebind output lacks parent")?)
         .map_err(|e| e.to_string())?;
     let result = parent.join(path.file_name().ok_or("rebind output lacks name")?);
-    if !resuming {
-        absent(&result)?;
-    }
+    fresh_output(resuming, || absent(&result))?;
     Ok(result)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 614fba74f3780e49538564a7dac6b156e0e6c18e282ac36abe41706cc7bbd8ba Pass the normalized Unix path bytes to rebind_overlap.
 fn overlap(a: &Path, b: &Path) -> bool {
     rebind_overlap(a.as_os_str().as_bytes(), b.as_os_str().as_bytes())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9acfed641bf22e71478902aa434f5f729058b7a122b0b47394c10a4e9d92f07a Bind retained bytes, checkout and branch OIDs and committed configuration to check_rebind_identity in observation order.
 fn stable_source(
     r: &mut Runner,
     root: &Path,
@@ -212,6 +283,7 @@ fn stable_source(
 }
 #[cfg(not(verus_keep_ghost))]
 impl Binding {
+    // verus-boundary e859008669d97a0a602ff390ab165c367f23db10c137d5e68567a7a04b2625ce Bind native Git references and inventory to recover_entries, check_inventory_row, protected_areas, original_link, observation_action and confirm_observation.
     pub(crate) fn execute(
         self,
         r: &mut Runner,
@@ -245,20 +317,23 @@ impl Binding {
         ) {
             return Err("rebind branch lacks a registered work prefix".into());
         }
-        for (reference, expected) in [
+        let references = [
             (branch.clone(), head),
             (format!("{head}^{{commit}}"), head),
             (
                 format!("{}^{{tree}}", self.index_tree),
                 self.index_tree.as_str(),
             ),
-        ] {
-            let oid = r.oid(root, &reference)?;
+        ];
+        crate::verified_lifecycle::recover_entries(&mut *r, references.len(), |runner, i| {
+            let (reference, expected) = &references[i];
+            let oid = runner.oid(root, reference)?;
             check_rebind_identity(
                 RebindIdentity::BranchIndex,
                 facts::identity_text(Some(&oid), expected),
             )?;
-        }
+            Ok::<_, String>(runner)
+        })?;
         let requested = root.join(&self.path);
         let target_kind = fs::symlink_metadata(&requested).map_err(|e| e.to_string())?;
         if !matches!(
@@ -297,9 +372,7 @@ impl Binding {
         }
         maintenance::artifacts(registrations, &[&self.backup])?;
         let backup = no_symlink_parents(root, &self.backup)?;
-        if continuation.is_none() {
-            absent(&backup)?;
-        }
+        fresh_output(continuation.is_some(), || absent(&backup))?;
         if protected_areas(
             overlap(&target, root),
             overlap(&target, &common),
@@ -310,22 +383,20 @@ impl Binding {
             return Err("rebind paths overlap protected source, metadata or donor".into());
         }
         let inventory = r.inventory(root)?;
-        for (i, row) in inventory.iter().enumerate() {
+        crate::verified_lifecycle::recover_entries((), inventory.len(), |(), i| {
+            let row = &inventory[i];
             let path = Path::new(row.get("worktree").ok_or("worktree inventory lacks path")?);
-            if main_target(i, path == target) {
-                return Err("cannot rebind main worktree".into());
-            }
-            if rebind_inventory_conflict(
+            check_inventory_row(
+                i,
                 continuation.is_some(),
                 path == target,
                 path == donor,
                 overlap(path, &target),
                 overlap(path, &donor),
                 row.get("branch") == Some(&branch),
-            ) {
-                return Err("rebind path or branch belongs to another worktree".into());
-            }
-        }
+            )?;
+            Ok::<_, String>(())
+        })?;
         report["destination"] = value!(target);
         report["branch_ref"] = value!(self.branch);
         report["base"] = value!(head);
@@ -411,18 +482,15 @@ impl Binding {
             );
         }
         stable_source(r, root, report, plan_path, bytes, &branch, head)?;
-        if inspect {
+        if let ObservationAction::Propose = observation_action(inspect, || {
+            self.expected
+                .as_ref()
+                .is_some_and(|e| rebind_inputs::same_expected(e, &observed.expected))
+        })? {
             let mut binding = self.clone();
             binding.expected = Some(observed.expected);
             report["proposed_plan"] = value!({"schema":"chrono-worktree-maintenance/v1","operation":"rebind","head":head,"binding":binding});
             return Ok(());
-        }
-        if !self
-            .expected
-            .as_ref()
-            .is_some_and(|e| rebind_inputs::same_expected(e, &observed.expected))
-        {
-            return Err("rebind inputs changed since explicit observation".into());
         }
         report["plan_path"] = value!(plan_path);
         report["plan_sha256"] = value!(crate::document::sha256(bytes));
@@ -456,18 +524,19 @@ impl Binding {
                 "expected_inputs_digest",
             ],
         )?;
-        if !rebind_inputs::same_expected(
-            &rebind_inputs::observe(&target, &metadata)?.expected,
-            &observed.expected,
-        ) {
-            return Err("rebind inputs changed before preservation".into());
-        }
-        stable_source(r, root, report, plan_path, bytes, &branch, head)?;
+        confirm_observation(
+            rebind_inputs::same_expected(
+                &rebind_inputs::observe(&target, &metadata)?.expected,
+                &observed.expected,
+            ),
+            || stable_source(r, root, report, plan_path, bytes, &branch, head),
+        )?;
         self.finish(
             r, root, report, &target, &metadata, &backup, &donor, &branch, head, token, plan_path,
             bytes, None,
         )
     }
+    // verus-boundary 699349ef4bcd4f3a6a5c6566c8135504d611cdc605456dfcb0e469857838e2de Pass actual attachment paths, expected identities and continuation stability through preflight to the shared Scope.
     fn finish(
         &self,
         r: &mut Runner,
@@ -500,10 +569,9 @@ impl Binding {
                 .ok_or("rebind expected identities missing")?,
         };
         scope.finish(r, report, |r, report| {
-            if let Some(resume) = continuation {
-                resume.stable()?;
-            }
-            stable_source(r, root, report, plan_path, bytes, branch, head)
+            preflight(continuation.map(|resume| resume.stable()), || {
+                stable_source(r, root, report, plan_path, bytes, branch, head)
+            })
         })
     }
 }

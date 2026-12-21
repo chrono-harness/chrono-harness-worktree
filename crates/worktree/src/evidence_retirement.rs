@@ -4,6 +4,98 @@ use vstd::prelude::*;
 
 verus! {
 
+pub(crate) fn custody_parent<T>(metadata:Result<T,(bool,String)>) -> (out:Result<Option<T>,String>)
+    ensures match metadata {
+        Ok(m)=>out==Ok::<Option<T>,String>(Some(m)),
+        Err((true,_))=>out==Ok::<Option<T>,String>(None),
+        Err((false,e))=>out==Err::<Option<T>,String>(e),
+    },
+{
+    match metadata {
+        Ok(m)=>Ok(Some(m)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
+    }
+}
+
+pub(crate) fn resolve_entry<F>(listed:bool, probe:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires !listed ==> probe.requires(()),
+    ensures if listed { out==Ok::<bool,String>(false) } else { probe.ensures((),out) },
+{
+    if listed { Ok(false) } else { probe() }
+}
+
+pub(crate) fn selected_parent(insert:bool, known:bool) -> (visit:bool)
+    ensures visit==(insert || known),
+{ insert || known }
+
+pub(crate) fn entry_lookup<S,T,I,C>(set:S, name:T, insert:bool, add:I, contains:C) -> (out:bool)
+    where I:FnOnce(S,T)->bool, C:FnOnce(S,T)->bool,
+    requires insert ==> add.requires((set,name)), !insert ==> contains.requires((set,name)),
+    ensures if insert { add.ensures((set,name),out) } else { contains.ensures((set,name),out) },
+{
+    if insert { add(set,name) } else { contains(set,name) }
+}
+
+pub(crate) fn overlap_step(observed:Result<bool,String>) -> (stop:Option<Result<bool,String>>)
+    ensures stop==match observed {
+        Ok(false)=>None, Ok(true)=>Some(Ok::<bool,String>(true)), Err(e)=>Some(Err::<bool,String>(e)),
+    },
+{
+    match observed { Ok(false)=>None, other=>Some(other) }
+}
+
+/// A recorded absence is a successful replay. Only a still-authorized entry
+/// can reach the removal journal and the unlink operation.
+pub(crate) fn retire_alias<F>(decision:Result<bool,&'static str>, retire:F)
+    -> (out:Result<AliasOutcome,String>)
+    where F:FnOnce()->Result<(),String>,
+    requires decision==Ok::<bool,&str>(true) ==> retire.requires(()),
+    ensures match decision {
+        Ok(false)=>out matches Ok(AliasOutcome::ObservedAbsent),
+        Err(e)=>out.is_err() && out->Err_0@==e@,
+        Ok(true)=>match out {
+            Ok(AliasOutcome::RemovedVerifiedAbsent)=>retire.ensures((),Ok(())),
+            Ok(AliasOutcome::ObservedAbsent)=>false,
+            Err(e)=>retire.ensures((),Err(e)),
+        },
+    },
+{
+    match decision {
+        Err(e)=>Err(e.to_string()),
+        Ok(false)=>Ok(AliasOutcome::ObservedAbsent),
+        Ok(true)=>{ retire()?; Ok(AliasOutcome::RemovedVerifiedAbsent) },
+    }
+}
+
+pub fn unlink_alias<U,A,S>(checked:Result<(),String>, unlink:U, present:A, survivor:S)
+    -> (out:Result<(),String>)
+    where U:FnOnce()->Result<(),String>, A:FnOnce()->Result<bool,String>, S:FnOnce()->Result<bool,String>,
+    requires checked.is_ok() ==> unlink.requires(()),
+        checked.is_ok() && unlink.ensures((),Ok(())) ==> present.requires(()),
+        checked.is_ok() && unlink.ensures((),Ok(())) && present.ensures((),Ok(false)) ==> survivor.requires(()),
+    ensures match checked {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>(out.is_err() && unlink.ensures((),out)) ||
+            (unlink.ensures((),Ok(())) && (
+                (out.is_err() && present.ensures((),Err(out->Err_0))) ||
+                (out.is_err() && present.ensures((),Ok(true)) && out->Err_0@=="retired alias remains present"@) ||
+                (present.ensures((),Ok(false)) && match out {
+                    Ok(())=>survivor.ensures((),Ok(true)),
+                    Err(e)=>survivor.ensures((),Err(e)) || (survivor.ensures((),Ok(false)) &&
+                        e@=="survivor changed after alias removal; inspect partial effects"@),
+                }))),
+    },
+{
+    checked?;
+    unlink()?;
+    if let Err(e)=confirm_removal(present()?) { return Err(e.to_string()); }
+    if !survivor()? {
+        return Err("survivor changed after alias removal; inspect partial effects".to_string());
+    }
+    Ok(())
+}
+
+
 pub(crate) fn custody_path<T,F>(relative:Result<(),String>, in_state:bool, resolve:F)
     -> (out:Result<T,String>)
     where F:FnOnce()->Result<T,String>,
@@ -371,16 +463,21 @@ pub struct SelectedEntries {
 #[cfg(not(verus_keep_ghost))]
 impl SelectedEntries {
     /// Insertion returns true for a new entry; lookup returns true for an existing selection.
+    // verus-boundary 3695ce604b9ac60fd969330c74c524716fcab8b48511077497084e770ea0c045 Bind native ancestor walking and directory maps to custody_parent, selected_parent and entry_lookup using the first existing parent.
     fn observe(&mut self, path: &Path, insert: bool) -> Result<bool, String> {
         // Preserve missing aliases on retry, even when their parent was also removed.
         for parent in path.ancestors().skip(1) {
-            let metadata = match fs::metadata(parent) {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("{}: {e}", parent.display())),
+            let Some(metadata) = custody_parent(fs::metadata(parent).map_err(|e| {
+                (
+                    e.kind() == std::io::ErrorKind::NotFound,
+                    format!("{}: {e}", parent.display()),
+                )
+            }))?
+            else {
+                continue;
             };
             let id = (metadata.dev(), metadata.ino());
-            if !insert && !self.selected.contains_key(&id) {
+            if !selected_parent(insert, self.selected.contains_key(&id)) {
                 return Ok(false);
             }
             let suffix = path.strip_prefix(parent).map_err(|e| e.to_string())?;
@@ -403,43 +500,47 @@ impl SelectedEntries {
                 suffix.to_owned()
             };
             let selected = self.selected.entry(id).or_default();
-            return Ok(if insert {
-                selected.insert(name)
-            } else {
-                selected.contains(&name)
-            });
+            return Ok(entry_lookup(
+                selected,
+                name,
+                insert,
+                |s, n| s.insert(n),
+                |s, n| s.contains(&n),
+            ));
         }
         Err(format!("missing custody parent: {}", path.display()))
     }
 
+    // verus-boundary c39b713920ec8a927c6cfe4749f0c44bec48695ba0613f00c60cd303779c6985 Request insertion of the observed directory entry through the shared physical-name lookup.
     pub fn insert(&mut self, path: &Path) -> Result<bool, String> {
         self.observe(path, true)
     }
 
+    // verus-boundary 9cc125fbaa422e6cb0db564e87ed15d931b63abcee5126df6426222f0e6630c0 Request membership without insertion through the same physical-name lookup.
     pub fn contains(&mut self, path: &Path) -> Result<bool, String> {
         self.observe(path, false)
     }
 
+    // verus-boundary 80c9bd4a2af2a95ee5acc84f85e9cf0524191cc5f4b7212043e87f2d330364d8 Supply native paths in order to overlap_step and stop the iterator at the first conflict or error.
     fn overlaps<'a>(
         &mut self,
         root: &Path,
         paths: impl IntoIterator<Item = &'a String>,
     ) -> Result<bool, String> {
-        for path in paths {
-            if self.contains(&root.join(path))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        paths
+            .into_iter()
+            .find_map(|path| overlap_step(self.contains(&root.join(path))))
+            .unwrap_or(Ok(false))
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 12dcec26af283076cb7c4fd970e2c260d66a0181a0ad184840608850783fc12e Use resolve_entry and stored_spelling to bind native names, canonical paths and inode observations.
 fn directory_spelling(
     path: &Path,
     name: &Path,
     names: &BTreeMap<OsString, u64>,
 ) -> Result<PathBuf, String> {
-    if names.contains_key(name.as_os_str()) || !present(path)? {
+    if !resolve_entry(names.contains_key(name.as_os_str()), || present(path))? {
         return Ok(name.to_owned());
     }
     // realpath may return the stored spelling or simply echo the requested one.
@@ -547,6 +648,7 @@ fn journal(file: &mut fs::File, record: &Value) -> Result<(), String> {
 #[cfg(not(verus_keep_ghost))]
 impl Custody {
     #[allow(clippy::too_many_arguments)]
+    // verus-boundary 03f4ac195b3b875fb62454a59a10426c03fd4a89739627bbc50b550b67736b82 Use replay_entries for both ordered passes, binding native leases, metadata, journals, counters and report updates to retire_alias, check_before_unlink, unlink_alias and object_effects.
     pub(crate) fn execute(
         self,
         r: &mut Runner,
@@ -570,24 +672,30 @@ impl Custody {
             return Err("current evidence custody requires exact root, finite objects and explicit consumer release".into());
         }
         let guard = self.exclusion.acquire(r, root)?;
-        let mut selected = SelectedEntries::default();
-        let mut originally_absent = BTreeSet::new();
-        for object in &self.objects {
-            let path = state_member(root, &object.original.path)?;
-            if !present(&path)? {
-                originally_absent.insert(path.clone());
-            }
-            if !declared_member(
-                selected.insert(&path)?,
-                object.owner.trim(),
-                object.reason.trim(),
-                crate::document::valid_digest(&object.original.sha256),
-            ) {
-                return Err("repeated or incomplete evidence custody member".into());
-            }
-            state_member(root, &object.survivor)?;
-            maintenance::artifacts(registrations, &[&object.original.path, &object.survivor])?;
-        }
+        let selected = SelectedEntries::default();
+        let originally_absent = BTreeSet::new();
+        let (mut selected, originally_absent) = crate::verified_lifecycle::replay_entries(
+            (selected, originally_absent),
+            self.objects.len(),
+            |(mut selected, mut originally_absent), i| {
+                let object = &self.objects[i];
+                let path = state_member(root, &object.original.path)?;
+                if !present(&path)? {
+                    originally_absent.insert(path.clone());
+                }
+                if !declared_member(
+                    selected.insert(&path)?,
+                    object.owner.trim(),
+                    object.reason.trim(),
+                    crate::document::valid_digest(&object.original.sha256),
+                ) {
+                    return Err("repeated or incomplete evidence custody member".into());
+                }
+                state_member(root, &object.survivor)?;
+                maintenance::artifacts(registrations, &[&object.original.path, &object.survivor])?;
+                Ok::<_, String>((selected, originally_absent))
+            },
+        )?;
         let report_path = report["report_path"]
             .as_str()
             .ok_or("missing attempt path")?
@@ -655,70 +763,78 @@ impl Custody {
             &json!({"event":"attempt-intent","head":head,
             "declaration":report["maintenance_plan"],"authority":self.authority}),
         )?;
-        let mut removed = 0u64;
-        let mut absent = 0u64;
-        let mut failed = 0u64;
-        let mut logical = 0u64;
-        for object in self.objects {
-            guard.capabilities_stable()?;
-            let result = (|| -> Result<AliasOutcome, String> {
-                let (survivor, survivor_id) = verified(root, &object.survivor, &object.original)?;
-                let path = state_member(root, &object.original.path)?;
-                if !observe_alias(present(&path)?, originally_absent.contains(&path))? {
-                    return Ok(AliasOutcome::ObservedAbsent);
-                }
-                let (path, alias_id) = verified(root, &object.original.path, &object.original)?;
-                journal(
-                    &mut effects,
-                    &json!({"event":"removal-intent","original":object.original,
-                    "survivor":object.survivor,"alias_identity":alias_id.journal_identity(),"survivor_identity":survivor_id.journal_identity()}),
-                )?;
+        let (_, _, removed, absent, failed, logical) = crate::verified_lifecycle::replay_entries(
+            (&mut effects, &mut *report, 0u64, 0u64, 0u64, 0u64),
+            self.objects.len(),
+            |(effects, report, mut removed, mut absent, mut failed, mut logical), i| {
+                let object = &self.objects[i];
                 guard.capabilities_stable()?;
-                check_before_unlink(
-                    same_signature(
-                        &signature(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)?,
-                        &alias_id,
-                    ),
-                    || {
-                        let current = signature(
-                            &fs::symlink_metadata(&survivor).map_err(|e| e.to_string())?,
-                        )?;
-                        Ok(same_signature(&current, &survivor_id))
-                    },
-                )?;
-                fs::remove_file(&path).map_err(|e| e.to_string())?;
-                confirm_removal(present(&path)?)?;
-                // Unlinking an already shared alias changes the survivor's
-                // ctime/link count. Verify preserved content and inode instead
-                // of mistaking that expected effect for a lost original.
-                let (_, after_id) = verified(root, &object.survivor, &object.original)?;
-                if !same_survivor(
-                    survivor_id.device,
-                    survivor_id.inode,
-                    after_id.device,
-                    after_id.inode,
-                ) {
-                    return Err(
-                        "survivor changed after alias removal; inspect partial effects".into(),
-                    );
-                }
-                Ok(AliasOutcome::RemovedVerifiedAbsent)
-            })();
-            let change = object_effects(result.as_ref().ok(), object.original.length);
-            removed += change.removed;
-            absent += change.absent;
-            failed += change.failed;
-            logical += change.logical_bytes;
-            journal(
-                &mut effects,
-                &json!({"event":"object-result","path":object.original.path,
+                let result = (|| -> Result<AliasOutcome, String> {
+                    let (survivor, survivor_id) =
+                        verified(root, &object.survivor, &object.original)?;
+                    let path = state_member(root, &object.original.path)?;
+                    retire_alias(
+                        observe_alias(present(&path)?, originally_absent.contains(&path)),
+                        || {
+                            let (path, alias_id) =
+                                verified(root, &object.original.path, &object.original)?;
+                            journal(
+                                &mut *effects,
+                                &json!({"event":"removal-intent","original":object.original,
+                    "survivor":object.survivor,"alias_identity":alias_id.journal_identity(),"survivor_identity":survivor_id.journal_identity()}),
+                            )?;
+                            guard.capabilities_stable()?;
+                            unlink_alias(
+                                check_before_unlink(
+                                    same_signature(
+                                        &signature(
+                                            &fs::symlink_metadata(&path)
+                                                .map_err(|e| e.to_string())?,
+                                        )?,
+                                        &alias_id,
+                                    ),
+                                    || {
+                                        let current = signature(
+                                            &fs::symlink_metadata(&survivor)
+                                                .map_err(|e| e.to_string())?,
+                                        )?;
+                                        Ok(same_signature(&current, &survivor_id))
+                                    },
+                                ),
+                                || fs::remove_file(&path).map_err(|e| e.to_string()),
+                                || present(&path),
+                                || {
+                                    // Unlink can change ctime and link count on the shared inode.
+                                    let (_, after_id) =
+                                        verified(root, &object.survivor, &object.original)?;
+                                    Ok(same_survivor(
+                                        survivor_id.device,
+                                        survivor_id.inode,
+                                        after_id.device,
+                                        after_id.inode,
+                                    ))
+                                },
+                            )
+                        },
+                    )
+                })();
+                let change = object_effects(result.as_ref().ok(), object.original.length);
+                removed += change.removed;
+                absent += change.absent;
+                failed += change.failed;
+                logical += change.logical_bytes;
+                journal(
+                    &mut *effects,
+                    &json!({"event":"object-result","path":object.original.path,
                 "status":result.as_ref().ok(),"error":result.as_ref().err()}),
-            )?;
-            report["evidence_retirement"]["removed"] = json!(removed);
-            report["evidence_retirement"]["observed_absent"] = json!(absent);
-            report["evidence_retirement"]["failed"] = json!(failed);
-            report["evidence_retirement"]["removed_logical_bytes"] = json!(logical);
-        }
+                )?;
+                report["evidence_retirement"]["removed"] = json!(removed);
+                report["evidence_retirement"]["observed_absent"] = json!(absent);
+                report["evidence_retirement"]["failed"] = json!(failed);
+                report["evidence_retirement"]["removed_logical_bytes"] = json!(logical);
+                Ok::<_, String>((effects, report, removed, absent, failed, logical))
+            },
+        )?;
         check(r)?;
         let (digest, length) = file_identity(&state_member(root, &self.authority.path)?)?;
         if !content_identity(
