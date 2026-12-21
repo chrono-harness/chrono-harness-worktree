@@ -116,6 +116,12 @@ pub(crate) mod maintenance_signal;
 #[cfg(verus_keep_ghost)]
 #[path = "maintenance.rs"]
 pub(crate) mod maintenance_verification;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::maintenance::{
+    guarded_unlock, reach_commit, recovery_index, registration_conflict, report_field,
+    retention_count, retention_proof,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};
 #[cfg(verus_keep_ghost)]
@@ -172,9 +178,12 @@ pub use automatic_verification::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::age::{
-    activity, activity_timestamp, blob_output, branch_lookup, checkout_change_nanos,
-    clear_observation, confirm_settled, direct_commit, git_activity, idle_policy, no_age_effect,
-    recheck_idle, retained_identity, same_open_file, store_snapshot, verify_snapshot,
+    AgeAction, SourceCommit, activity, activity_timestamp, age_action, age_lock_matches,
+    blob_output, branch_lookup, cache_generation, checkout_change_nanos, clear_observation,
+    confirm_settled, created_commit, direct_commit, git_activity, idle_policy, no_age_effect,
+    preserve_or_settle, recheck_idle, require_reuse_age, retained_history, retained_identity,
+    retirement_check, retirement_identity, same_open_file, source_commit, store_snapshot,
+    verify_snapshot,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{

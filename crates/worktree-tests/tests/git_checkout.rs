@@ -5976,6 +5976,249 @@ fn handed_artifacts_only_release_the_exact_recorded_generation() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn age_source_preserves_direct_history_and_prefers_head_to_index() {
+    use policy::{SourceCommit, created_commit, retained_history, source_commit};
+    assert!(matches!(
+        source_commit("A", "A", Some("A")),
+        SourceCommit::Head
+    ));
+    assert!(matches!(
+        source_commit("B", "A", Some("B")),
+        SourceCommit::Index
+    ));
+    assert!(matches!(
+        source_commit("C", "A", Some("B")),
+        SourceCommit::Create
+    ));
+    assert!(matches!(
+        source_commit("B", "A", None),
+        SourceCommit::Create
+    ));
+    assert_eq!(
+        retained_history("ref", "A", "B"),
+        Err("source custody requires a direct retained branch")
+    );
+    assert_eq!(
+        retained_history("", "A", "B"),
+        Err("retained source branch changed")
+    );
+    assert!(retained_history("", "A", "A").is_ok());
+    assert_eq!(
+        created_commit(128, || panic!(), || "git".into()),
+        Err("git".into())
+    );
+    assert_eq!(
+        created_commit(0, || Err("invalid oid".into()), || panic!()),
+        Err("invalid oid".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_retirement_defers_only_source_drift_and_waits_for_durable_intent() {
+    use policy::{AgeAction, age_action, cache_generation, require_reuse_age};
+    assert_eq!(require_reuse_age(Err("clock".into())), Err("clock".into()));
+    assert!(require_reuse_age(Ok(false)).is_err());
+    assert!(matches!(
+        age_action(false, || panic!()),
+        Ok(AgeAction::Reuse)
+    ));
+    assert!(matches!(age_action(true,||Err("registry".into())),Err(e) if e=="registry"));
+    assert!(
+        matches!(age_action(true,||Ok(Err("working tree".into()))),Ok(AgeAction::Defer(e)) if e=="working tree")
+    );
+    assert!(matches!(
+        age_action(true, || Ok(Ok(()))),
+        Ok(AgeAction::Retire)
+    ));
+    use policy::preserve_or_settle;
+    assert_eq!(
+        preserve_or_settle(
+            7,
+            Ok(true),
+            |s| {
+                assert_eq!(s, 7);
+                Ok(())
+            },
+            |_| panic!()
+        ),
+        Ok(None::<u8>)
+    );
+    assert_eq!(
+        preserve_or_settle(7, Ok(false), |_| panic!(), |s| Ok(s)),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        preserve_or_settle(7, Err("scan".into()), |_| panic!(), |_| panic!()),
+        Err::<Option<u8>, _>("scan".into())
+    );
+    assert_eq!(cache_generation(u64::MAX - 1), Ok(u64::MAX));
+    assert_eq!(
+        cache_generation(u64::MAX),
+        Err("age cache generation overflow")
+    );
+    let result = policy::record_recovery(
+        0,
+        7,
+        |_, receipt| Ok(receipt),
+        |attached| {
+            assert_eq!(attached, 7);
+            Err("save")
+        },
+        |_| panic!("cleanup before save"),
+    );
+    assert_eq!(result, Err("save"));
+    assert_eq!(
+        policy::record_recovery(
+            0,
+            7,
+            |_, receipt| Ok(receipt),
+            |attached| Ok(attached + 1),
+            |saved| {
+                assert_eq!(saved, 8);
+                Ok(saved)
+            }
+        ),
+        Ok::<_, &str>(8)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_retirement_checks_receipt_owner_and_activity_again_before_deletion() {
+    use policy::{age_lock_matches, retirement_check, retirement_identity};
+    let check = |binding, terminal| {
+        retirement_identity(
+            Some("chrono-worktree-age-retirement/v1"),
+            binding,
+            "H",
+            "r",
+            terminal,
+        )
+    };
+    assert!(check(true, Some(("H", "r"))));
+    assert!(!check(false, Some(("H", "r"))));
+    for t in [None, Some(("changed", "r")), Some(("H", "other"))] {
+        assert!(!check(true, t));
+    }
+    assert!(!age_lock_matches(None, "token", false));
+    assert!(age_lock_matches(None, "token", true));
+    assert!(age_lock_matches(Some("token"), "token", false));
+    assert!(!age_lock_matches(Some("foreign"), "token", true));
+    assert_eq!(
+        policy::ledger_snapshot(Ok(b"new".to_vec()), b"old", "drift"),
+        Err("drift")
+    );
+    assert_eq!(
+        retirement_check((), Ok(false), || panic!(), |_| panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        retirement_check((), Err("io".into()), || panic!(), |_| panic!()),
+        Err("io".into())
+    );
+    assert_eq!(
+        retirement_check((), Ok(true), || Ok(false), |_| panic!()),
+        Err("checkout no longer has verified deletion age".into())
+    );
+    assert_eq!(
+        retirement_check((), Ok(true), || Ok(true), |_| Err("changed".into())),
+        Err("changed".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_retention_never_substitutes_ancestry_for_equal_trees() {
+    use policy::{
+        reach_commit, retained_reference_ancestor_required, retention_count, retention_proof,
+    };
+    assert!(retention_count(false, 2).is_ok());
+    assert!(retention_count(true, 4).is_ok());
+    for n in [0, 2, 3, 5] {
+        assert!(retention_count(true, n).is_err());
+    }
+    assert!(retained_reference_ancestor_required(false, false).is_err());
+    assert_eq!(retained_reference_ancestor_required(false, true), Ok(true));
+    assert_eq!(reach_commit("a", "a", || panic!()), Ok(()));
+    assert_eq!(
+        reach_commit("a", "b", || Err("diverged".into())),
+        Err("diverged".into())
+    );
+    assert_eq!(
+        retention_proof("b", "a", None, || panic!()),
+        Err("cleanup HEAD is not a commit".into())
+    );
+    assert!(retention_proof("a", "a", Some(("x", "y")), || panic!()).is_err());
+    assert_eq!(
+        retention_proof("a", "a", Some(("x", "x")), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        retention_proof("a", "a", None, || Err("not ancestor".into())),
+        Err("not ancestor".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_unlock_brackets_the_effect_and_refuses_overlapping_inventory() {
+    use policy::{guarded_unlock, recovery_index, registration_conflict, report_field};
+    use std::cell::RefCell;
+    assert_eq!(
+        report_field(Some(""), || "missing".into()),
+        Err("missing".into())
+    );
+    assert_eq!(report_field(Some("path"), || panic!()), Ok("path"));
+    assert_eq!(
+        recovery_index("a", "b", false),
+        Err("reconciled index tree mismatch")
+    );
+    assert_eq!(
+        recovery_index("a", "b", true),
+        Err("index changed while releasing recovery lock")
+    );
+    assert_eq!(
+        guarded_unlock((), || Err("before".into()), |_| panic!(), |_| panic!()),
+        Err("before".into())
+    );
+    assert_eq!(
+        guarded_unlock((), || Ok(()), |_| Err("unlock".into()), |_| panic!()),
+        Err("unlock".into())
+    );
+    let steps = RefCell::new(Vec::new());
+    let stable = || {
+        let mut calls = steps.borrow_mut();
+        calls.push("stable");
+        if calls.len() > 1 {
+            Err("original changed".into())
+        } else {
+            Ok(())
+        }
+    };
+    let outcome = guarded_unlock(
+        1,
+        stable,
+        |s| {
+            steps.borrow_mut().push("unlock");
+            Ok(s + 1)
+        },
+        |s| {
+            assert_eq!(s, 2);
+            steps.borrow_mut().push("inspect");
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, Err("original changed".into()));
+    assert_eq!(*steps.borrow(), ["stable", "unlock", "inspect", "stable"]);
+    assert!(registration_conflict(true, false, true, false));
+    assert!(registration_conflict(false, true, true, false));
+    assert!(registration_conflict(false, false, false, true));
+    assert!(!registration_conflict(false, false, true, true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn age_activity_excludes_only_the_removed_parent_and_still_measures_children() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let tmp = tempfile::tempdir().unwrap();
