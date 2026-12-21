@@ -186,18 +186,21 @@ pub use start_verification::{detached_checkout_matches, select_report_input_scop
 // This proof-only alias has a different module directory and must not traverse them.
 #[rustfmt::skip]
 mod automatic_verification;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::{
+    DrainAction, RemovalAction, adopted_original, adoption_matches, anchor_files,
+    bootstrap_allowed, complete_status, drain_action, exceeds_history, expiry_check,
+    explicit_generation, gate_retry, generation_valid, inventory_entry, live_policy,
+    main_admission, namespace_write, open_records, pending_action, persist_record, policy_format,
+    probe_evidence, process_stream, registered_operation, reminder, removal_action, removal_trace,
+    replace_prepared, row_status, scope_allowed, selected_owner, settle_adoption, status_pass,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::{
     MissingCacheObservation, absence_probe_required, absent_attachment_conflict, admission_handoff,
     known_absent_enrollment, missing_cache_observation, publish_enrollment_record,
     retain_cleanup_attempt, unfinished_cleanup_publication,
-};
-#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-#[doc(hidden)]
-pub use crate::automatic::{
-    adopted_original, adoption_matches, anchor_files, inventory_entry, live_policy,
-    namespace_write, persist_record, policy_format, process_stream, replace_prepared,
-    selected_owner, settle_adoption,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{

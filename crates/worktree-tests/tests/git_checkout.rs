@@ -10476,6 +10476,140 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn observation_scope_and_recovery_fail_closed() {
+    use policy::{
+        complete_status, open_records, pending_action, reminder, row_status, status_pass,
+    };
+    assert!(complete_status(true, 0, 0, false, 0, false));
+    assert!(!complete_status(true, 0, 0, false, 0, true));
+    assert!(!complete_status(true, 1, 0, false, 0, false));
+    assert_eq!(row_status(true, false, false, true), "blocked");
+    assert_eq!(row_status(true, true, false, true), "preserved");
+    assert_eq!(pending_action(true, true, "none"), "recover-result-handoff");
+    assert_eq!(pending_action(false, true, "none"), "maintain-metadata");
+    assert_eq!(reminder(true, false, true, 0), (false, false));
+    assert_eq!(reminder(false, false, true, 63), (true, true));
+    assert_eq!(reminder(true, true, false, 64), (true, false));
+    assert_eq!(
+        status_pass((), Ok, |_| Err("inventory".into()), |_| panic!()),
+        Err("inventory".into())
+    );
+    assert_eq!(
+        open_records(1, true, true, |n| Ok(n + 1), |n| Ok(n * 3)),
+        Ok(6)
+    );
+    assert_eq!(
+        open_records(1, false, true, |_| panic!(), |n| Ok(n + 1)),
+        Ok(2)
+    );
+    assert_eq!(
+        open_records(1, true, true, |_| Err("publication".into()), |_| panic!()),
+        Err("publication".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn enrollment_and_cache_rotation_respect_generation_and_limits() {
+    use policy::{
+        DrainAction, drain_action, exceeds_history, expiry_check, gate_retry, generation_valid,
+        main_admission,
+    };
+    assert!(gate_retry(true, false));
+    assert!(!gate_retry(true, true));
+    assert!(generation_valid(Some("disposed"), "active", false, 1));
+    assert!(!generation_valid(Some("retained"), "active", false, 0));
+    assert!(!generation_valid(None, "disposed", true, 1));
+    assert!(!generation_valid(None, "active", true, 0));
+    assert!(!main_admission(true, true, false, true));
+    assert_eq!(drain_action(true, true), DrainAction::Age);
+    assert_eq!(drain_action(false, true), DrainAction::Cache);
+    assert_eq!(drain_action(false, false), DrainAction::Terminal);
+    assert!(!exceeds_history(2, 2, 12, 12));
+    assert!(exceeds_history(2, 2, 13, 12));
+    assert!(exceeds_history(3, 2, 12, 12));
+    expiry_check(false, || panic!(), "expired").unwrap();
+    assert_eq!(
+        expiry_check(true, || Ok(false), "changed"),
+        Err("changed".into())
+    );
+    assert_eq!(
+        expiry_check(true, || Err("clock".into()), "changed"),
+        Err("clock".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn explicit_cleanup_requires_ordered_observations_and_preserves_unknowns() {
+    use policy::{
+        RemovalAction, explicit_generation, probe_evidence, removal_action, removal_trace,
+    };
+    assert!(!explicit_generation(false, false, true, false, 0, false));
+    assert!(!explicit_generation(true, false, true, false, 1, false));
+    assert_eq!(
+        probe_evidence(3, |i| match i {
+            0 => Ok(false),
+            1 => Err("permission".into()),
+            _ => panic!(),
+        }),
+        Err("permission".into())
+    );
+    assert_eq!(
+        probe_evidence(2, |i| {
+            assert_eq!(i, 0);
+            Ok(true)
+        }),
+        Ok(true)
+    );
+    assert_eq!(removal_trace(2, |i| Ok((i == 1, i == 0))), Ok(false));
+    assert_eq!(removal_trace(1, |_| Ok((true, true))), Ok(false));
+    assert_eq!(
+        removal_trace(4, |i| {
+            assert!(i < 3);
+            Ok((i == 0, i == 2))
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        removal_trace(3, |i| match i {
+            0 => Ok((true, false)),
+            1 => Err("argv".into()),
+            _ => panic!(),
+        }),
+        Err("argv".into())
+    );
+    assert_eq!(
+        removal_action(true, true, true, false),
+        RemovalAction::Dispose
+    );
+    assert_eq!(
+        removal_action(true, true, false, false),
+        RemovalAction::KeepPending
+    );
+    assert_eq!(
+        removal_action(false, false, false, true),
+        RemovalAction::ClearPending
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registered_use_needs_one_owner_and_complete_stage_inputs() {
+    use policy::{bootstrap_allowed, registered_operation, scope_allowed};
+    assert!(scope_allowed("maintain", true, true, false));
+    assert!(!scope_allowed("maintain", false, true, false));
+    assert!(!scope_allowed("status", true, false, false));
+    assert!(bootstrap_allowed("deploy-owner", true, true, true, false));
+    assert!(!bootstrap_allowed("deploy-owner", true, true, false, false));
+    assert!(!bootstrap_allowed("bootstrap", true, true, true, false));
+    assert_eq!(registered_operation(vec!["use"]), Ok("use"));
+    assert!(registered_operation(vec!["use", "use"]).is_err());
+    assert!(registered_operation::<&str>(vec![]).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn namespace_collision_and_durable_writes_keep_the_first_error() {
     use policy::{namespace_write, persist_record, process_stream};
     namespace_write(true, || panic!(), || panic!()).unwrap();

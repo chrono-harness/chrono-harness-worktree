@@ -11,6 +11,428 @@ pub use owner_deployment::{absent_attachment_conflict, known_absent_enrollment};
 
 verus! {
 
+fn value_step(index:usize,count:usize,known:bool,nonempty:bool,repeated:bool) -> (next:Result<usize,&'static str>)
+    ensures if index+1<count && known && nonempty && !repeated {next.is_ok() && next->Ok_0==index+2}
+        else {next==Err::<usize,&str>("unknown, repeated or missing lifecycle argument")},
+{
+    if index>=count || count-index<2 || !known || !nonempty || repeated {
+        return Err("unknown, repeated or missing lifecycle argument");
+    }
+    Ok(index+2)
+}
+
+
+pub fn scope_allowed(op:&str,scope:bool,digest:bool,path:bool) -> (ok:bool)
+    ensures ok==((!digest || scope) && (!scope || op@=="maintain"@) &&
+        (op@!="maintain"@ || !path) && (op@!="migrate"@ || path)),
+{ (!digest || scope) && (!scope || op=="maintain") && (op!="maintain" || !path) && (op!="migrate" || path) }
+
+pub fn bootstrap_allowed(op:&str,config:bool,result:bool,digest:bool,path:bool) -> (ok:bool)
+    ensures ok==if op@=="deploy-owner"@ {config && result && digest && !path}
+        else if op@=="bootstrap"@ {config && !result && !digest && !path}
+        else {!config && !result && !digest},
+{
+    if op=="deploy-owner" {config && result && digest && !path}
+    else if op=="bootstrap" {config && !result && !digest && !path}
+    else {!config && !result && !digest}
+}
+
+fn use_allowed(op:&str,path:bool,unit:bool,collect:bool,operation:bool,retained:bool,
+    cache:bool,fixtures:bool,producer:bool) -> (ok:bool)
+    ensures ok==((!unit || (op@=="check"@ && !collect)) && (!path || op@!="check"@)
+        && (operation==(op@=="use"@)) && (!retained || op@=="finish"@)
+        && (!(cache || fixtures || producer) || op@=="migrate"@)),
+{
+    (!unit || (op=="check" && !collect)) && (!path || op!="check")
+        && (operation==(op=="use")) && (!retained || op=="finish")
+        && (!(cache || fixtures || producer) || op=="migrate")
+}
+
+fn terminal_option(adopt:bool,op:&str) -> (valid:bool)
+    ensures valid==if adopt {op@=="migrate"@} else {op@=="finish"@},
+{ if adopt {op=="migrate"} else {op=="finish"} }
+
+fn cache_start(vacant:bool,anchor:bool,adopted:bool) -> (admit:bool)
+    ensures admit==(vacant && anchor && adopted),
+{ vacant && anchor && adopted }
+
+fn unsealed_birth(birth:bool,sealed:bool,recovered:bool) -> (reconcile:bool)
+    ensures reconcile==(birth && !sealed && !recovered),
+{ birth && !sealed && !recovered }
+
+fn next_custody(pending:bool,published:bool) -> (advance:bool)
+    ensures advance==(!pending || published),
+{ !pending || published }
+
+fn sync_after(op:&str,artifacts:bool,finished:bool) -> (sync:bool)
+    ensures sync==(op@=="finish"@ && !artifacts && finished),
+{ op=="finish" && !artifacts && finished }
+
+pub fn reminder(known:bool,agent:bool,all:bool,shown:usize) -> (choice:(bool,bool))
+    ensures choice.0==if known {agent} else {all}, choice.1==(choice.0 && shown<64),
+{
+    let required=if known {agent} else {all};
+    (required,required && shown<64)
+}
+
+pub fn registered_operation<T>(items:Vec<T>) -> (out:Result<T,&'static str>)
+    ensures if items@.len()==1 {out==Ok::<T,&str>(items@[0])} else {
+        out==Err::<T,&str>("managed use requires one exact registered project/script operation")},
+{
+    let mut found=items;
+    if found.len()!=1 {return Err("managed use requires one exact registered project/script operation");}
+    Ok(found.pop().unwrap())
+}
+
+fn registered_tool<'a,T,F>(tools:&'a [T],matches:F) -> (out:Result<&'a T,&'static str>)
+    where F:Fn(&T)->bool,
+    requires forall|t:&T| matches.requires((t,)),
+    ensures match out {
+        Ok(t)=>exists|i:int| 0<=i<tools@.len() && *t==tools@[i] &&
+            matches.ensures((t,),true) && (forall|j:int| 0<=j<i ==> matches.ensures((&tools@[j],),false)),
+        Err(e)=>e=="consuming tool is not registered" &&
+            (forall|j:int| 0<=j<tools@.len() ==> matches.ensures((&tools@[j],),false)),
+    },
+{
+    let mut i=0usize;
+    while i<tools.len()
+        invariant i<=tools@.len(),forall|t:&T| matches.requires((t,)),
+            forall|j:int| 0<=j<i ==> matches.ensures((&tools@[j],),false),
+        decreases tools@.len()-i,
+    {
+        let tool=&tools[i];
+        if matches(tool) {return Ok(tool);}
+        i+=1;
+    }
+    Err("consuming tool is not registered")
+}
+
+fn bootstrap_adopted(schema:bool,participation:bool) -> (ok:bool)
+    ensures ok==(schema && participation),
+{ schema && participation }
+
+fn canonical_adopted(operation:&str,argv:&[String]) -> (ok:bool)
+    ensures ok==(operation@=="worktree.check"@ && argv@.len()==1 && argv@[0]@=="check"@),
+{ operation=="worktree.check" && argv.len()==1 && argv[0].as_str()=="check" }
+
+
+fn resumes_import(status:&str,kind:Option<&str>,receipt:bool) -> (ok:bool)
+    ensures ok==(status@=="active"@ && kind.is_some() && kind->Some_0@=="import"@ && receipt),
+{ status=="active" && matches!(kind,Some(k) if k=="import") && receipt }
+
+pub fn explicit_generation(same:bool,cache:bool,head:bool,artifacts:bool,uses:usize,pending:bool)
+    -> (allow:bool)
+    ensures allow==(same && !cache && head && !artifacts && uses==0 && !pending),
+{ same && !cache && head && !artifacts && uses==0 && !pending }
+
+fn explicit_admission(attempts:usize,caches:usize,pending:bool,branch:bool,retained:bool) -> (admit:bool)
+    ensures admit==(attempts==0 && caches==0 && !pending && branch && retained),
+{ attempts==0 && caches==0 && !pending && branch && retained }
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum RemovalAction { Dispose, ClearPending, KeepPending }
+
+pub fn removal_action(cleaned:bool,absent:bool,removed:bool,unattempted:bool) -> (action:RemovalAction)
+    ensures action==if cleaned && absent && removed {RemovalAction::Dispose}
+        else if unattempted {RemovalAction::ClearPending} else {RemovalAction::KeepPending},
+{
+    if cleaned && absent && removed {RemovalAction::Dispose}
+    else if unattempted {RemovalAction::ClearPending} else {RemovalAction::KeepPending}
+}
+
+fn admitted_attempt(path:bool,token:bool,terminal:bool) -> (valid:bool)
+    ensures valid==(path && token && terminal),
+{ path && token && terminal }
+
+fn original_removal(schema:bool,cleanup:bool,cleaned:bool,absent:bool,removed:bool,manual:bool,
+    source:bool,config:bool,digest:bool,destination:bool,branch:bool,head:bool,retained:bool,
+    report:bool,token:bool,address:bool) -> (valid:bool)
+    ensures valid==(schema && cleanup && cleaned && absent && removed && manual && source &&
+        config && digest && destination && branch && head && retained && report && token && address),
+{
+    schema && cleanup && cleaned && absent && removed && manual && source &&
+        config && digest && destination && branch && head && retained && report && token && address
+}
+
+fn recover_attempt(count:usize,terminal:bool,pending:bool,path:bool,token:bool,receipt:bool)
+    -> (existing:Result<bool,&'static str>)
+    ensures if count==0 && terminal && pending {existing==Ok::<bool,&str>(false)}
+        else if count==1 && path && token && receipt {existing==Ok::<bool,&str>(true)}
+        else {existing==Err::<bool,&str>("conflicting disposal attempt or enrollment status")},
+{
+    if count==0 && terminal && pending {return Ok(false);}
+    if count==1 && path && token && receipt {return Ok(true);}
+    Err("conflicting disposal attempt or enrollment status")
+}
+
+fn git_process(success:bool,failed:bool,joined:bool,exe:bool,digest:bool) -> (accept:bool)
+    ensures accept==(success && !failed && joined && exe && digest),
+{ success && !failed && joined && exe && digest }
+
+fn attachment_proof(root:bool,cwd:bool,argv:bool,complete:bool,digest:bool,length:bool) -> (observed:bool)
+    ensures observed==(root && cwd && argv && complete && digest && length),
+{ root && cwd && argv && complete && digest && length }
+
+pub fn removal_trace<F>(count:usize,read:F) -> (out:Result<bool,String>)
+    where F:Fn(usize)->Result<(bool,bool),String>,
+    requires forall|i:usize| i<count ==> read.requires((i,)),
+    ensures match out {
+        Err(e)=>exists|i:usize| i<count && #[trigger] read.ensures((i,),Err(e)),
+        Ok(true)=>exists|i:usize,j:usize,a:bool,b:bool| i<j && j<count &&
+            #[trigger] read.ensures((i,),Ok((true,a))) && #[trigger] read.ensures((j,),Ok((b,true))),
+        Ok(false)=>exists|steps:Seq<(bool,bool)>| steps.len()==count &&
+            (forall|i:usize| i<count ==> #[trigger] read.ensures((i,),Ok(steps[i as int]))) &&
+            (forall|i:int,j:int| 0<=i<j<count ==> !(#[trigger] steps[i].0 && #[trigger] steps[j].1)),
+    },
+{
+    let mut i=0usize;
+    let mut seen=false;
+    let ghost mut steps:Seq<(bool,bool)> = Seq::empty();
+    while i<count
+        invariant i<=count, steps.len()==i,
+            forall|j:usize| j<count ==> read.requires((j,)),
+            forall|j:usize| j<i ==> #[trigger] read.ensures((j,),Ok(steps[j as int])),
+            seen==(exists|j:int| 0<=j<i && #[trigger] steps[j].0),
+            forall|j:int,k:int| 0<=j<k<i ==> !(#[trigger] steps[j].0 && #[trigger] steps[k].1),
+        decreases count-i,
+    {
+        let pair=read(i)?;
+        proof {
+            let prev=steps;
+            steps=steps.push(pair);
+            if seen {
+                let j=choose|j:int| 0<=j<i && prev[j].0;
+                assert(steps[j].0);
+            }
+            if pair.0 {assert(steps[i as int].0);}
+            assert forall|j:int,k:int| 0<=j<k<i implies !(#[trigger] steps[j].0 && #[trigger] steps[k].1) by {
+                assert(!(prev[j].0 && prev[k].1));
+            }
+
+            assert forall|j:usize| j<=i implies #[trigger] read.ensures((j,),Ok(steps[j as int])) by {
+                if j<i {assert(read.ensures((j,),Ok(prev[j as int])));}
+            }
+        }
+        if seen && pair.1 {
+            proof {
+                let j=choose|j:int| 0<=j<i && steps[j].0;
+                assert(read.ensures((j as usize,),Ok((true,steps[j].1))));
+                assert(read.ensures((i,),Ok((pair.0,true))));
+            }
+            return Ok(true);
+        }
+        seen=seen || pair.0;
+        i+=1;
+    }
+    Ok(false)
+}
+
+
+pub fn expiry_check<F>(expired:bool,eligible:F,reason:&str) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires expired ==> eligible.requires(()),
+    ensures if !expired {out.is_ok()} else {
+        (out.is_err() && eligible.ensures((),Err(out->Err_0))) ||
+        (out.is_err() && out->Err_0@==reason@ && eligible.ensures((),Ok(false))) ||
+        (out.is_ok() && eligible.ensures((),Ok(true)))},
+{
+    if expired && !eligible()? {return Err(reason.to_string());}
+    Ok(())
+}
+
+fn live_generation(status:&str) -> (live:bool)
+    ensures live==(status@=="active"@ || status@=="terminal"@ || status@=="retained"@),
+{ status=="active" || status=="terminal" || status=="retained" }
+
+fn idle_probe<F>(idle:bool,age:bool,absent:F) -> (probe:bool)
+    where F:FnOnce()->Result<bool,String>,
+    requires idle && !age ==> absent.requires(()),
+    ensures if !idle || age {probe==idle} else {
+        exists|r:Result<bool,String>| #[trigger] absent.ensures((),r) && probe==(r!=Ok::<bool,String>(true))},
+{
+    if !idle || age {return idle;}
+    let r=absent();
+    assert(absent.ensures((),r));
+    !matches!(r,Ok(true))
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum DrainAction { Age, Cache, Terminal }
+
+pub fn drain_action(age:bool,cache:bool) -> (action:DrainAction)
+    ensures action==if age {DrainAction::Age} else if cache {DrainAction::Cache} else {DrainAction::Terminal},
+{
+    if age {DrainAction::Age} else if cache {DrainAction::Cache} else {DrainAction::Terminal}
+}
+
+fn matching_effect(path:bool,attachment:bool,receipt:bool) -> (found:bool)
+    ensures found==(path && attachment && receipt),
+{ path && attachment && receipt }
+
+fn cache_rotation(uses:usize,attempts:usize) -> (eligible:bool)
+    ensures eligible==(uses==0 && attempts>0),
+{ uses==0 && attempts>0 }
+
+pub fn exceeds_history(count:usize,max:usize,bytes:u64,limit:u64) -> (over:bool)
+    ensures over==(count>max || bytes>limit),
+{ count>max || bytes>limit }
+
+fn progress_original<'a>(operation:Option<&str>,path:Option<&'a str>) -> (out:Option<&'a str>)
+    ensures out==if operation.is_some() && operation->Some_0@=="cleanup"@ {path} else {None},
+{
+    if let Some(op)=operation { if op=="cleanup" {return path;} }
+    None
+}
+
+fn permitted_lock(lock:Option<&str>,token:&str) -> (valid:bool)
+    ensures valid==(lock.is_none() || lock->Some_0@==token@),
+{ match lock {None=>true,Some(owner)=>owner==token} }
+
+pub fn probe_evidence<F>(count:usize,probe:F) -> (out:Result<bool,String>)
+    where F:Fn(usize)->Result<bool,String>,
+    requires forall|i:usize| i<count ==> probe.requires((i,)),
+    ensures if out==Ok::<bool,String>(false) {
+        forall|i:usize| i<count ==> probe.ensures((i,),Ok(false))
+    } else {
+        exists|i:usize| i<count && #[trigger] probe.ensures((i,),out) &&
+            forall|j:usize| j<i ==> probe.ensures((j,),Ok(false))
+    },
+{
+    let mut i=0usize;
+    while i<count
+        invariant i<=count,
+            forall|j:usize| j<count ==> probe.requires((j,)),
+            forall|j:usize| j<i ==> probe.ensures((j,),Ok(false)),
+        decreases count-i,
+    {
+        let observation=probe(i);
+        if !matches!(observation,Ok(false)) {return observation;}
+        i+=1;
+    }
+    Ok(false)
+}
+
+
+pub fn gate_retry(wait:bool,elapsed:bool) -> (again:bool)
+    ensures again==(wait && !elapsed),
+{ wait && !elapsed }
+
+fn create_ledger<F>(initialize:bool,missing:bool,marker:F) -> (create:bool)
+    where F:FnOnce()->bool,
+    requires initialize && missing ==> marker.requires(()),
+    ensures if initialize && missing {marker.ensures((),!create)} else {!create},
+{ initialize && missing && !marker() }
+
+fn ledger_identity(schema:bool,root:bool,common:bool,admission:bool) -> (ok:bool)
+    ensures ok==(schema && root && common && admission),
+{ schema && root && common && admission }
+
+pub fn generation_valid(previous:Option<&str>,status:&str,terminal:bool,uses:usize) -> (ok:bool)
+    ensures ok==((previous.is_none() || previous->Some_0@=="disposed"@) &&
+        ((status@=="active"@ && !terminal) || (terminal && (status@=="retained"@ ||
+            status@=="terminal"@ || (status@=="disposed"@ && uses==0))))),
+{
+    if let Some(prior)=previous {if prior!="disposed" {return false;}}
+    if status=="active" {return !terminal;}
+    terminal && (status=="terminal" || status=="retained" || (status=="disposed" && uses==0))
+}
+
+fn cache_record(cache:bool,anchor:bool,status:&str,terminal:bool) -> (ok:bool)
+    ensures ok==(!cache || (anchor && status@=="active"@ && !terminal)),
+{ !cache || (anchor && status=="active" && !terminal) }
+
+pub fn open_records<S,R,P>(state:S,recover:bool,protect:bool,reconcile:R,preserve:P) -> (out:Result<S,String>)
+    where R:FnOnce(S)->Result<S,String>, P:FnOnce(S)->Result<S,String>,
+    requires recover ==> reconcile.requires((state,)), forall|s:S| preserve.requires((s,)),
+    ensures if !recover {if protect {preserve.ensures((state,),out)} else {out==Ok::<S,String>(state)}}
+        else {(out.is_err() && reconcile.ensures((state,),Err(out->Err_0))) ||
+            exists|s:S| #[trigger] reconcile.ensures((state,),Ok(s)) &&
+                (if protect {preserve.ensures((s,),out)} else {out==Ok::<S,String>(s)})},
+{
+    let ready=if recover {reconcile(state)?} else {state};
+    if protect {preserve(ready)} else {Ok(ready)}
+}
+
+fn adopted_inputs(registered:bool,digest:bool) -> (ok:bool)
+    ensures ok==(registered && digest),
+{ registered && digest }
+
+fn literal_checkout(cache:bool,kind:&str,branch:&str) -> (keep:bool)
+    ensures keep==(cache || (kind@=="import"@ && branch@=="HEAD"@)),
+{ cache || (kind=="import" && branch=="HEAD") }
+
+pub fn main_admission(cache:bool,adopted:bool,leased:bool,anchor:bool) -> (ok:bool)
+    ensures ok==(!cache || (adopted && leased && anchor)),
+{ !cache || (adopted && leased && anchor) }
+
+fn birth_inputs<C,P>(kind:&str,config:C,policy:P) -> (ok:bool)
+    where C:FnOnce()->bool, P:FnOnce()->bool,
+    requires kind@=="birth"@ ==> config.requires(()), policy.requires(()),
+    ensures if kind@!="birth"@ {ok} else {(!ok && config.ensures((),false)) ||
+        (config.ensures((),true) && policy.ensures((),ok))},
+{ kind!="birth" || (config() && policy()) }
+
+
+fn observe_row(all:bool,scope:bool,excluded:bool,selected:bool) -> (visit:bool)
+    ensures visit==(all || scope || excluded || selected),
+{ all || scope || excluded || selected }
+
+pub fn row_status(failed:bool,main:bool,excluded:bool,preserved:bool) -> (status:&'static str)
+    ensures status==if failed && !main && !excluded {"blocked"} else if preserved {"preserved"} else {"enrolled"},
+{
+    if failed && !main && !excluded {"blocked"} else if preserved {"preserved"} else {"enrolled"}
+}
+
+fn unknown_creator(main:bool,declared:bool,empty:bool) -> (unknown:bool)
+    ensures unknown==(!main && (!declared || empty)),
+{ !main && (!declared || empty) }
+
+pub fn complete_status(agent:bool,unknown:usize,unreadable:usize,namespace:bool,issues:usize,inventory:bool) -> (complete:bool)
+    ensures complete==(agent && unknown==0 && unreadable==0 && !namespace && issues==0 && !inventory),
+{ agent && unknown==0 && unreadable==0 && !namespace && issues==0 && !inventory }
+
+fn retirement_pending(main:bool,current:bool,missing:bool,registered:bool,recorded:bool) -> (pending:bool)
+    ensures pending==(!main && !current && missing && !registered && recorded),
+{ !main && !current && missing && !registered && recorded }
+
+pub fn pending_action<'a>(handoff:bool,retire:bool,normal:&'a str) -> (action:&'a str)
+    ensures action==if handoff {"recover-result-handoff"} else if retire {"maintain-metadata"} else {normal},
+{
+    if handoff {"recover-result-handoff"} else if retire {"maintain-metadata"} else {normal}
+}
+
+fn observed_paths<T,F>(paths:T,errors:usize,describe:F) -> (out:Result<T,String>)
+    where F:FnOnce()->String,
+    requires errors>0 ==> describe.requires(()),
+    ensures if errors==0 {out==Ok::<T,String>(paths)}
+        else {out.is_err() && describe.ensures((),out->Err_0)},
+{ if errors==0 {Ok(paths)} else {Err(describe())} }
+
+fn observed_record<T>(item:Result<Option<T>,String>,paths:Vec<T>) -> (out:(Vec<T>,Option<String>))
+    ensures match item {
+        Ok(Some(t))=>out.0@==paths@.push(t) && out.1.is_none(),
+        Ok(None)=>out.0@==paths@ && out.1.is_none(),
+        Err(e)=>out.0@==paths@ && out.1==Some(e),
+    },
+{
+    let mut result=paths;
+    match item {
+        Ok(Some(t))=>{result.push(t); (result,None)},
+        Ok(None)=>(result,None),
+        Err(e)=>(result,Some(e)),
+    }
+}
+
+pub fn status_pass<S,B,V,A>(state:S,before:B,visit:V,after:A) -> (out:Result<(),String>)
+    where B:FnOnce(S)->Result<S,String>, V:FnOnce(S)->Result<S,String>, A:FnOnce(S)->Result<(),String>,
+    requires before.requires((state,)), forall|s:S| visit.requires((s,)), forall|s:S| after.requires((s,)),
+    ensures (out.is_err() && before.ensures((state,),Err(out->Err_0))) ||
+        exists|first:S| #[trigger] before.ensures((state,),Ok(first)) &&
+            ((out.is_err() && visit.ensures((first,),Err(out->Err_0))) ||
+                exists|second:S| #[trigger] visit.ensures((first,),Ok(second)) && after.ensures((second,),out)),
+{ after(visit(before(state)?)?) }
+
+
 fn linked_attachment(regular:bool) -> (out:Result<(),&'static str>)
     ensures if regular {out.is_ok()} else {out==Err::<(),&str>("only an existing linked worktree can enroll")},
 { if regular {Ok(())} else {Err("only an existing linked worktree can enroll")} }
@@ -1780,6 +2202,7 @@ struct Observation<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e55cd1b49f4a9c2c00bd8ca224e46e662ee87786dda4195e06f059ed52a606a0 Use namespace_available and status_pass to bracket native inventory and report generation with stability checks.
 fn observe_status(
     r: &mut Runner,
     inputs: &PolicyInputs,
@@ -1796,7 +2219,10 @@ fn observe_status(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.to_string()),
     };
-    if directory.join("ledger.json").exists() || directory.join("owner.json").exists() {
+    if !namespace_available(
+        directory.join("ledger.json").exists(),
+        directory.join("owner.json").exists(),
+    ) {
         return Err("aggregate cleanup state is retired; preserve originals and partition the current enrollments before adoption".into());
     }
     let namespace_bytes = if existing {
@@ -1873,18 +2299,28 @@ fn observe_status(
         }
         Ok(())
     };
-    stable(r)?;
-    Observation {
-        inputs,
-        directory: &directory,
-        scope,
-    }
-    .observe_attention(r, report, all)?;
-    stable(r)
+    status_pass(
+        r,
+        |r| {
+            stable(r)?;
+            Ok(r)
+        },
+        |r| {
+            Observation {
+                inputs,
+                directory: &directory,
+                scope,
+            }
+            .observe_attention(r, report, all)?;
+            Ok(r)
+        },
+        stable,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // verus-boundary 39150d765467e6ad5b1c1781d103a09a88e011055b7c2ea2202b2bdd52c17500 Borrow the manager inputs, directory and scope for the read-only observation.
     fn observation(&self) -> Observation<'_> {
         Observation {
             inputs: &self.inputs,
@@ -1892,9 +2328,11 @@ impl Manager {
             scope: &self.scope,
         }
     }
+    // verus-boundary f54b9824fe3433d43d966e68e0e0fb8f68c7056f74d1f44a14fe9184c826fc0e Forward the manager observation to enrollment_paths without acquiring a writer.
     fn enrollment_paths(&self) -> Result<Vec<PathBuf>, String> {
         self.observation().enrollment_paths()
     }
+    // verus-boundary bb56c9321c3ea401a3a82a6a30f4430423989b8d68e5fc3cde2065083ed8a3c1 Forward the runner and report to the same read-only observation as status.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -1909,6 +2347,7 @@ impl Manager {
 impl Observation<'_> {
     /// Observe Git's explicit owner inventory without enrolling or leasing rows.
     /// This is diagnostic input, never authority for a later cleanup effect.
+    // verus-boundary 117538fb364064b28084743da4b735a6512ab9d15034b0f2633d2757895ba0cb Feed Git rows to replay_entries with observe_row and row_status for selection and reporting.
     fn observe_inventory(
         &self,
         r: &mut Runner,
@@ -1918,98 +2357,107 @@ impl Observation<'_> {
         selected: &BTreeSet<PathBuf>,
     ) -> Result<BTreeSet<PathBuf>, String> {
         report["worktree_inventory"] = value!([]);
-        let mut addresses = BTreeSet::new();
-        for git in r.inventory(&self.inputs.policy.coordinator_root)? {
-            let path = PathBuf::from(&git["worktree"]);
-            addresses.insert(path.clone());
-            if !all && path != self.scope && !exclude.contains(&path) && !selected.contains(&path) {
-                continue;
-            }
-            let snapshot = self.enrollment_snapshot(&path);
-            let entry = snapshot
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .and_then(|ledger| {
-                    ledger
-                        .entries
-                        .iter()
-                        .find(|entry| entry.status != "disposed")
-                });
-            let mut row = value!({"path":path,"head":git.get("HEAD"),"branch":git.get("branch"),
+        let inventory = r.inventory(&self.inputs.policy.coordinator_root)?;
+        let (_, addresses, _) = crate::verified_lifecycle::replay_entries(
+            (&mut *r, BTreeSet::new(), &mut *report),
+            inventory.len(),
+            |(r, mut addresses, report), i| {
+                let git = &inventory[i];
+                let path = PathBuf::from(&git["worktree"]);
+                addresses.insert(path.clone());
+                if !observe_row(
+                    all,
+                    path == self.scope,
+                    exclude.contains(&path),
+                    selected.contains(&path),
+                ) {
+                    return Ok::<_, String>((r, addresses, report));
+                }
+                let snapshot = self.enrollment_snapshot(&path);
+                let entry = snapshot
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|ledger| {
+                        ledger
+                            .entries
+                            .iter()
+                            .find(|entry| entry.status != "disposed")
+                    });
+                let mut row = value!({"path":path,"head":git.get("HEAD"),"branch":git.get("branch"),
                 "locked":git.contains_key("locked"),"prunable":git.contains_key("prunable"),
                 "git":git,"enrollment_match":false});
-            if let Some(e) = entry {
-                row["enrollment_status"] = value!(e.status);
-            }
-            let observed = (|| {
-                if let Err(error) = &snapshot {
-                    return Err(error.clone());
-                }
-                absolute(&path, false)?;
-                let checkout = r.checkout_identity(&path)?;
-                row["checkout_identity"] = value!({"top":checkout.top,"common":checkout.common,
-                    "metadata":checkout.metadata,"head":checkout.head,"branch":checkout.branch});
-                if checkout.top != path || absolute(&checkout.common, false)? != self.inputs.common
-                {
-                    return Err(
-                        "checkout attachment belongs to a different physical repository".into(),
-                    );
-                }
-                let attached = if path == self.inputs.policy.coordinator_root {
-                    main_attachment(&path, &checkout.metadata)?
-                } else {
-                    attachment_at(&path, &checkout.metadata)?
-                };
-                row["attachment"] = value!(attached);
                 if let Some(e) = entry {
-                    if attached != e.attachment {
-                        return Err("current enrollment attachment changed".into());
-                    }
-                    // HEAD and branch are mutable checkout state, not birth identity.
-                    row["enrollment_match"] = value!(true);
+                    row["enrollment_status"] = value!(e.status);
                 }
-                Ok::<(), String>(())
-            })();
-            if let Err(error) = &observed {
-                row["attachment_error"] = value!(error);
-            }
-            let reason = if path == self.inputs.policy.coordinator_root {
-                Some("coordinator worktree".to_owned())
-            } else if exclude.contains(&path) {
-                Some("invoking source or destination".to_owned())
-            } else if entry.is_none() {
-                Some(
+                let observed = (|| {
+                    if let Err(error) = &snapshot {
+                        return Err(error.clone());
+                    }
+                    absolute(&path, false)?;
+                    let checkout = r.checkout_identity(&path)?;
+                    row["checkout_identity"] = value!({"top":checkout.top,"common":checkout.common,
+                    "metadata":checkout.metadata,"head":checkout.head,"branch":checkout.branch});
+                    if checkout.top != path
+                        || absolute(&checkout.common, false)? != self.inputs.common
+                    {
+                        return Err(
+                            "checkout attachment belongs to a different physical repository".into(),
+                        );
+                    }
+                    let attached = if path == self.inputs.policy.coordinator_root {
+                        main_attachment(&path, &checkout.metadata)?
+                    } else {
+                        attachment_at(&path, &checkout.metadata)?
+                    };
+                    row["attachment"] = value!(attached);
+                    if let Some(e) = entry {
+                        if attached != e.attachment {
+                            return Err("current enrollment attachment changed".into());
+                        }
+                        // HEAD and branch are mutable checkout state, not birth identity.
+                        row["enrollment_match"] = value!(true);
+                    }
+                    Ok::<(), String>(())
+                })();
+                if let Err(error) = &observed {
+                    row["attachment_error"] = value!(error);
+                }
+                let reason = if path == self.inputs.policy.coordinator_root {
+                    Some("coordinator worktree".to_owned())
+                } else if exclude.contains(&path) {
+                    Some("invoking source or destination".to_owned())
+                } else if entry.is_none() {
+                    Some(
                     "Git-registered worktree has no current enrollment; explicit import required"
                         .to_owned(),
                 )
-            } else if let Err(error) = &observed {
-                Some(format!("unverified checkout attachment: {error}"))
-            } else if git.contains_key("locked") || git.contains_key("prunable") {
-                Some("Git worktree is locked or prunable; preserve its attachment".to_owned())
-            } else {
-                None
-            };
-            row["status"] = value!(if observed.is_err()
-                && path != self.inputs.policy.coordinator_root
-                && !exclude.contains(&path)
-            {
-                "blocked"
-            } else if reason.is_some() {
-                "preserved"
-            } else {
-                "enrolled"
-            });
-            if let Some(reason) = reason {
-                row["preserved_reason"] = value!(reason);
-            }
-            report["worktree_inventory"]
-                .as_array_mut()
-                .unwrap()
-                .push(row);
-        }
+                } else if let Err(error) = &observed {
+                    Some(format!("unverified checkout attachment: {error}"))
+                } else if git.contains_key("locked") || git.contains_key("prunable") {
+                    Some("Git worktree is locked or prunable; preserve its attachment".to_owned())
+                } else {
+                    None
+                };
+                row["status"] = value!(row_status(
+                    observed.is_err(),
+                    path == self.inputs.policy.coordinator_root,
+                    exclude.contains(&path),
+                    reason.is_some()
+                ));
+                if let Some(reason) = reason {
+                    row["preserved_reason"] = value!(reason);
+                }
+                report["worktree_inventory"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(row);
+                Ok((r, addresses, report))
+            },
+        )?;
         Ok(addresses)
     }
+    // verus-boundary 136d96b93c85924c6c7543e011fc4f99c96f6442746955c72d7e0268fac07a46 Collect native address diagnostics and pass them to observed_paths before returning the sorted paths.
     fn enrollment_paths(&self) -> Result<Vec<PathBuf>, String> {
         let mut errors = Vec::new();
         let paths = self.enrollment_paths_observed(|issue| {
@@ -2019,12 +2467,9 @@ impl Observation<'_> {
                 errors.push(issue.to_string());
             }
         })?;
-        if errors.is_empty() {
-            Ok(paths)
-        } else {
-            Err(errors.join("; "))
-        }
+        observed_paths(paths, errors.len(), || errors.join("; "))
     }
+    // verus-boundary 70b38cc77aa058ac494ac58a4225b59c3b752b2ac499c178243d4b255901fb07 Decode directory entries and owner markers and apply observed_record to preserve every read failure.
     fn enrollment_paths_observed(
         &self,
         mut issue: impl FnMut(Value),
@@ -2069,15 +2514,16 @@ impl Observation<'_> {
                 }
                 Ok::<_, String>(Some(path))
             })();
-            match observed {
-                Ok(Some(path)) => paths.push(path),
-                Ok(None) => (),
-                Err(error) => issue(value!({"record_path":item.path(),"error":error})),
+            let (updated, error) = observed_record(observed, paths);
+            paths = updated;
+            if let Some(error) = error {
+                issue(value!({"record_path":item.path(),"error":error}));
             }
         }
         paths.sort();
         Ok(paths)
     }
+    // verus-boundary 407a9cc42cac785a608ece54994d3175166017394c2f6396d282641b0c3c26c2 Use snapshot_protocol, snapshot_owned and snapshot_stable around native records and recover_entries for owner checks.
     fn enrollment_snapshot(&self, path: &Path) -> Result<Option<Ledger>, String> {
         use crate::verified_attention::{
             SnapshotProtocol, snapshot_owned, snapshot_protocol, snapshot_stable,
@@ -2130,13 +2576,15 @@ impl Observation<'_> {
         ) {
             return Err("enrollment snapshot belongs to a different owner".into());
         }
-        for entry in &ledger.entries {
+        crate::verified_lifecycle::recover_entries((), ledger.entries.len(), |(), i| {
+            let entry = &ledger.entries[i];
             entry.check_agents()?;
             entry.terminal_handoff()?;
-        }
-        for pending in &ledger.retired_leases {
-            pending.check_agent()?;
-        }
+            Ok::<(), String>(())
+        })?;
+        crate::verified_lifecycle::recover_entries((), ledger.retired_leases.len(), |(), i| {
+            ledger.retired_leases[i].check_agent()
+        })?;
         if !snapshot_stable(
             directory_id(&record)? == identity,
             fs::read(&marker).map_err(|e| e.to_string())? == owner_bytes,
@@ -2147,6 +2595,7 @@ impl Observation<'_> {
         Ok(Some(ledger))
     }
     /// Project existing local state and Git inventory; never enroll or dispose.
+    // verus-boundary eaa14d95f9c0ee207dc70c07cc8dda5217926ae1a59ab0e0ecaf549cec925cc0 Bind Git and ledger observations to classify, pending_for_agent, unknown_creator, retirement_pending, pending_action and complete_status.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -2254,9 +2703,11 @@ impl Observation<'_> {
             }
         };
         for path in git_addresses {
-            if path != self.inputs.policy.coordinator_root
-                && (!declared.contains(&path) || empty_records.contains(&path))
-            {
+            if unknown_creator(
+                path == self.inputs.policy.coordinator_root,
+                declared.contains(&path),
+                empty_records.contains(&path),
+            ) {
                 unknown_creators.insert(path);
             }
         }
@@ -2346,14 +2797,16 @@ impl Observation<'_> {
             };
             let creator = entry.and_then(|e| e.creator_agent.as_ref());
             let report_handoff_pending = entry.is_some_and(Entry::report_handoff_pending);
-            let metadata_retirement_pending = path != self.inputs.policy.coordinator_root
-                && entry.is_none()
-                && physical
+            let metadata_retirement_pending = retirement_pending(
+                path == self.inputs.policy.coordinator_root,
+                entry.is_some(),
+                physical
                     .as_ref()
                     .err()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                && git.is_none()
-                && snapshot.as_ref().ok().and_then(Option::as_ref).is_some();
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                git.is_some(),
+                snapshot.as_ref().ok().and_then(Option::as_ref).is_some(),
+            );
             if metadata_retirement_pending
                 && snapshot
                     .as_ref()
@@ -2364,13 +2817,8 @@ impl Observation<'_> {
                 unknown_creators.insert(path.clone());
             }
             let attention_required = needs_attention(&view) || report_handoff_pending;
-            let action = if report_handoff_pending {
-                "recover-result-handoff"
-            } else if metadata_retirement_pending {
-                "maintain-metadata"
-            } else {
-                action
-            };
+            let action =
+                pending_action(report_handoff_pending, metadata_retirement_pending, action);
             let agent_attention = pending_for_agent(
                 creator.map(|a| a.id.as_str()).unwrap_or(""),
                 current.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
@@ -2415,9 +2863,7 @@ impl Observation<'_> {
             "agent":report["agent"],"unknown_creator_records":unknown_creators.len(),
             "unreadable_records":unreadable_records,"namespace_error":namespace_error,
             "namespace_issues":namespace_issues,"inventory_error":inventory_error,
-            "agent_observation_complete":current.is_some() && unknown_creators.is_empty()
-                && unreadable_records == 0 && namespace_error.is_none() && namespace_issues.is_empty()
-                && inventory_error.is_none(),"worktrees":rows});
+            "agent_observation_complete":complete_status(current.is_some(),unknown_creators.len(),unreadable_records,namespace_error.is_some(),namespace_issues.len(),inventory_error.is_some()),"worktrees":rows});
         match inventory_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -2505,6 +2951,7 @@ impl Manager {
             )
         })
     }
+    // verus-boundary e8d05dfab2f652689ebc0553d13a1183c66043ce08ae91959fc3f5dc37d5e16c Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
     fn from_inputs(
         r: &mut Runner,
         inputs: PolicyInputs,
@@ -2521,7 +2968,10 @@ impl Manager {
         let common = inputs.common.clone();
         let directory = no_symlink_parents(anchor, policy.state_directory.trim_end_matches('/'))?;
         fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        if directory.join("ledger.json").exists() || directory.join("owner.json").exists() {
+        if !namespace_available(
+            directory.join("ledger.json").exists(),
+            directory.join("owner.json").exists(),
+        ) {
             return Err("aggregate cleanup state is retired; preserve originals and partition the current enrollments before adoption".into());
         }
         let namespace = open_namespace(
@@ -2595,10 +3045,11 @@ impl Manager {
                 match fs::create_dir(&gate_path) {
                     Ok(()) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !wait
-                            || waiting.elapsed()
-                                >= std::time::Duration::from_secs(r.config.timeout_seconds)
-                        {
+                        if !gate_retry(
+                            wait,
+                            waiting.elapsed()
+                                >= std::time::Duration::from_secs(r.config.timeout_seconds),
+                        ) {
                             return Err("enrollment metadata remains busy or interrupted; no lock was expired".into());
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2629,7 +3080,9 @@ impl Manager {
         let ledger: Ledger = match fs::read(&ledger_path) {
             Ok(b) => decode(&b)?,
             Err(e)
-                if initialize && e.kind() == std::io::ErrorKind::NotFound && !marker.exists() =>
+                if create_ledger(initialize, e.kind() == std::io::ErrorKind::NotFound, || {
+                    marker.exists()
+                }) =>
             {
                 let ledger = Ledger {
                     schema: schema.into(),
@@ -2651,11 +3104,12 @@ impl Manager {
                 ));
             }
         };
-        if ledger.schema != schema
-            || ledger.coordinator_root != *anchor
-            || ledger.common != common
-            || ledger.admission_id != admission_id
-        {
+        if !ledger_identity(
+            ledger.schema == schema,
+            ledger.coordinator_root == *anchor,
+            ledger.common == common,
+            ledger.admission_id == admission_id,
+        ) {
             return Err(
                 "cleanup ledger/ownership identity mismatch; preserve legacy records".into(),
             );
@@ -2668,38 +3122,37 @@ impl Manager {
         }
         // Entries are successive physical attachments, with disposed generations
         // retained in order. A pathname may have only one unresolved generation.
-        let mut paths = BTreeMap::new();
-        for pending in &ledger.retired_leases {
-            pending.check_agent()?;
+        crate::verified_lifecycle::recover_entries((), ledger.retired_leases.len(), |(), i| {
+            ledger.retired_leases[i].check_agent()?;
             if !kernel {
                 return Err("retired capabilities require kernel ownership".into());
             }
-        }
-        for e in &ledger.entries {
+            Ok::<_, String>(())
+        })?;
+        // Every entry is scoped to this same path. The previous generation suffices.
+        crate::verified_lifecycle::recover_entries(None, ledger.entries.len(), |previous, i| {
+            let e = &ledger.entries[i];
             if e.path != scope {
                 return Err("enrollment record contains another worktree".into());
             }
             e.check_agents()?;
-            if e.cache_only && (e.path != *anchor || e.status != "active" || e.terminal.is_some()) {
+            if !cache_record(
+                e.cache_only,
+                e.path == *anchor,
+                &e.status,
+                e.terminal.is_some(),
+            ) {
                 return Err(
                     "main cache enrollment cannot authorize terminal worktree disposal".into(),
                 );
             }
-            if paths
-                .insert(&e.path, e.status.as_str())
-                .is_some_and(|previous| previous != "disposed")
-                || !matches!(
-                    e.status.as_str(),
-                    "active" | "terminal" | "disposed" | "retained"
-                )
-                || (e.status == "active") != e.terminal.is_none()
-                || (e.status == "disposed" && !e.uses.is_empty())
-            {
+            if !generation_valid(previous, &e.status, e.terminal.is_some(), e.uses.len()) {
                 return Err("invalid cleanup enrollment state".into());
             }
             absolute(&e.path, true)?;
-        }
-        let mut manager = Self {
+            Ok::<_, String>(Some(e.status.as_str()))
+        })?;
+        let manager = Self {
             inputs,
             ledger,
             directory,
@@ -2708,13 +3161,19 @@ impl Manager {
             _namespace: namespace,
             _gate: gate,
         };
-        if recover_published_results {
-            manager.reconcile_published_results()?;
-        }
-        if protect {
-            manager.protect_originals()?;
-        }
-        Ok(manager)
+        open_records(
+            manager,
+            recover_published_results,
+            protect,
+            |mut m| {
+                m.reconcile_published_results()?;
+                Ok(m)
+            },
+            |m| {
+                m.protect_originals()?;
+                Ok(m)
+            },
+        )
     }
     /// The enrollment is an actual durable consumer, independently of any
     /// invocation's read scope. These are the fields owned by this schema;
@@ -3273,6 +3732,7 @@ impl Manager {
     /// Imports retain the caller's adopted policy until explicit migration.
     /// Interrupted removal uses the same fixed inputs after checkout removal.
     /// Only candidate code executes; target configuration stays bound raw data.
+    // verus-boundary 5b5c92ec3cd049361b7bb1d2d6f3302083dc9a7dba97e7bca39787d1a663cbc9 Apply adopted_policy_source, imported_policy_receipt_valid, adopted_inputs and recover_entries to pinned blobs and registrations.
     fn restore_adopted_policy(&mut self, r: &mut Runner) -> Result<(), String> {
         let Some(i) = self.current_entry(&self.scope) else {
             return Ok(());
@@ -3361,11 +3821,13 @@ impl Manager {
             (self.inputs.config_path.clone(), Some(sha256(&config_bytes))),
             (self.inputs.policy_path.clone(), Some(sha256(&policy_bytes))),
         ]);
-        if !facts::equal_bytes(
-            &serde_json::to_vec(&expected).map_err(|e| e.to_string())?,
-            &serde_json::to_vec(&binding.inputs).map_err(|e| e.to_string())?,
-        ) || &sha256(&policy_bytes) != &binding.policy_sha256
-        {
+        if !adopted_inputs(
+            facts::equal_bytes(
+                &serde_json::to_vec(&expected).map_err(|e| e.to_string())?,
+                &serde_json::to_vec(&binding.inputs).map_err(|e| e.to_string())?,
+            ),
+            sha256(&policy_bytes) == binding.policy_sha256,
+        ) {
             return Err("adopted worktree policy does not match its retained inputs".into());
         }
         // These bound bytes supply addresses, never an executable configuration.
@@ -3408,9 +3870,10 @@ impl Manager {
                 .collect::<Vec<_>>(),
             &[registrations.config()],
         )?;
-        for path in expected.keys() {
-            start::registered_policy(&registrations, path, &policy.state_directory)?;
-        }
+        let paths: Vec<_> = expected.keys().collect();
+        crate::verified_lifecycle::recover_entries((), paths.len(), |(), i| {
+            start::registered_policy(&registrations, paths[i], &policy.state_directory)
+        })?;
         if import_handoff {
             // The original target bindings remain raw observations. Transfer
             // only the fully verified caller policy source to the existing
@@ -3579,6 +4042,7 @@ impl Manager {
         )?;
         Ok(inputs)
     }
+    // verus-boundary 6b67f5e2fc9cd45b57b71726158e080edf04c2328539fd4d4106b1789a8f6a40 Read the physical attachment and pass protected declarations through replay_entries and valid_main_ownership.
     fn check_entry(
         &self,
         r: &mut Runner,
@@ -3603,16 +4067,22 @@ impl Manager {
             let protected = e.enrollment["protected_historical_artifacts"]
                 .as_array()
                 .ok_or("main historical ownership declarations missing; preserve outputs")?;
-            let mut declared: BTreeSet<_> = owned.iter().map(String::as_str).collect();
-            for artifact in protected {
-                if !declared.insert(
-                    artifact["path"]
-                        .as_str()
-                        .ok_or("main historical artifact path missing")?,
-                ) {
-                    return Err("ambiguous main cache ownership; preserve outputs".into());
-                }
-            }
+            let declared: BTreeSet<_> = owned.iter().map(String::as_str).collect();
+            let declared = crate::verified_lifecycle::replay_entries(
+                declared,
+                protected.len(),
+                |mut declared, i| {
+                    let artifact = &protected[i];
+                    if !declared.insert(
+                        artifact["path"]
+                            .as_str()
+                            .ok_or("main historical artifact path missing")?,
+                    ) {
+                        return Err("ambiguous main cache ownership; preserve outputs".into());
+                    }
+                    Ok::<_, String>(declared)
+                },
+            )?;
             let registered: BTreeSet<_> = self
                 .inputs
                 .policy
@@ -3784,6 +4254,7 @@ impl Manager {
             "birth destination still has a Git attachment; preserve it".into(),
         )
     }
+    // verus-boundary 6dde047277988f7aea6fcdfeae27bd0d39db915a0320d06c6b5d7bcd3c374001 Use literal_checkout, main_admission, accepts_enrollment_branch, birth_inputs and recover_entries before saving the native checkout binding.
     fn enroll(
         &mut self,
         r: &mut Runner,
@@ -3801,7 +4272,7 @@ impl Manager {
         self.enrollment_available(&target)?;
         let cache_only = kind == "main-cache";
         let observed = r.checkout_identity(&target)?;
-        let branch = if cache_only || (kind == "import" && observed.branch == "HEAD") {
+        let branch = if literal_checkout(cache_only, kind, &observed.branch) {
             observed.branch
         } else {
             observed
@@ -3810,11 +4281,12 @@ impl Manager {
                 .ok_or("enrollment requires a local branch or explicit detached import")?
                 .to_owned()
         };
-        if cache_only
-            && (!self.inputs.policy.main_cache_only
-                || self._gate.lease.is_none()
-                || target != self.inputs.policy.coordinator_root)
-        {
+        if !main_admission(
+            cache_only,
+            self.inputs.policy.main_cache_only,
+            self._gate.lease.is_some(),
+            target == self.inputs.policy.coordinator_root,
+        ) {
             return Err("main cache ownership is not explicitly adopted".into());
         }
         if !cache_only
@@ -3847,12 +4319,17 @@ impl Manager {
         } else {
             None
         };
-        if kind == "birth"
-            && (policy_inputs.get(&self.inputs.config_path)
-                != Some(&Some(sha256(&self.inputs.config_bytes)))
-                || policy_inputs.get(&self.inputs.policy_path)
-                    != Some(&Some(sha256(&self.inputs.policy_bytes))))
-        {
+        if !birth_inputs(
+            kind,
+            || {
+                policy_inputs.get(&self.inputs.config_path)
+                    == Some(&Some(sha256(&self.inputs.config_bytes)))
+            },
+            || {
+                policy_inputs.get(&self.inputs.policy_path)
+                    == Some(&Some(sha256(&self.inputs.policy_bytes)))
+            },
+        ) {
             return Err("new birth did not adopt the coordinator policy/configuration".into());
         }
         let mut birth_lease = None;
@@ -3973,7 +4450,9 @@ impl Manager {
                 &[target_registrations.config()],
             )?;
         }
-        for (path, digest) in &policy_inputs {
+        let pairs: Vec<_> = policy_inputs.iter().collect();
+        crate::verified_lifecycle::recover_entries((), pairs.len(), |(), i| {
+            let (path, digest) = pairs[i];
             if digest.is_some() {
                 start::registered_policy(
                     &target_registrations,
@@ -3981,7 +4460,8 @@ impl Manager {
                     &self.inputs.policy.state_directory,
                 )?;
             }
-        }
+            Ok::<_, String>(())
+        })?;
         self.ledger.entries.push(entry);
         self.save()?;
         r.birth_lease = birth_lease;
@@ -4434,6 +4914,7 @@ impl Manager {
             },
         )
     }
+    // verus-boundary fabcb7c7f024c4ef020c85b49167365d8b97bb554d74692b54b20319cd9f027b Use reusable_release and expiry_check before cache intent publication and during native output disposal.
     fn execute_cache(
         &mut self,
         r: &mut Runner,
@@ -4449,9 +4930,11 @@ impl Manager {
             .ok_or("cache disposal requires kernel ownership")?;
         let head = r.oid(&e.path, "HEAD")?;
         self.check_entry(r, &e, &head, None)?;
-        if expired_source_preserved && !self.age_eligible(&e, true)? {
-            return Err("preserved checkout no longer qualifies for expired cache disposal".into());
-        }
+        expiry_check(
+            expired_source_preserved,
+            || self.age_eligible(&e, true),
+            "preserved checkout no longer qualifies for expired cache disposal",
+        )?;
         let release_reusable = crate::verified_lifecycle::reusable_release(
             e.terminal.is_some(),
             expired_source_preserved,
@@ -4555,9 +5038,11 @@ impl Manager {
         self.outside_enrollment_readonly(r, |manager, r| {
             artifact_disposal::dispose(&e.path, &names, &paths, report, || {
                 manager.check_entry(r, &e, &head, None)?;
-                if expired_source_preserved && !manager.age_after_disposals(&e, true, &initial)? {
-                    return Err("checkout no longer qualifies for expired cache disposal".into());
-                }
+                expiry_check(
+                    expired_source_preserved,
+                    || manager.age_after_disposals(&e, true, &initial),
+                    "checkout no longer qualifies for expired cache disposal",
+                )?;
                 artifact_disposal::paths(r, &e.path, &head, &names)?;
                 Ok(())
             })?;
@@ -4753,6 +5238,7 @@ impl Manager {
         )?;
         Ok(())
     }
+    // verus-boundary 10e3d0315c013b1457384a43c2bc3ef3da17863125cd56cb829805b92738feee Replay entries with select_drain, drain_target, idle_probe, drain_action, matching_effect and observed_cleanup_result on leased native records.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -4771,153 +5257,157 @@ impl Manager {
         let mut failures = self.rotate_history(r, report)?;
         failures.extend(self.rotate_cache_history(r, report)?);
         failures.extend(self.retire_leases(r, report)?);
-        for i in 0..self.ledger.entries.len() {
-            let e = self.ledger.entries[i].clone();
-            let cache_pending = e.ownership.as_ref().is_some_and(|o| o.cache_pending);
-            let cache = crate::verified_lifecycle::active_cache(&e.status, cache_pending);
-            let idle = self.idle_mode(&e);
-            let mut age = if idle {
-                e.enrollment["age_retirement"].is_null()
-            } else if matches!(e.status.as_str(), "active" | "terminal" | "retained")
-                && e.enrollment["age_retirement"].is_null()
-            {
-                match self.age_eligible(&e, false) {
-                    Ok(eligible) => eligible,
-                    Err(error) => {
-                        report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
+        let count = self.ledger.entries.len();
+        let (_, _, _, failures) = crate::verified_lifecycle::replay_entries(
+            (self, r, report, failures),
+            count,
+            |(manager, r, report, mut failures), i| {
+                let e = manager.ledger.entries[i].clone();
+                let cache_pending = e.ownership.as_ref().is_some_and(|o| o.cache_pending);
+                let cache = crate::verified_lifecycle::active_cache(&e.status, cache_pending);
+                let idle = manager.idle_mode(&e);
+                let mut age = if idle {
+                    e.enrollment["age_retirement"].is_null()
+                } else if live_generation(&e.status) && e.enrollment["age_retirement"].is_null() {
+                    match manager.age_eligible(&e, false) {
+                        Ok(eligible) => eligible,
+                        Err(error) => {
+                            report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
                             "status":"preserved","age_eligibility":"unknown","preserved_reason":error}));
-                        false
+                            false
+                        }
                     }
+                } else {
+                    false
+                };
+                if !crate::verified_lifecycle::select_drain(
+                    &e.status,
+                    cache_pending,
+                    maintenance,
+                    e.terminal.as_ref().is_some_and(|t| t.artifacts_only),
+                    age,
+                ) {
+                    return Ok::<_, String>((manager, r, report, failures));
                 }
-            } else {
-                false
-            };
-            if !crate::verified_lifecycle::select_drain(
-                &e.status,
-                cache_pending,
-                maintenance,
-                e.terminal.as_ref().is_some_and(|t| t.artifacts_only),
-                age,
-            ) {
-                continue;
-            }
-            use crate::verified_lifecycle::{DrainLease, DrainTarget};
-            let target = crate::verified_lifecycle::drain_target(
-                self._gate.lease.is_some(),
-                e.ownership.is_some(),
-                exclude.contains(&e.path),
-                cache,
-                e.cache_only,
-            );
-            let _lease = match target {
-                DrainTarget::UnknownOwner => {
-                    report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"legacy/unknown enrollment has no kernel ownership"}));
-                    continue;
-                }
-                DrainTarget::ExcludedPath => {
-                    if idle {
-                        self.reset_idle(i)?;
+                use crate::verified_lifecycle::{DrainLease, DrainTarget};
+                let target = crate::verified_lifecycle::drain_target(
+                    manager._gate.lease.is_some(),
+                    e.ownership.is_some(),
+                    exclude.contains(&e.path),
+                    cache,
+                    e.cache_only,
+                );
+                let _lease = match target {
+                    DrainTarget::UnknownOwner => {
+                        report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"legacy/unknown enrollment has no kernel ownership"}));
+                        return Ok::<_, String>((manager, r, report, failures));
                     }
-                    report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"invoking source or destination"}));
-                    continue;
-                }
-                DrainTarget::Unowned => None,
-                DrainTarget::AcquireLease => {
-                    match crate::verified_lifecycle::drain_lease(self.lease(&e, true)) {
-                        DrainLease::Held(lease) => Some(lease),
-                        DrainLease::Busy => {
-                            if idle {
-                                self.reset_idle(i)?;
-                            }
-                            self.progress(i, crate::verified_lifecycle::CleanupStage::WaitingForConsumers,
+                    DrainTarget::ExcludedPath => {
+                        if idle {
+                            manager.reset_idle(i)?;
+                        }
+                        report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"invoking source or destination"}));
+                        return Ok::<_, String>((manager, r, report, failures));
+                    }
+                    DrainTarget::Unowned => None,
+                    DrainTarget::AcquireLease => {
+                        match crate::verified_lifecycle::drain_lease(manager.lease(&e, true)) {
+                            DrainLease::Held(lease) => Some(lease),
+                            DrainLease::Busy => {
+                                if idle {
+                                    manager.reset_idle(i)?;
+                                }
+                                manager.progress(i, crate::verified_lifecycle::CleanupStage::WaitingForConsumers,
                             "live registered consumers hold enrollment lease; retry after their release", report)?;
-                            report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"live registered consumers hold enrollment lease"}));
-                            continue;
-                        }
-                        DrainLease::Failed(error) => {
-                            if idle {
-                                self.reset_idle(i)?;
+                                report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved","preserved_reason":"live registered consumers hold enrollment lease"}));
+                                return Ok::<_, String>((manager, r, report, failures));
                             }
-                            self.progress(
-                                i,
-                                crate::verified_lifecycle::CleanupStage::Failed,
-                                &error,
-                                report,
-                            )?;
-                            failures.push(format!("{}: {error}", e.path.display()));
-                            report["drain"]
-                                .as_array_mut()
-                                .unwrap()
-                                .push(value!({"path":e.path,"status":"failed","error":error}));
-                            continue;
+                            DrainLease::Failed(error) => {
+                                if idle {
+                                    manager.reset_idle(i)?;
+                                }
+                                manager.progress(
+                                    i,
+                                    crate::verified_lifecycle::CleanupStage::Failed,
+                                    &error,
+                                    report,
+                                )?;
+                                failures.push(format!("{}: {error}", e.path.display()));
+                                report["drain"]
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .push(value!({"path":e.path,"status":"failed","error":error}));
+                                return Ok::<_, String>((manager, r, report, failures));
+                            }
                         }
                     }
+                };
+                if let Some(lease) = &_lease {
+                    if idle && !e.uses.is_empty() {
+                        manager.reset_idle(i)?;
+                    }
+                    if let Err(error) = manager.reconcile_uses(i, lease) {
+                        manager.progress(
+                            i,
+                            crate::verified_lifecycle::CleanupStage::Failed,
+                            &error,
+                            report,
+                        )?;
+                        failures.push(format!("{}: {error}", e.path.display()));
+                        report["drain"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(value!({"path":e.path,"status":"failed","error":error}));
+                        return Ok::<_, String>((manager, r, report, failures));
+                    }
                 }
-            };
-            if let Some(lease) = &_lease {
-                if idle && !e.uses.is_empty() {
-                    self.reset_idle(i)?;
-                }
-                if let Err(error) = self.reconcile_uses(i, lease) {
-                    self.progress(
-                        i,
-                        crate::verified_lifecycle::CleanupStage::Failed,
-                        &error,
-                        report,
-                    )?;
-                    failures.push(format!("{}: {error}", e.path.display()));
-                    report["drain"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(value!({"path":e.path,"status":"failed","error":error}));
-                    continue;
-                }
-            }
-            if !crate::verified_lifecycle::drain_uses_released(self.ledger.entries[i].uses.len()) {
-                self.progress(i, crate::verified_lifecycle::CleanupStage::WaitingForConsumers,
+                if !crate::verified_lifecycle::drain_uses_released(
+                    manager.ledger.entries[i].uses.len(),
+                ) {
+                    manager.progress(i, crate::verified_lifecycle::CleanupStage::WaitingForConsumers,
                     "active/unknown managed use; establish original result or reconcile under exclusive lease", report)?;
-                failures.push(format!("{}: active/unknown managed use", e.path.display()));
-                report["drain"].as_array_mut().unwrap().push(
+                    failures.push(format!("{}: active/unknown managed use", e.path.display()));
+                    report["drain"].as_array_mut().unwrap().push(
                     value!({"path":e.path,"status":"failed","error":"active/unknown managed use"}),
                 );
-                continue;
-            }
-            let observed = &e.enrollment["observed_explicit_removal"];
-            if !observed.is_null() {
-                let outcome = (|| {
-                    let handoff = e
-                        .terminal_handoff()?
-                        .ok_or("observed cleanup terminal missing")?;
-                    if observed["terminal"] != handoff["established"]
-                        || observed["terminal_receipt"] != handoff["source"]
-                    {
-                        return Err("observed cleanup terminal generation changed".into());
-                    }
-                    for name in ["cleanup", "terminal_receipt"] {
-                        let receipt: Receipt = serde_json::from_value(observed[name].clone())
+                    return Ok::<_, String>((manager, r, report, failures));
+                }
+                let observed = &e.enrollment["observed_explicit_removal"];
+                if !observed.is_null() {
+                    let outcome = (|| {
+                        let handoff = e
+                            .terminal_handoff()?
+                            .ok_or("observed cleanup terminal missing")?;
+                        if observed["terminal"] != handoff["established"]
+                            || observed["terminal_receipt"] != handoff["source"]
+                        {
+                            return Err("observed cleanup terminal generation changed".into());
+                        }
+                        for name in ["cleanup", "terminal_receipt"] {
+                            let receipt: Receipt = serde_json::from_value(observed[name].clone())
+                                .map_err(|e| e.to_string())?;
+                            manager.receipt(&receipt)?;
+                        }
+                        let intent: Receipt = serde_json::from_value(observed["intent"].clone())
                             .map_err(|e| e.to_string())?;
-                        self.receipt(&receipt)?;
-                    }
-                    let intent: Receipt = serde_json::from_value(observed["intent"].clone())
-                        .map_err(|e| e.to_string())?;
-                    self.receipt(&intent)?;
-                    self.check_absent_enrollment(
-                        &e,
-                        &r.inventory(&self.inputs.policy.coordinator_root)?,
-                    )?;
-                    self.pinned_retention(
-                        r,
-                        e.terminal
+                        manager.receipt(&intent)?;
+                        manager.check_absent_enrollment(
+                            &e,
+                            &r.inventory(&manager.inputs.policy.coordinator_root)?,
+                        )?;
+                        manager.pinned_retention(
+                            r,
+                            e.terminal
+                                .as_ref()
+                                .ok_or("observed cleanup terminal missing")?,
+                        )?;
+                        manager.stable(r)?;
+                        _lease
                             .as_ref()
-                            .ok_or("observed cleanup terminal missing")?,
-                    )?;
-                    self.stable(r)?;
-                    _lease
-                        .as_ref()
-                        .ok_or("retained explicit cleanup requires exclusive ownership")?
-                        .stable()
-                })();
-                match outcome {
+                            .ok_or("retained explicit cleanup requires exclusive ownership")?
+                            .stable()
+                    })();
+                    match outcome {
                     Ok(()) => report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"preserved",
                         "worktree_removal":"observed-absent","history":"retained","explicit_cleanup_receipt":observed["cleanup"]})),
                     Err(error) => {
@@ -4925,254 +5415,263 @@ impl Manager {
                         report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,"status":"failed","error":error}));
                     }
                 }
-                continue;
-            }
-            // A missing checkout has no cache filesystem to maintain. Observe
-            // the original attachment under its lease without claiming that
-            // the external removal finished this task or authorizes retirement.
-            if absence_probe_required(maintenance, cache, _lease.is_some()) {
-                let absence = (|| {
-                    if !retirement::absent(&e.path)? {
-                        return Ok(false);
-                    }
-                    self.check_absent_enrollment(
-                        &e,
-                        &r.inventory(&self.inputs.policy.coordinator_root)?,
-                    )?;
-                    self.stable(r)?;
-                    _lease.as_ref().unwrap().stable()?;
-                    Ok::<_, String>(true)
-                })();
-                match absence {
-                    Ok(true) => {
-                        let mut observation = value!(missing_cache_observation());
-                        observation["path"] = value!(e.path);
-                        report["drain"].as_array_mut().unwrap().push(observation);
-                        continue;
-                    }
-                    Ok(false) => (),
-                    Err(error) => {
-                        failures.push(format!("{}: {error}", e.path.display()));
-                        report["drain"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(value!({"path":e.path,"status":"failed","error":error}));
-                        continue;
+                    return Ok::<_, String>((manager, r, report, failures));
+                }
+                // A missing checkout has no cache filesystem to maintain. Observe
+                // the original attachment under its lease without claiming that
+                // the external removal finished this task or authorizes retirement.
+                if absence_probe_required(maintenance, cache, _lease.is_some()) {
+                    let absence = (|| {
+                        if !retirement::absent(&e.path)? {
+                            return Ok(false);
+                        }
+                        manager.check_absent_enrollment(
+                            &e,
+                            &r.inventory(&manager.inputs.policy.coordinator_root)?,
+                        )?;
+                        manager.stable(r)?;
+                        _lease.as_ref().unwrap().stable()?;
+                        Ok::<_, String>(true)
+                    })();
+                    match absence {
+                        Ok(true) => {
+                            let mut observation = value!(missing_cache_observation());
+                            observation["path"] = value!(e.path);
+                            report["drain"].as_array_mut().unwrap().push(observation);
+                            return Ok::<_, String>((manager, r, report, failures));
+                        }
+                        Ok(false) => (),
+                        Err(error) => {
+                            failures.push(format!("{}: {error}", e.path.display()));
+                            report["drain"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(value!({"path":e.path,"status":"failed","error":error}));
+                            return Ok::<_, String>((manager, r, report, failures));
+                        }
                     }
                 }
-            }
-            if idle && (age || retirement::absent(&e.path) != Ok(true)) {
-                let result = _lease
-                    .as_ref()
-                    .ok_or_else(|| "idle observation requires exclusive lease".to_string())
-                    .and_then(|lease| self.observe_idle(r, i, lease));
-                use crate::verified_lifecycle::IdleAction;
-                let prompt = e.terminal.as_ref().is_some_and(|t| {
-                    crate::verified_lifecycle::prompt_artifacts(
-                        &e.status,
-                        t.artifacts_only,
-                        t.dispose_evidence,
-                        t.established.is_some() && t.artifact_generations.is_some(),
-                        _lease.is_some(),
-                    )
-                });
-                let reason = match crate::verified_lifecycle::after_idle(result, prompt) {
-                    IdleAction::Continue => None,
-                    IdleAction::BoundArtifacts => {
-                        age = false;
-                        None
-                    }
-                    IdleAction::Preserve => Some("continuous idle window not established".into()),
-                    IdleAction::Reset(error) => {
-                        self.reset_idle(i)?;
-                        Some(error)
-                    }
-                };
-                if let Some(reason) = reason {
-                    report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
-                        "status":"preserved","idle_observation":self.ledger.entries[i].enrollment["idle_observation"],
+                if idle_probe(idle, age, || retirement::absent(&e.path)) {
+                    let result = _lease
+                        .as_ref()
+                        .ok_or_else(|| "idle observation requires exclusive lease".to_string())
+                        .and_then(|lease| manager.observe_idle(r, i, lease));
+                    use crate::verified_lifecycle::IdleAction;
+                    let prompt = e.terminal.as_ref().is_some_and(|t| {
+                        crate::verified_lifecycle::prompt_artifacts(
+                            &e.status,
+                            t.artifacts_only,
+                            t.dispose_evidence,
+                            t.established.is_some() && t.artifact_generations.is_some(),
+                            _lease.is_some(),
+                        )
+                    });
+                    let reason = match crate::verified_lifecycle::after_idle(result, prompt) {
+                        IdleAction::Continue => None,
+                        IdleAction::BoundArtifacts => {
+                            age = false;
+                            None
+                        }
+                        IdleAction::Preserve => {
+                            Some("continuous idle window not established".into())
+                        }
+                        IdleAction::Reset(error) => {
+                            manager.reset_idle(i)?;
+                            Some(error)
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        report["drain"].as_array_mut().unwrap().push(value!({"path":e.path,
+                        "status":"preserved","idle_observation":manager.ledger.entries[i].enrollment["idle_observation"],
                         "preserved_reason":reason}));
-                    continue;
+                        return Ok::<_, String>((manager, r, report, failures));
+                    }
                 }
-            }
-            let observation = match &_lease {
-                Some(lease) if maintenance && age => self.observe_settled_age(r, i, lease),
-                _ => Ok(false),
-            };
-            if observation == Ok(true) {
-                report["drain"].as_array_mut().unwrap().push(value!({
+                let observation = match &_lease {
+                    Some(lease) if maintenance && age => manager.observe_settled_age(r, i, lease),
+                    _ => Ok(false),
+                };
+                if observation == Ok(true) {
+                    report["drain"].as_array_mut().unwrap().push(value!({
                     "path":e.path,"status":"preserved",
                     "age_outcome":"no-disposable-output-retained-checkout",
                     "preserved_reason":"all disposable roots absent; retained file prevents checkout retirement"
                 }));
-                continue;
-            }
-            let (config, bytes) = crate::configuration(
-                &self.inputs.policy.coordinator_root,
-                &self.inputs.config_path,
-            )?;
-            let root = self.inputs.policy.coordinator_root.clone();
-            let config_path = self.inputs.config_path.clone();
-            self.progress(
-                i,
-                crate::verified_lifecycle::CleanupStage::InProgress,
-                "cleanup started; retain original attempt across interruption",
-                report,
-            )?;
-            let outcome = start::with_report(
-                &root,
-                &config_path,
-                config,
-                &bytes,
-                "cleanup",
-                "cleaned",
-                |r, token, attempt| {
-                    self.adopt_cleanup_policy(r, maintenance)?;
-                    attempt["source_commit"] = value!(self.inputs.anchor_head);
-                    attempt["policy_source_root"] = value!(self.inputs.source_root);
-                    attempt["policy_source_commit"] = value!(self.inputs.source_head);
-                    attempt["registry_digest"] = value!(crate::document::digest(&value!(
-                        self.inputs.registrations.filemap()
-                    ))?);
-                    attempt["automatic_cleanup"] = value!(true);
-                    observation?;
-                    if let Some(lease) = &_lease {
-                        self.reconcile_birth(r, i, lease)?;
-                    }
-                    if age {
-                        self.execute_age(r, i, token, attempt)
-                    } else if cache {
-                        self.execute_cache(r, i, token, attempt, false)
-                    } else {
-                        self.execute_entry(r, i, token, attempt, _lease.as_ref())
-                    }
-                },
-            );
-            // Reattach the exact physical enrollment. Other worktrees have
-            // separate records and cannot be overwritten by this result.
-            let i = self
-                .ledger
-                .entries
-                .iter()
-                .position(|current| {
-                    current.path == e.path
-                        && current.attachment == e.attachment
-                        && current.enrollment["receipt"] == e.enrollment["receipt"]
-                })
-                .ok_or("cleanup enrollment changed while its physical effect ran")?;
-            match outcome {
-                Ok(result) => {
-                    let path = result["report_path"]
-                        .as_str()
-                        .ok_or("cleanup report path")?
-                        .to_owned();
-                    let b = crate::recovery::state_bytes_for_consumer(
-                        &root,
-                        &path,
-                        Some(&self.original_role()?),
-                    )?;
-                    let crate::verified_lifecycle::CleanupOutcome {
-                        cache: cache_outcome,
-                        cleaned,
-                        stage,
-                    } = crate::verified_lifecycle::observed_cleanup_result(
-                        cache,
-                        e.status.as_str(),
-                        result["age_outcome"].as_str(),
-                        result["status"].as_str(),
-                        result["worktree_removal"].as_str(),
-                    );
-                    if cache_outcome {
-                        if let Some(a) = self.ledger.entries[i]
-                            .cache_attempts
-                            .last_mut()
-                            .filter(|a| a.path == path)
-                        {
-                            a.receipt = Some(Receipt {
-                                path: path.clone(),
-                                sha256: sha256(&b),
-                            });
-                            if cleaned {
-                                a.completed_at = Some(
+                    return Ok::<_, String>((manager, r, report, failures));
+                }
+                let (config, bytes) = crate::configuration(
+                    &manager.inputs.policy.coordinator_root,
+                    &manager.inputs.config_path,
+                )?;
+                let root = manager.inputs.policy.coordinator_root.clone();
+                let config_path = manager.inputs.config_path.clone();
+                manager.progress(
+                    i,
+                    crate::verified_lifecycle::CleanupStage::InProgress,
+                    "cleanup started; retain original attempt across interruption",
+                    report,
+                )?;
+                let outcome = start::with_report(
+                    &root,
+                    &config_path,
+                    config,
+                    &bytes,
+                    "cleanup",
+                    "cleaned",
+                    |r, token, attempt| {
+                        manager.adopt_cleanup_policy(r, maintenance)?;
+                        attempt["source_commit"] = value!(manager.inputs.anchor_head);
+                        attempt["policy_source_root"] = value!(manager.inputs.source_root);
+                        attempt["policy_source_commit"] = value!(manager.inputs.source_head);
+                        attempt["registry_digest"] = value!(crate::document::digest(&value!(
+                            manager.inputs.registrations.filemap()
+                        ))?);
+                        attempt["automatic_cleanup"] = value!(true);
+                        observation?;
+                        if let Some(lease) = &_lease {
+                            manager.reconcile_birth(r, i, lease)?;
+                        }
+                        match drain_action(age, cache) {
+                            DrainAction::Age => manager.execute_age(r, i, token, attempt),
+                            DrainAction::Cache => {
+                                manager.execute_cache(r, i, token, attempt, false)
+                            }
+                            DrainAction::Terminal => {
+                                manager.execute_entry(r, i, token, attempt, _lease.as_ref())
+                            }
+                        }
+                    },
+                );
+                // Reattach the exact physical enrollment. Other worktrees have
+                // separate records and cannot be overwritten by this result.
+                let i = manager
+                    .ledger
+                    .entries
+                    .iter()
+                    .position(|current| {
+                        matching_effect(
+                            current.path == e.path,
+                            current.attachment == e.attachment,
+                            current.enrollment["receipt"] == e.enrollment["receipt"],
+                        )
+                    })
+                    .ok_or("cleanup enrollment changed while its physical effect ran")?;
+                match outcome {
+                    Ok(result) => {
+                        let path = result["report_path"]
+                            .as_str()
+                            .ok_or("cleanup report path")?
+                            .to_owned();
+                        let b = crate::recovery::state_bytes_for_consumer(
+                            &root,
+                            &path,
+                            Some(&manager.original_role()?),
+                        )?;
+                        let crate::verified_lifecycle::CleanupOutcome {
+                            cache: cache_outcome,
+                            cleaned,
+                            stage,
+                        } = crate::verified_lifecycle::observed_cleanup_result(
+                            cache,
+                            e.status.as_str(),
+                            result["age_outcome"].as_str(),
+                            result["status"].as_str(),
+                            result["worktree_removal"].as_str(),
+                        );
+                        if cache_outcome {
+                            if let Some(a) = manager.ledger.entries[i]
+                                .cache_attempts
+                                .last_mut()
+                                .filter(|a| a.path == path)
+                            {
+                                a.receipt = Some(Receipt {
+                                    path: path.clone(),
+                                    sha256: sha256(&b),
+                                });
+                                if cleaned {
+                                    a.completed_at = Some(
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map_err(|error| error.to_string())?
+                                            .as_secs(),
+                                    );
+                                    manager.ledger.entries[i]
+                                        .ownership
+                                        .as_mut()
+                                        .unwrap()
+                                        .cache_pending = false;
+                                    manager.ledger.entries[i]
+                                        .enrollment
+                                        .as_object_mut()
+                                        .ok_or("enrollment object")?
+                                        .remove("cache_release");
+                                }
+                            }
+                        }
+                        if let Some(a) = manager.ledger.entries[i].attempts.last_mut() {
+                            if a.path == path {
+                                a.receipt = Some(Receipt {
+                                    path: path.clone(),
+                                    sha256: sha256(&b),
+                                });
+                            }
+                        }
+                        match &stage {
+                            crate::verified_lifecycle::CleanupStage::Disposed => {
+                                manager.ledger.entries[i].status = "disposed".into();
+                                if let Some(owner) = &mut manager.ledger.entries[i].ownership {
+                                    owner.cache_pending = false;
+                                }
+                                manager.ledger.entries[i].disposed_at = Some(
                                     std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map_err(|error| error.to_string())?
                                         .as_secs(),
                                 );
-                                self.ledger.entries[i]
-                                    .ownership
-                                    .as_mut()
-                                    .unwrap()
-                                    .cache_pending = false;
-                                self.ledger.entries[i]
-                                    .enrollment
-                                    .as_object_mut()
-                                    .ok_or("enrollment object")?
-                                    .remove("cache_release");
                             }
-                        }
-                    }
-                    if let Some(a) = self.ledger.entries[i].attempts.last_mut() {
-                        if a.path == path {
-                            a.receipt = Some(Receipt {
-                                path: path.clone(),
-                                sha256: sha256(&b),
-                            });
-                        }
-                    }
-                    match &stage {
-                        crate::verified_lifecycle::CleanupStage::Disposed => {
-                            self.ledger.entries[i].status = "disposed".into();
-                            if let Some(owner) = &mut self.ledger.entries[i].ownership {
-                                owner.cache_pending = false;
+                            crate::verified_lifecycle::CleanupStage::Retained => {
+                                manager.ledger.entries[i].status = "retained".into()
                             }
-                            self.ledger.entries[i].disposed_at = Some(
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_err(|error| error.to_string())?
-                                    .as_secs(),
-                            );
+                            _ => {}
                         }
-                        crate::verified_lifecycle::CleanupStage::Retained => {
-                            self.ledger.entries[i].status = "retained".into()
+                        if !cleaned {
+                            failures.push(format!("{}: {}", e.path.display(), result["error"]));
                         }
-                        _ => {}
+                        manager.progress(
+                            i,
+                            stage,
+                            result["error"]
+                                .as_str()
+                                .or_else(|| result["preserved_reason"].as_str())
+                                .unwrap_or("original cleanup result recorded"),
+                            &result,
+                        )?;
+                        report["drain"].as_array_mut().unwrap().push(value!({
+                            "path":e.path,"status":result["status"],"error":result["error"],
+                            "receipt":{"path":path,"sha256":sha256(&b)},
+                            "input":manager.retained_input(&path, &b, "receipt")
+                        }));
                     }
-                    if !cleaned {
-                        failures.push(format!("{}: {}", e.path.display(), result["error"]));
+                    Err(error) => {
+                        manager.progress(
+                            i,
+                            crate::verified_lifecycle::CleanupStage::Failed,
+                            &error,
+                            report,
+                        )?;
+                        failures.push(format!("{}: {error}", e.path.display()));
+                        report["drain"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(value!({"path":e.path,"status":"failed","error":error}));
                     }
-                    self.progress(
-                        i,
-                        stage,
-                        result["error"]
-                            .as_str()
-                            .or_else(|| result["preserved_reason"].as_str())
-                            .unwrap_or("original cleanup result recorded"),
-                        &result,
-                    )?;
-                    report["drain"].as_array_mut().unwrap().push(value!({
-                        "path":e.path,"status":result["status"],"error":result["error"],
-                        "receipt":{"path":path,"sha256":sha256(&b)},
-                        "input":self.retained_input(&path, &b, "receipt")
-                    }));
                 }
-                Err(error) => {
-                    self.progress(
-                        i,
-                        crate::verified_lifecycle::CleanupStage::Failed,
-                        &error,
-                        report,
-                    )?;
-                    failures.push(format!("{}: {error}", e.path.display()));
-                    report["drain"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(value!({"path":e.path,"status":"failed","error":error}));
-                }
-            }
-        }
+                Ok((manager, r, report, failures))
+            },
+        )?;
         Ok(failures)
     }
+    // verus-boundary d11e400a2e0ea744a2547c9ae0dc2a60d38501942d4107782b46b9fd90656ea5 Project original intent, result and owner fields into cache_history_result before rotation.
     fn verify_cache_history(
         &self,
         entry: &Entry,
@@ -5203,6 +5702,7 @@ impl Manager {
         }
         Ok(())
     }
+    // verus-boundary 0b25f2d2fb95c630ee87baac824a4c7cb3847f0c2497fe2e0ac0db1969208b8d Apply cache_rotation, replay_entries, retire_cache_history and exceeds_history to native lease, clock and byte observations.
     fn rotate_cache_history(
         &mut self,
         r: &mut Runner,
@@ -5221,11 +5721,11 @@ impl Manager {
             let Some(owner) = entry
                 .ownership
                 .as_ref()
-                .filter(|_| matches!(entry.status.as_str(), "active" | "terminal" | "retained"))
+                .filter(|_| live_generation(&entry.status))
             else {
                 continue;
             };
-            if !entry.uses.is_empty() || entry.cache_attempts.is_empty() {
+            if !cache_rotation(entry.uses.len(), entry.cache_attempts.len()) {
                 continue;
             }
             let lease = match self.lease(&entry, true) {
@@ -5236,46 +5736,51 @@ impl Manager {
                     continue;
                 }
             };
-            let mut count = entry.cache_attempts.len();
+            let count = entry.cache_attempts.len();
             let sizes = entry
                 .cache_attempts
                 .iter()
                 .map(|attempt| serde_json::to_vec(attempt).map(|bytes| bytes.len() as u64))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
-            let mut bytes = sizes
+            let bytes = sizes
                 .iter()
                 .try_fold(0u64, |sum, size| sum.checked_add(*size))
                 .ok_or("cache history byte count overflow")?;
-            let mut removed = BTreeSet::new();
-            for (index, attempt) in entry.cache_attempts.iter().enumerate() {
-                if !crate::verified_lifecycle::retire_cache_history(
-                    attempt.receipt.is_some(),
-                    attempt.generation,
-                    owner.generation,
-                    entry.cache_only && !owner.cache_pending,
-                    true,
-                    attempt.completed_at,
-                    observed,
-                    history.keep_seconds,
-                    count > history.max_entries || bytes > history.max_bytes,
-                ) {
-                    continue;
-                }
-                let verified = (|| {
-                    self.verify_cache_history(&entry, owner, attempt)?;
-                    self.stable(r)?;
-                    lease.stable()
-                })();
-                match verified {
-                    Ok(()) => {
-                        removed.insert(index);
-                        count -= 1;
-                        bytes -= sizes[index];
+            let (count, bytes, removed, _, _) = crate::verified_lifecycle::replay_entries(
+                (count, bytes, BTreeSet::new(), &mut failures, &mut *r),
+                entry.cache_attempts.len(),
+                |(mut count, mut bytes, mut removed, failures, r), index| {
+                    let attempt = &entry.cache_attempts[index];
+                    if !crate::verified_lifecycle::retire_cache_history(
+                        attempt.receipt.is_some(),
+                        attempt.generation,
+                        owner.generation,
+                        entry.cache_only && !owner.cache_pending,
+                        true,
+                        attempt.completed_at,
+                        observed,
+                        history.keep_seconds,
+                        exceeds_history(count, history.max_entries, bytes, history.max_bytes),
+                    ) {
+                        return Ok::<_, String>((count, bytes, removed, failures, r));
                     }
-                    Err(error) => failures.push(format!("{}: {error}", entry.path.display())),
-                }
-            }
+                    let verified = (|| {
+                        self.verify_cache_history(&entry, owner, attempt)?;
+                        self.stable(r)?;
+                        lease.stable()
+                    })();
+                    match verified {
+                        Ok(()) => {
+                            removed.insert(index);
+                            count -= 1;
+                            bytes -= sizes[index];
+                        }
+                        Err(error) => failures.push(format!("{}: {error}", entry.path.display())),
+                    }
+                    Ok((count, bytes, removed, failures, r))
+                },
+            )?;
             if !removed.is_empty() {
                 let mut index = 0;
                 self.ledger.entries[i].cache_attempts.retain(|_| {
@@ -5295,11 +5800,12 @@ impl Manager {
                 .ok_or("cache history rotation report is not an array")?
                 .push(value!({"path":entry.path,"removed_records":removed.len(),
                     "remaining_records":count,"remaining_bytes":bytes,
-                    "over_limit":count > history.max_entries || bytes > history.max_bytes,
+                    "over_limit":exceeds_history(count,history.max_entries,bytes,history.max_bytes),
                     "original_files":"retention-owner","task_completion":"not-claimed"}));
         }
         Ok(failures)
     }
+    // verus-boundary aff8d8f1084c69f3418942e9aa2b794d49c12d764b97ac6725b1b6b26bd6551e Replay serialized record sizes and apply exceeds_history, retire_history and terminal_history_result before durable replacement.
     fn rotate_history(
         &mut self,
         r: &mut Runner,
@@ -5312,28 +5818,31 @@ impl Manager {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| error.to_string())?
             .as_secs();
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        let mut sizes = Vec::with_capacity(self.ledger.entries.len());
-        for entry in &self.ledger.entries {
-            let size = serde_json::to_vec(entry)
-                .map_err(|error| error.to_string())?
-                .len() as u64;
-            if entry.status == "disposed" {
-                count = count
-                    .checked_add(1)
-                    .ok_or("terminal history count overflow")?;
-                bytes = bytes
-                    .checked_add(size)
-                    .ok_or("terminal history byte count overflow")?;
-            }
-            sizes.push(size);
-        }
+        let (mut count, mut bytes, sizes) = crate::verified_lifecycle::replay_entries(
+            (0usize, 0u64, Vec::with_capacity(self.ledger.entries.len())),
+            self.ledger.entries.len(),
+            |(mut count, mut bytes, mut sizes), i| {
+                let entry = &self.ledger.entries[i];
+                let size = serde_json::to_vec(entry)
+                    .map_err(|error| error.to_string())?
+                    .len() as u64;
+                if entry.status == "disposed" {
+                    count = count
+                        .checked_add(1)
+                        .ok_or("terminal history count overflow")?;
+                    bytes = bytes
+                        .checked_add(size)
+                        .ok_or("terminal history byte count overflow")?;
+                }
+                sizes.push(size);
+                Ok::<_, String>((count, bytes, sizes))
+            },
+        )?;
         let mut removed = BTreeSet::new();
         let mut leases = Vec::new();
         let mut failures = vec![];
         for (i, entry) in self.ledger.entries.iter().enumerate() {
-            let over_limit = count > history.max_entries || bytes > history.max_bytes;
+            let over_limit = exceeds_history(count, history.max_entries, bytes, history.max_bytes);
             if !crate::verified_lifecycle::retire_history(
                 entry.status == "disposed",
                 entry.uses.is_empty(),
@@ -5457,10 +5966,11 @@ impl Manager {
             .ok_or("history rotation report is not an array")?
             .push(value!({"path":self.scope,"removed_records":removed.len(),
                 "remaining_disposed_records":count,"remaining_disposed_bytes":bytes,
-                "over_limit":count > history.max_entries || bytes > history.max_bytes,
+                "over_limit":exceeds_history(count,history.max_entries,bytes,history.max_bytes),
                 "original_files":"not-disposed","checkout_disposal":"not-attempted"}));
         Ok(failures)
     }
+    // verus-boundary ad387f78771d71c4df225acca4ee8915e3cb0958c880e2a64e87173fdb9e6017 Use progress_original to bind only child cleanup report addresses to the serialized progress record.
     fn progress(
         &mut self,
         i: usize,
@@ -5474,14 +5984,15 @@ impl Manager {
             // Progress consumes a child's cleanup result for history retirement.
             // finish and whole-round maintain reports only supply observations;
             // keeping their paths would root already transferred terminal facts.
-            report_path: if report["operation"] == "cleanup" {
-                report["report_path"].as_str().map(str::to_owned)
-            } else {
-                None
-            },
+            report_path: progress_original(
+                report["operation"].as_str(),
+                report["report_path"].as_str(),
+            )
+            .map(str::to_owned),
         });
         self.save()
     }
+    // verus-boundary 2b021aa04f34c8e9c19a6f280696c8fff9e42054ef34fe7d94c983b91f02320b Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
     fn execute_entry(
         &mut self,
         r: &mut Runner,
@@ -5493,9 +6004,10 @@ impl Manager {
         if !self.ledger.entries[i].enrollment["age_retirement"].is_null() {
             return self.execute_age_retirement(r, i, token, report);
         }
-        if self.ledger.entries[i].cache_only
-            || self.ledger.entries[i].path == self.inputs.policy.coordinator_root
-        {
+        if !crate::verified_lifecycle::age_candidate(
+            self.ledger.entries[i].cache_only,
+            self.ledger.entries[i].path == self.inputs.policy.coordinator_root,
+        ) {
             return Err("main checkout has no worktree deletion authority".into());
         }
         let e = self.ledger.entries[i].clone();
@@ -5788,7 +6300,7 @@ impl Manager {
                                 })
                                 .ok_or("enrolled checkout inventory disappeared")?;
                             let lock = row.get("locked").map(String::as_str);
-                            if lock.is_some() && lock != Some(token) {
+                            if !permitted_lock(lock, token) {
                                 return Err("another worktree lock owns pending disposal".into());
                             }
                             manager.check_entry(r, &e, &t.head, lock)?;
@@ -5799,27 +6311,26 @@ impl Manager {
             }
         })
     }
+    // verus-boundary 770c5ec5f8a7953e97e7285c02ea369491031932d522344cae27537e75583cea Probe registered evidence metadata through probe_evidence in declaration order up to the first observation or error.
     fn evidence_present(&self, target: &Path) -> Result<bool, String> {
-        for artifact in self
-            .inputs
-            .policy
-            .artifacts
-            .iter()
-            .filter(|a| a.disposition == Disposition::EvidenceRetain)
-        {
+        probe_evidence(self.inputs.policy.artifacts.len(), |i| {
+            let artifact = &self.inputs.policy.artifacts[i];
+            if artifact.disposition != Disposition::EvidenceRetain {
+                return Ok(false);
+            }
             let path = no_symlink_parents(target, artifact.path.trim_end_matches('/'))?;
             match fs::symlink_metadata(path) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("cannot establish evidence presence: {error}")),
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(format!("cannot establish evidence presence: {error}")),
             }
-        }
-        Ok(false)
+        })
     }
 }
 
 /// Only the named destination is excluded through creation and enrollment.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 24abaa0dc1e80c559949fdad07fae6424f70c3bb2a88126e53affdb71277f60d Use status_pass for the native preflight, caller creation and stable recheck before enrolling the observed birth.
 pub(crate) fn create(
     r: &mut Runner,
     o: &Start,
@@ -5848,11 +6359,20 @@ pub(crate) fn create(
         return create(r, report);
     };
     manager.protect_reports(r, &o.root)?;
-    manager.preflight_birth(r, &destination)?;
-    manager.stable(r)?;
-    manager.preflight_birth(r, &destination)?;
-    create(r, report)?;
-    manager.stable(r)?;
+    status_pass(
+        (&mut *r, &mut *report, &mut manager),
+        |(r, report, m)| {
+            m.preflight_birth(r, &destination)?;
+            m.stable(r)?;
+            m.preflight_birth(r, &destination)?;
+            Ok((r, report, m))
+        },
+        |(r, report, m)| {
+            create(r, report)?;
+            Ok((r, report, m))
+        },
+        |(r, _, m)| m.stable(r),
+    )?;
     manager.enroll(r,Path::new(report["destination"].as_str().ok_or("birth destination")?),"birth",value!({"source_root":o.root,"report_path":report["report_path"],"operation":report["operation"],"base":report["base"],"token":report["lock_reason"],"creator_agent":crate::AgentIdentity::from_report(report)?}))?;
     report["cleanup_enrollment"] = value!({"coordinator_root":manager.inputs.policy.coordinator_root,"state_directory":manager.inputs.policy.state_directory,"kind":"birth"});
     manager.observe_attention(r, report, false)?;
@@ -5865,6 +6385,7 @@ pub(crate) fn create(
 /// Complete custody at the repaired HEAD. Historical Git creation stays in the
 /// original start report. The import records who took custody during recovery.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fd1c7e1e96de030153606f539a61199d4b358e71dae21e8280dbd95b255c3651 Apply resumes_import to the durable source receipt before reusing an enrolled checkout and its lease.
 pub(crate) fn resume_start(
     r: &mut Runner,
     root: &Path,
@@ -5894,10 +6415,11 @@ pub(crate) fn resume_start(
     let source = &report["prior_report"]["receipt"];
     if let Some(i) = manager.current_entry(target) {
         let entry = &manager.ledger.entries[i];
-        if entry.status != "active"
-            || entry.enrollment["kind"] != "import"
-            || &entry.enrollment["receipt"]["resumed_start"] != source
-        {
+        if !resumes_import(
+            &entry.status,
+            entry.enrollment["kind"].as_str(),
+            &entry.enrollment["receipt"]["resumed_start"] == source,
+        ) {
             return Err("another enrollment already owns the recovery target".into());
         }
         manager.check_entry(r, entry, head, None)?;
@@ -5938,6 +6460,7 @@ pub(crate) struct ExplicitCleanup {
 
 #[cfg(not(verus_keep_ghost))]
 impl ExplicitCleanup {
+    // verus-boundary 8fe982a77a02c07a99b7951d3ea14d9a6e8bdfa1b6ef035cf263af3367e97f7b Use explicit_generation, explicit_admission and retain_evidence on native handoff, work and attachment observations before reserving the attempt.
     pub(crate) fn prepare(
         r: &mut Runner,
         root: &Path,
@@ -5975,18 +6498,20 @@ impl ExplicitCleanup {
             .terminal_handoff()?
             .ok_or("finish the enrolled checkout before explicit cleanup")?;
         let terminal = entry.terminal.as_ref().ok_or("missing terminal owner")?;
-        if manager.inputs.policy.coordinator_root != root
-            || entry.cache_only
-            || terminal.artifacts_only
-            || !entry.uses.is_empty()
-            || !entry.attempts.is_empty()
-            || !entry.cache_attempts.is_empty()
-            || !entry.enrollment["pending_explicit_cleanup"].is_null()
-            || entry.report_handoff_pending()
-            || terminal.head != cleanup.head
-            || entry.current_branch() != cleanup.branch
-            || manager.inputs.policy.retained_ref != cleanup.retained_ref
-        {
+        if !explicit_generation(
+            manager.inputs.policy.coordinator_root == root,
+            entry.cache_only,
+            terminal.head == cleanup.head,
+            terminal.artifacts_only,
+            entry.uses.len(),
+            entry.report_handoff_pending(),
+        ) || !explicit_admission(
+            entry.attempts.len(),
+            entry.cache_attempts.len(),
+            !entry.enrollment["pending_explicit_cleanup"].is_null(),
+            entry.current_branch() == cleanup.branch,
+            manager.inputs.policy.retained_ref == cleanup.retained_ref,
+        ) {
             return Err(
                 "explicit cleanup conflicts with the checkout's terminal handoff or pending work"
                     .into(),
@@ -6023,6 +6548,7 @@ impl ExplicitCleanup {
         }))
     }
 
+    // verus-boundary 7c581a5d69f2cd030112bfeb38cfab872f6681683705bc04892655d08d1c9da1 Use stable_path to recheck the physical attachment when retirement has not removed it under the lease.
     pub(crate) fn stable(&self, r: &mut Runner) -> Result<(), String> {
         self.manager.stable(r)?;
         let Some((index, lease)) = &self.owner else {
@@ -6034,14 +6560,15 @@ impl ExplicitCleanup {
             r,
             entry.terminal.as_ref().ok_or("missing cleanup terminal")?,
         )?;
-        if !retirement::absent(&entry.path)?
-            && attachment_at(&entry.path, &entry.attachment.metadata)? != entry.attachment
-        {
+        if !stable_path(retirement::absent(&entry.path)?, || {
+            Ok(attachment_at(&entry.path, &entry.attachment.metadata)? == entry.attachment)
+        })? {
             return Err("explicit cleanup attachment changed".into());
         }
         Ok(())
     }
 
+    // verus-boundary ad6799070b7df8b94648e6b93ad2f1aab9b7b4992c133f967a90f6888272d31e Bind published bytes and pending owner through admitted_attempt and removal_action before changing the saved attempt.
     pub(crate) fn complete(self, result: &Value) -> Result<(), String> {
         let Self { mut manager, owner } = self;
         let Some((index, lease)) = owner else {
@@ -6066,30 +6593,35 @@ impl ExplicitCleanup {
         }
         let entry = &mut manager.ledger.entries[index];
         let pending = &entry.enrollment["pending_explicit_cleanup"];
-        if pending["path"] != path
-            || pending["token"] != result["lock_reason"]
-            || pending["terminal"] != result["terminal_handoff"]["established"]
-        {
+        if !admitted_attempt(
+            pending["path"] == path,
+            pending["token"] == result["lock_reason"],
+            pending["terminal"] == result["terminal_handoff"]["established"],
+        ) {
             return Err("admitted explicit attempt changed".into());
         }
-        if result["status"] == "cleaned"
-            && result["worktree_removal"] == "verified-absent"
-            && result["worktree_removed"] == true
-        {
-            entry.attempts.push(Attempt {
-                path: path.into(),
-                token: result["lock_reason"]
-                    .as_str()
-                    .ok_or("cleanup token")?
-                    .into(),
-                receipt: Some(Receipt {
+        match removal_action(
+            result["status"] == "cleaned",
+            result["worktree_removal"] == "verified-absent",
+            result["worktree_removed"] == true,
+            result["worktree_removal"] == "not-attempted",
+        ) {
+            RemovalAction::Dispose => {
+                entry.attempts.push(Attempt {
                     path: path.into(),
-                    sha256: sha,
-                }),
-            });
-            mark_explicit_disposed(entry, path)?;
-        } else if result["worktree_removal"] != "not-attempted" {
-            return Ok(());
+                    token: result["lock_reason"]
+                        .as_str()
+                        .ok_or("cleanup token")?
+                        .into(),
+                    receipt: Some(Receipt {
+                        path: path.into(),
+                        sha256: sha,
+                    }),
+                });
+                mark_explicit_disposed(entry, path)?;
+            }
+            RemovalAction::KeepPending => return Ok(()),
+            RemovalAction::ClearPending => (),
         }
         entry
             .enrollment
@@ -6101,6 +6633,7 @@ impl ExplicitCleanup {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a5b18bd702da036a1ea969a2d4ea7e6f1de05a283f46132ee7518687d8d09177 Write the admitted disposal time, status, owner cache release and cleanup path into the native ledger.
 fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
     entry.disposed_at = Some(
         std::time::SystemTime::now()
@@ -6124,6 +6657,7 @@ fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ad55894d3d44cb9a8de993cb48eba6b705511a62005867a12d1144f4fb551e5d Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -6162,13 +6696,14 @@ pub(crate) fn reconcile_explicit_cleanup(
     let handoff = entry
         .terminal_handoff()?
         .ok_or("terminal facts were not established")?;
-    if manager.current_entry(path).is_some_and(|i| i != index)
-        || entry.cache_only
-        || terminal.head != head
-        || terminal.artifacts_only
-        || !entry.uses.is_empty()
-        || entry.report_handoff_pending()
-    {
+    if !explicit_generation(
+        manager.current_entry(path).is_none_or(|i| i == index),
+        entry.cache_only,
+        terminal.head == head,
+        terminal.artifacts_only,
+        entry.uses.len(),
+        entry.report_handoff_pending(),
+    ) {
         return Err(
             "explicit cleanup target has a conflicting generation, consumers or pending work"
                 .into(),
@@ -6186,23 +6721,24 @@ pub(crate) fn reconcile_explicit_cleanup(
     let original_token = original["lock_reason"]
         .as_str()
         .ok_or("missing explicit cleanup token")?;
-    if original["schema"] != "chrono-worktree-report/v1"
-        || original["operation"] != "cleanup"
-        || original["status"] != "cleaned"
-        || original["worktree_removal"] != "verified-absent"
-        || original["worktree_removed"] != true
-        || !original["automatic_cleanup"].is_null()
-        || original["source_root"] != value!(root)
-        || original["config_path"] != config_path
-        || original["config_sha256"] != sha256(config)
-        || original["destination"] != value!(path)
-        || original["branch_ref"] != entry.current_branch()
-        || original["head"] != head
-        || original["retained_ref"] != manager.inputs.policy.retained_ref
-        || original["report_path"] != receipt.path
-        || !original_token.starts_with("cleanup-")
-        || receipt.path != format!("{}{}.json", r.config.report_directory, original_token)
-    {
+    if !original_removal(
+        original["schema"] == "chrono-worktree-report/v1",
+        original["operation"] == "cleanup",
+        original["status"] == "cleaned",
+        original["worktree_removal"] == "verified-absent",
+        original["worktree_removed"] == true,
+        original["automatic_cleanup"].is_null(),
+        original["source_root"] == value!(root),
+        original["config_path"] == config_path,
+        original["config_sha256"] == sha256(config),
+        original["destination"] == value!(path),
+        original["branch_ref"] == entry.current_branch(),
+        original["head"] == head,
+        original["retained_ref"] == manager.inputs.policy.retained_ref,
+        original["report_path"] == receipt.path,
+        original_token.starts_with("cleanup-"),
+        receipt.path == format!("{}{}.json", r.config.report_directory, original_token),
+    ) {
         return Err(
             "original does not establish explicit removal of this terminal checkout".into(),
         );
@@ -6265,7 +6801,8 @@ pub(crate) fn reconcile_explicit_cleanup(
     if binding == ExplicitRemovalBinding::Reject {
         return Err("explicit cleanup belongs to another terminal handoff".into());
     }
-    for attempt in &entry.cache_attempts {
+    crate::verified_lifecycle::recover_entries((), entry.cache_attempts.len(), |(), i| {
+        let attempt = &entry.cache_attempts[i];
         let owner = entry.ownership.as_ref().ok_or("missing cache owner")?;
         if !crate::verified_lifecycle::historical_cache_attempt(
             binding == ExplicitRemovalBinding::Historical,
@@ -6276,8 +6813,8 @@ pub(crate) fn reconcile_explicit_cleanup(
         ) {
             return Err("cache work conflicts with the explicit cleanup receipt".into());
         }
-        manager.verify_cache_history(entry, owner, attempt)?;
-    }
+        manager.verify_cache_history(entry, owner, attempt)
+    })?;
     if binding == ExplicitRemovalBinding::Historical {
         // Older producers observed the Git attachment and the successful removal.
         // Keep that evidence distinct from a pre-removal physical inode binding.
@@ -6362,18 +6899,17 @@ pub(crate) fn reconcile_explicit_cleanup(
         return manager.save();
     }
     report["attachment_evidence"] = value!("enrolled-before-removal");
-    let existing = match entry.attempts.as_slice() {
-        [] if entry.status == "terminal" && !pending.is_null() => false,
-        [a] if a.path == receipt.path
-            && a.token == original_token
-            && a.receipt
-                .as_ref()
-                .is_some_and(|s| s.path == receipt.path && s.sha256 == receipt.sha256) =>
-        {
-            true
-        }
-        _ => return Err("conflicting disposal attempt or enrollment status".into()),
-    };
+    let first = entry.attempts.first();
+    let existing = recover_attempt(
+        entry.attempts.len(),
+        entry.status == "terminal",
+        !pending.is_null(),
+        first.is_some_and(|a| a.path == receipt.path),
+        first.is_some_and(|a| a.token == original_token),
+        first
+            .and_then(|a| a.receipt.as_ref())
+            .is_some_and(|s| s.path == receipt.path && s.sha256 == receipt.sha256),
+    )?;
     if entry.status == "disposed" {
         return Ok(());
     }
@@ -6401,6 +6937,7 @@ pub(crate) fn reconcile_explicit_cleanup(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 65b196afc4561d7d065090b2205c8f462befb482dae99145753619c64b5c07a7 Decode process and argv records into git_process, attachment_proof and removal_trace for ordered Git evidence.
 fn verify_explicit_git_removal(
     original: &Value,
     root: &Path,
@@ -6435,19 +6972,21 @@ fn verify_explicit_git_removal(
         "--",
         entry.path
     ]);
-    let mut observed_attachment = false;
-    for action in original["processes"]
+    let output_digest = sha256(output.as_bytes());
+    let processes = original["processes"]
         .as_array()
-        .ok_or("missing original Git observations")?
-    {
+        .ok_or("missing original Git observations")?;
+    if removal_trace(processes.len(), |i| {
+        let action = &processes[i];
         let p = &action["process"];
-        if p["exit_code"] != 0
-            || !p["failure"].is_null()
-            || p["owned_work_joined"] != true
-            || p["executable"] != original["tool"]["path"]
-            || p["sha256"] != original["tool"]["sha256"]
-        {
-            continue;
+        if !git_process(
+            p["exit_code"] == 0,
+            !p["failure"].is_null(),
+            p["owned_work_joined"] == true,
+            p["executable"] == original["tool"]["path"],
+            p["sha256"] == original["tool"]["sha256"],
+        ) {
+            return Ok((false, false));
         }
         let mut expected_argv = vec![original["tool"]["path"].clone()];
         expected_argv.extend(
@@ -6458,24 +6997,22 @@ fn verify_explicit_git_removal(
                 .cloned(),
         );
         if p["argv"] != Value::Array(expected_argv) {
-            continue;
+            return Ok((false, false));
         }
-        if action["root"] == value!(entry.path)
-            && p["cwd"] == value!(entry.path)
-            && action["argv"] == observed
-            && p["stdout_complete"] == true
-            && p["stdout_sha256"] == sha256(output.as_bytes())
-            && p["stdout_length"] == output.len()
-        {
-            observed_attachment = true;
-        }
-        if observed_attachment
-            && action["root"] == value!(root)
-            && p["cwd"] == value!(root)
-            && action["argv"] == remove
-        {
-            return Ok(());
-        }
+        let attached = attachment_proof(
+            action["root"] == value!(entry.path),
+            p["cwd"] == value!(entry.path),
+            action["argv"] == observed,
+            p["stdout_complete"] == true,
+            p["stdout_sha256"] == output_digest,
+            p["stdout_length"] == output.len(),
+        );
+        Ok((
+            attached,
+            action["root"] == value!(root) && p["cwd"] == value!(root) && action["argv"] == remove,
+        ))
+    })? {
+        return Ok(());
     }
     Err("original Git process evidence does not establish removal of this attachment".into())
 }
@@ -6521,6 +7058,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary abce70858712eedab11957ef01ec4b36596b97edd09dd4523dda6adef952812d Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -6542,18 +7080,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
         ]
         .contains(&key.as_str())
         {
-            let valid = if key == "--adopt-cleanup-policy" {
-                operation == "migrate"
-            } else {
-                operation == "finish"
-            };
+            let valid = terminal_option(key == "--adopt-cleanup-policy", operation);
             if !valid || !flags.insert(key.as_str()) {
                 return Err("invalid or repeated terminal flag".into());
             }
             n += 1;
             continue;
         }
-        if ![
+        let known = [
             "--host-root",
             "--config",
             "--path",
@@ -6570,40 +7104,40 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
             "--scope",
             "--scope-sha256",
         ]
-        .contains(&key.as_str())
-            || n + 1 >= args.len()
-            || args[n + 1].is_empty()
-            || values.insert(key.as_str(), args[n + 1].as_str()).is_some()
-        {
-            return Err("unknown, repeated or missing lifecycle argument".into());
-        }
-        n += 2;
+        .contains(&key.as_str());
+        let next = value_step(
+            n,
+            args.len(),
+            known,
+            args.get(n + 1).is_some_and(|v| !v.is_empty()),
+            values.contains_key(key.as_str()),
+        )?;
+        values.insert(key.as_str(), args[n + 1].as_str());
+        n = next;
     }
-    if (values.contains_key("--scope-sha256") && !values.contains_key("--scope"))
-        || (values.contains_key("--scope") && operation != "maintain")
-        || (values.contains_key("--bootstrap-config")
-            && !matches!(operation.as_str(), "bootstrap" | "deploy-owner"))
-        || (operation == "bootstrap" && !values.contains_key("--bootstrap-config"))
-        || (values.contains_key("--path") && operation == "bootstrap")
-        || (values.contains_key("--unit") && operation != "check")
-        || (values.contains_key("--unit") && flags.contains("--collect"))
-        || (values.contains_key("--path") && operation == "check")
-        || (values.contains_key("--operation") && operation != "use")
-        || (operation == "use" && !values.contains_key("--operation"))
-        || (values.contains_key("--retained-commit") && operation != "finish")
-        || (operation == "maintain" && values.contains_key("--path"))
-        || (operation == "migrate" && !values.contains_key("--path"))
-        || (values.contains_key("--adopt-cache") && operation != "migrate")
-        || (values.contains_key("--adopt-fixtures") && operation != "migrate")
-        || (values.contains_key("--partition-producer") && operation != "migrate")
-        || (values.contains_key("--stage-result") && operation != "deploy-owner")
-        || (values.contains_key("--stage-sha256") && operation != "deploy-owner")
-        || (operation == "deploy-owner"
-            && (!values.contains_key("--bootstrap-config")
-                || !values.contains_key("--stage-result")
-                || !values.contains_key("--stage-sha256")
-                || values.contains_key("--path")))
-    {
+    let path = values.contains_key("--path");
+    if !scope_allowed(
+        operation,
+        values.contains_key("--scope"),
+        values.contains_key("--scope-sha256"),
+        path,
+    ) || !bootstrap_allowed(
+        operation,
+        values.contains_key("--bootstrap-config"),
+        values.contains_key("--stage-result"),
+        values.contains_key("--stage-sha256"),
+        path,
+    ) || !use_allowed(
+        operation,
+        path,
+        values.contains_key("--unit"),
+        flags.contains("--collect"),
+        values.contains_key("--operation"),
+        values.contains_key("--retained-commit"),
+        values.contains_key("--adopt-cache"),
+        values.contains_key("--adopt-fixtures"),
+        values.contains_key("--partition-producer"),
+    ) {
         return Err("invalid lifecycle command arguments".into());
     }
     let invoking = fs::canonicalize(values.get("--host-root").copied().unwrap_or("."))
@@ -6795,10 +7329,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                 }
                 "use" | "check" | "bootstrap" => {
                     let target = target.as_ref().unwrap();
-                    if manager.current_entry(target).is_none()
-                        && target == &manager.inputs.policy.coordinator_root
-                        && manager.inputs.policy.main_cache_only
-                    {
+                    if cache_start(
+                        manager.current_entry(target).is_none(),
+                        target == &manager.inputs.policy.coordinator_root,
+                        manager.inputs.policy.main_cache_only,
+                    ) {
                         manager.enroll(
                             r,
                             target,
@@ -6879,10 +7414,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     if !may_start_managed_use(&e.status) {
                         return Err("terminal worktree refuses new managed use".into());
                     }
-                    if e.enrollment["kind"] == "birth"
-                        && e.enrollment["sealed_receipt"].is_null()
-                        && e.enrollment["recovered_receipt"].is_null()
-                    {
+                    if unsealed_birth(
+                        e.enrollment["kind"] == "birth",
+                        !e.enrollment["sealed_receipt"].is_null(),
+                        !e.enrollment["recovered_receipt"].is_null(),
+                    ) {
                         let lease = manager
                             .lease(&e, true)?
                             .ok_or("birth still has live registered consumers; preserve it")?;
@@ -6894,9 +7430,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     manager.check_entry(r, &e, &head, None)?;
                     let host_config =
                         decode::<crate::Config>(&manager.inputs.config_bytes)?.host_config;
-                    let target_snapshot = if head == manager.inputs.source_head
-                        && host_config == manager.inputs.registrations.entry_path()
-                    {
+                    let target_snapshot = if crate::verified_lifecycle::same_registry_snapshot(
+                        &head,
+                        &manager.inputs.source_head,
+                        &host_config,
+                        manager.inputs.registrations.entry_path(),
+                    ) {
                         None
                     } else {
                         Some(start::registrations(r, target, &head, &host_config)?)
@@ -6933,7 +7472,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                             .iter()
                             .any(|a| a.generation == e.ownership.as_ref().unwrap().generation);
                         let owner = manager.ledger.entries[i].ownership.as_mut().unwrap();
-                        if !owner.cache_pending || published_attempt {
+                        if next_custody(owner.cache_pending, published_attempt) {
                             owner.generation = cache_adoption::custody_generation(owner.generation)
                                 .ok_or("cache generation overflow")?;
                         }
@@ -7062,9 +7601,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     // undo a completed handoff. The sync operation publishes its own receipt.
     let mut result = result;
     if let Some(report) = result.as_mut().ok().filter(|report| {
-        operation == "finish"
-            && !flags.contains("--artifacts-only")
-            && report["status"] == "finished"
+        sync_after(
+            operation,
+            flags.contains("--artifacts-only"),
+            report["status"] == "finished",
+        )
     }) {
         let root = report["lifecycle_coordinator_root"]
             .as_str()
@@ -7095,6 +7636,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
 
 /// Warnings are a projection of the already-persisted report, never new state.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2092ab36a144f67ac8c3136cc82502146671891bde6db0cc9655337336acc682 Render native report rows selected and bounded by reminder for the observed agent.
 pub(crate) fn attention_reminder(report: &Value) -> String {
     let mut text = String::new();
     let status = &report["worktree_status"];
@@ -7102,14 +7644,15 @@ pub(crate) fn attention_reminder(report: &Value) -> String {
     if let Some(rows) = status["worktrees"].as_array() {
         let mut total = 0;
         for row in rows {
-            let required = if known {
-                row["agent_attention_required"] == true
-            } else {
-                row["attention_required"] == true
-            };
+            let (required, show) = reminder(
+                known,
+                row["agent_attention_required"] == true,
+                row["attention_required"] == true,
+                total,
+            );
             if required {
                 total += 1;
-                if total <= 64 {
+                if show {
                     let detail: String = row["cleanup_progress"]["detail"]
                         .as_str()
                         .unwrap_or("")
@@ -7136,6 +7679,7 @@ pub(crate) fn attention_reminder(report: &Value) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ffa134ea6c8485b40d3e4fd2cc6cda6509a4fe7c7b864f981f4e40a9a7b4701 Pass native project and script action matches to registered_operation before command construction.
 fn registered_command(
     root: &Path,
     registrations: &Registrations,
@@ -7158,19 +7702,19 @@ fn registered_command(
             }
         }
     }
-    if selected.len() != 1 {
-        return Err("managed use requires one exact registered project/script operation".into());
-    }
-    action_command(root, registrations.config(), selected[0])
+    action_command(
+        root,
+        registrations.config(),
+        registered_operation(selected)?,
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5f3315cf92d9cdc22ff6a9e166efcd2f2fb7fc706522243954cd1a420b84a1b1 Select the first registered_tool from the decoded configuration and pass its program and argv to program_command.
 fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandSpec, String> {
-    let tool = config["tools"]
+    let tools = config["tools"]
         .as_array()
-        .ok_or("missing registered tools")?
-        .iter()
-        .find(|t| t["id"] == a["tool"])
-        .ok_or("consuming tool is not registered")?;
+        .ok_or("missing registered tools")?;
+    let tool = registered_tool(tools, |t| t["id"] == a["tool"])?;
     program_command(
         root,
         config,
@@ -7179,32 +7723,46 @@ fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandSpec,
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ba3900d604b3870260b07126f12ea51393fe396844e7e20cf73415be7e4120fa Apply replay_entries to inherited then explicit environment values before native resolution and command validation.
 fn program_command(
     root: &Path,
     config: &Value,
     program: &str,
     argv: Vec<String>,
 ) -> Result<CommandSpec, String> {
-    let mut environment = BTreeMap::new();
-    for key in config["environment"]["inherit"]
+    let inherit = config["environment"]["inherit"]
         .as_array()
-        .ok_or("missing command environment")?
-    {
-        let key = key.as_str().ok_or("environment name")?;
-        match std::env::var(key) {
-            Ok(v) => {
-                environment.insert(key.into(), v);
+        .ok_or("missing command environment")?;
+    let environment = crate::verified_lifecycle::replay_entries(
+        BTreeMap::new(),
+        inherit.len(),
+        |mut environment, i| {
+            let key = &inherit[i];
+            let key = key.as_str().ok_or("environment name")?;
+            match std::env::var(key) {
+                Ok(v) => {
+                    environment.insert(key.into(), v);
+                }
+                Err(std::env::VarError::NotPresent) => (),
+                Err(e) => return Err(e.to_string()),
             }
-            Err(std::env::VarError::NotPresent) => (),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    for (k, v) in config["environment"]["values"]
+            Ok::<_, String>(environment)
+        },
+    )?;
+    let values: Vec<_> = config["environment"]["values"]
         .as_object()
         .ok_or("missing command environment values")?
-    {
-        environment.insert(k.clone(), v.as_str().ok_or("environment value")?.into());
-    }
+        .iter()
+        .collect();
+    let environment = crate::verified_lifecycle::replay_entries(
+        environment,
+        values.len(),
+        |mut environment, i| {
+            let (k, v) = values[i];
+            environment.insert(k.clone(), v.as_str().ok_or("environment value")?.into());
+            Ok::<_, String>(environment)
+        },
+    )?;
     let program = crate::process::resolve_program(
         root,
         program,
@@ -7226,6 +7784,7 @@ fn program_command(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dcef1a5018ddb2965aabe1931b6549d1b833da1cedcdc9ca3e6421176ff54e82 Use bootstrap_adopted on the committed policy and bind both registered paths to native Git blob reads.
 fn bootstrap_policy(
     r: &mut Runner,
     root: &Path,
@@ -7242,7 +7801,10 @@ fn bootstrap_policy(
         return Err("bootstrap configuration differs from commit".into());
     }
     let policy = json(&bytes)?;
-    if policy["schema"] != "chrono-bootstrap/v1" || policy["participation"].is_null() {
+    if !bootstrap_adopted(
+        policy["schema"] == "chrono-bootstrap/v1",
+        !policy["participation"].is_null(),
+    ) {
         return Err("bootstrap has not adopted participation".into());
     }
     let script = policy["entrypoint"]["script"]
@@ -7259,6 +7821,7 @@ fn bootstrap_policy(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ac3cd76cd9e7a1d3fb3f09fdeb3e3766fb7be98b21ce9cba8da069166097a856 Translate the adopted bootstrap entrypoint to action_command and inject its UTF-8 host root.
 fn bootstrap_command(
     r: &mut Runner,
     root: &Path,
@@ -7279,6 +7842,7 @@ fn bootstrap_command(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a68ba861d90efc7cedc8aa172ff28661c289bf3320143733f505261cf2d72709 Use canonical_adopted to bind the prepared runner declaration before forwarding the native check environment.
 fn canonical_command(
     root: &Path,
     registrations: &Registrations,
@@ -7297,7 +7861,7 @@ fn canonical_command(
     )?;
     let participation = crate::prepared::participation(root, config, &command)?
         .ok_or("canonical check has not adopted worktree participation")?;
-    if participation.operation != "worktree.check" || participation.argv != ["check"] {
+    if !canonical_adopted(&participation.operation, &participation.argv) {
         return Err("canonical participation must declare worktree.check with check argv".into());
     }
     command.env.insert(
