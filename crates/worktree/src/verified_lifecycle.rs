@@ -484,6 +484,9 @@ pub use crate::document::{
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::evidence_retirement::unlink_alias;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::host_cleanup::{
     Decision, Selection, age_retention, allocation_queue, bare_directories, bare_fields,
     blob_count, check_retained, cleanup_modes, cleanup_policy, cleanup_request, complete_round,
@@ -512,7 +515,24 @@ pub use crate::host_service::{
 pub use crate::host_service::{service_record_matches, service_update_allowed};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::rebind::new_path;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::rebind_inputs::snapshot;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::rebind_resume::resume_attempt;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::rebind_steps::{
+    RetainedDirectory, digest as rebind_digest, entries, pointer as rebind_pointer,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::rebind_steps::{
+    Update, apply_update, attachment_check as rebind_attachment_check, confirm_attachment,
+    retire_donor,
+};
 #[cfg(verus_keep_ghost)]
 pub use host_service::{service_record_matches, service_update_allowed};
 

@@ -6,6 +6,64 @@ use vstd::prelude::*;
 
 verus! {
 
+pub(crate) fn retained_match<F,M>(mismatch:Option<usize>, fail:M, stable:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>, M:FnOnce(usize)->String,
+    requires mismatch.is_none() ==> stable.requires(()),
+        mismatch.is_some() ==> fail.requires((mismatch->Some_0,)),
+    ensures match mismatch {
+        Some(i)=>out.is_err() && fail.ensures((i,),out->Err_0),
+        None=>stable.ensures((),out),
+    },
+{
+    match mismatch { Some(i)=>Err(fail(i)), None=>stable() }
+}
+
+pub(crate) fn unchanged_plan<F>(evidence:Result<(),String>, compare:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires evidence.is_ok() ==> compare.requires(()),
+    ensures match evidence {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>match out {
+            Ok(())=>compare.ensures((),Ok(true)),
+            Err(e)=>compare.ensures((),Err(e)) ||
+                (compare.ensures((),Ok(false)) && e@=="rebind continuation plan changed"@),
+        }
+    },
+{
+    evidence?;
+    if compare()? { Ok(()) } else { Err("rebind continuation plan changed".to_string()) }
+}
+
+pub(crate) fn retained_plan<F>(same:bool, digest:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires same ==> digest.requires(()),
+    ensures match out {
+        Ok(())=>same && digest.ensures((),Ok(true)),
+        Err(e)=>(same && digest.ensures((),Err(e))) ||
+            ((!same || digest.ensures((),Ok(false))) &&
+                e@=="original rebind plan differs from retained intent"@),
+    },
+{
+    if same && digest()? { Ok(()) } else {
+        Err("original rebind plan differs from retained intent".to_string())
+    }
+}
+
+/// Preserve the historical outcome independently of this attempt's return code.
+pub fn resume_attempt<S,T,R,F>(report:S, original:T, run:R, restore:F)
+    -> (out:(S,Result<(),String>))
+    where R:FnOnce(S)->(S,Result<(),String>), F:FnOnce(S,T)->S,
+    requires run.requires((report,)), forall|s:S| restore.requires((s,original)),
+    ensures exists|p:(S,Result<(),String>)| #[trigger] run.ensures((report,),p) &&
+        restore.ensures((p.0,original),out.0) && p.1==out.1,
+{
+    let attempt=run(report);
+    (restore(attempt.0,original),attempt.1)
+}
+
+
 /// Report the earliest conflicting retained field, preserving the wire order.
 pub fn first_rebind_mismatch(observed: &[bool]) -> (first: Option<usize>)
     ensures match first {
@@ -129,16 +187,16 @@ pub(crate) struct Continuation {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Continuation {
+    // verus-boundary 61a7921a688eb1fec936e95d0af5fe4ec8a6f59036d3b47334cb299ad24a3958 Bind the retained evidence result and current invocation bytes to unchanged_plan.
     pub(crate) fn stable(&self) -> Result<(), String> {
-        self.evidence.stable()?;
-        if !maintenance::unchanged_report(
-            &recovery::state_bytes(&self.root, &self.invocation_path)?,
-            &self.invocation_bytes,
-        ) {
-            return Err("rebind continuation plan changed".into());
-        }
-        Ok(())
+        unchanged_plan(self.evidence.stable(), || {
+            Ok(maintenance::unchanged_report(
+                &recovery::state_bytes(&self.root, &self.invocation_path)?,
+                &self.invocation_bytes,
+            ))
+        })
     }
+    // verus-boundary a3a76e49b1aa54af224db02eba7dfb2e63621a84a04f2bf9a67964521bd82e47 Supply ordered JSON field comparisons to first_rebind_mismatch and dispatch the first conflict or stability probe through retained_match.
     pub(crate) fn matches(&self, report: &Value) -> Result<(), String> {
         let fields = [
             "source_root",
@@ -155,16 +213,15 @@ impl Continuation {
             "donor_path",
         ];
         let observed = fields.map(|field| report[field] == self.evidence.descriptor[field]);
-        if let Some(i) = first_rebind_mismatch(&observed) {
-            return Err(format!(
-                "rebind continuation differs from retained {}",
-                fields[i]
-            ));
-        }
-        self.stable()
+        retained_match(
+            first_rebind_mismatch(&observed),
+            |i| format!("rebind continuation differs from retained {}", fields[i]),
+            || self.stable(),
+        )
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6320a38e33a7ede847c439adc2951a13eeaafd39551285d03cfa2a77985ca55b Bind native intent fields and records to rebind_intent_header, rebind_intent_source, rebind_intent_paths, rebind_resume_path_distinct, retained_plan and resume_attempt.
 pub(crate) fn execute(
     r: &mut Runner,
     root: &Path,
@@ -225,19 +282,22 @@ pub(crate) fn execute(
         .expected
         .as_ref()
         .ok_or("original rebind plan has no expected identities")?;
-    if !rebind_original_plan_matches(
-        &original.schema,
-        &original.operation,
-        &original.head,
-        head,
-        &expected.visible,
-        &intent.visible_before,
-    ) || !facts::identity_text(
-        Some(&wire::digest(&value!(expected))?),
-        &intent.expected_inputs_digest,
-    ) {
-        return Err("original rebind plan differs from retained intent".into());
-    }
+    retained_plan(
+        rebind_original_plan_matches(
+            &original.schema,
+            &original.operation,
+            &original.head,
+            head,
+            &expected.visible,
+            &intent.visible_before,
+        ),
+        || {
+            Ok(facts::identity_text(
+                Some(&wire::digest(&value!(expected))?),
+                &intent.expected_inputs_digest,
+            ))
+        },
+    )?;
     let evidence = recovery::observe_rebind_result(
         root,
         intent_path,
@@ -259,18 +319,28 @@ pub(crate) fn execute(
         invocation_bytes: invocation_bytes.into(),
     };
     let outcome = report["original_outcome"].clone();
-    let completed = original.binding.execute(
-        r,
-        root,
-        registrations,
-        &intent.lock_reason,
+    resume_attempt(
         report,
-        head,
-        &intent.plan_path,
-        &original_bytes,
-        false,
-        Some(&continuation),
-    );
-    report["original_outcome"] = outcome;
-    completed
+        outcome,
+        |report| {
+            let completed = original.binding.execute(
+                r,
+                root,
+                registrations,
+                &intent.lock_reason,
+                report,
+                head,
+                &intent.plan_path,
+                &original_bytes,
+                false,
+                Some(&continuation),
+            );
+            (report, completed)
+        },
+        |report, previous| {
+            report["original_outcome"] = previous;
+            report
+        },
+    )
+    .1
 }

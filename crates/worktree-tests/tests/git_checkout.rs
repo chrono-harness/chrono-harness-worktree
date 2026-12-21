@@ -8910,6 +8910,191 @@ fn gitlink_snapshot_requires_a_matching_index_and_an_empty_or_clean_checkout() {
     assert_eq!(observe_disk(true, &index), [name]);
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rebind_rejects_writes_and_restores_historical_outcomes_on_failure() {
+    use policy::{
+        Update, apply_update, confirm_attachment, rebind_attachment_check as attachment_check,
+        resume_attempt, retire_donor,
+    };
+    assert_eq!(
+        apply_update(Update::Reject, "locked", || panic!("write")),
+        Err("locked".into())
+    );
+    apply_update(Update::Keep, "locked", || panic!("write")).unwrap();
+    assert_eq!(
+        apply_update(Update::Write, "locked", || Err("disk".into())),
+        Err("disk".into())
+    );
+    assert_eq!(
+        attachment_check(Err("work".into()), || panic!("backup"), || panic!("stable")),
+        Err("work".into())
+    );
+    assert_eq!(
+        attachment_check(Ok(()), || Err("backup".into()), || panic!("stable")),
+        Err("backup".into())
+    );
+    assert!(confirm_attachment(true, true, || panic!("index")).is_err());
+    assert!(confirm_attachment(false, false, || panic!("index")).is_err());
+    assert_eq!(
+        confirm_attachment(true, false, || Err("index".into())),
+        Err("index".into())
+    );
+    assert!(retire_donor(Some(false), || panic!("unlink"), || panic!("rmdir")).is_err());
+    assert_eq!(
+        retire_donor(Some(true), || Err("unlink".into()), || panic!("rmdir")),
+        Err("unlink".into())
+    );
+    retire_donor(None, || panic!("unlink"), || Ok(())).unwrap();
+    for result in [Ok(()), Err("resume failure".to_string())] {
+        let mut history = serde_json::json!({"original_outcome":"failed"});
+        let original = history["original_outcome"].clone();
+        let (_, returned) = resume_attempt(
+            &mut history,
+            original,
+            |report| {
+                report["original_outcome"] = serde_json::json!("unknown");
+                (report, result.clone())
+            },
+            |report, old| {
+                report["original_outcome"] = old;
+                report
+            },
+        );
+        assert_eq!(returned, result);
+        assert_eq!(history["original_outcome"], "failed");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn evidence_unlink_requires_both_identity_checks_and_observed_absence() {
+    use policy::unlink_alias;
+    assert_eq!(
+        unlink_alias(
+            Err("drift".into()),
+            || panic!("unlink"),
+            || panic!("stat"),
+            || panic!("survivor")
+        ),
+        Err("drift".into())
+    );
+    assert_eq!(
+        unlink_alias(
+            Ok(()),
+            || Err("unlink".into()),
+            || panic!("stat"),
+            || panic!("survivor")
+        ),
+        Err("unlink".into())
+    );
+    assert_eq!(
+        unlink_alias(
+            Ok(()),
+            || Ok(()),
+            || Err("stat".into()),
+            || panic!("survivor")
+        ),
+        Err("stat".into())
+    );
+    assert_eq!(
+        unlink_alias(Ok(()), || Ok(()), || Ok(true), || panic!("survivor")),
+        Err("retired alias remains present".into())
+    );
+    assert_eq!(
+        unlink_alias(Ok(()), || Ok(()), || Ok(false), || Ok(false)),
+        Err("survivor changed after alias removal; inspect partial effects".into())
+    );
+    let calls = std::cell::RefCell::new(Vec::new());
+    unlink_alias(
+        Ok(()),
+        || {
+            calls.borrow_mut().push("unlink");
+            Ok(())
+        },
+        || {
+            calls.borrow_mut().push("absent");
+            Ok(false)
+        },
+        || {
+            calls.borrow_mut().push("survivor");
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(*calls.borrow(), ["unlink", "absent", "survivor"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rebind_literal_pointer_and_output_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let donor = root.join("donor");
+    assert_eq!(policy::new_path(&root, "donor", false), Ok(donor.clone()));
+    assert_eq!(policy::rebind_digest(&donor), Ok(None));
+    fs::create_dir(&donor).unwrap();
+    assert!(
+        policy::new_path(&root, "donor", false)
+            .unwrap_err()
+            .contains("already exists")
+    );
+    assert_eq!(policy::new_path(&root, "donor", true), Ok(donor.clone()));
+    assert_eq!(policy::rebind_pointer(&donor), Ok(None));
+    let pointer = donor.join(".git");
+    fs::write(&pointer, [255]).unwrap();
+    assert_eq!(
+        policy::rebind_pointer(&donor),
+        Err("new Git pointer is not UTF-8".into())
+    );
+    fs::write(&pointer, b"gitdir:no space").unwrap();
+    assert_eq!(
+        policy::rebind_pointer(&donor),
+        Err("new Git pointer is malformed".into())
+    );
+    fs::write(&pointer, b"gitdir: ../member\n\n").unwrap();
+    assert_eq!(
+        policy::rebind_pointer(&donor),
+        Ok(Some(root.join("member")))
+    );
+    assert_eq!(
+        policy::rebind_digest(&donor).unwrap().unwrap(),
+        policy::snapshot(&donor, false).unwrap()["sha256"]
+    );
+    symlink("missing", root.join("broken")).unwrap();
+    assert!(policy::new_path(&root, "broken", false).is_err());
+    assert!(policy::rebind_digest(&root.join("broken")).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rebind_foreign_lock_and_non_directory_ancestors_are_preserved() {
+    use policy::RetainedDirectory::{Backup, Donor};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let retained = root.join("retained");
+    policy::entries(&retained, &Backup).unwrap();
+    fs::create_dir(&retained).unwrap();
+    fs::write(retained.join("gitfile"), b"saved").unwrap();
+    fs::create_dir(retained.join("metadata")).unwrap();
+    policy::entries(&retained, &Backup).unwrap();
+    assert!(policy::entries(&retained, &Donor).is_err());
+    let lock = retained.join("index.lock");
+    fs::write(&lock, b"busy").unwrap();
+    assert_eq!(
+        policy::entries(&retained, &Backup),
+        Err(format!(
+            "preserve unexpected recovery entry: {}",
+            lock.display()
+        ))
+    );
+    let mut selected = chrono_worktree::SelectedEntries::default();
+    assert!(selected.insert(&lock.join("sub/alias")).is_err());
+    assert!(selected.contains(&lock.join("sub/alias")).is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"busy");
+    assert_eq!(fs::read(retained.join("gitfile")).unwrap(), b"saved");
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn custody_protects_actual_entries_and_keeps_distinct_hard_link_names() {
