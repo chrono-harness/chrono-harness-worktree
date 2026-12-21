@@ -204,6 +204,16 @@ pub use crate::automatic::migration::{
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::scope::{authorized_owner, owner_completed};
 #[cfg(not(verus_keep_ghost))]
+#[cfg(feature = "producer-birth-test")]
+#[doc(hidden)]
+pub use crate::automatic::service::{
+    Hint, QueueIo, cleanup_disposition, drain_address, drain_enrollments, host_maintenance,
+    inherited_socket, launch_descriptors, linked_access, linked_probe, linked_result, linked_sweep,
+    locked_cleanup, physical_retention, producer_receipt, queued_service, retry_attachment,
+    round_executor, secure_socket, service_binding, service_options, service_queue,
+    terminal_binding, wake_result,
+};
+#[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::service::{
     maintenance_exclusions, maintenance_has_events, maintenance_retention_phase, next_enrollment,
     validate_activation_sequence,
