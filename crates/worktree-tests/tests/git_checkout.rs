@@ -8172,6 +8172,219 @@ const CONTENT: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn allocation_admission_preserves_first_error_and_defers_reuse_without_writes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let args = [
+        "allocation-admission",
+        "--host-root",
+        root.to_str().unwrap(),
+        "--kind",
+        "math",
+        "--name",
+        "task",
+        "--path",
+        "new",
+        "--base",
+        "dev",
+        "--selection",
+        "exact",
+        "--allow-low-disk",
+        "0",
+        "--minimum-available-percent",
+        "0",
+        "--low-disk-remedy",
+        "free space",
+    ]
+    .map(String::from);
+    for (index, code, label) in [
+        (4, 64, "KIND"),
+        (6, 65, "NAME"),
+        (8, 66, "TARGET"),
+        (10, 67, "BASE"),
+    ] {
+        let mut input = args.clone();
+        for field in (index..=10).step_by(2) {
+            input[field].clear();
+        }
+        input[14] = "invalid".into();
+        let result = chrono_worktree::run(&input);
+        assert_eq!(result.exit_code, code);
+        assert_eq!(result.stderr, format!("WORKTREE_INIT_MISSING_{label}\n"));
+        assert!(result.stdout.is_empty());
+    }
+    for (selection, path, allow, minimum) in [
+        ("exact", "new", "0", "0"),
+        ("any", "new", "0", "100"),
+        ("exact", ".", "0", "100"),
+        ("exact", "new", "1", "100"),
+    ] {
+        let mut input = args.clone();
+        input[12] = selection.into();
+        input[8] = path.into();
+        input[14] = allow.into();
+        input[16] = minimum.into();
+        let result = chrono_worktree::run(&input);
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn disk_backend_keeps_the_first_failure_without_partial_output() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (percent, code, prefix) in [
+        ("100", 73, "WORKTREE_LOW_DISK "),
+        ("0", 64, "invalid check-disk options"),
+    ] {
+        let input = [
+            "check-disk",
+            "--minimum-available-percent",
+            percent,
+            "--low-disk-remedy",
+            "free space",
+            "--allow-low-disk",
+            "0",
+            "--path",
+            scratch.path().to_str().unwrap(),
+            "--bad",
+            "ignored",
+        ]
+        .map(String::from);
+        let result = chrono_worktree::run(&input);
+        assert_eq!(result.exit_code, code);
+        assert!(result.stderr.starts_with(prefix));
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn unknown_space_is_not_an_override_and_the_first_failed_sample_stops_admission() {
+    use policy::{disk_capacity, disk_pair, new_space, notify_refusal};
+    use std::cell::Cell;
+    assert_eq!(disk_capacity(0, 0, 4096), Err(false));
+    assert_eq!(disk_capacity(4, 5, 4096), Err(false));
+    assert_eq!(disk_capacity(4, 3, 0), Err(false));
+    assert_eq!(disk_capacity(u64::MAX, 1, 2), Err(true));
+    assert_eq!(disk_capacity(u64::MAX, 1, 1), Ok((u64::MAX, 1)));
+    assert_eq!(disk_capacity(16, 3, 512), Ok((8192, 1536)));
+    assert_eq!(new_space(Err("unknown".into()), 0), Err("unknown".into()));
+    assert!(new_space(Ok((0, 0)), 0).is_err());
+    assert!(new_space(Ok((100, 19)), 20).is_err());
+    new_space(Ok((100, 20)), 20).unwrap();
+    let notified = Cell::new(0);
+    for failing in [false, true] {
+        let visits = Cell::new(0);
+        let decision = disk_pair(|second| {
+            assert_eq!(visits.get(), usize::from(second));
+            visits.set(visits.get() + 1);
+            if second == failing {
+                Err("first")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            notify_refusal(decision, || notified.set(notified.get() + 1)),
+            Err("first")
+        );
+        assert_eq!(visits.get(), if failing { 2 } else { 1 });
+    }
+    assert_eq!(notified.get(), 2);
+    notify_refusal::<(), _>(Ok(()), || panic!()).unwrap();
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn pool_retains_reservations_and_distinguishes_fallback_from_refusal() {
+    let rows = (0..4)
+        .map(|i| policy::candidate_at(&[2, 4], &[1], i))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [Some(2), Some(4), Some(1), None]);
+    assert_eq!(policy::candidate_at(&[], &[1], 0), Some(1));
+    use policy::{Rejection, fresh_route, pool_busy, pool_entry, rejection};
+    assert_eq!(pool_entry(true, true, true, Some(true), false, true), None);
+    assert_eq!(
+        pool_entry(false, true, true, Some(false), false, true),
+        None
+    );
+    assert_eq!(
+        pool_entry(false, false, false, Some(true), false, false),
+        Some(false)
+    );
+    assert_eq!(pool_entry(false, true, false, None, true, false), None);
+    assert_eq!(pool_entry(false, true, false, None, true, true), Some(true));
+    assert!(pool_busy(true, true, true).is_err());
+    assert_eq!(pool_busy(false, false, true), Ok(true));
+    assert_eq!(pool_busy(false, true, false), Ok(true));
+    assert_eq!(pool_busy(false, false, false), Ok(false));
+    assert!(matches!(
+        rejection(true, true, false, false, false),
+        Rejection::Named
+    ));
+    assert!(matches!(
+        rejection(true, false, true, false, false),
+        Rejection::CheckBranch
+    ));
+    assert!(matches!(
+        rejection(false, false, false, true, true),
+        Rejection::Abort
+    ));
+    assert!(matches!(
+        rejection(false, false, false, true, false),
+        Rejection::Skip
+    ));
+    assert_eq!(fresh_route(false, false, false, true, false), Ok(false));
+    assert_eq!(fresh_route(true, false, false, true, false), Ok(true));
+    assert!(fresh_route(true, true, false, true, false).is_err());
+    assert!(fresh_route(true, false, true, false, true).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn switch_and_creation_propagate_failures_without_falling_through() {
+    use policy::{create_directory, switch_checkout, vacant_target};
+    for missing in 0..4 {
+        let result = switch_checkout::<(), _>(
+            missing != 0,
+            missing != 1,
+            missing != 2,
+            missing != 3,
+            || panic!(),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "allocation lost its lease, identity or clean checkout"
+        );
+    }
+    assert_eq!(
+        switch_checkout::<(), _>(true, true, true, true, || Err("switch".into())),
+        Err("switch".into())
+    );
+    assert_eq!(
+        vacant_target(Some("dirty".into()), true),
+        Err("dirty".into())
+    );
+    assert_eq!(
+        create_directory(128, "query".into(), || panic!(), || panic!()),
+        Err("query".into())
+    );
+    assert_eq!(
+        create_directory(0, String::new(), || "exists".into(), || panic!()),
+        Err("exists".into())
+    );
+    assert_eq!(
+        create_directory(1, String::new(), || panic!(), || Err("mkdir".into())),
+        Err("mkdir".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn disk_receipts_keep_paths_and_cover_refusal_and_override_without_side_effects() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();

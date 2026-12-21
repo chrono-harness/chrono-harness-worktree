@@ -5,6 +5,310 @@ use vstd::prelude::*;
 
 verus! {
 
+pub fn candidate_at<T:Copy>(same:&[T], other:&[T], i:usize) -> (out:Option<T>)
+    ensures out==if i<same@.len() {Some(same@[i as int])}
+        else if i<same@.len()+other@.len() {Some(other@[i as int-same@.len()])}
+        else {None},
+{
+    if i<same.len() { return Some(same[i]); }
+    let j=i-same.len();
+    if j<other.len() {Some(other[j])} else {None}
+}
+
+
+fn ordinary_allocation(resume:bool,fresh:bool) -> (ordinary:bool)
+    ensures ordinary==(!resume && !fresh),
+{ !resume && !fresh }
+
+fn reservation_state(meta:Result<bool,bool>) -> (out:Result<bool,&'static str>)
+    ensures match meta {
+        Ok(true)=>out==Ok::<bool,&str>(true),
+        Err(true)=>out==Ok::<bool,&str>(false),
+        _=>out==Err::<bool,&str>("invalid outstanding fresh allocation reservation"),
+    },
+{
+    match meta {
+        Ok(true)=>Ok(true),
+        Err(true)=>Ok(false),
+        _=>Err("invalid outstanding fresh allocation reservation"),
+    }
+}
+
+fn preparation_modes(fresh:bool,recovering:bool,any:bool) -> (out:(bool,bool,bool))
+    ensures out.0==(fresh && !recovering), out.1==(any && fresh && !recovering),
+        out.2==(!any && fresh && !recovering),
+{
+    let prepare=fresh && !recovering;
+    (prepare,any && prepare,!any && prepare)
+}
+
+fn destination_options(present:bool,registered:bool,matches:usize,unregistered:bool,peer:bool,pool:bool,
+    linked:bool) -> (out:(bool,bool))
+    ensures out.0==(!present && !registered && matches==0),
+        out.1==(out.0 || unregistered || peer || (pool && matches==0 && linked)),
+{
+    let vacant=!present && !registered && matches==0;
+    (vacant,vacant || unregistered || peer || (pool && matches==0 && linked))
+}
+
+fn overlap(below:bool,above:bool,same:bool,main:bool) -> (blocked:bool)
+    ensures blocked==((below && (!same || main)) || (!same && above)),
+{ (below && (!same || main)) || (!same && above) }
+
+pub fn fresh_route(recovering:bool,claim:bool,selected:bool,refused:bool,changed:bool)
+    -> (out:Result<bool,&'static str>)
+    ensures if claim && !selected {out==Err::<bool,&str>("reserved pool checkout is not registered")}
+        else if recovering && !claim && selected && changed {
+            out==Err::<bool,&str>("reserved checkout branch or HEAD changed")
+        } else {out==Ok::<bool,&str>(recovering || selected || !refused)},
+{
+    if claim && !selected { return Err("reserved pool checkout is not registered"); }
+    if !recovering && !selected && refused { return Ok(false); }
+    if recovering && !claim && selected && changed {
+        return Err("reserved checkout branch or HEAD changed");
+    }
+    Ok(true)
+}
+
+fn branch_preflight(status:i32,named:bool) -> (out:Result<bool,()>)
+    ensures if status==0 && named {out.is_err()} else {out==Ok::<bool,()>(status==1)},
+{ if status==0 && named {Err(())} else {Ok(status==1)} }
+
+pub fn create_directory<F,E>(status:i32,stderr:String,conflict:E,create:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>, E:FnOnce()->String,
+    requires status==0 ==> conflict.requires(()), status==1 ==> create.requires(()),
+    ensures if status==0 {out.is_err() && conflict.ensures((),out->Err_0)}
+        else if status==1 {create.ensures((),out)}
+        else {out==Err::<(),String>(stderr)},
+{
+    match status {0=>Err(conflict()),1=>create(),_=>Err(stderr)}
+}
+
+fn start_ref<'a>(base:&'a str,reference:&'a str) -> (out:&'a str)
+    ensures out==if reference@==""@ {base} else {reference},
+{ if reference=="" {base} else {reference} }
+
+fn created_registration(head:bool,branch:bool) -> (out:Result<(),&'static str>)
+    ensures if head && branch {out.is_ok()} else {
+        out==Err::<(),&str>("created checkout differs from the selected base; preserve for recovery")
+    },
+{
+    if head && branch {Ok(())}
+    else {Err("created checkout differs from the selected base; preserve for recovery")}
+}
+
+fn current_registration<C,P>(branch:bool,common:C,top:P) -> (out:Result<bool,String>)
+    where C:FnOnce()->Result<bool,String>, P:FnOnce()->Result<bool,String>,
+    requires branch ==> common.requires(()), top.requires(()),
+    ensures if !branch {out==Ok::<bool,String>(false)} else {
+        (out.is_err() && common.ensures((),Err(out->Err_0))) ||
+        (out==Ok::<bool,String>(false) && common.ensures((),Ok(false))) ||
+        (common.ensures((),Ok(true)) && top.ensures((),out))
+    },
+{ Ok(branch && common()? && top()?) }
+
+
+pub enum PoolStop<T> { Chosen(T), Fallback, Refused(String), Failed(String) }
+
+pub fn pool_entry(expired:bool,search:bool,named:bool,reserved:Option<bool>,resume:bool,same:bool)
+    -> (rank:Option<bool>)
+    ensures rank.is_some()==(!expired && (match reserved {Some(bound)=>bound,None=>search || named}) && (!resume || same)),
+        rank.is_some() ==> rank->Some_0==same,
+{
+    if expired || !candidate_path(search,named,reserved) || (resume && !same) {None}
+    else {Some(same)}
+}
+
+fn rank_entry<T>(mut groups:(Vec<T>,Vec<T>),rank:Option<bool>,row:T) -> (out:(Vec<T>,Vec<T>))
+    ensures out.0@==if rank==Some(true) {groups.0@.push(row)} else {groups.0@},
+        out.1@==if rank==Some(false) {groups.1@.push(row)} else {groups.1@},
+{
+    match rank { Some(true)=>groups.0.push(row), Some(false)=>groups.1.push(row),None=>{} }
+    groups
+}
+
+fn scan_modes(any:bool,resume:bool,fresh:bool,new_pool:bool) -> (modes:(bool,bool))
+    ensures modes.0==(any && (resume || new_pool)), modes.1==(any && (!fresh || new_pool)),
+{ (any && (resume || new_pool),any && (!fresh || new_pool)) }
+
+pub fn pool_busy(recovering:bool,resume:bool,new_pool:bool) -> (out:Result<bool,&'static str>)
+    ensures if recovering {out==Err::<bool,&str>("reserved checkout initialization is busy")}
+        else {out==Ok::<bool,&str>(resume || new_pool)},
+{
+    if recovering {Err("reserved checkout initialization is busy")} else {Ok(resume || new_pool)}
+}
+
+fn peer_current<F>(same_path:bool, common:F, head:bool, prunable:bool) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires same_path ==> common.requires(()),
+    ensures if !same_path {out==Ok::<bool,String>(false)}
+        else { (out.is_err() && common.ensures((),Err(out->Err_0))) ||
+            (exists|same:bool| #[trigger] common.ensures((),Ok(same)) && out==Ok::<bool,String>(same && head && !prunable)) },
+{
+    Ok(same_path && common()? && head && !prunable)
+}
+
+fn expired_peer(now:u64,timestamp:u64,limit:u64) -> (expired:bool)
+    ensures expired==(now as int > timestamp as int + limit as int),
+{ now>timestamp && now-timestamp>limit }
+
+pub enum Rejection { Named, CheckBranch, Abort, Skip }
+pub fn rejection(named:bool, recent:bool, dirty:bool, search:bool, same:bool) -> (route:Rejection)
+    ensures (route is Named)==(named && recent),
+        (route is CheckBranch)==(named && !recent && dirty),
+        (route is Abort)==(!(named && (recent || dirty)) && (!search || same)),
+        (route is Skip)==(!(named && (recent || dirty)) && search && !same),
+{
+    if named && recent {Rejection::Named}
+    else if named && dirty {Rejection::CheckBranch}
+    else if !search || same {Rejection::Abort}
+    else {Rejection::Skip}
+}
+
+fn capture_reason(preparing:bool,same:bool,marked:bool) -> (out:Option<&'static str>)
+    ensures out==if preparing && !same {Some(if marked {"stale"} else {"head_older_than_4h"})} else {None},
+{
+    if preparing && !same {Some(if marked {"stale"} else {"head_older_than_4h"})} else {None}
+}
+
+pub fn switch_checkout<T,F>(coordinator:bool,lease:bool,stable:bool,clean:bool,switch:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires coordinator && lease && stable && clean ==> switch.requires(()),
+    ensures if coordinator && lease && stable && clean {switch.ensures((),out)}
+        else {out.is_err() && out->Err_0@=="allocation lost its lease, identity or clean checkout"@},
+{
+    if !allocation_can_switch(coordinator,lease,stable,clean) {
+        return Err("allocation lost its lease, identity or clean checkout".to_string());
+    }
+    switch()
+}
+
+pub fn vacant_target(refusal:Option<String>,occupied:bool) -> (out:Result<(),String>)
+    ensures match refusal {
+        Some(e)=>out==Err::<(),String>(e),
+        None=>if occupied {out.is_err() && out->Err_0@=="occupied destination cannot be claimed"@}
+            else {out.is_ok()},
+    },
+{
+    if let Some(reason)=refusal {return Err(reason);}
+    if occupied {return Err("occupied destination cannot be claimed".to_string());}
+    Ok(())
+}
+
+pub fn new_space(sample:Result<(u64,u64),String>,percent:u8) -> (out:Result<(),String>)
+    ensures match sample {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok((total,free))=>if total==0 || (free as int)*100 < (total as int)*(percent as int) {
+            out.is_err() && out->Err_0@=="insufficient available disk space for a new worktree"@
+        } else {out.is_ok()},
+    },
+{
+    let (total,free)=sample?;
+    if total==0 || insufficient_disk(free,total,percent) {
+        return Err("insufficient available disk space for a new worktree".to_string());
+    }
+    Ok(())
+}
+
+
+fn disk_options(min:&str, hint:&str, flag:&str, allow:&str, count:usize) -> (ok:bool)
+    ensures ok==(min@=="--minimum-available-percent"@ && hint@=="--low-disk-remedy"@ &&
+        flag@=="--allow-low-disk"@ && (allow@=="0"@ || allow@=="1"@) && count>0 && count%2==0),
+{
+    min=="--minimum-available-percent" && hint=="--low-disk-remedy" &&
+        flag=="--allow-low-disk" && (allow=="0" || allow=="1") && count>0 && count%2==0
+}
+
+fn disk_path(flag:&str,path:&str) -> (ok:bool)
+    ensures ok==(flag@=="--path"@ && path@!=""@),
+{ flag=="--path" && path!="" }
+
+fn percent(parsed:Option<u8>) -> (out:Option<u8>)
+    ensures out==if parsed.is_some() && parsed->Some_0<=100 {parsed} else {None},
+{ match parsed {Some(p) if p<=100=>Some(p), _=>None} }
+
+pub fn admission_fields(kind:&str,name:&str,target:&str,base:&str,allow:&str)
+    -> (out:Result<bool,(u8,&'static str)>)
+    ensures out==if kind@==""@ {Err((64u8,"WORKTREE_INIT_MISSING_KIND"))}
+        else if name@==""@ {Err((65u8,"WORKTREE_INIT_MISSING_NAME"))}
+        else if target@==""@ {Err((66u8,"WORKTREE_INIT_MISSING_TARGET"))}
+        else if base@==""@ {Err((67u8,"WORKTREE_INIT_MISSING_BASE"))}
+        else if allow@=="0"@ || allow@=="1"@ {Ok(allow@=="1"@)}
+        else {Err((64u8,"WORKTREE_INIT_INVALID_ALLOW_LOW_DISK"))},
+{
+    if kind=="" {return Err((64,"WORKTREE_INIT_MISSING_KIND"));}
+    if name=="" {return Err((65,"WORKTREE_INIT_MISSING_NAME"));}
+    if target=="" {return Err((66,"WORKTREE_INIT_MISSING_TARGET"));}
+    if base=="" {return Err((67,"WORKTREE_INIT_MISSING_BASE"));}
+    if allow=="0" || allow=="1" {Ok(allow=="1")}
+    else {Err((64,"WORKTREE_INIT_INVALID_ALLOW_LOW_DISK"))}
+}
+
+pub fn disk_pair<E,F>(check:F) -> (out:Result<(),E>)
+    where F:Fn(bool)->Result<(),E>,
+    requires check.requires((false,)), check.requires((true,)),
+    ensures (out.is_err() && check.ensures((false,),out)) ||
+        (check.ensures((false,),Ok(())) && check.ensures((true,),out)),
+{
+    check(false)?;
+    check(true)
+}
+
+pub fn notify_refusal<E,F>(result:Result<(),E>,notify:F) -> (out:Result<(),E>)
+    where F:FnOnce()->(),
+    requires result.is_err() ==> notify.requires(()),
+    ensures out==result, out.is_err() ==> notify.ensures((),()),
+{
+    if result.is_err() { notify(); }
+    result
+}
+
+fn disk_output<T>(result:Result<T,(u8,String)>,backend:bool) -> (out:(u8,Option<T>,Option<String>))
+    ensures match result {
+        Ok(t)=>out==(0u8,Some(t),None::<String>),
+        Err((code,message))=>out.0==code && out.1.is_none() &&
+            out.2==if backend && code==78 {None} else {Some(message)},
+    },
+{
+    match result {
+        Ok(t)=>(0,Some(t),None),
+        Err((code,message))=>(code,None,if backend && code==78 {None} else {Some(message)}),
+    }
+}
+
+fn checked_capacity<T,F>(refused:bool, payload:T, explain:F) -> (out:Result<T,(u8,String)>)
+    where F:FnOnce(T)->String,
+    requires refused ==> explain.requires((payload,)),
+    ensures if refused {out.is_err() && out->Err_0.0==73 && explain.ensures((payload,),out->Err_0.1)}
+        else {out==Ok::<T,(u8,String)>(payload)},
+{ if refused { Err((73,explain(payload))) } else { Ok(payload) } }
+
+fn block_bytes(blocks:u64,unit:u64) -> (out:Option<u64>)
+    ensures out.is_some()==((blocks as int)*(unit as int)<=u64::MAX),
+        out.is_some() ==> out->Some_0==(blocks as int)*(unit as int),
+{
+    proof {
+        vstd::arithmetic::mul::lemma_mul_upper_bound(blocks as int,u64::MAX as int,unit as int,u64::MAX as int);
+    }
+    let size=(blocks as u128)*(unit as u128);
+    if size>u64::MAX as u128 {None} else {Some(size as u64)}
+}
+
+/// A malformed or unrepresentable sample never becomes a low-space override.
+pub fn disk_capacity(total:u64,free:u64,unit:u64) -> (out:Result<(u64,u64),bool>)
+    ensures out==Err::<(u64,u64),bool>(false) <==> total==0 || free>total || unit==0,
+        out==Err::<(u64,u64),bool>(true) <==> total>0 && free<=total && unit>0 &&
+            ((total as int)*(unit as int)>u64::MAX || (free as int)*(unit as int)>u64::MAX),
+        out.is_ok() ==> out->Ok_0.0==(total as int)*(unit as int) &&
+            out->Ok_0.1==(free as int)*(unit as int),
+{
+    if total==0 || free>total || unit==0 {return Err(false);}
+    let Some(bytes)=block_bytes(total,unit) else {return Err(true);};
+    let Some(available)=block_bytes(free,unit) else {return Err(true);};
+    Ok((bytes,available))
+}
+
+
 pub fn owned_resume<F>(prepared:bool,file:bool,read:F) -> (out:Result<bool,String>)
     where F:FnOnce()->Result<bool,String>,
     requires prepared && file ==> read.requires(()),
@@ -742,22 +1046,17 @@ mod native {
     }
 
     /// The existing allocator owns successful and deferred requests and emits their receipts.
+    // verus-boundary 0f93405a648bdddd7395f9f7920db9202fc1e7d69fdf13803c4b641509e15a30 Render the preflight disk_output status and diagnostic in a native CliOutput without emitting a report.
     pub(crate) fn admission(args: &[String]) -> crate::CliOutput {
-        let result = admission_result(args);
-        match result {
-            Ok(()) => crate::CliOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            Err((exit_code, message)) => crate::CliOutput {
-                exit_code,
-                stdout: String::new(),
-                stderr: format!("{message}\n"),
-            },
+        let (exit_code, _, message) = super::disk_output(admission_result(args), false);
+        crate::CliOutput {
+            exit_code,
+            stdout: String::new(),
+            stderr: message.map(|m| format!("{m}\n")).unwrap_or_default(),
         }
     }
 
+    // verus-boundary 553be665dbb9e327bb3598af1b6bb4eabdcdb5635ee519fe6b9f5f42603d3938 Bind parsed CLI fields to percent and admission_fields, native path observations to immediate_disk_check, and ordered disk_pair failures to notify_refusal.
     fn admission_result(args: &[String]) -> Result<(), (u8, String)> {
         let [
             root_flag,
@@ -809,91 +1108,54 @@ mod native {
         {
             return Err((64, "invalid allocation-admission options".into()));
         }
-        let percent = threshold
-            .parse::<u8>()
-            .ok()
-            .filter(|n| *n <= 100)
+        let percent = super::percent(threshold.parse::<u8>().ok())
             .ok_or_else(|| (64, "invalid minimum available percentage".to_string()))?;
-        for (value, code, label) in [
-            (kind, 64, "KIND"),
-            (name, 65, "NAME"),
-            (target, 66, "TARGET"),
-            (base, 67, "BASE"),
-        ] {
-            if value.is_empty() {
-                return Err((code, format!("WORKTREE_INIT_MISSING_{label}")));
-            }
-        }
-        if !matches!(override_value.as_str(), "0" | "1") {
-            return Err((64, "WORKTREE_INIT_INVALID_ALLOW_LOW_DISK".into()));
-        }
+        let allow = super::admission_fields(kind, name, target, base, override_value)
+            .map_err(|(code, e)| (code, e.to_owned()))?;
         let root = Path::new(root)
             .canonicalize()
             .map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
         let target = root.join(target);
-        if !super::immediate_disk_check(override_value == "1", selection == "any", target.is_dir())
-        {
+        if !super::immediate_disk_check(allow, selection == "any", target.is_dir()) {
             return Ok(());
         }
-        for path in [&root, &target] {
-            let result = disk_admission(path, percent, remedy);
-            if result.is_err() {
-                let _ = crate::host_cleanup::enqueue(&root);
-                return result;
-            }
-        }
-        Ok(())
+        let result = super::disk_pair(|second| {
+            disk_admission(if second { &target } else { &root }, percent, remedy)
+        });
+        super::notify_refusal(result, || {
+            let _ = crate::host_cleanup::enqueue(&root);
+        })
     }
 
     /// Read-only backend check. The invoking allocator owns any maintenance notification.
+    // verus-boundary c2a031bdfe1674844ca760d546db095312b5a469b9a4977b66013e5bc92fbde1 Render disk_output for the read-only backend, preserving a silent deferred exit and withholding partial output.
     pub(crate) fn disk_check(args: &[String]) -> crate::CliOutput {
-        match disk_reports(args) {
-            Ok(stdout) => crate::CliOutput {
-                exit_code: 0,
-                stdout,
-                stderr: String::new(),
-            },
-            Err((exit_code, message)) => crate::CliOutput {
-                exit_code,
-                stdout: String::new(),
-                stderr: if exit_code == 78 {
-                    String::new()
-                } else {
-                    format!("{message}\n")
-                },
-            },
+        let (exit_code, stdout, message) = super::disk_output(disk_reports(args), true);
+        crate::CliOutput {
+            exit_code,
+            stdout: stdout.unwrap_or_default(),
+            stderr: message.map(|m| format!("{m}\n")).unwrap_or_default(),
         }
     }
 
+    // verus-boundary 4cac2ada588334906aa9b368a4a27a5e7609d7f51e1714c2b5ecf76f247356be Apply disk_options, percent, disk_path and defer_backend_disk before replay_entries processes native path pairs and serializes only complete JSON reports.
     fn disk_reports(args: &[String]) -> Result<String, (u8, String)> {
         let usage = || (64, "invalid check-disk options".to_string());
         let [min, threshold, hint, remedy, flag, allow, paths @ ..] = args else {
             return Err(usage());
         };
-        if min != "--minimum-available-percent"
-            || hint != "--low-disk-remedy"
-            || flag != "--allow-low-disk"
-            || !matches!(allow.as_str(), "0" | "1")
-            || paths.is_empty()
-            || paths.len() % 2 != 0
-        {
+        if !super::disk_options(min, hint, flag, allow, paths.len()) {
             return Err(usage());
         }
-        let threshold = threshold
-            .parse::<u8>()
-            .ok()
-            .filter(|n| *n <= 100)
-            .ok_or_else(usage)?;
+        let threshold = super::percent(threshold.parse::<u8>().ok()).ok_or_else(usage)?;
         let paths = match paths {
             [option, value, paths @ ..] if option == "--reuse-any" => {
                 let [first, host, second, destination] = paths else {
                     return Err(usage());
                 };
                 if !matches!(value.as_str(), "0" | "1")
-                    || first != "--path"
-                    || host.is_empty()
-                    || second != "--path"
-                    || destination.is_empty()
+                    || !super::disk_path(first, host)
+                    || !super::disk_path(second, destination)
                 {
                     return Err(usage());
                 }
@@ -908,26 +1170,32 @@ mod native {
             }
             _ => paths,
         };
-        let mut reports = String::new();
-        for pair in paths.chunks_exact(2) {
-            if pair[0] != "--path" || pair[1].is_empty() {
-                return Err(usage());
-            }
-            let path = std::path::absolute(&pair[1])
-                .map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
-            let mut report =
-                checked_sample(&path, Path::new(&pair[1]), threshold, remedy, allow == "1")?;
-            report["event"] = json!("worktree_disk");
-            reports.push_str(&report.to_string());
-            reports.push('\n');
-        }
-        Ok(reports)
+        crate::verified_lifecycle::replay_entries(
+            String::new(),
+            paths.len() / 2,
+            |mut reports, i| {
+                let pair = &paths[2 * i..2 * i + 2];
+                if !super::disk_path(&pair[0], &pair[1]) {
+                    return Err(usage());
+                }
+                let path = std::path::absolute(&pair[1])
+                    .map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
+                let mut report =
+                    checked_sample(&path, Path::new(&pair[1]), threshold, remedy, allow == "1")?;
+                report["event"] = json!("worktree_disk");
+                reports.push_str(&report.to_string());
+                reports.push('\n');
+                Ok(reports)
+            },
+        )
     }
 
+    // verus-boundary cad691ff60b84081b5778a676997302fea7cfc0fcef8bfafd210675dae391770 Forward the physical path as its own label to checked_sample without override and discard the successful JSON payload.
     fn disk_admission(path: &Path, threshold: u8, remedy: &str) -> Result<(), (u8, String)> {
         checked_sample(path, path, threshold, remedy, false).map(|_| ())
     }
 
+    // verus-boundary 1549cb1e926a6859e3bd2257ec5405c05fe205bd8763f7b47dabc508e7288c68 Supply the native display label and low-space diagnostic to checked_capacity after sample_disk succeeds.
     fn checked_sample(
         path: &Path,
         label: &Path,
@@ -937,17 +1205,14 @@ mod native {
     ) -> Result<Value, (u8, String)> {
         let (refused, mut payload) = sample_disk(path, threshold, allow)?;
         payload["path"] = json!(label);
-        if refused {
-            return Err((
-                73,
-                format!(
-                    "WORKTREE_LOW_DISK {payload}; need at least {threshold}% available space; {remedy}"
-                ),
-            ));
-        }
-        Ok(payload)
+        super::checked_capacity(refused, payload, |payload| {
+            format!(
+                "WORKTREE_LOW_DISK {payload}; need at least {threshold}% available space; {remedy}"
+            )
+        })
     }
 
+    // verus-boundary f1ce10b7dec33582c69a8c6c42a373a168cf9416ebde9026ad444dccf7f50d34 Pass statvfs observations from the nearest existing ancestor through disk_capacity and disk_decision. Serialize measured paths and display percentages as native JSON.
     fn sample_disk(
         path: &Path,
         threshold: u8,
@@ -966,22 +1231,20 @@ mod native {
             rustix::fs::statvfs(parent).map_err(|e| (1, format!("HOST_CLEANUP_FAILED {e}")))?;
         let total = u64::from(stat.f_blocks);
         let free = u64::from(stat.f_bavail);
-        if total == 0 || free > total || stat.f_frsize == 0 {
-            return Err((
-                1,
-                format!(
-                    "HOST_CLEANUP_FAILED invalid disk usage for {}",
-                    parent.display()
-                ),
-            ));
-        }
-        let unit = u128::from(stat.f_frsize);
-        let bytes = |blocks| {
-            u64::try_from(u128::from(blocks) * unit)
-                .map_err(|_| (1, "HOST_CLEANUP_FAILED disk size overflow".to_string()))
-        };
-        let total_bytes = bytes(total)?;
-        let available_bytes = bytes(free)?;
+        let (total_bytes, available_bytes) =
+            super::disk_capacity(total, free, u64::from(stat.f_frsize)).map_err(|overflow| {
+                (
+                    1,
+                    if overflow {
+                        "HOST_CLEANUP_FAILED disk size overflow".to_string()
+                    } else {
+                        format!(
+                            "HOST_CLEANUP_FAILED invalid disk usage for {}",
+                            parent.display()
+                        )
+                    },
+                )
+            })?;
         let (refused, overridden) = super::disk_decision(free, total, threshold, override_low);
         Ok((
             refused,
@@ -1556,6 +1819,7 @@ mod native {
         Ok((oid, reference, fetched))
     }
 
+    // verus-boundary 77501c5fd689ab7ff3e483bc8783422d6ae8f279330a71e20b6e09726513bf97 Supply Git inventory, lease, disk and attachment facts to reservation_state, pool_entry, rank_entry, candidate_at and recover_entries. Use pool_busy, rejection, fresh_route, switch_checkout, new_space and create_directory before the checked preparation and release callbacks.
     fn allocate(
         r: &mut Runner,
         req: &Request,
@@ -1568,7 +1832,9 @@ mod native {
         r.git(main, &["check-ref-format", &branch_ref])?;
         // Existing allocation resolves its base before examining candidates. Exact resume first
         // establishes eligibility so falling through does not fetch or otherwise advance a ref.
-        let early_base = if req.resume_check.is_none() && req.fresh_prepare.is_none() {
+        let ordinary =
+            super::ordinary_allocation(req.resume_check.is_some(), req.fresh_prepare.is_some());
+        let early_base = if ordinary {
             Some(resolve_base(r, &req.root, req.base, false)?)
         } else {
             None
@@ -1598,20 +1864,20 @@ mod native {
             &initialization_relative(&policy.initialization_locks, &req.target),
         )?
         .with_extension("fresh");
-        let recovering = match fs::symlink_metadata(&reservation) {
-            Ok(meta) if meta.is_file() => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            _ => {
-                report["fresh_conflict"] = json!(true);
-                return Err("invalid outstanding fresh allocation reservation".into());
-            }
-        };
+        let recovering = super::reservation_state(
+            fs::symlink_metadata(&reservation)
+                .map(|m| m.is_file())
+                .map_err(|e| e.kind() == std::io::ErrorKind::NotFound),
+        )
+        .map_err(|e| {
+            report["fresh_conflict"] = json!(true);
+            e.to_owned()
+        })?;
         let matching_branches = rows.iter().filter(matches_requested).count();
         let fresh_selected = super::fresh_selection(!req.any, matching_branches, recovering);
-        let preparing = req.fresh_prepare.is_some() && !recovering;
-        let new_pool = req.any && preparing;
-        let named_peer = !req.any
-            && preparing
+        let (preparing, new_pool, named) =
+            super::preparation_modes(req.fresh_prepare.is_some(), recovering, req.any);
+        let named_peer = named
             && rows.iter().skip(1).any(|row| {
                 Path::new(&row["worktree"]) == req.target
                     && row
@@ -1642,19 +1908,24 @@ mod native {
                 Err(e) => return Err(e.to_string()),
             };
             unregistered = super::unregistered_destination(!req.any, preparing, registered, exists);
-            let vacant = !exists && !registered && matching_branches == 0;
+            let (vacant, available) = super::destination_options(
+                exists,
+                registered,
+                matching_branches,
+                unregistered,
+                named_peer,
+                new_pool,
+                new_pool
+                    && matching_branches == 0
+                    && rows
+                        .iter()
+                        .skip(1)
+                        .any(|row| Path::new(&row["worktree"]) == req.target),
+            );
             if !super::prepared_destination(
                 fresh_selected,
                 maintenance.is_some(),
-                vacant
-                    || unregistered
-                    || named_peer
-                    || (new_pool
-                        && matching_branches == 0
-                        && rows
-                            .iter()
-                            .skip(1)
-                            .any(|row| Path::new(&row["worktree"]) == req.target)),
+                available,
                 recovering,
             ) {
                 return Ok(());
@@ -1712,8 +1983,12 @@ mod native {
         }
         if rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
-            (req.target.starts_with(other) && (req.target != other || other == main))
-                || (other != req.target && other.starts_with(&req.target))
+            super::overlap(
+                req.target.starts_with(other),
+                other.starts_with(&req.target),
+                req.target == other,
+                other == main,
+            )
         }) {
             return Err("destination overlaps a registered worktree".into());
         }
@@ -1748,146 +2023,210 @@ mod native {
         let mut requested_refusal = None;
         let mut refusals = vec![];
         if maintenance.is_some() {
-            // Contributor pool receipts include expired peers even when the requested
-            // branch is found. A busy or inconsistent inventory belongs to the fallback.
-            if req.any && (req.resume_check.is_some() || new_pool) {
-                for row in rows.iter().skip(1).filter(|row| !matches_requested(row)) {
-                    let path = Path::new(&row["worktree"]);
-                    let _peer = if path == req.target {
-                        None
-                    } else {
-                        let Some(lease) = policy.initialization_lease(&source_common, path)? else {
-                            return Ok(());
+            use super::{PoolStop, Rejection};
+            use crate::verified_lifecycle::{recover_entries, replay_entries};
+            let (scan_peers, search_pool) = super::scan_modes(
+                req.any,
+                req.resume_check.is_some(),
+                req.fresh_prepare.is_some(),
+                new_pool,
+            );
+            let peers = rows.get(1..).unwrap_or_default();
+            if scan_peers {
+                // Expiry observations precede selection, even for a matching branch.
+                let observed = recover_entries(
+                    (&mut *r, &mut expired, &mut refusals),
+                    peers.len(),
+                    |state, i| {
+                        let row = &peers[i];
+                        if matches_requested(&row) {
+                            return Ok(state);
+                        }
+                        let (runner, expired, refusals) = state;
+                        let path = Path::new(&row["worktree"]);
+                        let _peer = if path == req.target {
+                            None
+                        } else {
+                            let Some(lease) = policy
+                                .initialization_lease(&source_common, path)
+                                .map_err(Some)?
+                            else {
+                                return Err(None);
+                            };
+                            Some(lease)
                         };
-                        Some(lease)
-                    };
-                    let identity = r.checkout_identity(path)?;
-                    if identity.top != path
-                        || identity.common.canonicalize().map_err(|e| e.to_string())?
-                            != source_common
-                        || row.get("HEAD") != Some(&identity.head)
-                        || row.contains_key("prunable")
-                    {
-                        return Ok(());
-                    }
-                    let timestamp = head_timestamp(r, path)?;
-                    if now.saturating_sub(timestamp) > policy.maximum_age_seconds {
-                        expired.insert(path);
-                        refusals.push(json!({"path":path,"reason":format!("expired_maintenance_pending:{}", path.display())}));
-                    }
+                        let identity = runner.checkout_identity(path).map_err(Some)?;
+                        if !super::peer_current(
+                            identity.top == path,
+                            || {
+                                Ok(identity.common.canonicalize().map_err(|e| e.to_string())?
+                                    == source_common)
+                            },
+                            row.get("HEAD") == Some(&identity.head),
+                            row.contains_key("prunable"),
+                        )
+                        .map_err(Some)?
+                        {
+                            return Err(None);
+                        }
+                        let timestamp = head_timestamp(runner, path).map_err(Some)?;
+                        if super::expired_peer(now, timestamp, policy.maximum_age_seconds) {
+                            expired.insert(path);
+                            refusals.push(json!({"path":path,"reason":format!("expired_maintenance_pending:{}",path.display())}));
+                        }
+                        Ok((runner, expired, refusals))
+                    },
+                );
+                match observed {
+                    Ok(()) => {}
+                    Err(None) => return Ok(()),
+                    Err(Some(e)) => return Err(e),
                 }
             }
-            // An existing checkout of this branch takes precedence over reassignment.
-            let search_pool = req.any && (req.fresh_prepare.is_none() || new_pool);
-            let mut candidates = rows
-                .iter()
-                .skip(1)
-                .filter(|row| {
+            // Stable partition retains Git inventory order within each group.
+            let (priority, others) =
+                replay_entries((Vec::new(), Vec::new()), peers.len(), |groups, i| {
+                    let row = &peers[i];
                     let path = Path::new(&row["worktree"]);
-                    !expired.contains(path)
-                        && super::candidate_path(
-                            search_pool,
-                            path == req.target,
-                            claim.as_ref().map(|record| path == record.path),
-                        )
-                })
-                .filter(|row| req.resume_check.is_none() || matches_requested(row))
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|row| row.get("branch") != Some(&branch_ref));
-            for row in candidates {
-                let path = Path::new(&row["worktree"]);
-                let candidate_lock = if path != req.target {
-                    match policy.initialization_lease(&source_common, path)? {
-                        Some(lease) => Some(lease),
-                        None => {
-                            if recovering {
-                                return Err("reserved checkout initialization is busy".into());
+                    let rank = super::pool_entry(
+                        expired.contains(path),
+                        search_pool,
+                        path == req.target,
+                        claim.as_ref().map(|record| path == record.path),
+                        req.resume_check.is_some(),
+                        matches_requested(&row),
+                    );
+                    Ok::<_, String>(super::rank_entry(groups, rank, row))
+                })?;
+            let count = priority.len() + others.len();
+            let scan = recover_entries(
+                (&mut *r, &mut claim, &mut requested_refusal, &mut refusals),
+                count,
+                |state, i| {
+                    let (runner, claim, requested_refusal, refusals) = state;
+                    let row = super::candidate_at(&priority, &others, i)
+                        .ok_or_else(|| PoolStop::Failed("missing allocation candidate".into()))?;
+                    let path = Path::new(&row["worktree"]);
+                    let candidate_lock = if path == req.target {
+                        None
+                    } else {
+                        match policy
+                            .initialization_lease(&source_common, path)
+                            .map_err(PoolStop::Failed)?
+                        {
+                            Some(lease) => Some(lease),
+                            None => {
+                                match super::pool_busy(
+                                    recovering,
+                                    req.resume_check.is_some(),
+                                    new_pool,
+                                ) {
+                                    Err(e) => return Err(PoolStop::Failed(e.into())),
+                                    Ok(true) => return Err(PoolStop::Fallback),
+                                    Ok(false) => {
+                                        refusals.push(json!({"path":path,"reason":"active initialization lease"}));
+                                        return Ok((runner, claim, requested_refusal, refusals));
+                                    }
+                                }
                             }
-                            if req.resume_check.is_some() || new_pool {
-                                return Ok(());
+                        }
+                    };
+                    match inspect(
+                        runner,
+                        main,
+                        &source_common,
+                        row,
+                        &branch_ref,
+                        &base,
+                        &expected,
+                        policy,
+                        now,
+                        preparing,
+                        claim.as_ref(),
+                        selected_registration,
+                    ) {
+                        Ok(Inspection::IncompatibleBase) => {
+                            Err(PoolStop::Refused("incompatible_base".into()))
+                        }
+                        Ok(Inspection::Eligible(identity, same, marked)) => {
+                            if let Some(reason) = super::capture_reason(preparing, same, marked) {
+                                *claim = Some(
+                                    Claim::capture(
+                                        &branch_ref,
+                                        &base,
+                                        path,
+                                        &identity.metadata,
+                                        &identity.branch,
+                                        &identity.head,
+                                        reason,
+                                        refusals,
+                                    )
+                                    .map_err(PoolStop::Failed)?,
+                                );
                             }
-                            refusals
-                                .push(json!({"path":path,"reason":"active initialization lease"}));
-                            continue;
+                            Err(PoolStop::Chosen((
+                                path.to_owned(),
+                                identity,
+                                same,
+                                candidate_lock,
+                            )))
+                        }
+                        Err(reason) => {
+                            let route = super::rejection(
+                                named_peer,
+                                reason == "head_recent",
+                                named_peer
+                                    && reason
+                                        == format!("reuse_requires_clean_tree:{}", path.display()),
+                                search_pool,
+                                matches_requested(&row),
+                            );
+                            match route {
+                                Rejection::Named => Err(PoolStop::Refused(reason)),
+                                Rejection::CheckBranch => {
+                                    let existing = runner
+                                        .command(
+                                            main,
+                                            &["show-ref", "--verify", "--quiet", &branch_ref],
+                                        )
+                                        .map_err(PoolStop::Failed)?;
+                                    Err(PoolStop::Refused(if existing.exit_code == 0 {
+                                        format!(
+                                            "allocation_failed:{}:branch_already_exists:{}",
+                                            path.display(),
+                                            req.branch
+                                        )
+                                    } else {
+                                        reason
+                                    }))
+                                }
+                                Rejection::Abort => Err(PoolStop::Failed(reason)),
+                                Rejection::Skip => {
+                                    if path == req.target {
+                                        *requested_refusal = Some(reason.clone());
+                                    }
+                                    let mut refusal = json!({"path":path,"reason":reason});
+                                    if new_pool {
+                                        refusal["branch"] = json!(
+                                            row.get("branch").map(String::as_str).unwrap_or("HEAD")
+                                        );
+                                    }
+                                    refusals.push(refusal);
+                                    Ok((runner, claim, requested_refusal, refusals))
+                                }
+                            }
                         }
                     }
-                } else {
-                    None
-                };
-                match inspect(
-                    r,
-                    main,
-                    &source_common,
-                    row,
-                    &branch_ref,
-                    &base,
-                    &expected,
-                    policy,
-                    now,
-                    preparing,
-                    claim.as_ref(),
-                    selected_registration,
-                ) {
-                    Ok(Inspection::IncompatibleBase) => {
-                        return refuse_contributor(req, policy, report, "incompatible_base".into());
-                    }
-                    Ok(Inspection::Eligible(identity, same, marked)) => {
-                        if preparing && !same {
-                            let reason = if marked {
-                                "stale"
-                            } else {
-                                "head_older_than_4h"
-                            };
-                            claim = Some(Claim::capture(
-                                &branch_ref,
-                                &base,
-                                path,
-                                &identity.metadata,
-                                &identity.branch,
-                                &identity.head,
-                                reason,
-                                &refusals,
-                            )?);
-                        }
-                        selected = Some((path.to_owned(), identity, same, candidate_lock));
-                        break;
-                    }
-                    Err(reason)
-                        if named_peer
-                            && (reason == "head_recent"
-                                || reason
-                                    == format!("reuse_requires_clean_tree:{}", path.display())) =>
-                    {
-                        let existing_branch = reason != "head_recent"
-                            && r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?
-                                .exit_code
-                                == 0;
-                        let refused = if existing_branch {
-                            format!(
-                                "allocation_failed:{}:branch_already_exists:{}",
-                                path.display(),
-                                req.branch
-                            )
-                        } else {
-                            reason
-                        };
-                        return refuse_contributor(req, policy, report, refused);
-                    }
-                    Err(reason) if !search_pool || row.get("branch") == Some(&branch_ref) => {
-                        return Err(reason);
-                    }
-                    Err(reason) => {
-                        if path == req.target {
-                            requested_refusal = Some(reason.clone());
-                        }
-                        let mut refusal = json!({"path":path,"reason":reason});
-                        if new_pool {
-                            refusal["branch"] =
-                                json!(row.get("branch").map(String::as_str).unwrap_or("HEAD"));
-                        }
-                        refusals.push(refusal);
-                    }
+                },
+            );
+            match scan {
+                Ok(()) => {}
+                Err(PoolStop::Chosen(candidate)) => selected = Some(candidate),
+                Err(PoolStop::Fallback) => return Ok(()),
+                Err(PoolStop::Refused(reason)) => {
+                    return refuse_contributor(req, policy, report, reason);
                 }
+                Err(PoolStop::Failed(error)) => return Err(error),
             }
         }
         if let Some(check) = &req.resume_check {
@@ -1921,11 +2260,7 @@ mod native {
                 report["contributor_started"] = json!(true);
             }
             if req.prepared_resume {
-                let reference = if base_ref.is_empty() {
-                    &base
-                } else {
-                    &base_ref
-                };
+                let reference = super::start_ref(&base, &base_ref);
                 let Some(fields) = super::validate_preparation(
                     check.preparation(r, main, path, "check", &base, reference)?,
                     ours,
@@ -1955,37 +2290,31 @@ mod native {
         if let Some(command) = &req.fresh_prepare {
             if !recovering {
                 let branch = r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?;
-                if branch.exit_code == 0 && named_peer {
-                    let reason = format!(
-                        "allocation_failed:{}:branch_already_exists:{}",
-                        req.target.display(),
-                        req.branch
-                    );
-                    return refuse_contributor(req, policy, report, reason);
-                }
-                if branch.exit_code != 1 {
-                    return Ok(());
+                match super::branch_preflight(branch.exit_code, named_peer) {
+                    Err(()) => {
+                        let reason = format!(
+                            "allocation_failed:{}:branch_already_exists:{}",
+                            req.target.display(),
+                            req.branch
+                        );
+                        return refuse_contributor(req, policy, report, reason);
+                    }
+                    Ok(false) => return Ok(()),
+                    Ok(true) => {}
                 }
             }
-            if claim.is_some() && selected.is_none() {
-                return Err("reserved pool checkout is not registered".into());
-            }
-            if !recovering && selected.is_none() && (occupied || requested_refusal.is_some()) {
+            if !super::fresh_route(
+                recovering,
+                claim.is_some(),
+                selected.is_some(),
+                occupied || requested_refusal.is_some(),
+                selected
+                    .as_ref()
+                    .is_some_and(|(_, id, same, _)| !same || id.head != base),
+            )? {
                 return Ok(());
             }
-            if recovering
-                && claim.is_none()
-                && selected
-                    .as_ref()
-                    .is_some_and(|(_, id, same, _)| !same || id.head != base)
-            {
-                return Err("reserved checkout branch or HEAD changed".into());
-            }
-            let reference = if base_ref.is_empty() {
-                &base
-            } else {
-                &base_ref
-            };
+            let reference = super::start_ref(&base, &base_ref);
             let destination = selected
                 .as_ref()
                 .map(|(p, _, _, _)| p.as_path())
@@ -2031,11 +2360,13 @@ mod native {
             }
             Some((path, identity, false, held)) => {
                 let current = r.checkout_identity(&path)?;
-                let stable_attachment = current.head == identity.head
-                    && current.branch == identity.branch
-                    && current.metadata == identity.metadata
-                    && current.common == identity.common
-                    && current.top == identity.top;
+                let stable_attachment = super::prepared_identity(
+                    current.branch == identity.branch,
+                    current.head == identity.head,
+                    current.metadata == identity.metadata,
+                    current.common == identity.common,
+                    current.top == identity.top,
+                );
                 if let Some(record) = &claim {
                     record.attachment(
                         &current.top,
@@ -2054,24 +2385,24 @@ mod native {
                 let coordinator = maintenance
                     .as_ref()
                     .is_some_and(|lease| lease.stable().is_ok());
-                if !super::allocation_can_switch(
+                super::switch_checkout(
                     coordinator,
                     path_lease.stable().is_ok(),
                     stable_attachment,
                     clean,
-                ) {
-                    return Err("allocation lost its lease, identity or clean checkout".into());
-                }
-                r.git(
-                    &path,
-                    &[
-                        "switch",
-                        "--no-overwrite-ignore",
-                        "--no-track",
-                        "-c",
-                        &req.branch,
-                        &base,
-                    ],
+                    || {
+                        r.git(
+                            &path,
+                            &[
+                                "switch",
+                                "--no-overwrite-ignore",
+                                "--no-track",
+                                "-c",
+                                &req.branch,
+                                &base,
+                            ],
+                        )
+                    },
                 )?;
                 report["previous_head"] = json!(identity.head);
                 policy.attribute(&path, &source_common, &branch_ref, false, report);
@@ -2080,46 +2411,30 @@ mod native {
                 (path, "claimed", held)
             }
             None => {
-                if let Some(reason) = requested_refusal {
-                    return Err(reason);
-                }
-                if occupied {
-                    return Err("occupied destination cannot be claimed".into());
-                }
+                super::vacant_target(requested_refusal, occupied)?;
                 if maintenance.is_none() {
                     report["maintenance_busy"] = json!(true);
                 }
                 if !req.allow_low_disk {
-                    for path in [main, req.target.parent().ok_or("invalid destination")?] {
-                        let stat = rustix::fs::statvfs(path).map_err(|e| e.to_string())?;
-                        if stat.f_blocks == 0
-                            || u128::from(stat.f_bavail) * 100
-                                < u128::from(stat.f_blocks)
-                                    * u128::from(policy.minimum_available_percent)
-                        {
-                            return Err(
-                                "insufficient available disk space for a new worktree".into()
-                            );
-                        }
-                    }
+                    let parent = req.target.parent().ok_or("invalid destination")?;
+                    super::disk_pair(|second| {
+                        let sample = rustix::fs::statvfs(if second { parent } else { main })
+                            .map(|s| (u64::from(s.f_blocks), u64::from(s.f_bavail)))
+                            .map_err(|e| e.to_string());
+                        super::new_space(sample, policy.minimum_available_percent as u8)
+                    })?;
                 }
                 let target = req.target.to_str().ok_or("destination is not UTF-8")?;
                 let existing =
                     r.command(main, &["show-ref", "--verify", "--quiet", &branch_ref])?;
-                if existing.exit_code != 1 {
-                    return Err(if existing.exit_code == 0 {
-                        format!("branch already exists: {}", req.branch)
-                    } else {
-                        existing.stderr
-                    });
-                }
-                fs::create_dir(&req.target).map_err(|e| e.to_string())?;
+                super::create_directory(
+                    existing.exit_code,
+                    existing.stderr,
+                    || format!("branch already exists: {}", req.branch),
+                    || fs::create_dir(&req.target).map_err(|e| e.to_string()),
+                )?;
                 // Git selects the configured branch tracking mode from the symbolic base.
-                let start = if base_ref.is_empty() {
-                    &base
-                } else {
-                    &base_ref
-                };
+                let start = super::start_ref(&base, &base_ref);
                 let mut add = vec!["worktree", "add"];
                 let native_attribution = !policy.attribution_identity_env.is_empty();
                 if native_attribution {
@@ -2128,16 +2443,16 @@ mod native {
                 add.extend(["-b", &req.branch, "--", target, start]);
                 r.git(main, &add)?;
                 let identity = r.checkout_identity(&req.target)?;
-                if identity.head != base || identity.branch != branch_ref {
-                    return Err(
-                        "created checkout differs from the selected base; preserve for recovery"
-                            .into(),
-                    );
-                }
+                super::created_registration(identity.head == base, identity.branch == branch_ref)?;
                 if native_attribution {
-                    if identity.common.canonicalize().map_err(|e| e.to_string())? != source_common
-                        || identity.top.canonicalize().map_err(|e| e.to_string())? != req.target
-                    {
+                    if !super::current_registration(
+                        true,
+                        || {
+                            Ok(identity.common.canonicalize().map_err(|e| e.to_string())?
+                                == source_common)
+                        },
+                        || Ok(identity.top.canonicalize().map_err(|e| e.to_string())? == req.target),
+                    )? {
                         return Err("newly registered checkout identity differs".into());
                     }
                     policy.attribute(&req.target, &source_common, &branch_ref, true, report);
@@ -2164,10 +2479,11 @@ mod native {
         };
         report["path"] = json!(path);
         let current = r.checkout_identity(&path)?;
-        if current.branch != branch_ref
-            || fs::canonicalize(&current.common).map_err(|e| e.to_string())? != source_common
-            || current.top.canonicalize().map_err(|e| e.to_string())? != path
-        {
+        if !super::current_registration(
+            current.branch == branch_ref,
+            || Ok(fs::canonicalize(&current.common).map_err(|e| e.to_string())? == source_common),
+            || Ok(current.top.canonicalize().map_err(|e| e.to_string())? == path),
+        )? {
             return Err("allocated worktree identity differs".into());
         }
         if let Some(record) = &claim {
@@ -2284,7 +2600,7 @@ mod native {
         } else {
             report["allocation"] = json!(outcome);
         }
-        if req.resume_check.is_none() && req.fresh_prepare.is_none() {
+        if ordinary {
             report["default_branch_sync"] = r.sync_default_branch(main, fetched_branch, &base);
         }
         Ok(())
