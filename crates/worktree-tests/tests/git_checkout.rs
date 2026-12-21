@@ -11814,7 +11814,10 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             advertise(""),
         ],
     );
-    assert_eq!(absent["error"], "remote does not retain the published commit");
+    assert_eq!(
+        absent["error"],
+        "remote does not retain the published commit"
+    );
     assert!(!remote_ref.exists());
     let mut malformed = advertise("");
     malformed["stdout"] = json!("unexpected output");
@@ -11832,7 +11835,10 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             malformed,
         ],
     );
-    assert_eq!(observation["error"], "remote observation failed: bad advertisement");
+    assert_eq!(
+        observation["error"],
+        "remote observation failed: bad advertisement"
+    );
     for (destination, error) in [
         ("file:///repo%0", "invalid file remote encoding"),
         ("file:///repo%XZ", "invalid file remote encoding"),
@@ -11845,7 +11851,12 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             "publish",
             &pub_args,
             2,
-            &[verify("HEAD^{commit}", &head), ref_format(), ancestor(&head, "HEAD", 0), urls],
+            &[
+                verify("HEAD^{commit}", &head),
+                ref_format(),
+                ancestor(&head, "HEAD", 0),
+                urls,
+            ],
         );
         assert_eq!(rejected["error"], error);
     }
