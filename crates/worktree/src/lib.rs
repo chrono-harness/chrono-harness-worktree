@@ -6,6 +6,10 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 verus! {
 
+fn sync_default_branch_by_default() -> (enabled:bool)
+    ensures enabled == true,
+{ true }
+
 fn start_mode(command: Option<&str>, count: usize) -> (mode: Option<bool>)
     ensures mode == match command {
         Some(c) => if c@ == "start"@ && count == 11 { Some(false) }
@@ -75,13 +79,17 @@ fn installed_path<T,F: FnOnce() -> Option<T>>(name: T, on_path: bool, adjacent: 
     name
 }
 
+pub open spec fn compact_args(args:Seq<String>) -> bool {
+    ((args.len() == 5 || args.len() == 6) &&
+        args[0]@ == "checkpoint"@ && args[1]@ == "--host-root"@
+        && args[3]@ == "--message-file"@ && (args.len() == 5 || args[5]@ == "--wait-for-maintenance"@)
+        || args.len() == 7 && args[1]@ == "--host-root"@ && args[3]@ == "--branch"@
+        && ((args[0]@ == "publish"@ && args[5]@ == "--commit"@) ||
+            (args[0]@ == "finalize"@ && args[5]@ == "--writers-joined"@)))
+}
+
 fn compact_publication(args: &[String]) -> (compact: bool)
-    ensures compact == ((args.len() == 5 || args.len() == 6) &&
-        args@[0]@ == "checkpoint"@ && args@[1]@ == "--host-root"@
-        && args@[3]@ == "--message-file"@ && (args.len() == 5 || args@[5]@ == "--wait-for-maintenance"@)
-        || args.len() == 7 && args@[1]@ == "--host-root"@ && args@[3]@ == "--branch"@
-        && ((args@[0]@ == "publish"@ && args@[5]@ == "--commit"@) ||
-            (args@[0]@ == "finalize"@ && args@[5]@ == "--writers-joined"@))),
+    ensures compact == compact_args(args@),
 {
     if args.len() < 5 || args[1].as_str() != "--host-root" { return false; }
     let op = args[0].as_str();
@@ -174,13 +182,17 @@ fn report_route(cmd: &str) -> (route: Route)
 
 /// The event worker locks only after observing a pending datagram.
 /// Manifest options are resolved separately by the manifest parser.
+pub open spec fn needs_cleanup(command:Seq<char>,force:bool) -> bool {
+    (command == "maintain"@ || command == "host-maintenance"@
+        || command == "remove-named"@ || command == "remove-exact"@
+        || command == "sweep-expired"@ || (command == "clean-lanes"@ && force)
+        || command == "cleanup"@ || command == "cleanup-fetch"@
+        || command == "cleanup-fetch-interrupted"@ || command == "cleanup-remote"@
+        || command == "retire-evidence"@)
+}
+
 pub fn direct_cleanup(command: &str, force: bool) -> (needed: bool)
-    ensures needed == (command@ == "maintain"@ || command@ == "host-maintenance"@
-        || command@ == "remove-named"@ || command@ == "remove-exact"@
-        || command@ == "sweep-expired"@ || (command@ == "clean-lanes"@ && force)
-        || command@ == "cleanup"@ || command@ == "cleanup-fetch"@
-        || command@ == "cleanup-fetch-interrupted"@ || command@ == "cleanup-remote"@
-        || command@ == "retire-evidence"@),
+    ensures needed == needs_cleanup(command@,force),
 {
     command == "maintain" || command == "host-maintenance"
         || command == "remove-named" || command == "remove-exact"
@@ -188,6 +200,129 @@ pub fn direct_cleanup(command: &str, force: bool) -> (needed: bool)
         || command == "cleanup" || command == "cleanup-fetch"
         || command == "cleanup-fetch-interrupted" || command == "cleanup-remote"
         || command == "retire-evidence"
+}
+
+#[doc(hidden)]
+pub fn machine_lease<T,E,F:FnOnce()->Result<T,E>>(args:&[String], acquire:F)
+    -> (out:Result<Option<T>,E>)
+    requires acquire.requires(()),
+    ensures if args.len()>0 && needs_cleanup(args@[0]@,args@[args.len()-1]@=="--force"@) {
+        match out {
+            Ok(Some(t)) => acquire.ensures((),Ok(t)),
+            Ok(None) => false,
+            Err(e) => acquire.ensures((),Err(e)),
+        }
+    } else { out == Ok::<Option<T>,E>(None) },
+{
+    if args.len()>0 && direct_cleanup(args[0].as_str(),args[args.len()-1].as_str()=="--force") {
+        return Ok(Some(acquire()?));
+    }
+    Ok(None)
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+#[doc(hidden)]
+pub enum Entry {
+    Acquire, Initialize, Common, Contributor, Prepared, Disk, Admission, Pending,
+    Notify, Status, Install, Uninstall, Version, Help, ChineseHelp, Adopt, Inputs, Manifest, Lanes,
+    Report,
+}
+
+pub open spec fn first_entry(cmd:Seq<char>, n:int) -> Entry {
+    if cmd == "acquire-maintenance-lease"@ { Entry::Acquire } else
+    if cmd == "with-initialization-lease"@ { Entry::Initialize } else
+    if cmd == "require-common-dir"@ { Entry::Common } else
+    if cmd == "allocate-contributor"@ { Entry::Contributor } else
+    if cmd == "resume-registered"@ || cmd == "create-prepared"@ || cmd == "resume-prepared"@ { Entry::Prepared } else
+    if cmd == "check-disk"@ { Entry::Disk } else
+    if cmd == "allocation-admission"@ { Entry::Admission } else
+    if cmd == "agent-pending"@ { Entry::Pending } else
+    if cmd == "host-maintenance-notify"@ { Entry::Notify } else
+    if cmd == "host-maintenance-status"@ { Entry::Status } else
+    if cmd == "host-maintenance-install"@ { Entry::Install } else
+    if cmd == "host-maintenance-uninstall"@ { Entry::Uninstall } else
+    if n == 1 && cmd == "--version"@ { Entry::Version } else
+    if n == 1 && cmd == "--help"@ { Entry::Help } else
+    if n == 1 && cmd == "--help=zh-CN"@ { Entry::ChineseHelp } else
+    if cmd == "adopted-owner-v1"@ { Entry::Adopt } else
+    if cmd == "check-inputs"@ { Entry::Inputs } else
+    if cmd == "clean-manifest"@ { Entry::Manifest } else
+    if cmd == "clean-lanes"@ { Entry::Lanes } else { Entry::Report }
+}
+
+pub open spec fn has_tail(entry:Entry) -> bool {
+    matches!(entry, Entry::Acquire | Entry::Initialize | Entry::Common | Entry::Contributor | Entry::Disk | Entry::Admission | Entry::Pending | Entry::Notify | Entry::Status | Entry::Install | Entry::Uninstall | Entry::Manifest | Entry::Lanes)
+}
+
+/// Some handlers consume the command name as part of their own grammar.
+#[doc(hidden)]
+pub fn command_entry(args:&[String]) -> (out:(Entry,&[String]))
+    ensures if args.len()==0 { out.0 == Entry::Report && out.1@ == args@ }
+        else { out.0 == first_entry(args@[0]@,args.len() as int)
+            && out.1@ == if has_tail(out.0) { args@.subrange(1,args.len() as int) } else { args@ } },
+{
+    if args.len()==0 { return (Entry::Report,args); }
+    let cmd = args[0].as_str();
+    let tail = args.split_at(1).1;
+    if cmd == "acquire-maintenance-lease" { return (Entry::Acquire,tail); }
+    if cmd == "with-initialization-lease" { return (Entry::Initialize,tail); }
+    if cmd == "require-common-dir" { return (Entry::Common,tail); }
+    if cmd == "allocate-contributor" { return (Entry::Contributor,tail); }
+    if cmd == "resume-registered" || cmd == "create-prepared" || cmd == "resume-prepared" { return (Entry::Prepared,args); }
+    if cmd == "check-disk" { return (Entry::Disk,tail); }
+    if cmd == "allocation-admission" { return (Entry::Admission,tail); }
+    if cmd == "agent-pending" { return (Entry::Pending,tail); }
+    if cmd == "host-maintenance-notify" { return (Entry::Notify,tail); }
+    if cmd == "host-maintenance-status" { return (Entry::Status,tail); }
+    if cmd == "host-maintenance-install" { return (Entry::Install,tail); }
+    if cmd == "host-maintenance-uninstall" { return (Entry::Uninstall,tail); }
+    if args.len() == 1 && cmd == "--version" { return (Entry::Version,args); }
+    if args.len() == 1 && cmd == "--help" { return (Entry::Help,args); }
+    if args.len() == 1 && cmd == "--help=zh-CN" { return (Entry::ChineseHelp,args); }
+    if cmd == "adopted-owner-v1" { return (Entry::Adopt,args); }
+    if cmd == "check-inputs" { return (Entry::Inputs,args); }
+    if cmd == "clean-manifest" { return (Entry::Manifest,tail); }
+    if cmd == "clean-lanes" { return (Entry::Lanes,tail); }
+    (Entry::Report,args)
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+#[doc(hidden)]
+pub enum Special { Receipt, Publication, Legacy, Round, Report }
+
+#[doc(hidden)]
+pub fn special_entry(args:&[String]) -> (out:(Special,&[String]))
+    ensures ({
+        let n = args@.len();
+        let summary = n>0 && args@[n-1]@ == "--summary"@;
+        let c = args@[0]@;
+        if summary && (c == "remove-named"@ || c == "preview-expired"@ || c == "sweep-expired"@) {
+            out.0 == Special::Receipt && out.1@ == args@.subrange(0,n-1)
+        } else if summary && compact_args(args@.subrange(0,n-1)) {
+            out.0 == Special::Publication && out.1@ == args@.subrange(0,n-1)
+        } else if n==4 && c=="host-maintenance"@ && args@[1]@=="--host-root"@ && args@[3]@=="--legacy"@ {
+            out.0 == Special::Legacy && out.1@ == args@.subrange(2,3)
+        } else if summary && c=="host-maintenance"@ {
+            out.0 == Special::Round && out.1@ == args@.subrange(0,n-1)
+        } else { out.0 == Special::Report && out.1@ == args@ }
+    }),
+{
+    if args.len()==0 { return (Special::Report,args); }
+    let cmd = args[0].as_str();
+    let summary = args[args.len()-1].as_str()=="--summary";
+    let prefix = args.split_at(args.len()-1).0;
+    if summary {
+        if cmd=="remove-named" || cmd=="preview-expired" || cmd=="sweep-expired" {
+            return (Special::Receipt,prefix);
+        }
+        if compact_publication(prefix) { return (Special::Publication,prefix); }
+    }
+    if args.len()==4 && cmd=="host-maintenance" && args[1].as_str()=="--host-root"
+        && args[3].as_str()=="--legacy" {
+        return (Special::Legacy,prefix.split_at(2).1);
+    }
+    if summary && cmd=="host-maintenance" { return (Special::Round,prefix); }
+    (Special::Report,args)
 }
 
 pub fn successful_report_status(status: Option<&str>) -> (successful: bool)
@@ -311,7 +446,8 @@ mod reconstruct;
 #[doc(hidden)]
 pub use reconstruct::{
     Action as ReconstructionAction, apply_patch as apply_reconstruction_patch,
-    complete_reconstruction, reconstruction_paths, reconstruction_source, staged_subset,
+    complete_reconstruction, plan_choices, reconstruction_paths, reconstruction_source,
+    staged_subset,
 };
 #[cfg(not(verus_keep_ghost))]
 mod recovery;
@@ -481,12 +617,6 @@ pub struct Config {
     pub immutable_input_limits: BTreeMap<String, usize>,
     pub report_directory: String,
 }
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 3be17bf0c62471f1d19d3de8f4856dca1af1c46d48f4047ef7771cb25cd6abda Provide the enabled default for absent native serde synchronization settings.
-fn sync_default_branch_by_default() -> bool {
-    true
-}
-
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
@@ -578,169 +708,100 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 55232cfac1fbea00a8fec707fd7f0437c606c8735a7135c0be2a3143ba55e2a7 Use direct_cleanup before taking the machine lease, compact_publication and report_route to dispatch commands, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
+// verus-boundary 9719280d7d8cb9e30b11525414fcac29bdc238b91bc7811da689db85609985f9 Use machine_lease, command_entry, special_entry and report_route for ordered dispatch, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
-    let force = args.last().is_some_and(|arg| arg == "--force");
-    let _machine = if args.first().is_some_and(|cmd| direct_cleanup(cmd, force)) {
-        match ownership::DirectoryLease::machine_cleanup() {
-            Ok(lease) => Some(lease),
-            Err(error) => {
-                return CliOutput {
+    let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("E_WORKTREE: {error}\n"),
+            };
+        }
+    };
+    let (entry, args) = command_entry(args);
+    match entry {
+        Entry::Acquire => return allocation::acquire_maintenance(args),
+        Entry::Initialize => return allocation::initialization_command(args),
+        Entry::Common => return publication::require_common_dir(args),
+        Entry::Prepared => return allocation::contributor_allocation(args),
+        Entry::Disk => return allocation::disk_check(args),
+        Entry::Admission => return allocation::admission(args),
+        Entry::Pending => return verified_attention::agent_pending::run(args),
+        Entry::Notify => return host_cleanup::notify(args),
+        Entry::Status => return host_cleanup::status(args),
+        Entry::Install => return host_service::install(args),
+        Entry::Uninstall => return host_service::uninstall(args),
+        Entry::Manifest => return host_cleanup::clean_manifest(args),
+        Entry::Lanes => return host_cleanup::clean_lanes(args),
+        Entry::Contributor => {
+            return contributor::dispatch(args).unwrap_or_else(|error| CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("E_WORKTREE: {error}\n"),
+            });
+        }
+        Entry::Version => {
+            return CliOutput {
+                exit_code: 0,
+                stdout: concat!("chrono-worktree ", env!("CARGO_PKG_VERSION"), "\n").into(),
+                stderr: String::new(),
+            };
+        }
+        Entry::Help | Entry::ChineseHelp => {
+            let guidance = if matches!(entry, Entry::ChineseHelp) {
+                include_str!("help.zh-CN.txt")
+            } else {
+                include_str!("help.txt")
+            };
+            let commands = "chrono-worktree sync-default --host-root ROOT\nchrono-worktree acquire-maintenance-lease --host-root ROOT\nchrono-worktree require-common-dir (--anchor CHECKOUT | --common-dir DIR) --path TARGET\nchrono-worktree agent-pending --host-root ROOT --stale-key KEY --identity-env ENV[=NAMESPACE]... [--hint TEXT] [--tree-hint TEMPLATE] [--incomplete-hint TEXT]\nchrono-worktree host-maintenance-notify --host-root ROOT\nchrono-worktree host-maintenance-status --host-root ROOT\nchrono-worktree host-maintenance-install --host-root ROOT --label-prefix PREFIX (--worker-pin PATH | --worker-source-pin PATH) [--legacy | --scope ABSOLUTE_JSON]\nchrono-worktree host-maintenance-uninstall --host-root ROOT --label-prefix PREFIX\nchrono-worktree host-maintenance --host-root ROOT [--summary|--legacy]\nchrono-worktree remove-exact --host-root ROOT --path ABSOLUTE_PATH --expected-head OID\nchrono-worktree remove-named --host-root ROOT --names NAMES\nchrono-worktree remove-named --legacy --host-root ROOT --names NAMES [--force] --summary\nchrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\nchrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\nchrono-worktree clean-manifest --manifest FILE [--host-root REPO | --source REPO] [--root DIR] [--min-age-min N] [--base REV] [--delete]\nchrono-worktree preview-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV\nchrono-worktree sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree checkpoint --host-root ROOT --message-file FILE [--wait-for-maintenance] [--summary]\nchrono-worktree publish --host-root ROOT --branch BRANCH --commit REV [--summary]\nchrono-worktree finalize --host-root ROOT --branch BRANCH --writers-joined 0|1 [--summary]\nchrono-worktree mark-stale --host-root ROOT --path WORKTREE\nchrono-worktree resume-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree create-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree resume-registered --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any|first-registered --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --resume-check PROGRAM [ARG...]\nchrono-worktree with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]\nchrono-worktree check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 [--reuse-any 0|1] --path PATH [--path PATH]...\nchrono-worktree allocation-admission --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 --minimum-available-percent N --low-disk-remedy TEXT\nchrono-worktree allocate-contributor --host-root ROOT --routes FILE --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1\nchrono-worktree allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]...\nchrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain [--host-root PRIMARY] [--scope ABSOLUTE_JSON [--scope-sha256 HEX]]\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nchrono-worktree resume-start --host-root ROOT --config PATH --plan STATE_PATH\n";
+            return CliOutput {
+                exit_code: 0,
+                stdout: format!("{commands}{guidance}"),
+                stderr: String::new(),
+            };
+        }
+
+        Entry::Adopt => {
+            return match automatic::adopted_owner(args) {
+                Ok(report) => CliOutput {
+                    exit_code: 0,
+                    stdout: format!("{report}\n"),
+                    stderr: String::new(),
+                },
+                Err(error) => CliOutput {
                     exit_code: 2,
                     stdout: String::new(),
-                    stderr: format!("E_WORKTREE: {error}\n"),
-                };
-            }
+                    stderr: format!("E_OWNER_ADOPTION: {error}\n"),
+                },
+            };
         }
-    } else {
-        None
-    };
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "acquire-maintenance-lease")
-    {
-        return allocation::acquire_maintenance(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "with-initialization-lease")
-    {
-        return allocation::initialization_command(&args[1..]);
-    }
-    if args.first().is_some_and(|cmd| cmd == "require-common-dir") {
-        return publication::require_common_dir(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "allocate-contributor")
-    {
-        return contributor::dispatch(&args[1..]).unwrap_or_else(|error| CliOutput {
-            exit_code: 2,
-            stdout: String::new(),
-            stderr: format!("E_WORKTREE: {error}\n"),
-        });
-    }
-    if args.first().is_some_and(|cmd| {
-        matches!(
-            cmd.as_str(),
-            "resume-registered" | "create-prepared" | "resume-prepared"
-        )
-    }) {
-        return allocation::contributor_allocation(args);
-    }
-    if args.first().is_some_and(|cmd| cmd == "check-disk") {
-        return allocation::disk_check(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "allocation-admission")
-    {
-        return allocation::admission(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|command| command == "agent-pending")
-    {
-        return verified_attention::agent_pending::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "host-maintenance-notify")
-    {
-        return host_cleanup::notify(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "host-maintenance-status")
-    {
-        return host_cleanup::status(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "host-maintenance-install")
-    {
-        return host_service::install(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "host-maintenance-uninstall")
-    {
-        return host_service::uninstall(&args[1..]);
-    }
-    if args == ["--version"] {
-        return CliOutput {
-            exit_code: 0,
-            stdout: concat!("chrono-worktree ", env!("CARGO_PKG_VERSION"), "\n").into(),
-            stderr: String::new(),
-        };
-    }
-    if args == ["--help"] || args == ["--help=zh-CN"] {
-        let guidance = if args == ["--help=zh-CN"] {
-            include_str!("help.zh-CN.txt")
-        } else {
-            include_str!("help.txt")
-        };
-        let commands = "chrono-worktree sync-default --host-root ROOT\nchrono-worktree acquire-maintenance-lease --host-root ROOT\nchrono-worktree require-common-dir (--anchor CHECKOUT | --common-dir DIR) --path TARGET\nchrono-worktree agent-pending --host-root ROOT --stale-key KEY --identity-env ENV[=NAMESPACE]... [--hint TEXT] [--tree-hint TEMPLATE] [--incomplete-hint TEXT]\nchrono-worktree host-maintenance-notify --host-root ROOT\nchrono-worktree host-maintenance-status --host-root ROOT\nchrono-worktree host-maintenance-install --host-root ROOT --label-prefix PREFIX (--worker-pin PATH | --worker-source-pin PATH) [--legacy | --scope ABSOLUTE_JSON]\nchrono-worktree host-maintenance-uninstall --host-root ROOT --label-prefix PREFIX\nchrono-worktree host-maintenance --host-root ROOT [--summary|--legacy]\nchrono-worktree remove-exact --host-root ROOT --path ABSOLUTE_PATH --expected-head OID\nchrono-worktree remove-named --host-root ROOT --names NAMES\nchrono-worktree remove-named --legacy --host-root ROOT --names NAMES [--force] --summary\nchrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\nchrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\nchrono-worktree clean-manifest --manifest FILE [--host-root REPO | --source REPO] [--root DIR] [--min-age-min N] [--base REV] [--delete]\nchrono-worktree preview-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV\nchrono-worktree sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree checkpoint --host-root ROOT --message-file FILE [--wait-for-maintenance] [--summary]\nchrono-worktree publish --host-root ROOT --branch BRANCH --commit REV [--summary]\nchrono-worktree finalize --host-root ROOT --branch BRANCH --writers-joined 0|1 [--summary]\nchrono-worktree mark-stale --host-root ROOT --path WORKTREE\nchrono-worktree resume-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree create-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree resume-registered --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any|first-registered --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --resume-check PROGRAM [ARG...]\nchrono-worktree with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]\nchrono-worktree check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 [--reuse-any 0|1] --path PATH [--path PATH]...\nchrono-worktree allocation-admission --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 --minimum-available-percent N --low-disk-remedy TEXT\nchrono-worktree allocate-contributor --host-root ROOT --routes FILE --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1\nchrono-worktree allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]...\nchrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain [--host-root PRIMARY] [--scope ABSOLUTE_JSON [--scope-sha256 HEX]]\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nchrono-worktree resume-start --host-root ROOT --config PATH --plan STATE_PATH\n";
-        return CliOutput {
-            exit_code: 0,
-            stdout: format!("{commands}{guidance}"),
-            stderr: String::new(),
-        };
-    }
-    if args.first().map(String::as_str) == Some("adopted-owner-v1") {
-        return match automatic::adopted_owner(args) {
-            Ok(report) => CliOutput {
-                exit_code: 0,
-                stdout: format!("{report}\n"),
-                stderr: String::new(),
-            },
-            Err(error) => CliOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!("E_OWNER_ADOPTION: {error}\n"),
-            },
-        };
-    }
-    if args.first().map(String::as_str) == Some("check-inputs") {
-        return match check_inputs::dispatch(args) {
-            Ok(stdout) => CliOutput {
-                exit_code: 0,
-                stdout,
-                stderr: String::new(),
-            },
-            Err(e) => CliOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!("E_WORKTREE_INPUTS: {e}\n"),
-            },
-        };
-    }
-    if args.first().is_some_and(|cmd| cmd == "clean-manifest") {
-        return host_cleanup::clean_manifest(&args[1..]);
-    }
-    if args.first().is_some_and(|command| command == "clean-lanes") {
-        return host_cleanup::clean_lanes(&args[1..]);
-    }
-    if matches!(
-        args.first().map(String::as_str),
-        Some("remove-named" | "preview-expired" | "sweep-expired")
-    ) && args.last().is_some_and(|arg| arg == "--summary")
-    {
-        return host_cleanup::receipt(&args[..args.len() - 1]);
-    }
-    if let Some((last, command)) = args.split_last() {
-        if last == "--summary" && compact_publication(command) {
-            return publication::summary(command);
+
+        Entry::Inputs => {
+            return match check_inputs::dispatch(args) {
+                Ok(stdout) => CliOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                },
+                Err(e) => CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!("E_WORKTREE_INPUTS: {e}\n"),
+                },
+            };
         }
+
+        Entry::Report => (),
     }
-    if matches!(args, [cmd, option, _, mode] if cmd == "host-maintenance" && option == "--host-root" && mode == "--legacy")
-    {
-        return host_cleanup::legacy_round(std::path::Path::new(&args[2]));
-    }
-    if args.first().is_some_and(|cmd| cmd == "host-maintenance")
-        && args.last().is_some_and(|arg| arg == "--summary")
-    {
-        return host_cleanup::round_receipt(&args[..args.len() - 1]);
+    let (special, args) = special_entry(args);
+    match special {
+        Special::Receipt => return host_cleanup::receipt(args),
+        Special::Publication => return publication::summary(args),
+        Special::Legacy => return host_cleanup::legacy_round(std::path::Path::new(&args[0])),
+        Special::Round => return host_cleanup::round_receipt(args),
+        Special::Report => (),
     }
     let result = match report_route(args.first().map_or("", String::as_str)) {
         Route::Cleanup => host_cleanup::run(args),
@@ -774,10 +835,10 @@ pub fn run(args: &[String]) -> CliOutput {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2870330674e1b6134aab140b473e08c7d5b28c27c628d81bdb560a50138bbba7 Require a relative host configuration path in the harness directory and read it without symlink parents for parse_configuration.
+// verus-boundary ba76621e018ea7cca721bde8bc4e77371db95fd7be1fa83534caffba6d0c99e8 Use has_prefix after relative_path and read the configuration without symlink parents for parse_configuration.
 fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), String> {
     relative_path(config_path)?;
-    if !config_path.starts_with(".chrono-harness/") {
+    if !verified_owner_publication::has_prefix(config_path.as_bytes(), b".chrono-harness/") {
         return Err("worktree configuration must be under .chrono-harness".into());
     }
     let bytes = fs::read(no_symlink_parents(root, config_path)?).map_err(|e| e.to_string())?;

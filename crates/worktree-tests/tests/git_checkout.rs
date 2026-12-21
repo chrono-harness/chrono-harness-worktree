@@ -231,6 +231,154 @@ fn reconstruction_unlock_requires_all_three_checks() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn dispatch_preserves_command_specific_slices_and_lease_failures() {
+    use chrono_worktree::{Entry, Special, command_entry, machine_lease, special_entry};
+    let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    for (command, entry, offset) in [
+        ("acquire-maintenance-lease", Entry::Acquire, 1),
+        ("with-initialization-lease", Entry::Initialize, 1),
+        ("require-common-dir", Entry::Common, 1),
+        ("allocate-contributor", Entry::Contributor, 1),
+        ("resume-registered", Entry::Prepared, 0),
+        ("create-prepared", Entry::Prepared, 0),
+        ("resume-prepared", Entry::Prepared, 0),
+        ("check-disk", Entry::Disk, 1),
+        ("allocation-admission", Entry::Admission, 1),
+        ("agent-pending", Entry::Pending, 1),
+        ("host-maintenance-notify", Entry::Notify, 1),
+        ("host-maintenance-status", Entry::Status, 1),
+        ("host-maintenance-install", Entry::Install, 1),
+        ("host-maintenance-uninstall", Entry::Uninstall, 1),
+        ("adopted-owner-v1", Entry::Adopt, 0),
+        ("check-inputs", Entry::Inputs, 0),
+        ("clean-manifest", Entry::Manifest, 1),
+        ("clean-lanes", Entry::Lanes, 1),
+        ("--version", Entry::Report, 0),
+        ("--help", Entry::Report, 0),
+        ("--help=zh-CN", Entry::Report, 0),
+    ] {
+        let args = words(&format!("{command} --host-root x"));
+        assert_eq!(command_entry(&args), (entry, &args[offset..]));
+    }
+    assert_eq!(command_entry(&[]), (Entry::Report, &[][..]));
+    for (input, route, rest) in [
+        ("", Special::Report, ""),
+        (
+            "remove-named x --summary",
+            Special::Receipt,
+            "remove-named x",
+        ),
+        (
+            "preview-expired --summary",
+            Special::Receipt,
+            "preview-expired",
+        ),
+        ("sweep-expired --summary", Special::Receipt, "sweep-expired"),
+        (
+            "checkpoint --host-root x --message-file m --summary",
+            Special::Publication,
+            "checkpoint --host-root x --message-file m",
+        ),
+        (
+            "publish x --summary",
+            Special::Report,
+            "publish x --summary",
+        ),
+        (
+            "host-maintenance --host-root h --legacy",
+            Special::Legacy,
+            "h",
+        ),
+        (
+            "host-maintenance --summary",
+            Special::Round,
+            "host-maintenance",
+        ),
+        (
+            "host-maintenance x --legacy",
+            Special::Report,
+            "host-maintenance x --legacy",
+        ),
+    ] {
+        assert_eq!(
+            special_entry(&words(input)),
+            (route, words(rest).as_slice())
+        );
+    }
+    let busy = || Err::<(), _>("busy");
+    assert_eq!(
+        machine_lease(&words("clean-lanes --force"), busy),
+        Err("busy")
+    );
+    assert_eq!(
+        machine_lease(&words("clean-lanes --force x"), busy),
+        Ok(None)
+    );
+    assert_eq!(
+        machine_lease(&words("remove-exact"), || Ok::<_, ()>(7)),
+        Ok(Some(7))
+    );
+    assert_eq!(machine_lease(&[], busy), Ok(None));
+    for (command, text) in [
+        ("--help", "Lifecycle commands default to"),
+        ("--help=zh-CN", "生命周期命令默认使用"),
+    ] {
+        let result = chrono_worktree::run(&words(command));
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.contains(text));
+    }
+    assert!(
+        chrono_worktree::run(&words("--version"))
+            .stdout
+            .starts_with("chrono-worktree ")
+    );
+    assert_eq!(chrono_worktree::run(&words("--version extra")).exit_code, 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn plan_admission_preserves_order_and_stops_before_later_insertions() {
+    use chrono_worktree::{
+        ReconstructionAction::{Carry, Retire},
+        plan_choices,
+    };
+    use std::cell::RefCell;
+    let rows = [
+        ("a", &Carry, None),
+        ("b", &Retire, Some("reason")),
+        ("c", &Carry, None),
+    ];
+    let invalid = "duplicate reconstruction path or retirement without a reason";
+    for (failure, expected, trace) in [
+        ("ok", Ok(vec!["a", "b", "c"]), "aAbBcC"),
+        ("path", Err("unsafe"), "aAb"),
+        ("duplicate", Err(invalid), "aAbB"),
+    ] {
+        let events = RefCell::new(String::new());
+        let result = plan_choices(
+            Vec::new(),
+            &rows,
+            |path| {
+                events.borrow_mut().push_str(path);
+                if path == "b" && failure == "path" {
+                    return Err("unsafe".into());
+                }
+                Ok(())
+            },
+            |mut accepted, path, action| {
+                assert_eq!(matches!(action, Retire), path == "b");
+                events.borrow_mut().push_str(&path.to_uppercase());
+                accepted.push(path);
+                (accepted, path != "b" || failure != "duplicate")
+            },
+        );
+        assert_eq!(result, expected.map_err(str::to_owned));
+        assert_eq!(events.into_inner(), trace);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reconstruction_rejects_bad_inputs_before_creation() {
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
@@ -261,6 +409,9 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
         assert!(!root.join("destination").exists());
         assert!(!root.join(".chrono-harness/state/worktrees").exists());
     };
+    let mut outside = args.clone();
+    outside[4] = ".chrono-harness-other/file".into();
+    reject(&outside, "configuration must be under");
     let mut duplicate = args.clone();
     duplicate[11] = "--name".into();
     reject(&duplicate, "E_WORKTREE_ARGUMENT");
@@ -268,6 +419,10 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
         "remote":"origin","git":{"program":"git","expected_version":null,"sha256":null},
         "environment":{"inherit":[],"values":{}},"timeout_seconds":10,"output_limit_bytes":1024,
         "report_directory":".chrono-harness/state/worktrees/","check_inputs":null});
+    let parse = |value| serde_json::from_value::<chrono_worktree::Config>(value).unwrap();
+    assert!(parse(config.clone()).sync_default_branch);
+    config["sync_default_branch"] = json!(false);
+    assert!(!parse(config.clone()).sync_default_branch);
     let save = |value: &serde_json::Value| fs::write(root.join(policy), value.to_string()).unwrap();
     save(&config);
     reject(&args, "v1 does not accept");
@@ -292,6 +447,9 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     }
     config["immutable_input_limits"] = json!({"source":67108864});
     save(&config);
+    outside = args.clone();
+    outside[12] = ".chrono-harness/stateful/plan.json".into();
+    reject(&outside, "plan must be under");
     for changes in [
         json!([{"path":"source","action":"retire","reason":"  "}]),
         json!([{"path":"source","action":"carry"},{"path":"source","action":"carry"}]),

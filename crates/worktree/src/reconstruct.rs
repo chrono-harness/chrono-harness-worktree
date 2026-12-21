@@ -165,6 +165,77 @@ pub(crate) fn valid_choice(fresh: bool, action: &Action, trimmed_reason: Option<
     }
 }
 
+pub type PlanRow<'a> = (&'a str, &'a Action, Option<&'a str>);
+
+#[verifier::prophetic]
+pub open spec fn choice_result<'a,S,P,I>(prior:S, row:PlanRow<'a>, path:P, insert:I,
+    result:Result<S,String>) -> bool
+    where P:Fn(&'a str)->Result<(),String>, I:Fn(S,&'a str,&'a Action)->(S,bool),
+{
+    let (name,action,reason) = row;
+    (result.is_err() && path.ensures((name,),Err(result->Err_0))) ||
+    (path.ensures((name,),Ok(())) && exists|next:S, fresh:bool|
+        #[trigger] insert.ensures((prior,name,action),(next,fresh)) &&
+        if fresh && (*action is Carry || (reason is Some && reason->Some_0@.len()>0)) {
+            result == Ok(next)
+        } else {
+            result.is_err() && result->Err_0@ ==
+                "duplicate reconstruction path or retirement without a reason"@
+        })
+}
+
+/// Each row must pass relative-path validation before insertion. A failure
+/// returns only the first error, never a partially validated plan.
+pub fn plan_choices<'a,S,P,I>(initial:S, rows:&[PlanRow<'a>], path:P, insert:I)
+    -> (out:Result<S,String>)
+    where P:Fn(&'a str)->Result<(),String>, I:Fn(S,&'a str,&'a Action)->(S,bool),
+    requires forall|name:&'a str| path.requires((name,)),
+        forall|s:S,name:&'a str,action:&'a Action| insert.requires((s,name,action)),
+    ensures exists|states:Seq<S>| states.len()>0 && states.len()<=rows.len()+1 &&
+        states[0]==initial &&
+        (forall|j:int| 0<=j<states.len()-1 ==>
+            #[trigger] choice_result(states[j],rows@[j],path,insert,Ok(states[j+1]))) &&
+        match out {
+            Ok(last) => states.len()==rows.len()+1 && states.last()==last,
+            Err(e) => states.len()<=rows.len() &&
+                choice_result(states.last(),rows@[states.len()-1],path,insert,Err(e)),
+        },
+{
+    let mut map = initial;
+    let mut i = 0usize;
+    let ghost mut states = seq![initial];
+    while i < rows.len()
+        invariant
+            i<=rows.len(), states.len()==i+1, states[0]==initial, states[i as int]==map,
+            forall|name:&'a str| path.requires((name,)),
+            forall|s:S,name:&'a str,action:&'a Action| insert.requires((s,name,action)),
+            forall|j:int| 0<=j<i ==>
+                #[trigger] choice_result(states[j],rows@[j],path,insert,Ok(states[j+1])),
+        decreases rows.len()-i,
+    {
+        let (name,action,reason) = rows[i];
+        path(name)?;
+        let (next,fresh) = insert(map,name,action);
+        assert(insert.ensures((map,name,action),(next,fresh)));
+        if !valid_choice(fresh,action,reason) {
+            return Err("duplicate reconstruction path or retirement without a reason".to_string());
+        }
+        proof {
+            let before = states;
+            states = states.push(next);
+            assert forall|j:int| 0<=j<=i implies
+                #[trigger] choice_result(states[j],rows@[j],path,insert,Ok(states[j+1])) by {
+                if j<i {
+                    assert(choice_result(before[j],rows@[j],path,insert,Ok(before[j+1])));
+                }
+            }
+        }
+        map = next;
+        i += 1;
+    }
+    Ok(map)
+}
+
 pub(crate) enum Selection<'a> { Done, Mismatch, Carry(&'a str), Retire }
 
 /// Both iterators yield unique paths in the same string order.
@@ -272,10 +343,10 @@ pub(crate) struct Input {
     choices: BTreeMap<String, Action>,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0fa2645fe8c9a9b349609c692bd02df543537ee363bf2f44ba278e0194bdfdf3 Check reconstruction_schema, native full object IDs and relative paths, then use valid_choice on each map insertion and trimmed retirement reason.
+// verus-boundary 3c5d71661239b47d4d9976bf2cb3758862a04c04c451d94cc855b7cbe85fd484 Use registered_backup and reconstruction_schema before plan_choices. Supply decoded order, relative paths, full OIDs, trimmed reasons and the actual map insertion result.
 pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     relative_path(path)?;
-    if !path.starts_with(".chrono-harness/state/") {
+    if !crate::rebind::registered_backup(path.as_bytes()) {
         return Err("reconstruction plan must be under .chrono-harness/state".into());
     }
     let bytes = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
@@ -285,18 +356,26 @@ pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     }
     facts::full_oid(&plan.base)?;
     facts::full_oid(&plan.candidate)?;
-    let mut choices = BTreeMap::new();
-    for change in plan.changes {
-        relative_path(&change.path)?;
-        let fresh = choices.insert(change.path, change.action).is_none();
-        if !valid_choice(
-            fresh,
-            &change.action,
-            change.reason.as_deref().map(str::trim),
-        ) {
-            return Err("duplicate reconstruction path or retirement without a reason".into());
-        }
-    }
+    let rows: Vec<_> = plan
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.path.as_str(),
+                &change.action,
+                change.reason.as_deref().map(str::trim),
+            )
+        })
+        .collect();
+    let choices = plan_choices(
+        BTreeMap::new(),
+        &rows,
+        relative_path,
+        |mut map, path, action| {
+            let fresh = map.insert(path.to_owned(), *action).is_none();
+            (map, fresh)
+        },
+    )?;
     Ok(Input {
         path: path.into(),
         bytes,
