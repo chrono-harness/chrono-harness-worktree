@@ -373,6 +373,104 @@ fn birth_inputs<C,P>(kind:&str,config:C,policy:P) -> (ok:bool)
 { kind!="birth" || (config() && policy()) }
 
 
+struct ReportSource<'a,P> {
+    source_root:&'a P,
+    policy_source_root:&'a P,
+    policy_source_commit:&'a str,
+    lifecycle_coordinator_root:&'a P,
+    source_commit:&'a str,
+}
+
+fn report_binding<'a,P>(anchor:&'a P,source:&'a P,source_head:&'a str,anchor_head:&'a str)
+    -> (out:ReportSource<'a,P>)
+    ensures out.source_root==anchor, out.lifecycle_coordinator_root==anchor,
+        out.policy_source_root==source, out.policy_source_commit==source_head, out.source_commit==anchor_head,
+{
+    ReportSource { source_root:anchor, policy_source_root:source, policy_source_commit:source_head,
+        lifecycle_coordinator_root:anchor, source_commit:anchor_head }
+}
+
+fn observation_scope(all:bool,agent:bool) -> (out:(bool,&'static str))
+    ensures out.0==(all || agent),
+        out.1==if all {"coordinator"} else if agent {"target-and-current-agent"} else {"target"},
+{
+    if all {(true,"coordinator")} else if agent {(true,"target-and-current-agent")} else {(false,"target")}
+}
+
+// Display the last retired generation only when no live generation survives.
+fn status_generation(current:Option<usize>,count:usize) -> (out:Option<usize>)
+    ensures current.is_some() ==> out==current,
+        current.is_none() && count==0 ==> out.is_none(),
+        current.is_none() && count>0 ==> out.is_some() && out.unwrap()+1==count,
+{
+    if current.is_some() || count==0 {current} else {Some(count-1)}
+}
+
+struct GenerationCreator {
+    missing:bool,
+    mine:bool,
+    disposed:bool,
+}
+
+struct RecordSelection {
+    selected:bool,
+    unknown:bool,
+    empty:bool,
+    unreadable:bool,
+}
+
+fn select_record<E>(all:bool,main:bool,record:Result<Option<Option<GenerationCreator>>,E>)
+    -> (out:RecordSelection)
+    ensures out.unreadable==record.is_err(),
+        out.empty==(record==Ok::<Option<Option<GenerationCreator>>,E>(Some(None))),
+        out.selected==(all || match record { Ok(Some(Some(e)))=>e.mine, _=>false }),
+        out.unknown==match record {
+            Ok(None)=>true, Ok(Some(Some(e)))=>!main && !e.disposed && e.missing, _=>false,
+        },
+{
+    match record {
+        Ok(Some(Some(e)))=>RecordSelection { selected:all || e.mine, unknown:!main && e.missing && !e.disposed,
+            empty:false, unreadable:false },
+        Ok(Some(None))=>RecordSelection { selected:all, unknown:false, empty:true, unreadable:false },
+        Ok(None)=>RecordSelection { selected:all, unknown:true, empty:false, unreadable:false },
+        Err(_)=>RecordSelection { selected:all, unknown:false, empty:false, unreadable:true },
+    }
+}
+
+fn include_retired(mut record:RecordSelection,missing:bool,mine:bool) -> (out:RecordSelection)
+    ensures out.selected==(record.selected || mine), out.unknown==(record.unknown || missing),
+        out.empty==record.empty, out.unreadable==record.unreadable,
+{
+    record.selected=record.selected || mine;
+    record.unknown=record.unknown || missing;
+    record
+}
+
+fn preserve_row<'a>(main:bool,excluded:bool,enrolled:bool,error:Option<&'a str>,locked:bool,prunable:bool)
+    -> (reason:Option<Result<&'static str,&'a str>>)
+    ensures reason==if main {Some(Ok("coordinator worktree"))}
+        else if excluded {Some(Ok("invoking source or destination"))}
+        else if !enrolled {Some(Ok("Git-registered worktree has no current enrollment; explicit import required"))}
+        else if error.is_some() {Some(Err(error.unwrap()))}
+        else if locked || prunable {Some(Ok("Git worktree is locked or prunable; preserve its attachment"))}
+        else {None},
+{
+    if main {Some(Ok("coordinator worktree"))}
+    else if excluded {Some(Ok("invoking source or destination"))}
+    else if !enrolled {Some(Ok("Git-registered worktree has no current enrollment; explicit import required"))}
+    else if let Some(message)=error {Some(Err(message))}
+    else if locked || prunable {Some(Ok("Git worktree is locked or prunable; preserve its attachment"))}
+    else {None}
+}
+
+fn observation_error(owner_missing:Option<bool>) -> (reject:bool)
+    ensures reject==(owner_missing!=Some(true)),
+{ !matches!(owner_missing,Some(true)) }
+
+fn inventory_result(error:Option<String>) -> (out:Result<(),String>)
+    ensures match error {Some(e)=>out==Err::<(),String>(e),None=>out.is_ok()},
+{ match error {Some(e)=>Err(e),None=>Ok(())} }
+
 fn observe_row(all:bool,scope:bool,excluded:bool,selected:bool) -> (visit:bool)
     ensures visit==(all || scope || excluded || selected),
 { all || scope || excluded || selected }
@@ -1481,7 +1579,7 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Policy {
+pub struct Policy {
     schema: String,
     coordinator_root: PathBuf,
     state_directory: String,
@@ -1774,26 +1872,26 @@ impl Drop for Gate {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-struct PolicyInputs {
-    policy: Policy,
-    policy_path: String,
-    policy_bytes: Vec<u8>,
-    config_path: String,
-    config_bytes: Vec<u8>,
-    source_root: PathBuf,
-    source_head: String,
-    anchor_head: String,
-    anchor_config_bytes: Vec<u8>,
-    anchor_policy_path: String,
-    anchor_policy_bytes: Vec<u8>,
-    anchor_policy: Policy,
-    anchor_filemap_digest: String,
-    registrations: Arc<Registrations>,
-    registry_digest: String,
-    common: PathBuf,
+pub struct PolicyInputs {
+    pub policy: Policy,
+    pub policy_path: String,
+    pub policy_bytes: Vec<u8>,
+    pub config_path: String,
+    pub config_bytes: Vec<u8>,
+    pub source_root: PathBuf,
+    pub source_head: String,
+    pub anchor_head: String,
+    pub anchor_config_bytes: Vec<u8>,
+    pub anchor_policy_path: String,
+    pub anchor_policy_bytes: Vec<u8>,
+    pub anchor_policy: Policy,
+    pub anchor_filemap_digest: String,
+    pub registrations: Arc<Registrations>,
+    pub registry_digest: String,
+    pub common: PathBuf,
 }
 #[cfg(not(verus_keep_ghost))]
-struct Manager {
+pub struct Manager {
     inputs: PolicyInputs,
     ledger: Ledger,
     directory: PathBuf,
@@ -2260,8 +2358,8 @@ fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Poli
     Ok(p)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary db6587486af59e736905997aeb09e1d7757b3d698bb65e9f22ec2e9accf90acc Project the schema, raw coordinator address and state directory into the verified PolicyNamespace.
-fn policy_namespace(policy: &Policy) -> PolicyNamespace {
+// verus-boundary 53fdf6f48bea190eb1d9dff2a23b400e04d30944cbaeeabc2bbdc68c6cb91f19 Project the schema, raw coordinator address and state directory into the verified PolicyNamespace.
+pub fn policy_namespace(policy: &Policy) -> PolicyNamespace {
     PolicyNamespace {
         schema: policy.schema.clone(),
         coordinator: policy
@@ -2274,13 +2372,19 @@ fn policy_namespace(policy: &Policy) -> PolicyNamespace {
 }
 #[cfg(not(verus_keep_ghost))]
 impl PolicyInputs {
-    // verus-boundary 94a933082a98d6f2bcd9897601cbfec26b684452f020fdfc65f1d4f49dcd0537 Render the native coordinator and policy source roots and fixed commit into the owning report.
-    fn report_source(&self, report: &mut Value) {
-        report["source_root"] = value!(self.policy.coordinator_root);
-        report["policy_source_root"] = value!(self.source_root);
-        report["policy_source_commit"] = value!(self.source_head);
-        report["lifecycle_coordinator_root"] = value!(self.policy.coordinator_root);
-        report["source_commit"] = value!(self.anchor_head);
+    // verus-boundary cd6dbfc3b3c99472ea9349e5d79184fdbd218debe27201212248ebac510170c1 Serialize report_binding into the existing JSON report without replacing unrelated fields.
+    pub fn report_source(&self, report: &mut Value) {
+        let binding = report_binding(
+            &self.policy.coordinator_root,
+            &self.source_root,
+            &self.source_head,
+            &self.anchor_head,
+        );
+        report["source_root"] = value!(binding.source_root);
+        report["policy_source_root"] = value!(binding.policy_source_root);
+        report["policy_source_commit"] = value!(binding.policy_source_commit);
+        report["lifecycle_coordinator_root"] = value!(binding.lifecycle_coordinator_root);
+        report["source_commit"] = value!(binding.source_commit);
     }
     // verus-boundary dc058dac5d0bf76ff15ceed2099d328c745daf15e2a5c71e9be2d72b9bd0a80a Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
     fn load(
@@ -2624,12 +2728,12 @@ impl Manager {
             scope: &self.scope,
         }
     }
-    // verus-boundary f54b9824fe3433d43d966e68e0e0fb8f68c7056f74d1f44a14fe9184c826fc0e Forward the manager observation to enrollment_paths without acquiring a writer.
-    fn enrollment_paths(&self) -> Result<Vec<PathBuf>, String> {
+    // verus-boundary a50cbcf2aa37390ce80fc30b5862fd812646ef106c0173947019513cb7ecc50a Forward the manager observation to enrollment_paths without acquiring a writer.
+    pub fn enrollment_paths(&self) -> Result<Vec<PathBuf>, String> {
         self.observation().enrollment_paths()
     }
-    // verus-boundary bb56c9321c3ea401a3a82a6a30f4430423989b8d68e5fc3cde2065083ed8a3c1 Forward the runner and report to the same read-only observation as status.
-    fn observe_attention(
+    // verus-boundary 0d87950008d441d30505d507bb766d1c5cb8e191baf9d4d1a001c4f450127f62 Forward the runner and report to the same read-only observation as status.
+    pub fn observe_attention(
         &self,
         r: &mut Runner,
         report: &mut Value,
@@ -2643,7 +2747,7 @@ impl Manager {
 impl Observation<'_> {
     /// Observe Git's explicit owner inventory without enrolling or leasing rows.
     /// This is diagnostic input, never authority for a later cleanup effect.
-    // verus-boundary 117538fb364064b28084743da4b735a6512ab9d15034b0f2633d2757895ba0cb Feed Git rows to replay_entries with observe_row and row_status for selection and reporting.
+    // verus-boundary 91452aced584007b8b0172eb943803d922660d75653fe47320c6fb7e9fb2d22e Feed Git rows to replay_entries with observe_row, current_entry, preserve_row and row_status for selection and reporting.
     fn observe_inventory(
         &self,
         r: &mut Runner,
@@ -2674,12 +2778,7 @@ impl Observation<'_> {
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .and_then(|ledger| {
-                        ledger
-                            .entries
-                            .iter()
-                            .find(|entry| entry.status != "disposed")
-                    });
+                    .and_then(|ledger| ledger.current_entry(&path).map(|i| &ledger.entries[i]));
                 let mut row = value!({"path":path,"head":git.get("HEAD"),"branch":git.get("branch"),
                 "locked":git.contains_key("locked"),"prunable":git.contains_key("prunable"),
                 "git":git,"enrollment_match":false});
@@ -2719,22 +2818,14 @@ impl Observation<'_> {
                 if let Err(error) = &observed {
                     row["attachment_error"] = value!(error);
                 }
-                let reason = if path == self.inputs.policy.coordinator_root {
-                    Some("coordinator worktree".to_owned())
-                } else if exclude.contains(&path) {
-                    Some("invoking source or destination".to_owned())
-                } else if entry.is_none() {
-                    Some(
-                    "Git-registered worktree has no current enrollment; explicit import required"
-                        .to_owned(),
-                )
-                } else if let Err(error) = &observed {
-                    Some(format!("unverified checkout attachment: {error}"))
-                } else if git.contains_key("locked") || git.contains_key("prunable") {
-                    Some("Git worktree is locked or prunable; preserve its attachment".to_owned())
-                } else {
-                    None
-                };
+                let reason = preserve_row(
+                    path == self.inputs.policy.coordinator_root,
+                    exclude.contains(&path),
+                    entry.is_some(),
+                    observed.as_ref().err().map(String::as_str),
+                    git.contains_key("locked"),
+                    git.contains_key("prunable"),
+                );
                 row["status"] = value!(row_status(
                     observed.is_err(),
                     path == self.inputs.policy.coordinator_root,
@@ -2742,7 +2833,10 @@ impl Observation<'_> {
                     reason.is_some()
                 ));
                 if let Some(reason) = reason {
-                    row["preserved_reason"] = value!(reason);
+                    row["preserved_reason"] = match reason {
+                        Ok(text) => value!(text),
+                        Err(error) => value!(format!("unverified checkout attachment: {error}")),
+                    };
                 }
                 report["worktree_inventory"]
                     .as_array_mut()
@@ -2753,13 +2847,13 @@ impl Observation<'_> {
         )?;
         Ok(addresses)
     }
-    // verus-boundary 136d96b93c85924c6c7543e011fc4f99c96f6442746955c72d7e0268fac07a46 Collect native address diagnostics and pass them to observed_paths before returning the sorted paths.
+    // verus-boundary cb709bfa5be5d82de67f2cfffdf00370e6b7832f9a76e1854156b4c82134d148 Filter native address diagnostics through observation_error and pass them to observed_paths before returning the sorted paths.
     fn enrollment_paths(&self) -> Result<Vec<PathBuf>, String> {
         let mut errors = Vec::new();
         let paths = self.enrollment_paths_observed(|issue| {
             // In-progress address retirement can have no owner marker. Preserve
             // the existing execution selection; diagnostics still expose it.
-            if issue["owner_missing"] != true {
+            if observation_error(issue["owner_missing"].as_bool()) {
                 errors.push(issue.to_string());
             }
         })?;
@@ -2891,7 +2985,7 @@ impl Observation<'_> {
         Ok(Some(ledger))
     }
     /// Project existing local state and Git inventory; never enroll or dispose.
-    // verus-boundary eaa14d95f9c0ee207dc70c07cc8dda5217926ae1a59ab0e0ecaf549cec925cc0 Bind Git and ledger observations to classify, pending_for_agent, unknown_creator, retirement_pending, pending_action and complete_status.
+    // verus-boundary 25bde35ef8be60e38636407732bed6fb58541f3dbd32225fb7673b1503812001 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -2909,75 +3003,65 @@ impl Observation<'_> {
         let mut namespace_issues = Vec::new();
         // Read only the declared enrollment metadata to select this agent's work.
         // Other agents' physical checkouts are observed only by explicit all-status.
-        if all || current.is_some() {
+        let (scan, scope) = observation_scope(all, current.is_some());
+        if scan {
+            let mine = |creator: Option<&crate::AgentIdentity>| {
+                pending_for_agent(
+                    creator.map(|a| a.id.as_str()).unwrap_or(""),
+                    current.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
+                    true,
+                )
+            };
             match self.enrollment_paths_observed(|issue| namespace_issues.push(issue)) {
                 Ok(paths) => {
                     for path in paths {
                         declared.insert(path.clone());
-                        match self.enrollment_snapshot(&path) {
-                            Ok(Some(ledger)) => {
-                                for pending in &ledger.retired_leases {
-                                    if pending.creator_agent.is_none() {
-                                        unknown_creators.insert(path.clone());
-                                    }
-                                    if all
-                                        || pending_for_agent(
-                                            pending
-                                                .creator_agent
-                                                .as_ref()
-                                                .map(|a| a.id.as_str())
-                                                .unwrap_or(""),
-                                            current.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
-                                            true,
-                                        )
-                                    {
-                                        selected.insert(path.clone());
-                                    }
-                                }
-                                let entry = ledger
-                                    .entries
-                                    .iter()
-                                    .find(|e| e.status != "disposed")
-                                    .or_else(|| ledger.entries.last());
-                                if let Some(entry) = entry {
-                                    if path != self.inputs.policy.coordinator_root
-                                        && entry.status != "disposed"
-                                        && entry.creator_agent.is_none()
-                                    {
-                                        unknown_creators.insert(path.clone());
-                                    }
-                                    if all
-                                        || pending_for_agent(
-                                            entry
-                                                .creator_agent
-                                                .as_ref()
-                                                .map(|a| a.id.as_str())
-                                                .unwrap_or(""),
-                                            current.as_ref().map(|a| a.id.as_str()).unwrap_or(""),
-                                            true,
-                                        )
-                                    {
-                                        selected.insert(path);
-                                    }
-                                } else {
-                                    if all {
-                                        selected.insert(path.clone());
-                                    }
-                                    empty_records.insert(path);
-                                }
-                            }
-                            Ok(None) => {
-                                unknown_creators.insert(path.clone());
-                                if all {
-                                    selected.insert(path);
-                                }
-                            }
-                            Err(_) => {
-                                unreadable_records += 1;
-                                if all {
-                                    selected.insert(path);
-                                }
-                            }
+                        let snapshot = self.enrollment_snapshot(&path);
+                        let ledger = snapshot.as_ref().ok().and_then(Option::as_ref);
+                        let generation = snapshot.as_ref().map(|row| {
+                            row.as_ref().map(|l| {
+                                status_generation(l.current_entry(&path), l.entries.len()).map(
+                                    |i| {
+                                        let e = &l.entries[i];
+                                        GenerationCreator {
+                                            missing: e.creator_agent.is_none(),
+                                            mine: mine(e.creator_agent.as_ref()),
+                                            disposed: e.status == "disposed",
+                                        }
+                                    },
+                                )
+                            })
+                        });
+                        let mut choice = select_record(
+                            all,
+                            path == self.inputs.policy.coordinator_root,
+                            generation,
+                        );
+                        if let Some(ledger) = ledger {
+                            choice = crate::verified_lifecycle::replay_entries(
+                                choice,
+                                ledger.retired_leases.len(),
+                                |choice, i| {
+                                    let creator = ledger.retired_leases[i].creator_agent.as_ref();
+                                    Ok::<_, String>(include_retired(
+                                        choice,
+                                        creator.is_none(),
+                                        mine(creator),
+                                    ))
+                                },
+                            )?;
+                        }
+                        if choice.unknown {
+                            unknown_creators.insert(path.clone());
+                        }
+                        if choice.empty {
+                            empty_records.insert(path.clone());
+                        }
+                        if choice.unreadable {
+                            unreadable_records += 1;
+                        }
+                        if choice.selected {
+                            selected.insert(path);
                         }
                     }
                 }
@@ -3043,11 +3127,8 @@ impl Observation<'_> {
                 .ok()
                 .and_then(Option::as_ref)
                 .and_then(|ledger| {
-                    ledger
-                        .entries
-                        .iter()
-                        .find(|e| e.status != "disposed")
-                        .or_else(|| ledger.entries.last())
+                    status_generation(ledger.current_entry(&path), ledger.entries.len())
+                        .map(|i| &ledger.entries[i])
                 });
             let physical = fs::symlink_metadata(&path);
             let physical_readable = physical
@@ -3155,15 +3236,12 @@ impl Observation<'_> {
             }
         }
         report["worktree_status"] = value!({"schema":"chrono-worktree-status/v1",
-            "scope":if all {"coordinator"} else if current.is_some() {"target-and-current-agent"} else {"target"},
+            "scope":scope,
             "agent":report["agent"],"unknown_creator_records":unknown_creators.len(),
             "unreadable_records":unreadable_records,"namespace_error":namespace_error,
             "namespace_issues":namespace_issues,"inventory_error":inventory_error,
             "agent_observation_complete":complete_status(current.is_some(),unknown_creators.len(),unreadable_records,namespace_error.is_some(),namespace_issues.len(),inventory_error.is_some()),"worktrees":rows});
-        match inventory_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        inventory_result(inventory_error)
     }
 }
 
@@ -3171,8 +3249,8 @@ impl Observation<'_> {
 impl Manager {
     // Drop metadata leases before dispatch. Keep this operation's fixed
     // registrations so completion cannot activate the coordinator as a caller.
-    // verus-boundary b8fcbefb32a610159523698b80e472cd3f3a29695e7e354c9720e4a119af135c Transfer the loaded PolicyInputs out of the manager without reconstructing ownership.
-    fn into_inputs(self) -> PolicyInputs {
+    // verus-boundary ec80faaf4cf01cc0a02e9b326a40d036cbd9d72e43322db614181d67c7042707 Transfer the loaded PolicyInputs out of the manager without reconstructing ownership.
+    pub fn into_inputs(self) -> PolicyInputs {
         self.inputs
     }
 
@@ -3247,8 +3325,8 @@ impl Manager {
             )
         })
     }
-    // verus-boundary cbe335bfd967bb482eaf86c9b6c587d9b842295ff26b49fe77c3ddefc46128e7 Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
-    fn from_inputs(
+    // verus-boundary 95c311c37fa374e02554c035b94e1a35577ca21e6543602c2ce2cc1f08360750 Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
+    pub fn from_inputs(
         r: &mut Runner,
         inputs: PolicyInputs,
         token: &str,
