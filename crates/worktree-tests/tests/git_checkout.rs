@@ -13837,42 +13837,86 @@ fn owner_stage_replays_registration_and_binds_the_first_diagnostic() {
         "allowed",
         "short",
         "first",
+        "decode",
         "process",
+        "stream-path",
         "duplicate",
         "size",
     ];
     plan.extend(cases.iter().skip(1).map(|_| rev.clone()));
     fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(root.join("git-trace"), []).unwrap();
-    let result=policy::with_report(&root,".chrono-harness/worktree.json",
-        serde_json::from_value(settings.clone()).unwrap(), &serde_json::to_vec(&settings).unwrap(),
-        "inspect","observed",|runner,_,_|{
+    let result = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "inspect",
+        "observed",
+        |runner, _, _| {
             for case in cases {
-                let mut input=policy.clone();
-                let mut data=stage.clone();
-                let tool=&mut input["tool_bindings"]["cargo"];
-                let expected=match case {
-                    "good"=>None,
-                    "null-path"=>{tool["path"]=Value::Null;Some("invalid owner stage executable binding")},
-                    "null-flag"=>{tool["allow_relocation"]=Value::Null;Some("invalid owner stage executable binding")},
-                    "missing"=>{tool.as_object_mut().unwrap().remove("path");Some("invalid owner stage executable binding")},
-                    "relocated"=>{tool["path"]=json!("other");Some("owner stage executable relocation is not permitted")},
-                    "allowed"=>{tool["path"]=json!("other");tool["allow_relocation"]=json!(true);None},
-                    "short"=>{data["executables"]=json!([]);Some("owner stage requires exactly Cargo and rustc bindings")},
-                    "first"=>{data["source"]["state"]=json!("changed");data["executables"]=json!([]);
-                        Some("owner stage requires its original clean source and no installations")},
-                    "process"=>{data["operations"][0]["exit_code"]=json!(1);Some("owner stage producer operation execution differs: build")},
-                    "duplicate"=>{data["operations"][0]["stderr"]=data["operations"][0]["stdout"].clone();
-                        Some("owner stage original process stream differs: duplicate address")},
-                    "size"=>{data["operations"][0]["stdout"]["size"]=json!(3);
-                        Some("owner stage original process stream differs: .chrono-harness/state/out")},
-                    _=>unreachable!(),
+                let mut input = policy.clone();
+                let mut data = stage.clone();
+                let tool = &mut input["tool_bindings"]["cargo"];
+                let expected = match case {
+                    "good" => None,
+                    "null-path" | "null-flag" | "missing" => {
+                        match case {
+                            "null-path" => tool["path"] = Value::Null,
+                            "null-flag" => tool["allow_relocation"] = Value::Null,
+                            _ => { tool.as_object_mut().unwrap().remove("path"); }
+                        }
+                        Some("invalid owner stage executable binding")
+                    }
+                    "relocated" => {
+                        tool["path"] = json!("other");
+                        Some("owner stage executable relocation is not permitted")
+                    }
+                    "allowed" => {
+                        tool["path"] = json!("other");
+                        tool["allow_relocation"] = json!(true);
+                        None
+                    }
+                    "short" => {
+                        data["executables"] = json!([]);
+                        Some("owner stage requires exactly Cargo and rustc bindings")
+                    }
+                    "first" => {
+                        data["source"]["state"] = json!("changed");
+                        data["executables"] = json!([]);
+                        Some("owner stage requires its original clean source and no installations")
+                    }
+                    "decode" => {
+                        data["source"]["state"] = json!("changed");
+                        tool["path"] = Value::Null;
+                        Some("invalid owner stage executable binding")
+                    }
+                    "process" => {
+                        data["operations"][0]["exit_code"] = json!(1);
+                        data["operations"][0]["stdout"]["size"] = json!(3);
+                        Some("owner stage producer operation execution differs: build")
+                    }
+                    "stream-path" => {
+                        data["operations"][0]["exit_code"] = json!(1);
+                        data["operations"][0]["stdout"]["path"] = Value::Null;
+                        Some("owner stage original stream path")
+                    }
+                    "duplicate" => {
+                        data["operations"][0]["stderr"] = data["operations"][0]["stdout"].clone();
+                        Some("owner stage original process stream differs: duplicate address")
+                    }
+                    "size" => {
+                        data["operations"][0]["stdout"]["size"] = json!(3);
+                        Some("owner stage original process stream differs: .chrono-harness/state/out")
+                    }
+                    _ => unreachable!(),
                 };
-                let got=policy::validate_stage(runner,&root,head,"profile.json",&input,&data);
-                assert_eq!(got.err().as_deref(),expected,"{case}");
+                let got = policy::validate_stage(runner, &root, head, "profile.json", &input, &data);
+                assert_eq!(got.err().as_deref(), expected, "{case}");
             }
             Ok(())
-        }).unwrap();
+        },
+    ).unwrap();
     assert_eq!(result["status"], "observed", "{result}");
     assert_eq!(
         fs::read_to_string(root.join("git-trace"))
@@ -14050,6 +14094,8 @@ fn owner_adoption_holds_only_verified_originals() {
     )
     .unwrap();
     fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    // Keep the session live across individual read guards as the report scope does.
+    let session = policy::RetentionInventory::adopted(&root).unwrap().unwrap();
     changed["receipt"]["sha256"] = json!("wrong");
     assert_eq!(
         check(&changed).err().unwrap(),
@@ -14057,6 +14103,7 @@ fn owner_adoption_holds_only_verified_originals() {
     );
     assert_eq!(check(&adopted).err().unwrap(), "cannot hold");
     drop(check(&adopted).unwrap().unwrap());
+    drop(session);
     assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
     assert!(!root.join(slot).exists());
 }
