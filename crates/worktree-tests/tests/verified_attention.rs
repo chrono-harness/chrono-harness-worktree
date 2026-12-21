@@ -620,6 +620,23 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     let state = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":"codex:creator","allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
     let attached = Some("refs/heads/topic");
     configure_git("", attached);
+    let script = bin.join("replies.json");
+    let replies: Vec<Value> = serde_json::from_slice(&fs::read(&script).unwrap()).unwrap();
+    for (exit, stdout, reason) in [
+        (1, "worktree /wrong\0\0", ""),
+        (0, "", "empty_worktree_inventory"),
+        (0, "HEAD invalid\0\0", "missing Git worktree inventory path"),
+    ] {
+        let mut list = replies[0].clone();
+        list["code"] = json!(exit);
+        list["stdout"] = json!(stdout);
+        fs::write(&script, serde_json::to_vec(&[list]).unwrap()).unwrap();
+        let failure = view(None, Some("creator"));
+        assert_eq!(failure["complete"], false);
+        assert_eq!(failure["unknown"][0]["reason"], reason);
+        assert!(failure["pending"].as_array().unwrap().is_empty());
+    }
+    configure_git("", attached);
     let missing = view(None, Some("creator"));
     assert_eq!(missing["complete"], false);
     let advisory = || fs::read_to_string(root.join("advisory")).unwrap();

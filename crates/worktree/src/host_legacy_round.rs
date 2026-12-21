@@ -235,7 +235,7 @@ fn legacy_disposition(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2acd1b8c9aa6f67794eff7b41b357fb2f4b064471ab3d8f32d5ef5afcb58d640 Bind inventory, clock, locks, pointer repair, Git and filesystem observations to legacy_identity, legacy_due, guarded_disposal, repair_pointer, legacy_delete and removal_confirmed.
+// verus-boundary 2f73e52f17a8e8f1bf5bbd5b3cc07d015a47c72ac37644180e12c4bc34902d6f Bind inventory, clock, locks, pointer repair, Git and filesystem observations to legacy_identity, legacy_due, guarded_disposal, repair_pointer, legacy_delete and removal_confirmed.
 pub(super) fn dispose_registered(
     main: &Path,
     common: &Path,
@@ -314,7 +314,8 @@ pub(super) fn dispose_registered(
                 clock.is_none(),
                 force,
                 |timeout| {
-                    crate::publication::bootstrap_git_with_timeout(main, &args, timeout).map(|_| ())
+                    crate::publication::bootstrap_git_with_timeout(main, &args, Some(timeout))
+                        .map(|_| ())
                 },
                 || {
                     let mut command = std::process::Command::new("git");

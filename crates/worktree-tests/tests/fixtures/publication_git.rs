@@ -38,6 +38,16 @@ fn main() -> ExitCode {
         .get(next)
         .unwrap_or_else(|| panic!("unexpected Git call {call}"));
     assert_eq!(call, step["call"], "Git call {}", next + 1);
+    if let Some(expected) = step["pathspec_controls"].as_str() {
+        for key in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            assert_eq!(env::var(key).as_deref(), Ok(expected), "{key}");
+        }
+    }
 
     if let Some(path) = step["write"]["path"].as_str() {
         fs::write(path, step["write"]["bytes"].as_str().unwrap()).unwrap();

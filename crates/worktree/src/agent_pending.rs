@@ -62,6 +62,26 @@ fn observation_reason(released:bool,attached:bool,marker:bool) -> (reason:&'stat
     else if !marker {"no_stale_marker"} else {"stale_head_mismatch"}
 }
 
+fn inventory<T,E,G,P>(git:G, parse:P, empty:E) -> (out:Result<Vec<T>,E>)
+    where G:FnOnce([&'static str;4],bool)->Result<String,E>, P:FnOnce(String)->Result<Vec<T>,E>,
+    requires git.requires((["worktree","list","--porcelain","-z"],false)),
+        forall|text:String| parse.requires((text,)),
+    ensures ({
+        let call=(["worktree","list","--porcelain","-z"],false);
+        (out.is_err() && git.ensures(call,Err(out->Err_0))) ||
+            (exists|text:String| #[trigger] git.ensures(call,Ok(text)) &&
+                ((out.is_err() && parse.ensures((text,),Err(out->Err_0))) ||
+                 (exists|rows:Vec<T>| #[trigger] parse.ensures((text,),Ok(rows)) &&
+                    out==if rows.len()==0 { Err(empty) } else { Ok(rows) })))
+    }),
+{
+    let text=git(["worktree","list","--porcelain","-z"],false)?;
+    assert(git.ensures((["worktree","list","--porcelain","-z"],false),Ok(text)));
+    let rows=parse(text)?;
+    assert(parse.ensures((text,),Ok(rows)));
+    if rows.len()==0 { Err(empty) } else { Ok(rows) }
+}
+
 fn row_problem(known:bool,unavailable:Option<String>) -> (reason:Option<String>)
     ensures if known {reason==unavailable} else {reason.is_some() && reason->Some_0@=="creator_unknown"@},
 { if known {unavailable} else {Some("creator_unknown".to_string())} }
@@ -544,7 +564,6 @@ mod native {
         time::{Duration, Instant},
     };
 
-    type Row = BTreeMap<String, String>;
     type Error = Box<dyn std::error::Error>;
     const RECORD: &str = "agent-state.json";
     const LIMIT: u64 = 16384;
@@ -695,15 +714,6 @@ mod native {
                 Observation::Incomplete => Err("incomplete_git_observation".into()),
                 Observation::Decode => Ok(String::from_utf8(out.stdout.bytes)?),
             }
-        }
-
-        // verus-boundary baadb0ea86cb2206c8cac2b25ad201739eab3ef7069b1879b0cdb73f66f714d9 Pass the NUL-delimited worktree list from the checked Git capture to the native inventory parser.
-        fn inventory(&self, root: &Path) -> Result<Vec<Row>, Error> {
-            Ok(crate::start::parse_inventory(&self.git(
-                root,
-                &["worktree", "list", "--porcelain", "-z"],
-                false,
-            )?)?)
         }
     }
 
@@ -920,7 +930,7 @@ mod native {
         Ok(json!({"recorded":true,"identity_reason":identity.err()}))
     }
 
-    // verus-boundary ca12c5695d993345e8d2283db7996748cb8431065f4d3f9d8c92e06829c911b1 Use scan_linked on native inventory, stable_head and host_released on Git observations, and include_pending and row_problem on known and unavailable records.
+    // verus-boundary e1b80f3e1dc3734c208a9f88d581bd1af6f0f360151bac488dcfd69abf931153 Use inventory for the required worktree list, scan_linked for native rows and include_pending for branch observations.
     fn scan(
         req: &Request<'_>,
         agent: &str,
@@ -931,10 +941,11 @@ mod native {
             deadline: Instant::now() + Duration::from_secs(4),
         };
         let root = req.root.canonicalize()?;
-        let rows = scan.inventory(&root)?;
-        if rows.is_empty() {
-            return Err("empty_worktree_inventory".into());
-        }
+        let rows = super::inventory(
+            |args, missing| scan.git(&root, &args, missing),
+            |text| Ok(crate::start::parse_inventory(&text)?),
+            Error::from("empty_worktree_inventory"),
+        )?;
         let common = PathBuf::from(
             scan.git(
                 &root,

@@ -2,6 +2,14 @@
 use vstd::prelude::*;
 
 verus! {
+fn fetch_fields() -> (keys:[&'static str;11])
+    ensures keys@ == seq!["operation","source_root","source_commit","source_registry_digest",
+        "config_path","config_sha256","fetch_ref","remote","target_ref","lock_reason","report_path"],
+{
+    ["operation","source_root","source_commit","source_registry_digest",
+        "config_path","config_sha256","fetch_ref","remote","target_ref","lock_reason","report_path"]
+}
+
 /// A present base must be a string naming this commit; a malformed field is a mismatch.
 pub(crate) fn unresolved_fetch_report(
     reference: &str, expected: &str, removed: Option<bool>,
@@ -54,27 +62,15 @@ struct Intent {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 36b2471e355207207fcfb0bd2eaa98d6a0b25dab78e43ac42446eb9d192473e9 Forward the fetch wire schema, field list and file suffix to the original publisher.
-pub(crate) fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
+// verus-boundary 8ff1ee502cdf3e2bf0fcab69ba62f4a43c5d80e6df9ec7be79bb1dba79c4088a Pass the verified fetch_fields and native fetch schema, path suffix and report binding to publish_fields.
+pub fn publish(root: &Path, report: &mut Value) -> Result<(), String> {
     recovery::publish_fields(
         root,
         report,
         "chrono-worktree-fetch-intent/v1",
         ".fetch-intent.json",
         "fetch_intent",
-        &[
-            "operation",
-            "source_root",
-            "source_commit",
-            "source_registry_digest",
-            "config_path",
-            "config_sha256",
-            "fetch_ref",
-            "remote",
-            "target_ref",
-            "lock_reason",
-            "report_path",
-        ],
+        &fetch_fields(),
     )
 }
 

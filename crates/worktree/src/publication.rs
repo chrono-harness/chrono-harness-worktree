@@ -138,6 +138,27 @@ fn git_bytes<T,E>(code: i32, stdout: T, stderr: E) -> (out: Result<T,E>)
     ensures out == if code == 0 { Ok(stdout) } else { Err(stderr) },
 { if code == 0 { Ok(stdout) } else { Err(stderr) } }
 
+pub open spec fn bootstrap_seconds(timeout:Option<u64>) -> u64 {
+    match timeout { Some(n)=>n, None=>30u64 }
+}
+
+pub fn bootstrap_capture<T,E,F>(timeout:Option<u64>, run:F) -> (out:Result<T,E>)
+    where F:FnOnce(u64)->Result<(i32,T,E),E>,
+    requires run.requires((bootstrap_seconds(timeout),)),
+    ensures exists|observed:Result<(i32,T,E),E>|
+        #[trigger] run.ensures((bootstrap_seconds(timeout),),observed) &&
+        out==match observed {
+            Err(error)=>Err(error),
+            Ok((code,stdout,stderr))=>if code==0 { Ok(stdout) } else { Err(stderr) },
+        },
+{
+    let seconds=match timeout { Some(n)=>n, None=>30 };
+    let observed=run(seconds);
+    assert(run.ensures((bootstrap_seconds(timeout),),observed));
+    let (code,stdout,stderr)=observed?;
+    git_bytes(code,stdout,stderr)
+}
+
 fn common_args<'a>(target: Option<&'a str>) -> (args: Vec<&'a str>)
     ensures args@ == seq!["--no-replace-objects"] + (match target {
         Some(path) => seq!["-C",path], None => seq![]
@@ -383,29 +404,31 @@ mod native {
         Stale(&'a str),
     }
 
-    // verus-boundary a1e29ab6411ca3a34ccd551f18e0a8f15f562eeb258c04a628844f8cffe84eb6 Pass the native Git argv and the default thirty-second deadline to bootstrap_git_with_timeout.
+    // verus-boundary 322dbdb97f4619b1e3e05d746b1d1163e59eefe7c10c283be5ed371027456516 Use bootstrap_capture's default deadline for ordinary native Git reads.
     pub(crate) fn bootstrap_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-        bootstrap_git_with_timeout(root, args, 30)
+        bootstrap_git_with_timeout(root, args, None)
     }
 
-    // verus-boundary 5f7944c69c22f410d02689f0ce88807b038b48ab080555c24195834d43d2272c Apply git_bytes to the bounded native Git exit and captured stdout and stderr under the supplied PATH.
+    // verus-boundary 5bc03becc50b6235cd6728a680b76c0277c56ea266772d01e0c84a7ccf78ccd5 Bind the Git command, process capture and PATH to bootstrap_capture with the selected timeout.
     pub(crate) fn bootstrap_git_with_timeout(
         root: &Path,
         args: &[&str],
-        timeout_seconds: u64,
+        timeout: Option<u64>,
     ) -> Result<Vec<u8>, String> {
-        let bootstrap = CommandSpec {
-            program: "git".into(),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            env: BTreeMap::from([(
-                "PATH".into(),
-                std::env::var("PATH").map_err(|e| e.to_string())?,
-            )]),
-            timeout_seconds,
-            output_limit_bytes: 1024 * 1024,
-        };
-        let result = run_process(root, &bootstrap, &[])?;
-        super::git_bytes(result.exit_code, result.stdout_bytes, result.stderr)
+        super::bootstrap_capture(timeout, |timeout_seconds| {
+            let bootstrap = CommandSpec {
+                program: "git".into(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                env: BTreeMap::from([(
+                    "PATH".into(),
+                    std::env::var("PATH").map_err(|e| e.to_string())?,
+                )]),
+                timeout_seconds,
+                output_limit_bytes: 1024 * 1024,
+            };
+            let result = run_process(root, &bootstrap, &[])?;
+            Ok((result.exit_code, result.stdout_bytes, result.stderr))
+        })
     }
 
     // verus-boundary c0dcaa48519a96633daa80aa67563de05f719be80234699ddf7b8893e6dd72c9 Use common_args for Git invocation, strip one record newline and canonicalize the native OS path.
