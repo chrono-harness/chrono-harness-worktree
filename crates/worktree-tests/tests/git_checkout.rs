@@ -26,6 +26,249 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn worker_identity_and_source_lock_precede_publication() {
+    use policy::enroll::*;
+    let tool = Some("chrono-worktree");
+    assert_eq!(
+        release_fields(false, tool, None, false, None, None),
+        Err("no release for this worker platform".into())
+    );
+    assert_eq!(
+        release_fields(true, tool, Some("bad"), false, None, None),
+        Err("invalid worker digest".into())
+    );
+    assert_eq!(
+        release_fields(true, tool, Some("hash"), true, Some("file"), Some(7)),
+        Ok(("file", ("hash", 7)))
+    );
+    assert!(source_pin(Some("oid"), true, tool, tool, Some("false")).is_err());
+    assert!(source_pin(Some("oid"), false, tool, tool, Some("true")).is_err());
+    assert_eq!(
+        source_pin(Some("oid"), true, tool, tool, Some("true")),
+        Ok("oid")
+    );
+    assert_eq!(worker_input(true, || Ok(5), || panic!()), Ok((5, None)));
+    assert_eq!(
+        worker_input(false, || panic!(), || Ok((7, ("hash".into(), 3)))),
+        Ok((7, Some(("hash".into(), 3))))
+    );
+    assert!(checked_worker::<(), _>(false, None, || panic!()).is_err());
+    for (digest, size) in [("different", 3), ("hash", 2)] {
+        assert!(
+            checked_worker(true, Some(("hash".into(), 3)), || Ok((
+                1,
+                digest.into(),
+                size
+            )))
+            .is_err()
+        );
+    }
+    assert_eq!(
+        checked_worker(true, None, || Ok((1, "hash".into(), 3))),
+        Ok((1, "hash".into()))
+    );
+    assert_eq!(
+        persist_unit::<(), _, _>(|| Err("write".into()), |_| panic!()),
+        Err("write".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_options_bind_registration_scope_and_unit_arguments() {
+    use policy::enroll::*;
+    assert_eq!(
+        service_config("launchd", || Ok(1), || panic!()),
+        Ok(vec![1])
+    );
+    assert_eq!(
+        service_config("systemd", || panic!(), || vec![2, 3]),
+        Ok(vec![2, 3])
+    );
+    assert_eq!(
+        service_labels(false, "launchd"),
+        ("chrono-worktree", "user-login")
+    );
+    assert_eq!(service_labels(true, "systemd"), ("legacy", "user-session"));
+    assert_eq!(unit_suffix(true, None, |_, _| panic!()), " --legacy");
+    assert_eq!(
+        unit_suffix(false, Some(("plan", "digest")), |s, d| format!("{s} {d}")),
+        "plan digest"
+    );
+    let args = ["root", "--scope", "plan", "--legacy"].map(str::to_owned);
+    let (rest, legacy) = legacy_args(&args);
+    let (rest, scope) = scope_args(rest);
+    assert!(legacy);
+    assert_eq!(rest, &args[..1]);
+    assert_eq!(scope, Some("plan"));
+    assert!(install_scope(true, true, scope, |_| panic!()).is_err());
+    assert!(install_scope(false, false, scope, |_| panic!()).is_err());
+    assert_eq!(
+        install_scope(true, false, scope, |p| Ok(format!("{p}-digest"))),
+        Ok(Some(("plan", "plan-digest".into())))
+    );
+    assert!(prior_binding(true, true, false, true).is_err());
+    assert!(prior_binding(false, false, true, false).is_err());
+    assert_eq!(service_search(false, true, ":"), Ok(None));
+    assert!(service_search(true, true, "bad:name").is_err());
+    assert_eq!(
+        worker_args(
+            "worker",
+            worker_operation(true),
+            "root",
+            false,
+            Some(("plan", "sha"))
+        ),
+        [
+            "worker",
+            "maintain",
+            "--host-root",
+            "root",
+            "--scope",
+            "plan",
+            "--scope-sha256",
+            "sha"
+        ]
+    );
+    for (c, plain, quoted) in [
+        ('x', None, None),
+        ('\\', Some('\\'), Some('\\')),
+        ('%', Some('%'), Some('%')),
+        ('$', None, Some('$')),
+        ('"', None, Some('\\')),
+    ] {
+        assert_eq!(unit_character(c, false), (plain, c));
+        assert_eq!(unit_character(c, true), (quoted, c));
+    }
+    assert_eq!(
+        service_path(Some("line\n"), true, || "control".into()),
+        Err("control".into())
+    );
+    assert_eq!(service_path(Some("path"), false, || panic!()), Ok("path"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unit_install_stops_on_first_failure_and_reports_activation_attempts() {
+    use policy::enroll::*;
+    let trace = std::cell::RefCell::new(Vec::new());
+    let observed = read_units(&[1, 2, 3], |n| {
+        trace.borrow_mut().push(*n);
+        if *n == 2 {
+            Err("read".into())
+        } else {
+            Ok(None)
+        }
+    });
+    assert_eq!(observed, Err((1, "read".into())));
+    assert_eq!(*trace.borrow(), [1, 2]);
+    assert!(occupied_units(&[], &[vec![1]]).is_err());
+    assert_eq!(
+        occupied_units(&[None, Some(vec![1])], &[vec![0], vec![1]]),
+        Ok(false)
+    );
+    assert_eq!(occupied_units(&[Some(vec![2])], &[vec![1]]), Ok(true));
+    assert!(service_refresh(false, true, true, true, || panic!()).is_err());
+    for fail in 0..=6 {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let step = |i| {
+            calls.borrow_mut().push(i);
+            if fail == i {
+                Err(format!("step {i}"))
+            } else {
+                Ok(())
+            }
+        };
+        let written = write_units(3, step);
+        let outcome = update_units(written, || step(3), || step(4), || step(5));
+        let expected = if fail == 6 {
+            Ok(())
+        } else {
+            Err((format!("step {fail}"), fail >= 3))
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(*calls.borrow(), (0..=fail.min(5)).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rollback_preserves_every_error_and_reactivates_only_the_previous_service() {
+    use policy::enroll::*;
+    let errors = rollback_start("initial".into(), true, || {
+        rollback_stop("launchd", || Err("stop".into()), || panic!())
+    });
+    let restored = restore_units(errors, 3, |i| {
+        let bytes = [Some(1), None, Some(3)][i];
+        restore_unit(
+            bytes,
+            |x| Err(format!("write {x}")),
+            || Err("remove".into()),
+        )
+    });
+    let all = rollback_finish(restored, true, true, || Err("activate".into()), || panic!());
+    assert_eq!(
+        all,
+        [
+            "initial", "stop", "write 1", "remove", "write 3", "activate"
+        ]
+    );
+    let errors = rollback_start("failed".into(), false, || panic!());
+    assert_eq!(
+        rollback_finish(errors, false, true, || panic!(), || Err("reload".into())),
+        ["failed", "reload"]
+    );
+    assert_eq!(
+        completed_install(
+            Err(("write".into(), false)),
+            false,
+            |e, a| {
+                assert!(!a);
+                e
+            },
+            || panic!()
+        ),
+        Err("write".into())
+    );
+    assert_eq!(
+        completed_install(Ok(()), true, |_, _| panic!(), || panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        completed_install(Ok(()), false, |_, _| panic!(), || Err("notify".into())),
+        Err("notify".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn queue_ownership_and_exclusive_creation_preserve_the_original_result() {
+    use policy::{allocation_queue, host_argument, request_id, submit_request};
+    assert_eq!(
+        host_argument(&["--host-root".into(), "path".into()]),
+        Ok("path")
+    );
+    assert!(host_argument(&["--bad".into(), "path".into()]).is_err());
+    assert!(allocation_queue::<_, (), _>(true, Some(1), |_| panic!()).is_err());
+    assert!(allocation_queue::<(), (), _>(false, None, |_| panic!()).is_err());
+    assert_eq!(allocation_queue(false, Some(7), Ok), Ok(7));
+    let id = request_id([255; 16]);
+    let mut expected = [255; 16];
+    expected[6] = 0x4f;
+    expected[8] = 0xbf;
+    assert_eq!(id, expected);
+    assert_eq!(
+        submit_request(id, true, |actual| {
+            assert_eq!(actual, id);
+            Err("occupied".into())
+        }),
+        Err("occupied".into())
+    );
+    assert_eq!(submit_request(id, false, |_| Ok(())), Ok(false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn host_service_arguments_and_trigger_sets_follow_the_committed_owner() {
     use policy::{service_arguments, service_platform, service_state, systemd_units, trigger_args};
     let valid = |prefix: &[u8]| service_arguments("--host-root", "--label-prefix", prefix);
@@ -10698,6 +10941,16 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         removal_log
     );
     fs::remove_file(root.join("wrong-worker-hash")).unwrap();
+    fs::write(root.join("wrong-worker-size"), b"").unwrap();
+    let wrong_size = install(false);
+    assert_eq!(wrong_size.exit_code, 1);
+    assert!(wrong_size.stderr.contains("differs from its release"));
+    assert!(!service_file.exists() && files.iter().all(|f| !f.exists()));
+    assert_eq!(
+        fs::read_to_string(root.join("service-manager.log")).unwrap(),
+        removal_log
+    );
+    fs::remove_file(root.join("wrong-worker-size")).unwrap();
     fs::write(root.join("reject-service-control"), b"").unwrap();
     let refused = install(false);
     assert_eq!(refused.exit_code, 1, "{}", refused.stderr);
@@ -10741,6 +10994,23 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             assert!(timer.lines().any(|line| line == "OnUnitActiveSec=7200"));
         }
         assert_eq!(request_count(), initial + i + 1);
+        if i == 0 {
+            let old = files
+                .iter()
+                .map(|path| fs::read(path).unwrap())
+                .collect::<Vec<_>>();
+            let prior = fs::read(&service_file).unwrap();
+            fs::write(root.join("reject-next-activation"), b"").unwrap();
+            let failed = install(true);
+            assert_eq!(failed.exit_code, 1, "{}", failed.stderr);
+            assert!(failed.stderr.contains("activation refused once"));
+            assert!(!root.join("reject-next-activation").exists());
+            assert_eq!(fs::read(&service_file).unwrap(), prior);
+            for (path, bytes) in files.iter().zip(old) {
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+            assert_eq!(request_count(), initial + 1);
+        }
     }
     assert_eq!(remove().exit_code, 0);
     assert_eq!(request_count(), initial + 3);

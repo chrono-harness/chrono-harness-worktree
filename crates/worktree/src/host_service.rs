@@ -453,7 +453,7 @@ mod native {
     }
 
     #[path = "host_enroll.rs"]
-    mod enroll;
+    pub mod enroll;
     use super::service_record_matches;
     pub(crate) use enroll::install;
     pub use enroll::service_update_allowed;
@@ -472,5 +472,7 @@ mod native {
         }
     }
 }
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+pub use native::enroll;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{install, uninstall};

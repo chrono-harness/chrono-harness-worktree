@@ -479,6 +479,12 @@ pub use publication::{
 mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::host_cleanup::{allocation_queue, host_argument, request_id, submit_request};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::host_service::enroll;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::host_service::{
     bootout_result, manage_service, queue_trigger, remove_units, retire_service, service_arguments,
     service_output, service_platform, service_process, service_state, systemd_units, trigger_args,
