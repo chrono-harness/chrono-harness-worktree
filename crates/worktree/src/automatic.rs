@@ -602,6 +602,73 @@ pub fn persist_record<T,W,S,P>(file:T,immutable:bool,write:W,sync:S,persist:P) -
     persist(sync(write(file)?)?,immutable)
 }
 
+fn persist_json<W:FnOnce(&[u8],bool)->Result<(),String>>(
+    encoded:Result<Vec<u8>,String>, immutable:bool, write:W) -> (out:Result<Vec<u8>,String>)
+    requires forall|b:&[u8]| write.requires((b,immutable)),
+    ensures match encoded {
+        Err(e)=>out==Err(e),
+        Ok(bytes)=>match out {
+            Err(e)=>exists|b:&[u8]| b@==bytes@.push(10u8) &&
+                #[trigger] write.ensures((b,immutable),Err(e)),
+            Ok(saved)=>saved@==bytes@.push(10u8) && exists|b:&[u8]| b@==saved@ &&
+                #[trigger] write.ensures((b,immutable),Ok(())),
+        },
+    },
+{
+    let mut bytes=encoded?;
+    bytes.push(10u8);
+    let slice=bytes.as_slice();
+    let result=write(slice,immutable);
+    assert(write.ensures((slice,immutable),result));
+    result?;
+    Ok(bytes)
+}
+
+/// A newly reserved process directory remains pending until the report binds it.
+pub fn bind_process<T,B:FnOnce(bool)->Result<(),String>>(reserved:Result<T,String>, bind:B)
+    -> (out:Result<T,String>)
+    requires reserved.is_ok() ==> bind.requires((false,)),
+    ensures match reserved {
+        Err(e)=>out==Err(e),
+        Ok(t)=>match out {
+            Err(e)=>bind.ensures((false,),Err(e)),
+            Ok(saved)=>saved==t && bind.ensures((false,),Ok(())),
+        },
+    },
+{
+    let held=reserved?;
+    bind(false)?;
+    Ok(held)
+}
+
+/// A persisted result remains evidence even if a later observation fails.
+pub fn finish_process<L,S,H>(saved:Result<(),String>, joined:bool, launch:L, stream:S, handoff:H)
+    -> (out:Result<bool,String>)
+    where L:FnOnce()->Result<(),String>, S:Fn(usize)->Result<(),String>,
+        H:FnOnce(bool)->Result<(),String>,
+    requires launch.requires(()), stream.requires((0usize,)), stream.requires((1usize,)),
+        handoff.requires((joined,)),
+    ensures match saved {
+        Err(e)=>out==Err(e),
+        Ok(())=>(out.is_err() && launch.ensures((),Err(out->Err_0))) ||
+            (launch.ensures((),Ok(())) && (
+                (out.is_err() && stream.ensures((0usize,),Err(out->Err_0))) ||
+                (stream.ensures((0usize,),Ok(())) && (
+                    (out.is_err() && stream.ensures((1usize,),Err(out->Err_0))) ||
+                    (stream.ensures((1usize,),Ok(())) && match out {
+                        Err(e)=>handoff.ensures((joined,),Err(e)),
+                        Ok(b)=>b==joined && handoff.ensures((joined,),Ok(())),
+                    }))))),
+    },
+{
+    saved?;
+    launch()?;
+    stream(0)?;
+    stream(1)?;
+    handoff(joined)?;
+    Ok(joined)
+}
+
 pub fn process_stream(actual:&str,expected:&str,length:u64,size:u64) -> (ok:bool)
     ensures ok==(actual@==expected@ && length==size),
 { actual==expected && length==size }
@@ -1671,12 +1738,13 @@ fn main_attachment(target: &Path, metadata: &Path) -> Result<Attachment, String>
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fa929c10e540fe3cbd5c0f935d9bb809b539dfd71f46d71bd494a8c598caba2c Serialize the native JSON with its trailing newline and return those bytes after write_bytes succeeds.
-fn write_json(path: &Path, v: &impl Serialize, immutable: bool) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    write_bytes(path, &bytes, immutable)?;
-    Ok(bytes)
+// verus-boundary c8d00e2b5eaed5d9db40c3d21a7bc36bc06406fde530a8dc9d352071e6369bad Feed native JSON encoding and write_bytes to persist_json with the original no-clobber flag.
+pub fn write_json(path: &Path, v: &impl Serialize, immutable: bool) -> Result<Vec<u8>, String> {
+    persist_json(
+        serde_json::to_vec_pretty(v).map_err(|e| e.to_string()),
+        immutable,
+        |bytes, flag| write_bytes(path, bytes, flag),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 48fe094969de7071e273df401534038ca5899089a48023575149dc7ca02b971c Forward the owner path and its parent staging directory to write_bytes_staged.
@@ -1726,15 +1794,15 @@ fn write_bytes_staged(
 /// The lifecycle report owns these live process originals, even when the
 /// command runs in another checkout. The existing engine remains the only wait.
 #[cfg(not(verus_keep_ghost))]
-struct ManagedProcessOriginals {
+pub struct ManagedProcessOriginals {
     root: PathBuf,
     directory: PathBuf,
     publication: Option<crate::retention::Publication>,
 }
 #[cfg(not(verus_keep_ghost))]
 impl ManagedProcessOriginals {
-    // verus-boundary 6e5cacf8ecd0f3523e1d1c3f618fe740bd3d84d68c29132e214fdca14e262aa4 Bind native report inputs to the reserved managed process directory and its publication capability.
-    fn begin(report: &mut Value) -> Result<Self, String> {
+    // verus-boundary f3abcd1201cdae7873735c717638314c3c5dfc4ef5a8b2d9179f51642046712b Use bind_process to bind native report inputs only after reserving the managed process directory.
+    pub fn begin(report: &mut Value) -> Result<Self, String> {
         let root = PathBuf::from(
             report["source_root"]
                 .as_str()
@@ -1747,15 +1815,17 @@ impl ManagedProcessOriginals {
                 .ok_or("managed report path")?
         );
         let directory = no_symlink_parents(&root, &path)?;
-        let publication = crate::retention::create_adopted(
+        let reserved = crate::retention::create_adopted(
             &root,
             "lifecycle-original",
             &directory,
             true,
             value!({"kind":"managed-process","completion":"not-established"}),
-        )?;
-        report["managed_process_original"] = value!({"path":path,"joined":false});
-        crate::recovery::bind_report_inputs(&root, report)?;
+        );
+        let publication = bind_process(reserved, |joined| {
+            report["managed_process_original"] = value!({"path":path,"joined":joined});
+            crate::recovery::bind_report_inputs(&root, report)
+        })?;
         Ok(Self {
             root,
             directory,
@@ -1763,8 +1833,8 @@ impl ManagedProcessOriginals {
         })
     }
 
-    // verus-boundary 1a7a25c9599ae133f6c75b90de7c583b8809cfb2c517f5443ee12d287c9c6c16 Observe the native process, record its result before launch validation and visit original streams with recover_entries and process_stream before handoff.
-    fn run(
+    // verus-boundary e4dbced5288ea1691d21c368a768f1b62ce8a9fcb0b8743dc8655f3c3041fb9d Supply finish_process with the native result write, launch observation, process_stream comparisons and optional publication.
+    pub fn run(
         self,
         target: &Path,
         mut command: CommandSpec,
@@ -1814,8 +1884,7 @@ impl ManagedProcessOriginals {
         receipt["environment_representation"] = value!("sha256");
         receipt["stdout_original"] = value!({"path":paths[0].strip_prefix(&self.root).map_err(|e| e.to_string())?,"sha256":process.stdout_sha256,"length":process.stdout_bytes.len()});
         receipt["stderr_original"] = value!({"path":paths[1].strip_prefix(&self.root).map_err(|e| e.to_string())?,"sha256":process.stderr_sha256,"length":process.stderr_bytes.len()});
-        self.record("result.json", &receipt)?;
-        process.validate_launch(&paths[2])?;
+        let saved = self.record("result.json", &receipt);
         let streams = [
             (
                 &paths[0],
@@ -1828,21 +1897,28 @@ impl ManagedProcessOriginals {
                 process.stderr_bytes.len(),
             ),
         ];
-        crate::verified_lifecycle::recover_entries((), streams.len(), |(), i| {
-            let (path, expected, length) = streams[i];
-            let (actual, actual_length) = crate::document::file_identity(path)?;
-            if !process_stream(&actual, expected, actual_length, length as u64) {
-                return Err("managed process stream differs from returned original".to_string());
-            }
-            Ok(())
-        })?;
-        if let Some(publication) = self.publication {
-            publication.complete(
-                value!({"kind":"managed-process","owned_work_joined":process.owned_work_joined,
-                "exit_code":process.exit_code,"exit_signal":process.exit_signal}),
-            )?;
-        }
-        report["managed_process_original"]["joined"] = value!(process.owned_work_joined);
+        let joined = finish_process(
+            saved,
+            process.owned_work_joined,
+            || process.validate_launch(&paths[2]),
+            |i| {
+                let (path, expected, length) = streams[i];
+                let (actual, actual_length) = crate::document::file_identity(path)?;
+                if !process_stream(&actual, expected, actual_length, length as u64) {
+                    return Err("managed process stream differs from returned original".to_string());
+                }
+                Ok(())
+            },
+            |joined| {
+                if let Some(publication) = self.publication {
+                    publication
+                        .complete(value!({"kind":"managed-process","owned_work_joined":joined,
+                    "exit_code":process.exit_code,"exit_signal":process.exit_signal}))?;
+                }
+                Ok(())
+            },
+        )?;
+        report["managed_process_original"]["joined"] = value!(joined);
         Ok(process)
     }
 

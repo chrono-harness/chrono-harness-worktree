@@ -652,6 +652,7 @@ fn maintenance_records_failure_and_still_runs_later_host_operations() {
         "timeout_seconds":5, "output_limit_bytes":1024, "report_directory":".chrono-harness/state/worktree/",
         "maintenance_operations":{
             "absent":{"program":"missing","args":[]},
+            "bounded":{"program":"fixture","args":["burst"]},
             "failed":{"program":"fixture","args":["streams"]},
             "joined":{"program":"fixture","args":["leave-child", "child-result"]}
         }
@@ -659,8 +660,15 @@ fn maintenance_records_failure_and_still_runs_later_host_operations() {
     let mut report = json!({});
     let mut failures = Vec::new();
     chrono_worktree::maintain_host_operations(dir.path(), &config, &mut report, &mut failures);
-    assert_eq!(failures.len(), 2);
+    assert_eq!(failures.len(), 3);
     let result = &report["maintenance_operations"];
+    let bounded = &result["bounded"];
+    assert_eq!(bounded["stdout_length"], 1024);
+    assert_eq!(bounded["stdout_sha256"], digest(&[0xab; 1024]));
+    assert_eq!(bounded["stdout_complete"], false);
+    let reason = bounded["failure"].as_str().unwrap();
+    assert!(reason.contains("stdout bound (1024 B)"));
+    assert_eq!(failures[1], format!("host operation bounded: {reason}"));
     assert!(
         result["absent"]["error"]
             .as_str()
@@ -668,6 +676,10 @@ fn maintenance_records_failure_and_still_runs_later_host_operations() {
             .contains("missing")
     );
     assert_eq!(result["failed"]["exit_code"], 7);
+    assert_eq!(
+        result["failed"]["sha256"],
+        digest(&std::fs::read(dir.path().join("fixture")).unwrap())
+    );
     assert_eq!(result["failed"]["stderr_sha256"], digest(&[255, 254]));
     assert_eq!(result["joined"]["exit_code"], 0);
     assert_eq!(result["joined"]["owned_work_joined"], true);
@@ -675,6 +687,241 @@ fn maintenance_records_failure_and_still_runs_later_host_operations() {
         std::fs::read(dir.path().join("child-result")).unwrap(),
         b"finished"
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn early_capture_error_cancels_and_reaps_only_a_held_child() {
+    use std::{
+        cell::RefCell,
+        os::unix::{net::UnixStream, process::CommandExt},
+        process::Command,
+    };
+    let steps = RefCell::new(Vec::new());
+    for handle in [None, Some(37)] {
+        policy::release_on_drop(
+            handle,
+            |pid| steps.borrow_mut().push(("cancel", *pid)),
+            |pid| steps.borrow_mut().push(("wait", pid)),
+        );
+    }
+    assert_eq!(steps.into_inner(), [("cancel", 37), ("wait", 37)]);
+    let (read, _write) = UnixStream::pair().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_mock-worktree-child"))
+        .arg("wait")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let start = Instant::now();
+    let err = policy::capture(child, read, &[], Duration::MAX, [8, 8], [None, None])
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "timeout cannot be represented");
+    // Query only this mock, and never wait for a still-running process.
+    let result = unsafe { policy::waitpid(pid, std::ptr::null_mut(), policy::WNOHANG) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!((result, errno), (-1, Some(policy::ECHILD)));
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unpinned_command_preserves_input_environment_and_bound_error() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = CommandSpec {
+        program: env!("CARGO_BIN_EXE_mock-worktree-child").into(),
+        args: vec!["streams".into()],
+        env: BTreeMap::from([("SAMPLE".into(), "declared".into())]),
+        timeout_seconds: 5,
+        output_limit_bytes: 4,
+    };
+    let data = [0, 255, 1, 10];
+    let result = policy::RUN_PROCESS(root.path(), &cmd, &data).unwrap();
+    let value = serde_json::to_value(result).unwrap();
+    assert_eq!(value["stdout_bytes"], json!(data));
+    assert_eq!(value["stderr_bytes"], json!([255, 254]));
+    assert_eq!(value["exit_code"], 7);
+    assert_eq!(value["environment"]["SAMPLE"], "declared");
+    assert_eq!(
+        value["environment"]["PATH"].as_str(),
+        std::env::var("PATH").ok().as_deref()
+    );
+    assert!(value.get("launch_original").is_none());
+    cmd.output_limit_bytes = 3;
+    let err = policy::RUN_PROCESS(root.path(), &cmd, &data).err().unwrap();
+    assert!(err.contains("stdout bound (3 B)"), "{err}");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn report_json_preserves_the_exact_bytes_and_no_replace_policy() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("record.json");
+    let first = policy::write_json(&file, &json!({"joined":false}), true).unwrap();
+    assert_eq!(first, b"{\n  \"joined\": false\n}\n");
+    assert_eq!(fs::read(&file).unwrap(), first);
+    assert!(policy::write_json(&file, &json!(true), true).is_err());
+    assert_eq!(fs::read(&file).unwrap(), first);
+    assert_eq!(
+        policy::write_json(&file, &json!(true), false).unwrap(),
+        b"true\n"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"true\n");
+    assert!(policy::write_json(&tmp.path().join("missing/report"), &json!(0), false).is_err());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_process_originals_bind_the_report_and_preserve_existing_results() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let target = root.join("other");
+    fs::create_dir(&target).unwrap();
+    let program = env!("CARGO_BIN_EXE_mock-worktree-child");
+    let hash = digest(&fs::read(program).unwrap());
+    for (name, mode, conflict) in [
+        ("exit", "streams", false),
+        ("prefix", "burst", false),
+        ("occupied", "streams", true),
+    ] {
+        let fresh = || json!({"source_root":root,"report_path":name});
+        let mut report = fresh();
+        let originals = policy::ManagedProcessOriginals::begin(&mut report).unwrap();
+        let relative = format!("{name}.process");
+        let original = root.join(&relative);
+        assert_eq!(
+            report["managed_process_original"],
+            json!({"path":relative,"joined":false})
+        );
+        let mut second = fresh();
+        assert!(policy::ManagedProcessOriginals::begin(&mut second).is_err());
+        assert_eq!(second, fresh());
+        let result = original.join("result.json");
+        if conflict {
+            fs::write(&result, b"prior").unwrap();
+        }
+        let cmd = CommandSpec {
+            program: program.into(),
+            args: vec![mode.into()],
+            env: BTreeMap::from([("SAMPLE".into(), "declared".into())]),
+            timeout_seconds: 5,
+            output_limit_bytes: 8,
+        };
+        let outcome = originals.run(&target, cmd, &mut report);
+        let read = |name: &str| fs::read(original.join(name)).unwrap();
+        let json_file = |name: &str| serde_json::from_slice::<Value>(&read(name)).unwrap();
+        let intent = json_file("intent.json");
+        let launch = json_file("launch.json");
+        let compact = &report["managed_process"];
+        assert_eq!(intent["executable_sha256"], hash);
+        assert_eq!(intent["report_path"], name);
+        assert_eq!(intent["argv"], json!([mode]));
+        assert_eq!(launch["sha256"], hash);
+        assert_eq!(launch["cwd"], json!(target));
+        assert_eq!(launch["child_pid"], compact["child_pid"]);
+        assert_eq!(
+            launch["environment_digest"],
+            digest(br#"{"SAMPLE":"declared"}"#)
+        );
+        assert_eq!(intent["environment_sha256"], launch["environment_digest"]);
+        assert_eq!(
+            compact["environment"],
+            json!({"SAMPLE":digest(b"declared")})
+        );
+        assert!(!target.join(&relative).exists());
+        let (stdout, stderr) = if mode == "streams" {
+            assert_eq!(compact["exit_code"], 7);
+            (vec![], vec![255, 254])
+        } else {
+            assert!(
+                compact["failure"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stdout bound (8 B)")
+            );
+            assert_eq!(compact["stdout_complete"], false);
+            (vec![0xab; 8], vec![])
+        };
+        assert_eq!(read("stdout"), stdout);
+        assert_eq!(read("stderr"), stderr);
+        if conflict {
+            assert!(outcome.is_err());
+            assert_eq!(read("result.json"), b"prior");
+            assert_eq!(report["managed_process_original"]["joined"], false);
+            continue;
+        }
+        let returned = serde_json::to_value(outcome.unwrap()).unwrap();
+        let receipt = json_file("result.json");
+        assert_eq!(receipt["owned_work_joined"], true);
+        assert_eq!(report["managed_process_original"]["joined"], true);
+        assert_eq!(receipt["environment"], compact["environment"]);
+        assert_eq!(
+            receipt["launch_original"],
+            json!({"path":format!("{relative}/launch.json"),"sha256":digest(&read("launch.json"))})
+        );
+        for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+            let field = format!("{stream}_bytes");
+            assert_eq!(returned[&field], json!(bytes));
+            assert!(receipt.get(&field).is_none() && receipt.get(stream).is_none());
+            assert_eq!(
+                receipt[format!("{stream}_original")],
+                json!({"path":format!("{relative}/{stream}"),"sha256":digest(&bytes),"length":bytes.len()})
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn process_binding_and_completion_preserve_the_first_failure() {
+    use std::cell::RefCell;
+    assert_eq!(
+        policy::bind_process::<u8, _>(Err("reserve".into()), |_| panic!("bound")),
+        Err("reserve".into())
+    );
+    assert_eq!(
+        policy::bind_process(3, |joined| {
+            assert!(!joined);
+            Err("bind".into())
+        }),
+        Err("bind".into())
+    );
+    for joined in [false, true] {
+        for fail in 0..=5 {
+            let seen = RefCell::new(Vec::new());
+            let step = |index: usize| {
+                seen.borrow_mut().push(index);
+                if index == fail {
+                    Err(format!("failed {index}"))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = policy::finish_process(
+                step(0),
+                joined,
+                || step(1),
+                |i| step(i + 2),
+                |actual| {
+                    assert_eq!(actual, joined);
+                    step(4)
+                },
+            );
+            assert_eq!(
+                result,
+                if fail < 5 {
+                    Err(format!("failed {fail}"))
+                } else {
+                    Ok(joined)
+                }
+            );
+            assert_eq!(seen.into_inner(), (0..=fail.min(4)).collect::<Vec<_>>());
+        }
+    }
 }
 
 #[test]

@@ -39,6 +39,7 @@ fn enabled_fd(fd:Option<i32>) -> (raw:i32)
 pub(crate) fn stream_chunk(limit:usize,stored:usize,received:usize,truncated:bool)
     -> (out:(usize,bool))
     ensures out.0<=received,
+        stored>limit ==> out.0==0,
         stored<=limit ==> stored+out.0<=limit,
         stored+received<=limit ==> out.0==received,
         stored<=limit && stored+received>limit ==> stored+out.0==limit,
@@ -118,6 +119,62 @@ fn cancel_owned<T,F>(child:Option<T>,kill:F)
     ensures child.is_some() ==> kill.ensures((child->Some_0,),()),
 { if let Some(c)=child {kill(c);} }
 
+/// A successful reap has already taken the handle. A remaining handle
+/// still owns both group cancellation and the final wait.
+pub fn release_on_drop<T,C:FnOnce(&T),W:FnOnce(T)>(held:Option<T>, cancel:C, wait:W)
+    requires forall|t:T| cancel.requires((&t,)) && wait.requires((t,)),
+    ensures held.is_some() ==> cancel.ensures((&held->Some_0,),()) &&
+        wait.ensures((held->Some_0,),()),
+{
+    if let Some(child)=held {
+        cancel(&child);
+        wait(child);
+    }
+}
+
+pub(crate) struct Stream {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) complete: bool,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Stream {
+    fn new(limit:usize) -> (s:Self)
+        ensures s.bytes@.len()==0, !s.complete, s.limit==limit, !s.exceeded,
+    {
+        Self {bytes:Vec::new(), complete:false, limit, exceeded:false}
+    }
+
+    fn store<E,W:FnOnce(&[u8])->Result<(),E>>(&mut self, data:&[u8], write:W)
+        -> (out:Result<(),E>)
+        requires forall|b:&[u8]| write.requires((b,)),
+        ensures ({
+            let before=old(self).bytes@;
+            let room=if before.len()<=old(self).limit {old(self).limit-before.len()} else {0int};
+            let n=if data.len()<=room {data.len() as int} else {room};
+            (exists|b:&[u8]| #[trigger] write.ensures((b,),out) && b@==data@.take(n)) &&
+            if out.is_err() { *final(self)==*old(self) } else {
+                final(self).bytes@==before+data@.take(n) &&
+                final(self).limit==old(self).limit && final(self).complete==old(self).complete &&
+                final(self).exceeded==(old(self).exceeded || before.len()+data.len()>old(self).limit)
+            }
+        }),
+    {
+        let (count,exceeded)=stream_chunk(self.limit,self.bytes.len(),data.len(),self.exceeded);
+        let ghost room=if self.bytes.len()<=self.limit {self.limit-self.bytes.len()} else {0int};
+        assert(count==if data.len()<=room {data.len() as int} else {room});
+        let chunk=data.split_at(count).0;
+        assert(chunk@ =~= data@.take(count as int));
+        let result=write(chunk);
+        assert(write.ensures((chunk,),result));
+        result?;
+        self.bytes.extend_from_slice(chunk);
+        self.exceeded=exceeded;
+        Ok(())
+    }
+}
+
 /// poll accepts whole signed milliseconds. Round up so a positive remainder always blocks.
 pub(crate) fn poll_millis(nanos: u128) -> (timeout: i32)
     ensures
@@ -192,11 +249,9 @@ fn observe_exit(pid: u32) -> io::Result<()> {
 struct OwnedChild(Option<Child>);
 #[cfg(not(verus_keep_ghost))]
 impl OwnedChild {
-    // verus-boundary 16291de39aa0a48e0127d3326238e9dd4c9349a4d1745a50ea8cb724818ba70a Apply cancel_owned to the held child handle and signal its native process group.
-    fn cancel(&self) {
-        cancel_owned(self.0.as_ref(), |child| {
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        });
+    // verus-boundary 42727c1437b8612a86450305e8ab4a48ddab2ed60e108238c03f1095dca93ec2 Signal the native group of the child selected by cancel_owned or release_on_drop.
+    fn cancel(child: &Child) {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     // verus-boundary 464300970817aeea486f6f54974129d298a86fb145325ef56d2a3cd3feb9033f Use release_reaped to retain the native child handle when wait fails.
     fn reap(mut self) -> io::Result<ExitStatus> {
@@ -207,33 +262,16 @@ impl OwnedChild {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Drop for OwnedChild {
-    // verus-boundary 0e9fb629d705a12b7e28264880f01087edb6caed38ef46fcbe0e6cf991f5a5a7 Cancel the held group through cancel_owned and wait on any remaining native child during destruction.
+    // verus-boundary 3bf60bdae124d011ae347e42e81965a8544e26f51864c46f17fba961d72f6112 Give release_on_drop the remaining child handle for native group cancellation and best-effort wait.
     fn drop(&mut self) {
-        self.cancel();
-        if let Some(child) = &mut self.0 {
+        release_on_drop(self.0.take(), Self::cancel, |mut child| {
             let _ = child.wait();
-        }
+        });
     }
-}
-#[cfg(not(verus_keep_ghost))]
-pub(crate) struct Stream {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) complete: bool,
-    limit: usize,
-    exceeded: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Stream {
-    // verus-boundary 40325cf4dacb6b23f10389bd1c4f2a7e7a7acc7607324cfe4fe1093345c5a63e Initialize an empty native buffer with its own transfer limit and no prior truncation or EOF.
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: vec![],
-            complete: false,
-            limit,
-            exceeded: false,
-        }
-    }
-    // verus-boundary 137cdd2fa51c2399ba7c1fa432872541881f72768d45269f3bfd3e2879d76f02 Use stream_chunk on native byte counts and retry_read on read errors. Mirror only the allowed bytes to the reserved file.
+    // verus-boundary c1a1e907b18c1b5ecab7837bbc3ed854562ff8515962e12f3a107b126d696bd3 Feed native reads and optional original writes to store and classify read errors with retry_read.
     fn receive(
         &mut self,
         input: &mut impl Read,
@@ -246,13 +284,10 @@ impl Stream {
                 Ok(true)
             }
             Ok(n) => {
-                let (count, exceeded) =
-                    stream_chunk(self.limit, self.bytes.len(), n, self.exceeded);
-                if let Some(file) = original {
-                    file.write_all(&buffer[..count])?;
-                }
-                self.bytes.extend_from_slice(&buffer[..count]);
-                self.exceeded = exceeded;
+                self.store(&buffer[..n], |chunk| match original {
+                    Some(file) => file.write_all(chunk),
+                    None => Ok(()),
+                })?;
                 Ok(false)
             }
             Err(e)
@@ -269,7 +304,7 @@ impl Stream {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Captured {
+pub struct Captured {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Stream,
     pub(crate) stderr: Stream,
@@ -308,8 +343,8 @@ fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool>
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 224090aee1f4d30b69a380ad083ac5cbd653dce2265e605583c4c2511efe385b Apply open_streams, start_cancellation, after_wait, write_failure, ready_stream and first_bound to kernel events. Use finish_capture after joining the observer and reaping the child.
-pub(crate) fn capture(
+// verus-boundary 94a08818b2ad9ddeb5207d4461b6383519ad8ff4431bb41cce44eb74f278d25d Apply open_streams, start_cancellation, after_wait, write_failure, ready_stream and first_bound to kernel events. Use finish_capture after joining the observer and reaping the child.
+pub fn capture(
     child: Child,
     lineage: UnixStream,
     mut input: &[u8],
@@ -363,7 +398,7 @@ pub(crate) fn capture(
             terminal.is_some(),
         ) {
             if start_cancellation(failure.is_some(), cancelled) {
-                child.cancel();
+                cancel_owned(child.0.as_ref(), OwnedChild::cancel);
                 cancelled = true;
                 // Reap the direct child even if a detached descendant retains an original.
                 deadline = Instant::now() + Duration::from_secs(2);
@@ -460,7 +495,7 @@ pub(crate) fn capture(
         Ok(())
     })();
     if result.is_err() {
-        child.cancel();
+        cancel_owned(child.0.as_ref(), OwnedChild::cancel);
     }
     let observed = notified
         .join()
