@@ -37,6 +37,35 @@ fn valid_branch(kind: &str, name: &str) -> (ok: bool)
     ensures ok == ((kind@ == "feature"@ || kind@ == "integration"@) && name@ != ""@),
 { (kind == "feature" || kind == "integration") && name != "" }
 
+fn read_configuration<'a,P,T,H,S,R,D>(path:&'a str, relative:Result<(),String>,
+    under:H, resolve:S, read:R, decode:D) -> (out:Result<T,String>)
+    where H:FnOnce(&'a str,&'static str)->bool, S:FnOnce(&'a str)->Result<P,String>,
+        R:FnOnce(P)->Result<Vec<u8>,String>, D:FnOnce(Vec<u8>)->Result<T,String>,
+    requires under.requires((path,".chrono-harness/")), resolve.requires((path,)),
+        forall|p:P| read.requires((p,)), forall|bytes:Vec<u8>| decode.requires((bytes,)),
+    ensures match relative {
+        Err(e) => out == Err(e),
+        Ok(()) => (under.ensures((path,".chrono-harness/"),false) && out.is_err() &&
+                (out->Err_0)@ == "worktree configuration must be under .chrono-harness"@) ||
+            (under.ensures((path,".chrono-harness/"),true) &&
+                ((out.is_err() && resolve.ensures((path,),Err(out->Err_0))) ||
+                (exists|p:P| #[trigger] resolve.ensures((path,),Ok(p)) &&
+                    ((out.is_err() && read.ensures((p,),Err(out->Err_0))) ||
+                    (exists|bytes:Vec<u8>| #[trigger] read.ensures((p,),Ok(bytes)) &&
+                        decode.ensures((bytes,),out)))))),
+    },
+{
+    relative?;
+    if !under(path,".chrono-harness/") {
+        return Err("worktree configuration must be under .chrono-harness".to_string());
+    }
+    let file = resolve(path)?;
+    assert(resolve.ensures((path,),Ok(file)));
+    let bytes = read(file)?;
+    assert(read.ensures((file,),Ok(bytes)));
+    decode(bytes)
+}
+
 fn configured_inputs<E,F: FnOnce() -> Result<bool,E>>(schema: &str, decoded: bool, field: F)
     -> (out: Result<bool,E>)
     requires field.requires(()),
@@ -835,14 +864,16 @@ pub fn run(args: &[String]) -> CliOutput {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba76621e018ea7cca721bde8bc4e77371db95fd7be1fa83534caffba6d0c99e8 Use has_prefix after relative_path and read the configuration without symlink parents for parse_configuration.
+// verus-boundary cf0ef79fe7485041255305958198dc7db5d9a645004382ac3721a496434d53f5 Bind read_configuration to the native path, byte prefix, symlink check, file read and configuration parser.
 fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), String> {
-    relative_path(config_path)?;
-    if !verified_owner_publication::has_prefix(config_path.as_bytes(), b".chrono-harness/") {
-        return Err("worktree configuration must be under .chrono-harness".into());
-    }
-    let bytes = fs::read(no_symlink_parents(root, config_path)?).map_err(|e| e.to_string())?;
-    parse_configuration(bytes)
+    read_configuration(
+        config_path,
+        relative_path(config_path),
+        |path, prefix| verified_owner_publication::has_prefix(path.as_bytes(), prefix.as_bytes()),
+        |path| no_symlink_parents(root, path),
+        |path| fs::read(path).map_err(|e| e.to_string()),
+        parse_configuration,
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 21078d44690971dd4d2f0fd757204113fc08e37f15938d9006a33c6601d86e26 Use configured_inputs on raw and decoded presence, policy_fields on schema and native path observations, cleanup_input and immutable_limit before resolving registered paths.

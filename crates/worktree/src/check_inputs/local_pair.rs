@@ -3,6 +3,31 @@ use vstd::prelude::*;
 
 verus! {
 
+fn workspace_binding<'a,W,D>(root:Result<String,String>, leaf:Option<&'a str>,
+    workspace:W, digest:D) -> (out:Result<String,String>)
+    where W:FnOnce()->Result<String,String>, D:FnOnce(&'static str,String,&'a str,String)->Result<String,String>,
+    requires workspace.requires(()),
+        forall|r:String,n:&'a str,w:String| digest.requires(("chrono-input-workspace/v1",r,n,w)),
+    ensures match root {
+        Err(e) => out == Err(e),
+        Ok(r) => match leaf {
+            None => out.is_err() && (out->Err_0)@ == "workspace name"@,
+            Some(name) => (out.is_err() && workspace.ensures((),Err(out->Err_0))) ||
+                (exists|w:String| #[trigger] workspace.ensures((),Ok(w)) &&
+                    digest.ensures(("chrono-input-workspace/v1",r,name,w),out)),
+        },
+    },
+{
+    let root = root?;
+    let name = match leaf {
+        None => return Err("workspace name".to_string()),
+        Some(name) => name,
+    };
+    let directory = workspace()?;
+    assert(workspace.ensures((),Ok(directory)));
+    digest("chrono-input-workspace/v1",root,name,directory)
+}
+
 fn prior_side<F: FnOnce() -> bool>(candidate: bool, base: F) -> (side: Option<&'static str>)
     requires !candidate ==> base.requires(()),
     ensures if candidate { side == Some("candidate") } else {
@@ -292,16 +317,14 @@ mod native {
         lease: DirectoryLease,
     }
 
-    // verus-boundary 1561df4bc2d256045256cb08cb053f3a0f93f5ec45a6f8d398fb7e73cb99cc79 Serialize the root and workspace directory identities and UTF-8 leaf with the workspace schema for the native digest.
+    // verus-boundary 4866502ea5c1f908b63bd865a6b16ce72d58cb9f41198648b4801863c6be388d Bind directory identities, UTF-8 leaf and canonical JSON digest to workspace_binding.
     fn owner(root: &Path, path: &Path) -> Result<String, String> {
-        digest(&json!([
-            "chrono-input-workspace/v1",
-            directory_id(root)?,
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("workspace name")?,
-            directory_id(path)?
-        ]))
+        super::workspace_binding(
+            directory_id(root),
+            path.file_name().and_then(|name| name.to_str()),
+            || directory_id(path),
+            |schema, root, name, workspace| digest(&json!([schema, root, name, workspace])),
+        )
     }
 
     impl<'a> InputWorkspace<'a> {

@@ -298,8 +298,8 @@ pub(crate) fn relative_path(value: &str) -> Result<(), String> {
 }
 #[cfg(not(verus_keep_ghost))]
 // realpath semantics also apply to an absent leaf after a previous removal.
-// verus-boundary c2c1ed10a20db14748f23029ddb2af569a0dcdf0a2d42ce77b1266306f42b7b9 Bind the process working directory and original path to resolve_from at depth zero.
-pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
+// verus-boundary ebf78ba0c1aaea8785acb4c09f4dc7cc3346dfe6b85ab4c8c33b5978f0d4454a Bind the process working directory and original path to resolve_from at depth zero.
+pub fn physical_path(path: &Path) -> io::Result<PathBuf> {
     resolve_from(std::env::current_dir()?, path, 0)
 }
 

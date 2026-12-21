@@ -412,6 +412,17 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     let mut outside = args.clone();
     outside[4] = ".chrono-harness-other/file".into();
     reject(&outside, "configuration must be under");
+    outside[4] = "../not-a-policy".into();
+    reject(&outside, "invalid relative path");
+    outside[4] = ".chrono-harness/absent.json".into();
+    let read_error = fs::read(root.join(&outside[4])).unwrap_err().to_string();
+    reject(&outside, &read_error);
+    let link = root.join(".chrono-harness/link");
+    symlink(root, &link).unwrap();
+    for name in [".chrono-harness/link", ".chrono-harness/link/missing"] {
+        outside[4] = name.into();
+        reject(&outside, "symlink path is not allowed");
+    }
     let mut duplicate = args.clone();
     duplicate[11] = "--name".into();
     reject(&duplicate, "E_WORKTREE_ARGUMENT");
@@ -450,6 +461,47 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     outside = args.clone();
     outside[12] = ".chrono-harness/stateful/plan.json".into();
     reject(&outside, "plan must be under");
+    let manifest = ".chrono-harness/state/collection.json";
+    let input = ".chrono-harness/state/inputs/one.json";
+    for full in [false, true] {
+        let mut check = json!({"collection_manifest":manifest});
+        if full {
+            check["origin_path"] = json!(".chrono-harness/state/origin.json");
+            check["context_path"] = json!(".chrono-harness/state/context.json");
+            check["roles"] = json!({"feature":"integration"});
+        }
+        let mut host = config.clone();
+        host["check_inputs"] = check;
+        let decoded = parse(host.clone()).check_inputs.unwrap();
+        assert_eq!(decoded.collection_manifest(), manifest);
+        assert_eq!(decoded.optional_input_file(), None);
+        let wire = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            wire.get("observation_age_program").and_then(|v| v.as_str()),
+            full.then_some("chrono-judge-workflow")
+        );
+        assert!(wire.get("optional_input_file").is_none());
+        if full {
+            host["check_inputs"]["observation_age_program"] = json!("explicit");
+        }
+        host["check_inputs"]["optional_input_file"] = json!(input);
+        let decoded = parse(host.clone()).check_inputs.unwrap();
+        assert_eq!(decoded.optional_input_file(), Some(input));
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            host["check_inputs"]
+        );
+        save(&host);
+        reject(&outside, "plan must be under");
+        host["check_inputs"]["optional_input_file"] = json!(".chrono-harness/state/one.json");
+        host["check_inputs"]["collection_manifest"] = json!("other/manifest");
+        save(&host);
+        reject(&outside, "check artifact must be in");
+        host["check_inputs"]["collection_manifest"] = json!(manifest);
+        save(&host);
+        reject(&outside, "single-file input must name a file");
+    }
+    save(&config);
     for changes in [
         json!([{"path":"source","action":"retire","reason":"  "}]),
         json!([{"path":"source","action":"carry"},{"path":"source","action":"carry"}]),
@@ -464,6 +516,35 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
         );
         assert_eq!(fs::read_to_string(root.join(plan)).unwrap(), bytes);
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn initialization_resolves_aliases_even_after_a_checkout_disappears() {
+    use std::path::Path;
+    assert_eq!(
+        policy::physical_path(Path::new(".")).unwrap(),
+        std::env::current_dir().unwrap().canonicalize().unwrap()
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    let alias = root.join("alias");
+    fs::create_dir(&checkout).unwrap();
+    symlink("checkout", &alias).unwrap();
+    assert_eq!(policy::physical_path(&alias).unwrap(), checkout);
+    fs::remove_dir(&checkout).unwrap();
+    assert_eq!(policy::physical_path(&alias).unwrap(), checkout);
+    assert_eq!(
+        policy::physical_path(&alias.join("leaf")).unwrap(),
+        checkout.join("leaf")
+    );
+    symlink("cycle", root.join("cycle")).unwrap();
+    let cycle = root.join("cycle");
+    assert_eq!(
+        policy::physical_path(&cycle).unwrap_err().raw_os_error(),
+        cycle.canonicalize().unwrap_err().raw_os_error()
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]

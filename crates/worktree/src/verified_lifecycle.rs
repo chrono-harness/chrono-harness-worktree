@@ -142,6 +142,9 @@ pub use maintenance_verification::{removed_checkout, retained_reference_ancestor
 #[cfg(verus_keep_ghost)]
 #[path = "check_inputs.rs"]
 pub(crate) mod check_inputs;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::check_inputs::verify_input_identity;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::check_inputs::{
     accepts_input_entry, dedicated_input_path, full_paths_distinct, unchanged_input,
@@ -520,7 +523,8 @@ mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::document::{
-    checked_component, copy_hashed, decode, digest, file_identity, path_segment, relative_input,
+    checked_component, copy_hashed, decode, digest, file_identity, path_segment, physical_path,
+    relative_input,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
