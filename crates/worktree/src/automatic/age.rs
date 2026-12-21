@@ -58,6 +58,293 @@ pub fn reusable_release(terminal_handoff: bool, expired_source_preserved: bool, 
         None => false,
     }
 }
+
+/// Keep both the file modification time and the checkout's metadata change time.
+pub fn activity_timestamp(ns: u128) -> (out: Result<u64, &'static str>)
+    ensures if ns > u64::MAX { out == Err("activity timestamp overflow") }
+        else { out == Ok(ns as u64) },
+{
+    if ns > u64::MAX as u128 { return Err("activity timestamp overflow"); }
+    Ok(ns as u64)
+}
+
+pub fn checkout_change_nanos(seconds: i64, nanos: i64) -> (out: Result<u64, &'static str>)
+    ensures ({
+        let raw = seconds as int * 1_000_000_000 + nanos as int;
+        if 0 <= raw <= u64::MAX { out == Ok(raw as u64) }
+        else { out == Err("invalid checkout change time") }
+    }),
+{
+    let raw = seconds as i128 * 1_000_000_000 + nanos as i128;
+    if raw < 0 || raw > u64::MAX as i128 { return Err("invalid checkout change time"); }
+    Ok(raw as u64)
+}
+
+pub fn update_activity<F: FnOnce() -> Result<u64, String>>(last: u64, directory: bool,
+    parent: bool, changed: u64, modified: F) -> (out: Result<u64, String>)
+    requires modified.requires(()),
+    ensures if directory && parent { out == Ok(last) } else {
+        match out {
+            Err(e) => modified.ensures((), Err(e)),
+            Ok(v) => exists|m: u64| #[trigger] modified.ensures((), Ok(m)) &&
+                v >= last && v >= changed && v >= m && (v == last || v == changed || v == m),
+        }
+    },
+{
+    if directory && parent { return Ok(last); }
+    let m = modified()?;
+    let newer = if changed > last { changed } else { last };
+    Ok(if m > newer { m } else { newer })
+}
+
+pub fn idle_policy(kernel: bool, seconds: u64, prefix: &[u8]) -> (valid: bool)
+    ensures valid == (kernel && seconds > 0 && prefix@.len() > 0 &&
+        prefix@.last() == BRANCH_SEPARATOR),
+{
+    kernel && seconds > 0 && !prefix.is_empty() && prefix[prefix.len()-1] == BRANCH_SEPARATOR
+}
+
+pub fn clear_observation<F: FnOnce() -> Result<(), String>>(missing: bool, clear: F)
+    -> (out: Result<(), String>)
+    requires clear.requires(()),
+    ensures if missing { out == Ok(()) } else { clear.ensures((), out) },
+{
+    if missing { Ok(()) } else { clear() }
+}
+
+#[verifier::prophetic]
+pub open spec fn inspected_roots<F: Fn(usize) -> Result<Option<bool>, String>>(
+    observe: F, end: usize,
+) -> bool {
+    forall|k: usize| k < end ==> #[trigger] observe.ensures((k,), Ok(Some(false))) ||
+        observe.ensures((k,), Ok(Some(true)))
+}
+
+/// None is a disposable root. Some(true) is an observed retained file.
+/// Reaching the end with no retained file cannot suppress preservation.
+pub fn no_age_effect<F: Fn(usize) -> Result<Option<bool>, String>>(pending: bool,
+    count: usize, observe: F) -> (out: Result<bool, String>)
+    requires forall|i: usize| i < count ==> observe.requires((i,)),
+    ensures if pending { out == Ok(false) } else {
+        match out {
+            Err(e) => exists|i: usize| i < count && #[trigger] inspected_roots(observe, i)
+                && observe.ensures((i,), Err(e)),
+            Ok(found) => if found {
+                inspected_roots(observe, count) &&
+                (exists|i: usize| i < count && #[trigger] observe.ensures((i,), Ok(Some(true))))
+            } else {
+                (forall|i: usize| i < count ==> #[trigger] observe.ensures((i,), Ok(Some(false)))) ||
+                (exists|i: usize| i < count && #[trigger] inspected_roots(observe, i) &&
+                    observe.ensures((i,), Ok(None)))
+            },
+        }
+    },
+{
+    if pending { return Ok(false); }
+    let mut retained = false;
+    let mut i = 0usize;
+    while i < count
+        invariant
+            !pending, i <= count,
+            inspected_roots(observe, i),
+            forall|k: usize| k < count ==> observe.requires((k,)),
+            forall|k: usize| k < i ==> #[trigger] observe.ensures((k,), Ok(Some(false))) ||
+                observe.ensures((k,), Ok(Some(true))),
+            retained ==> exists|k: usize| k < i && #[trigger] observe.ensures((k,), Ok(Some(true))),
+            !retained ==> forall|k: usize| k < i ==> #[trigger] observe.ensures((k,), Ok(Some(false))),
+        decreases count - i,
+    {
+        match observe(i) {
+            Err(e) => {
+                assert(observe.ensures((i,), Err(e)));
+                assert(exists|k: usize| k < count && #[trigger] observe.ensures((k,), Err(e))
+                    && inspected_roots(observe, k));
+                return Err(e);
+            }
+            Ok(None) => {
+                assert(observe.ensures((i,), Ok(None)));
+                return Ok(!age_preservation_required(true, retained));
+            }
+            Ok(Some(found)) => { retained = retained || found; }
+        }
+        assert(inspected_roots(observe, (i+1) as usize));
+        i += 1;
+    }
+    Ok(!age_preservation_required(false, retained))
+}
+
+pub fn confirm_settled<S, F: FnOnce(S) -> Result<(S, bool), String>, C: FnOnce(S) -> Result<(), String>>(
+    candidate: bool, state: S, observe: F, confirm: C,
+) -> (out: Result<bool, String>)
+    requires observe.requires((state,)), forall|s: S| confirm.requires((s,)),
+    ensures if !candidate { out == Ok(false) } else {
+        (out.is_err() && observe.ensures((state,), Err(out->Err_0))) ||
+        (exists|s: S| #[trigger] observe.ensures((state,), Ok((s, false))) && out == Ok(false)) ||
+        (exists|s: S| #[trigger] observe.ensures((state,), Ok((s, true))) &&
+            ((out == Ok(true) && confirm.ensures((s,), Ok(()))) ||
+             (out.is_err() && confirm.ensures((s,), Err(out->Err_0)))))
+    },
+{
+    if !candidate { return Ok(false); }
+    let (next, clean) = observe(state)?;
+    if !clean { return Ok(false); }
+    confirm(next)?;
+    Ok(true)
+}
+
+pub fn recheck_idle<F: FnOnce() -> Result<u64, String>>(now: u64, since: Option<u64>,
+    seconds: u64, read: F) -> (out: Result<bool, String>)
+    requires read.requires(()),
+    ensures if seconds == 0 || since.is_none() ||
+        since.unwrap() as int + seconds as int * 1_000_000_000 > now as int {
+        out == Ok(false)
+    } else {
+        match out {
+            Err(e) => read.ensures((), Err(e)),
+            Ok(due) => exists|last: u64| #[trigger] read.ensures((), Ok(last)) &&
+                due == (last as int + seconds as int * 1_000_000_000 <= now as int),
+        }
+    },
+{
+    if !idle_due(now, since, 0, seconds) { return Ok(false); }
+    let last = read()?;
+    Ok(idle_due(now, since, last, seconds))
+}
+
+pub fn git_activity<F: FnOnce() -> Result<u64, String>, E: FnOnce() -> String>(
+    last: u64, name: &str, file: bool, missing: bool, read: F, unknown: E,
+) -> (out: Result<u64, String>)
+    requires read.requires(()), unknown.requires(()),
+    ensures if file { match out {
+        Err(e) => read.ensures((), Err(e)),
+        Ok(v) => exists|m: u64| #[trigger] read.ensures((), Ok(m)) &&
+            v == if m > last { m } else { last },
+    }} else if missing && name@ != "HEAD"@ { out == Ok(last) }
+        else { out.is_err() && unknown.ensures((), out->Err_0) },
+{
+    if file {
+        let current = read()?;
+        Ok(if current > last { current } else { last })
+    } else if missing && name != "HEAD" { Ok(last) }
+    else { Err(unknown()) }
+}
+
+pub fn index_record<F: FnOnce() -> bool>(stage: &str, mode: &str, insert: F) -> (valid: bool)
+    requires insert.requires(()),
+    ensures if stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ ||
+        mode@ == "120000"@) { insert.ensures((), valid) } else { !valid },
+{
+    stage == "0" && (mode == "100644" || mode == "100755" || mode == "120000") && insert()
+}
+
+pub fn store_snapshot<S, F, G>(state: S, unchanged: bool, existing: F, new_tree: G)
+    -> (out: Result<String, String>)
+    where F: FnOnce(S) -> Result<String, String>, G: FnOnce(S) -> Result<String, String>
+    requires existing.requires((state,)), new_tree.requires((state,)),
+    ensures if unchanged { existing.ensures((state,), out) } else { new_tree.ensures((state,), out) },
+{
+    if unchanged { existing(state) } else { new_tree(state) }
+}
+
+pub fn blob_output<F: FnOnce() -> String>(code: i32, bytes: Vec<u8>, error: F)
+    -> (out: Result<Vec<u8>, String>)
+    requires error.requires(()),
+    ensures if code == 0 { out == Ok(bytes) } else { out.is_err() && error.ensures((), out->Err_0) },
+{
+    if code == 0 { Ok(bytes) } else { Err(error()) }
+}
+
+pub fn source_metadata<M, E>(read: Result<M, (bool, E)>, staged: bool)
+    -> (out: Result<Option<M>, E>)
+    ensures out == match read {
+        Ok(m) => Ok(Some(m)),
+        Err((missing, e)) => if missing && staged { Ok(None) } else { Err(e) },
+    },
+{
+    match read {
+        Ok(m) => Ok(Some(m)),
+        Err((missing, e)) => if missing && staged { Ok(None) } else { Err(e) },
+    }
+}
+
+pub fn working_mode(link: bool, file: bool, executable: bool)
+    -> (out: Result<&'static str, &'static str>)
+    ensures out == if link { Ok("120000") }
+        else if !file { Err("non-source object requires original checkout") }
+        else if executable { Ok("100755") } else { Ok("100644") },
+{
+    if link { Ok("120000") }
+    else if !file { Err("non-source object requires original checkout") }
+    else if executable { Ok("100755") } else { Ok("100644") }
+}
+
+pub fn same_open_file(file: bool, dev: u64, ino: u64, opened_dev: u64, opened_ino: u64)
+    -> (same: bool)
+    ensures same == (file && dev == opened_dev && ino == opened_ino),
+{
+    file && dev == opened_dev && ino == opened_ino
+}
+
+pub fn working_oid<F: FnOnce() -> String, W: FnOnce() -> Result<String, String>>(
+    matched: Option<String>, preserved: bool, changed: F, write: W,
+) -> (out: Result<String, String>)
+    requires changed.requires(()), write.requires(()),
+    ensures match matched {
+        Some(oid) => out == Ok(oid),
+        None => if preserved { out.is_err() && changed.ensures((), out->Err_0) }
+            else { write.ensures((), out) },
+    },
+{
+    if let Some(oid) = matched { return Ok(oid); }
+    if preserved { return Err(changed()); }
+    write()
+}
+
+pub fn verify_snapshot<F: FnOnce() -> Result<bool, String>>(same_index: bool, working: F)
+    -> (out: Result<(), String>)
+    requires working.requires(()),
+    ensures if !same_index { out.is_err() && out->Err_0@ == "original index changed after preservation"@ }
+        else { match out {
+            Ok(()) => working.ensures((), Ok(true)),
+            Err(e) => working.ensures((), Err(e)) || (working.ensures((), Ok(false)) &&
+                e@ == "working source changed after preservation"@),
+        }},
+{
+    if !same_index { return Err("original index changed after preservation".to_string()); }
+    if !working()? { return Err("working source changed after preservation".to_string()); }
+    Ok(())
+}
+
+/// The lookup only authorizes compare-and-create for an absent direct ref.
+pub fn branch_lookup<F: FnOnce() -> Result<i32, String>, E: FnOnce(i32) -> String>(
+    symbolic_exit: i32, lookup: F, error: E,
+) -> (out: Result<bool, String>)
+    requires lookup.requires(()), forall|n: i32| error.requires((n,)),
+    ensures if symbolic_exit != 1 { out.is_err() && out->Err_0@ ==
+        "source custody requires a direct retained branch"@ }
+        else { match out {
+            Ok(create) => lookup.ensures((), Ok(if create { 1i32 } else { 0i32 })),
+            Err(e) => lookup.ensures((), Err(e)) || (exists|n: i32| n != 0 && n != 1 &&
+                #[trigger] lookup.ensures((), Ok(n)) && error.ensures((n,), e)),
+        }},
+{
+    if symbolic_exit != 1 { return Err("source custody requires a direct retained branch".to_string()); }
+    match lookup()? { 1 => Ok(true), 0 => Ok(false), n => Err(error(n)) }
+}
+
+pub fn direct_commit<F: FnOnce() -> Result<bool, String>>(code: i32, matches: F)
+    -> (out: Result<bool, String>)
+    requires matches.requires(()),
+    ensures if code == 1 { matches.ensures((), out) } else { out == Ok(false) },
+{
+    if code == 1 { matches() } else { Ok(false) }
+}
+
+pub fn retained_identity(expected: &str, observed: &str) -> (same: bool)
+    ensures same == (expected@ == observed@),
+{
+    expected == observed
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -66,40 +353,56 @@ use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1af13896f940779fa6921d101ee07925aaad71733eb8a3c2c94da21a0a906bf1 Convert the native SystemTime duration through activity_timestamp with checked narrowing.
 fn nanos(time: SystemTime) -> Result<u64, String> {
-    time.duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos()
-        .try_into()
-        .map_err(|_| "activity timestamp overflow".into())
+    activity_timestamp(
+        time.duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos(),
+    )
+    .map_err(String::from)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b5308ba17bf135b0993f801a03e048071a7cdcebebebef50aba621b33b61dc4 Enter activity with no suppressed disposal parents.
 pub fn last_write(root: &Path) -> Result<u64, String> {
     activity(root, &BTreeSet::new())
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn activity(root: &Path, disposal_parents: &BTreeSet<PathBuf>) -> Result<u64, String> {
+// verus-boundary 214f93ef143939028065b372cd664a331d702a07a74844df7917fd9059cd6507 Drive scan_tree and walk_directory from lstat and ReadDir, using checkout_change_nanos and update_activity for each entry.
+pub fn activity(root: &Path, disposal_parents: &BTreeSet<PathBuf>) -> Result<u64, String> {
+    use super::producer::rolling::scan_tree;
+    use super::retirement::{Entries, walk_directory};
+    use crate::artifact_disposal::Batches;
     use std::os::unix::fs::MetadataExt;
-    let mut stack = vec![root.to_owned()];
-    let mut last = 0;
-    while let Some(path) = stack.pop() {
+    scan_tree(Batches(vec![vec![root.to_owned()]]), 0u64, |last, path| {
         let m = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let changed = u64::try_from(m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128)
-            .map_err(|_| "invalid checkout change time")?;
-        if !m.is_dir() || !disposal_parents.contains(&path) {
-            last = last
-                .max(changed)
-                .max(nanos(m.modified().map_err(|e| e.to_string())?)?);
-        }
-        if m.is_dir() {
-            for item in fs::read_dir(&path).map_err(|e| e.to_string())? {
-                stack.push(item.map_err(|e| e.to_string())?.path());
-            }
-        }
-    }
-    Ok(last)
+        let changed = checkout_change_nanos(m.ctime(), m.ctime_nsec())?;
+        let last = update_activity(
+            last,
+            m.is_dir(),
+            m.is_dir() && disposal_parents.contains(&path),
+            changed,
+            || nanos(m.modified().map_err(|e| e.to_string())?),
+        )?;
+        // Excluding a removed output's parent timestamp must not hide its remaining children.
+        let children = if m.is_dir() {
+            let entries = fs::read_dir(&path).map_err(|e| e.to_string())?;
+            Some(walk_directory(
+                Entries(entries),
+                Vec::new(),
+                |mut paths, entry| {
+                    paths.push(entry.map_err(|e| e.to_string())?.path());
+                    Ok(paths)
+                },
+            )?)
+        } else {
+            None
+        };
+        Ok::<_, String>(Some((last, children)))
+    })?
+    .ok_or_else(|| "activity scan interrupted".into())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -118,12 +421,13 @@ pub(super) enum AgePolicy {
 }
 #[cfg(not(verus_keep_ghost))]
 impl AgePolicy {
+    // verus-boundary 4041f523c05b4f14d0ea261bc4162667b072dd0f3d83399d09f17906d24e4be8 Decode the native AgePolicy, apply idle_policy or admits_age_policy and validate the registered relative path.
     pub(super) fn validate(&self, kernel: bool) -> Result<(), String> {
         let prefix = self.prefix();
         let valid = match self {
             Self::Idle {
                 idle_after_seconds, ..
-            } => kernel && *idle_after_seconds > 0 && prefix.ends_with('/'),
+            } => idle_policy(kernel, *idle_after_seconds, prefix.as_bytes()),
             Self::Created {
                 reuse_after_seconds,
                 delete_after_seconds,
@@ -143,6 +447,7 @@ impl AgePolicy {
         }
         relative_path(prefix.trim_end_matches('/'))
     }
+    // verus-boundary b308579b089345116ca5d5a27d36bdc99704d900ea74d9aad34267da614174f7 Borrow the configured branch namespace from the native untagged AgePolicy variant.
     fn prefix(&self) -> &str {
         match self {
             Self::Idle {
@@ -157,15 +462,26 @@ impl AgePolicy {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+struct AgeRows<I>(I);
+#[cfg(not(verus_keep_ghost))]
+impl<T, I: Iterator<Item = T>> super::retirement::DirectoryRows<T> for AgeRows<I> {
+    // verus-boundary 1d882615c480c5db5f28ea7ae1ed633e303f74f9e173257d1f53d2ec01887946 Pull one ordered row from a native Git or map iterator for walk_directory.
+    fn next_row(&mut self) -> Option<T> {
+        self.0.next()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 371f4774d16adcee907c7b24020d4fcb9b42923b67ca847d7682deb0860e20e8 Use walk_directory and index_record with parsed Git fields, full_oid and actual duplicate detection.
 pub fn read_index(raw: &[u8]) -> Result<facts::Tree, String> {
-    let mut tree = facts::Tree::new();
-    for row in facts::records(raw)? {
-        let ([mode, oid, stage], name) = facts::fields(row, "index")?;
-        facts::full_oid(oid)?;
-        if stage != "0"
-            || !matches!(mode, "100644" | "100755" | "120000")
-            || tree
-                .insert(
+    super::retirement::walk_directory(
+        AgeRows(facts::records(raw)?),
+        facts::Tree::new(),
+        |mut tree, row| {
+            let ([mode, oid, stage], name) = facts::fields(row, "index")?;
+            facts::full_oid(oid)?;
+            if !index_record(stage, mode, || {
+                tree.insert(
                     name.into(),
                     facts::Entry {
                         mode: mode.into(),
@@ -173,32 +489,44 @@ pub fn read_index(raw: &[u8]) -> Result<facts::Tree, String> {
                         oid: oid.into(),
                     },
                 )
-                .is_some()
-        {
-            return Err("unresolved or unsupported index; preserve original checkout".into());
-        }
-    }
-    Ok(tree)
+                .is_none()
+            }) {
+                return Err("unresolved or unsupported index; preserve original checkout".into());
+            }
+            Ok(tree)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary de0d4724c86425cae169b640f7d03dd7f4944b508d3d686a03a956c8ef89a817 Compare native trees and use store_snapshot and walk_directory for object reuse or writing.
 fn store_tree(
     r: &mut Runner,
     root: &Path,
     files: &facts::Tree,
     head: &str,
 ) -> Result<String, String> {
-    if r.tree(root, head)?.as_ref() == files {
-        return r.oid(root, &format!("{head}^{{tree}}"));
-    }
-    let mut tree = crate::host_cleanup::Directory::default();
-    for (name, entry) in files {
-        tree.insert(name, &entry.mode, &entry.oid)?;
-    }
-    tree.store(r, root)
+    let unchanged = r.tree(root, head)?.as_ref() == files;
+    store_snapshot(
+        r,
+        unchanged,
+        |r| r.oid(root, &format!("{head}^{{tree}}")),
+        |r| {
+            let tree = super::retirement::walk_directory(
+                AgeRows(files.iter()),
+                crate::host_cleanup::Directory::default(),
+                |mut tree, (name, entry)| {
+                    tree.insert(name, &entry.mode, &entry.oid)?;
+                    Ok(tree)
+                },
+            )?;
+            tree.store(r, root)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7a6e653606a62a055c1a8c49f76791a13df4f4ec423fa2a80c16dfa2c7a4bf83 Route Git requests for snapshot, checking command status with blob_output.
 fn working_tree(
     r: &mut Runner,
     root: &Path,
@@ -209,10 +537,9 @@ fn working_tree(
     snapshot(root, config, staged, expected, |args, input| {
         if let Some(bytes) = input {
             let output = r.input(root, args, bytes)?;
-            if output.exit_code != 0 {
-                return Err(format!("working blob write failed: {}", output.stderr));
-            }
-            Ok(output.stdout_bytes)
+            blob_output(output.exit_code, output.stdout_bytes, || {
+                format!("working blob write failed: {}", output.stderr)
+            })
         } else {
             r.literal_inventory(root, args)
         }
@@ -220,6 +547,7 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 77086d7a2812be0371452b977ceda93e32a651be8f6fe37ba9f64844e0caa6ae Bind walk_directory, source_metadata, working_mode, working_oid, same_open_file and equal_bytes to Git and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
@@ -242,88 +570,91 @@ pub fn snapshot(
         return Err("unregistered ignored files require their original checkout".into());
     }
     paths.extend(staged.keys().cloned());
-    let mut tree = facts::Tree::new();
-    for name in paths {
-        if let Some((parent, _)) = name.rsplit_once('/') {
-            no_symlink_parents(root, parent)?;
-        }
-        let path = root.join(&name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && staged.contains_key(&name) => {
-                continue;
+    let (tree, _) = super::retirement::walk_directory(
+        AgeRows(paths.into_iter()),
+        (facts::Tree::new(), &mut git),
+        |(mut tree, git), name| {
+            if let Some((parent, _)) = name.rsplit_once('/') {
+                no_symlink_parents(root, parent)?;
             }
-            Err(e) => return Err(e.to_string()),
-            Ok(meta) => meta,
-        };
-        let mode = if metadata.is_symlink() {
-            "120000"
-        } else if !metadata.is_file() {
-            return Err("non-source object requires original checkout".into());
-        } else if metadata.mode() & 0o100 != 0 {
-            "100755"
-        } else {
-            "100644"
-        };
-        let existing = expected.unwrap_or(staged).get(&name);
-        let matched = match existing {
-            Some(entry) if facts::matches(root, &name, entry)? => Some(entry),
-            _ => None,
-        };
-        let oid = if let Some(entry) = matched {
-            entry.oid.clone()
-        } else if expected.is_some() {
-            return Err(format!(
-                "working file changed after preservation at {name:?}"
-            ));
-        } else {
-            let mut bytes = Vec::new();
-            if metadata.is_symlink() {
-                bytes = fs::read_link(&path)
-                    .map_err(|e| e.to_string())?
-                    .as_os_str()
-                    .as_bytes()
-                    .to_vec();
-            } else {
-                let mut file = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&path)
-                    .map_err(|e| e.to_string())?;
-                let opened = file.metadata().map_err(|e| e.to_string())?;
-                if !opened.is_file()
-                    || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
-                {
-                    return Err("working file replaced during preservation".into());
-                }
-                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            }
-            let output = git(
-                &["hash-object", "-w", "--no-filters", "--stdin"],
-                Some(&bytes),
+            let path = root.join(&name);
+            let read = fs::symlink_metadata(&path)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+            let staged_missing = read.is_err() && staged.contains_key(&name);
+            let Some(metadata) = source_metadata(read, staged_missing)? else {
+                return Ok((tree, git));
+            };
+            let mode = working_mode(
+                metadata.is_symlink(),
+                metadata.is_file(),
+                metadata.mode() & 0o100 != 0,
             )?;
-            let oid = String::from_utf8(output)
-                .map_err(|e| e.to_string())?
-                .trim()
-                .to_owned();
-            facts::full_oid(&oid)?;
-            if git(&["cat-file", "blob", &oid], None)? != bytes {
-                return Err("working blob readback differs".into());
-            }
-            oid
-        };
-        tree.insert(
-            name,
-            facts::Entry {
-                kind: "blob".into(),
-                mode: mode.into(),
-                oid,
-            },
-        );
-    }
+            let existing = expected.unwrap_or(staged).get(&name);
+            let matched = match existing {
+                Some(entry) if facts::matches(root, &name, entry)? => Some(entry),
+                _ => None,
+            };
+            let oid = working_oid(
+                matched.map(|entry| entry.oid.clone()),
+                expected.is_some(),
+                || format!("working file changed after preservation at {name:?}"),
+                || {
+                    let mut bytes = Vec::new();
+                    if metadata.is_symlink() {
+                        bytes = fs::read_link(&path)
+                            .map_err(|e| e.to_string())?
+                            .as_os_str()
+                            .as_bytes()
+                            .to_vec();
+                    } else {
+                        let mut file = fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(&path)
+                            .map_err(|e| e.to_string())?;
+                        let opened = file.metadata().map_err(|e| e.to_string())?;
+                        if !same_open_file(
+                            opened.is_file(),
+                            metadata.dev(),
+                            metadata.ino(),
+                            opened.dev(),
+                            opened.ino(),
+                        ) {
+                            return Err("working file replaced during preservation".into());
+                        }
+                        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    }
+                    let output = git(
+                        &["hash-object", "-w", "--no-filters", "--stdin"],
+                        Some(&bytes),
+                    )?;
+                    let oid = String::from_utf8(output)
+                        .map_err(|e| e.to_string())?
+                        .trim()
+                        .to_owned();
+                    facts::full_oid(&oid)?;
+                    if !facts::equal_bytes(&git(&["cat-file", "blob", &oid], None)?, &bytes) {
+                        return Err("working blob readback differs".into());
+                    }
+                    Ok(oid)
+                },
+            )?;
+            tree.insert(
+                name,
+                facts::Entry {
+                    kind: "blob".into(),
+                    mode: mode.into(),
+                    oid,
+                },
+            );
+            Ok((tree, git))
+        },
+    )?;
     Ok(tree)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d1d07213a4d1114cd72ec728ab5e0b4544836df123b7c89de02f7712e9bdf82d Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
 fn verify_source(
     r: &mut Runner,
     target: &Path,
@@ -336,52 +667,65 @@ fn verify_source(
         facts::full_oid(id)?;
         facts::parse_tree(&r.git(target, &["ls-tree", "-r", "-z", id])?)
     };
-    if index != read(r, "index_commit")? {
-        return Err("original index changed after preservation".into());
-    }
-    let source = read(r, "head")?;
-    if working_tree(r, target, config, &index, Some(&source))? != source {
-        return Err("working source changed after preservation".into());
-    }
-    Ok(())
+    verify_snapshot(index == read(r, "index_commit")?, || {
+        let source = read(r, "head")?;
+        Ok(working_tree(r, target, config, &index, Some(&source))? == source)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // verus-boundary 2b3873fccd81b625c0165aff79e8410a0a13aced85ea64c5853475c7b40a7b5f Replay required refs and trees with direct_commit and retained_identity over observed Git values.
     fn verify_age_refs(&self, r: &mut Runner, saved: &Value) -> Result<(), String> {
         let root = &self.inputs.policy.coordinator_root;
-        let mut refs = saved["reflog_refs"]
+        let refs = saved["reflog_refs"]
             .as_object()
             .ok_or("missing retained history")?
             .clone();
-        for (reference, commit) in [
+        let required = [
             ("original_ref", "original_head"),
             ("index_ref", "index_commit"),
             ("retained_ref", "head"),
-        ] {
-            let name = saved[reference].as_str().ok_or("missing recovery ref")?;
-            refs.insert(name.into(), saved[commit].clone());
-        }
-        for (name, oid) in refs {
-            if r.command(root, &["symbolic-ref", "--quiet", &name])?
-                .exit_code
-                != 1
-                || r.oid(root, &name)? != oid.as_str().ok_or("missing recovery commit")?
-            {
-                return Err("retained branch changed before retirement".into());
-            }
-        }
-        for (commit, tree) in [("index_commit", "index_tree"), ("head", "working_tree")] {
+        ];
+        let refs =
+            crate::verified_lifecycle::replay_entries(refs, required.len(), |mut refs, i| {
+                let (reference, commit) = required[i];
+                let name = saved[reference].as_str().ok_or("missing recovery ref")?;
+                refs.insert(name.into(), saved[commit].clone());
+                Ok::<_, String>(refs)
+            })?;
+        let r =
+            super::retirement::walk_directory(AgeRows(refs.into_iter()), r, |r, (name, oid)| {
+                let code = r
+                    .command(root, &["symbolic-ref", "--quiet", &name])?
+                    .exit_code;
+                if !direct_commit(code, || {
+                    let observed = r.oid(root, &name)?;
+                    Ok(retained_identity(
+                        oid.as_str().ok_or("missing recovery commit")?,
+                        &observed,
+                    ))
+                })? {
+                    return Err("retained branch changed before retirement".into());
+                }
+                Ok(r)
+            })?;
+        let trees = [("index_commit", "index_tree"), ("head", "working_tree")];
+        crate::verified_lifecycle::recover_entries(r, trees.len(), |r, i| {
+            let (commit, tree) = trees[i];
             let id = saved[commit].as_str().ok_or("missing recovery commit")?;
-            if r.oid(root, &format!("{id}^{{tree}}"))?
-                != saved[tree].as_str().ok_or("missing recovery tree")?
-            {
+            let observed = r.oid(root, &format!("{id}^{{tree}}"))?;
+            if !retained_identity(
+                saved[tree].as_str().ok_or("missing recovery tree")?,
+                &observed,
+            ) {
                 return Err("retained commit tree mismatch".into());
             }
-        }
-        Ok(())
+            Ok(r)
+        })
     }
 
+    // verus-boundary 2b54edcfa329ce9d8f86b7a65dedad6cb883f8d248684bc0920a41acdd182634 Feed actual ownership, coordinator, clock and status fields to observe_idle_mode.
     pub(super) fn idle_mode(&self, e: &Entry) -> bool {
         crate::verified_lifecycle::observe_idle_mode(
             e.cache_only,
@@ -391,14 +735,18 @@ impl Manager {
         )
     }
 
+    // verus-boundary 1ad85347d265d8aa23afd42de865730b53424feba2eaa25bf6ce9b78c1b149be Use clear_observation to persist only an existing idle observation reset.
     pub(super) fn reset_idle(&mut self, i: usize) -> Result<(), String> {
-        if !self.ledger.entries[i].enrollment["idle_observation"].is_null() {
-            self.ledger.entries[i].enrollment["idle_observation"] = Value::Null;
-            self.save()?;
-        }
-        Ok(())
+        clear_observation(
+            self.ledger.entries[i].enrollment["idle_observation"].is_null(),
+            || {
+                self.ledger.entries[i].enrollment["idle_observation"] = Value::Null;
+                self.save()
+            },
+        )
     }
 
+    // verus-boundary 74e7e17811a57b981d02af3d9467ea009e065111c9abe0143f5bd32892ed4bc6 Read the lease, Git lock and attachment for original_idle_lock and idle_observation, then persist or recheck age.
     pub(super) fn observe_idle(
         &mut self,
         r: &mut Runner,
@@ -442,43 +790,45 @@ impl Manager {
     // Sufficient evidence that this attempt has no physical effect. Probe only
     // declared roots and one immediate retained entry per root; other layouts
     // continue through the original preservation and retirement implementation.
+    // verus-boundary 8ba126ef54eb918e2977997be4a9dfb6c5d400339cb5e9cf1d63a4c55d0b858f Supply each declared artifact and its first physical entry to no_age_effect, including missing paths and read failures.
     fn age_has_no_effect(&self, e: &Entry) -> Result<bool, String> {
-        if e.cache_attempts.last().is_some_and(|a| a.receipt.is_none()) {
-            return Ok(false);
-        }
-        let mut retained_file = false;
-        for artifact in &self.inputs.policy.artifacts {
+        let artifacts = &self.inputs.policy.artifacts;
+        let pending = e.cache_attempts.last().is_some_and(|a| a.receipt.is_none());
+        no_age_effect(pending, artifacts.len(), |i| {
+            let artifact = &artifacts[i];
             let path = no_symlink_parents(&e.path, artifact.path.trim_end_matches('/'))?;
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(false));
+                }
                 Err(error) => return Err(error.to_string()),
             };
             if select_artifact(&artifact.disposition, true, false) {
-                return Ok(!age_preservation_required(true, retained_file));
+                return Ok(None);
             }
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
                 return Err(
                     "retained age artifact is not a physical directory; preserve it".into(),
                 );
             }
-            if let Some(entry) = fs::read_dir(&path)
-                .map_err(|error| error.to_string())?
+            let first = fs::read_dir(&path)
+                .map_err(|e| e.to_string())?
                 .next()
                 .transpose()
-                .map_err(|error| error.to_string())?
-            {
-                retained_file |= entry
-                    .file_type()
-                    .map_err(|error| error.to_string())?
-                    .is_file();
-            }
-        }
-        Ok(!age_preservation_required(false, retained_file))
+                .map_err(|e| e.to_string())?;
+            let file = first
+                .map(|entry| entry.file_type())
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .is_some_and(|kind| kind.is_file());
+            Ok(Some(file))
+        })
     }
 
     // A previous clean pass does not cover a later change to the checkout.
     // Recheck current roots and the same attachment under its enrollment lease.
+    // verus-boundary 80a97258444e92e28ab2b2b3749ec06ab4dc200151025e2c55bef0890e916deb Supply attempts and ownership to settled_age_candidate and run confirm_settled with birth, Git and lease rechecks.
     pub(super) fn observe_settled_age(
         &mut self,
         r: &mut Runner,
@@ -486,27 +836,36 @@ impl Manager {
         lease: &Lease,
     ) -> Result<bool, String> {
         let e = &self.ledger.entries[i];
-        if !crate::verified_lifecycle::settled_age_candidate(
+        let candidate = crate::verified_lifecycle::settled_age_candidate(
             &e.status,
             e.ownership.as_ref().map(|owner| owner.cache_pending),
             e.cleanup.as_ref().map(|progress| &progress.stage),
-            e.attempts.iter().any(|attempt| attempt.receipt.is_none()),
-        ) || !self.age_has_no_effect(e)?
-        {
-            return Ok(false);
-        }
-        self.reconcile_birth(r, i, lease)?;
-        let e = &self.ledger.entries[i];
-        let head = r.oid(&e.path, "HEAD")?;
-        self.check_entry(r, e, &head, None)?;
-        lease.stable()?;
-        Ok(true)
+            super::producer::loaded_index(e.attempts.len(), |j| e.attempts[j].receipt.is_none())
+                .is_some(),
+        );
+        confirm_settled(
+            candidate,
+            self,
+            |manager| {
+                let clean = manager.age_has_no_effect(&manager.ledger.entries[i])?;
+                Ok((manager, clean))
+            },
+            |manager| {
+                manager.reconcile_birth(r, i, lease)?;
+                let e = &manager.ledger.entries[i];
+                let head = r.oid(&e.path, "HEAD")?;
+                manager.check_entry(r, e, &head, None)?;
+                lease.stable()
+            },
+        )
     }
 
+    // verus-boundary d1e479dfefa12f17c02ab147c4ca14569d971ff797125d47c32ff1bafefb3f1f Invoke age_after_disposals before any output has been removed.
     pub(super) fn age_eligible(&self, e: &Entry, deleting: bool) -> Result<bool, String> {
         self.age_after_disposals(e, deleting, &[])
     }
 
+    // verus-boundary a6db53cafc19dc5db088c1c4d3ec47195970b7db30bcb89cde5cb847bf3f523d Replay Git markers and deleted outputs, bind recheck_idle and git_activity to metadata or use age_window_passed for creation age.
     pub(super) fn age_after_disposals(
         &self,
         e: &Entry,
@@ -522,7 +881,8 @@ impl Manager {
         ) {
             return Ok(false);
         }
-        for marker in [
+        use crate::verified_lifecycle::replay_entries;
+        let markers = [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
@@ -531,42 +891,47 @@ impl Manager {
             "BISECT_START",
             "sequencer",
             "index.lock",
-        ] {
+        ];
+        replay_entries((), markers.len(), |(), i| {
+            let marker = markers[i];
             if !super::retirement::absent(&e.attachment.metadata.join(marker))? {
                 return Err(format!("unfinished Git operation: {marker}"));
             }
-        }
+            Ok(())
+        })?;
         let (reuse, delete) = match policy {
             AgePolicy::Idle {
                 idle_after_seconds, ..
             } => {
                 let since = e.enrollment["idle_observation"]["since_ns"].as_u64();
                 let now = nanos(SystemTime::now())?;
-                if !idle_due(now, since, 0, *idle_after_seconds) {
-                    return Ok(false);
-                }
-                // Removing an artifact changes its immediate parent. Recheck
-                // every child, including files added during this attempt.
-                let mut parents = BTreeSet::new();
-                for path in initial {
-                    if super::retirement::absent(path)? {
-                        parents.insert(path.parent().ok_or("missing output parent")?.to_owned());
-                    }
-                }
-                let mut last = activity(&e.path, &parents)?;
-                for name in ["HEAD", "index", "logs/HEAD"] {
-                    let path = e.attachment.metadata.join(name);
-                    match fs::symlink_metadata(&path) {
-                        Ok(m) if m.is_file() => last = last.max(last_write(&path)?),
-                        Err(err)
-                            if err.kind() == std::io::ErrorKind::NotFound && name != "HEAD" =>
-                        {
-                            ()
-                        }
-                        _ => return Err(format!("unknown Git activity at {name}")),
-                    }
-                }
-                return Ok(idle_due(now, since, last, *idle_after_seconds));
+                return recheck_idle(now, since, *idle_after_seconds, || {
+                    let parents =
+                        replay_entries(BTreeSet::new(), initial.len(), |mut parents, i| {
+                            let path = &initial[i];
+                            if super::retirement::absent(path)? {
+                                parents.insert(
+                                    path.parent().ok_or("missing output parent")?.to_owned(),
+                                );
+                            }
+                            Ok::<_, String>(parents)
+                        })?;
+                    let last = activity(&e.path, &parents)?;
+                    let names = ["HEAD", "index", "logs/HEAD"];
+                    replay_entries(last, names.len(), |last, i| {
+                        let name = names[i];
+                        let path = e.attachment.metadata.join(name);
+                        let meta = fs::symlink_metadata(&path);
+                        git_activity(
+                            last,
+                            name,
+                            meta.as_ref().is_ok_and(|m| m.is_file()),
+                            meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                            || last_write(&path),
+                            || format!("unknown Git activity at {name}"),
+                        )
+                    })
+                });
             }
             AgePolicy::Created {
                 reuse_after_seconds,
@@ -584,34 +949,36 @@ impl Manager {
         Ok(age_window_passed(age.as_nanos(), reuse, delete, deleting))
     }
 
+    // verus-boundary 15f131828b1e30dc2d5feb3a9474cfabcaa1de61e84a35c8fd7df9cafd51f2b7 Use branch_lookup and retained_identity for direct-ref admission, Git compare-and-create and final readback.
     fn retained_branch(&self, r: &mut Runner, reference: &str, commit: &str) -> Result<(), String> {
         let root = &self.inputs.policy.coordinator_root;
         r.git(root, &["check-ref-format", reference])?;
         // Never overwrite another owner's branch or follow a symbolic ref.
-        if r.command(root, &["symbolic-ref", "--quiet", reference])?
-            .exit_code
-            != 1
-        {
-            return Err("source custody requires a direct retained branch".into());
+        let symbolic = r
+            .command(root, &["symbolic-ref", "--quiet", reference])?
+            .exit_code;
+        if branch_lookup(
+            symbolic,
+            || {
+                Ok(
+                    r.command(root, &["show-ref", "--verify", "--quiet", reference])?
+                        .exit_code,
+                )
+            },
+            |n| format!("source branch lookup exited {n}"),
+        )? {
+            r.git(
+                root,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    reference,
+                    commit,
+                    &"0".repeat(commit.len()),
+                ],
+            )?;
         }
-        let found = r.command(root, &["show-ref", "--verify", "--quiet", reference])?;
-        match found.exit_code {
-            1 => {
-                r.git(
-                    root,
-                    &[
-                        "update-ref",
-                        "--no-deref",
-                        reference,
-                        commit,
-                        &"0".repeat(commit.len()),
-                    ],
-                )?;
-            }
-            0 => (),
-            n => return Err(format!("source branch lookup exited {n}")),
-        }
-        if r.oid(root, reference)? != commit {
+        if !retained_identity(commit, &r.oid(root, reference)?) {
             return Err("retained source branch changed".into());
         }
         Ok(())
@@ -1012,13 +1379,13 @@ impl Manager {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 81420bf185172749a4eee02a1c22e5972bb6e99e7bd1e8607afa1d54c15c5e15 Use replay_entries over symlink-safe paths with actual retirement absence probes.
 pub(super) fn existing_outputs(root: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
-    let mut outputs = Vec::new();
-    for name in names {
-        let path = no_symlink_parents(root, name.trim_end_matches('/'))?;
+    crate::verified_lifecycle::replay_entries(Vec::new(), names.len(), |mut outputs, i| {
+        let path = no_symlink_parents(root, names[i].trim_end_matches('/'))?;
         if !super::retirement::absent(&path)? {
             outputs.push(path);
         }
-    }
-    Ok(outputs)
+        Ok(outputs)
+    })
 }
