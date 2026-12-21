@@ -1,5 +1,7 @@
 //! Opt-in lifecycle cleanup with explicit terminal and kernel-quiescent cache phases.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::facts;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -111,6 +113,33 @@ fn bootstrap_adopted(schema:bool,participation:bool) -> (ok:bool)
     ensures ok==(schema && participation),
 { schema && participation }
 
+fn bootstrap_bytes(local:&[u8], committed:Result<Vec<u8>,String>, mismatch:&str)
+    -> (out:Result<(),String>)
+    ensures match committed {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(bytes)=>if local@==bytes@ {out.is_ok()} else {out.is_err() && out->Err_0@==mismatch@},
+    },
+{
+    let bytes=committed?;
+    if facts::equal_bytes(local,&bytes) {Ok(())} else {Err(mismatch.to_string())}
+}
+
+fn bootstrap_argv<'a>(script:&'a str,root:&'a str,policy:&'a str) -> (out:Vec<&'a str>)
+    ensures out@==seq![script,root,policy],
+{
+    let mut argv=Vec::new();
+    argv.push(script);
+    argv.push(root);
+    argv.push(policy);
+    argv
+}
+
+fn attachment_from_git<T,F:FnOnce(String)->Result<T,String>>(metadata:Result<String,String>,bind:F)
+    -> (out:Result<T,String>)
+    requires metadata.is_ok() ==> bind.requires((metadata->Ok_0,)),
+    ensures match metadata { Err(e)=>out==Err::<T,String>(e), Ok(m)=>bind.ensures((m,),out) },
+{ bind(metadata?) }
+
 fn canonical_adopted(operation:&str,argv:&[String]) -> (ok:bool)
     ensures ok==(operation@=="worktree.check"@ && argv@.len()==1 && argv@[0]@=="check"@),
 { operation=="worktree.check" && argv.len()==1 && argv[0].as_str()=="check" }
@@ -143,6 +172,37 @@ pub fn removal_action(cleaned:bool,absent:bool,removed:bool,unattempted:bool) ->
 fn admitted_attempt(path:bool,token:bool,terminal:bool) -> (valid:bool)
     ensures valid==(path && token && terminal),
 { path && token && terminal }
+
+// Both publication and recovery must leave the pending record intact on rejection.
+pub fn record_disposal<O,E,A,F:FnOnce()->Result<u64,String>>(
+    owner:Option<O>, enrollment:Option<E>, existing:bool, attempts:&mut Vec<A>,
+    attempt:A, status:&mut String, disposed_at:&mut Option<u64>, clock:F,
+) -> (out:Result<(O,E),String>)
+    requires clock.requires(()),
+    ensures
+        out.is_err() ==> final(attempts)@==old(attempts)@ && final(status)@==old(status)@
+            && *final(disposed_at)==*old(disposed_at),
+        out.is_ok() ==> owner==Some(out->Ok_0.0) && enrollment==Some(out->Ok_0.1)
+            && final(attempts)@==seq![attempt] && final(status)@=="disposed"@
+            && final(disposed_at).is_some() && clock.ensures((),Ok(final(disposed_at).unwrap())),
+        if owner.is_none() {out.is_err() && out->Err_0@=="missing enrollment owner"@}
+        else if enrollment.is_none() {out.is_err() && out->Err_0@=="invalid enrollment"@}
+        else if old(attempts)@.len()!=(if existing {1int} else {0int}) {
+            out.is_err() && out->Err_0@=="conflicting disposal attempt or enrollment status"@
+        } else {out.is_err() ==> clock.ensures((),Err(out->Err_0))},
+{
+    let Some(owner)=owner else {return Err("missing enrollment owner".to_string());};
+    let Some(enrollment)=enrollment else {return Err("invalid enrollment".to_string());};
+    if attempts.len()!=(if existing {1usize} else {0usize}) {
+        return Err("conflicting disposal attempt or enrollment status".to_string());
+    }
+    let seconds=clock()?;
+    if existing {attempts[0]=attempt;} else {attempts.push(attempt);}
+    assert(attempts@ =~= seq![attempt]);
+    *status="disposed".to_string();
+    *disposed_at=Some(seconds);
+    Ok((owner,enrollment))
+}
 
 fn original_removal(schema:bool,cleanup:bool,cleaned:bool,absent:bool,removed:bool,manual:bool,
     source:bool,config:bool,digest:bool,destination:bool,branch:bool,head:bool,retained:bool,
@@ -1619,7 +1679,7 @@ struct Artifact {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Attachment {
+pub struct Attachment {
     gitfile_sha256: String,
     gitfile_id: String,
     metadata: PathBuf,
@@ -2013,10 +2073,12 @@ pub(crate) fn directory_id(path: &Path) -> Result<String, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 57dbccb85f530afc1c588017a2cc763f27c14204540582661492459e1da8d278 Pass the Git absolute metadata directory and target to attachment_at.
-fn attachment(r: &mut Runner, target: &Path) -> Result<Attachment, String> {
-    let metadata = r.text(target, &["rev-parse", "--absolute-git-dir"])?;
-    attachment_at(target, Path::new(metadata.trim()))
+// verus-boundary 59d55ace6fe9a03f726d274b4f714753e9898fe927b92a90efd233dab434a94a Pass the native Git result through attachment_from_git before trimming and binding the path in attachment_at.
+pub fn attachment(r: &mut Runner, target: &Path) -> Result<Attachment, String> {
+    attachment_from_git(
+        r.text(target, &["rev-parse", "--absolute-git-dir"]),
+        |metadata| attachment_at(target, Path::new(metadata.trim())),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary ae2e259e5e119047767049573972852669aaeb2fdb555d3d54b513967a6c3404 Apply linked_attachment to the physical Git file type before binding file and metadata identities.
@@ -6992,7 +7054,7 @@ impl ExplicitCleanup {
         Ok(())
     }
 
-    // verus-boundary 3e11ae8be35d4add27588e23258bad82db525244b8f40a541a450f0e0eb5f739 Bind published bytes and pending owner through admitted_attempt and removal_action before changing the saved attempt.
+    // verus-boundary 00ea7dcc14471b61d36bb52ed6d00d802441e64f121e4aa1b1e3ca56f7e5812c Bind published bytes and pending owner through admitted_attempt and removal_action before mark_explicit_disposed and save.
     pub(crate) fn complete(self, result: &Value) -> Result<(), String> {
         let Self { mut manager, owner } = self;
         let Some((index, lease)) = owner else {
@@ -7030,47 +7092,60 @@ impl ExplicitCleanup {
             result["worktree_removed"] == true,
             result["worktree_removal"] == "not-attempted",
         ) {
-            RemovalAction::Dispose => {
-                entry.attempts.push(Attempt {
-                    path: path.into(),
-                    token: result["lock_reason"]
-                        .as_str()
-                        .ok_or("cleanup token")?
-                        .into(),
-                    receipt: Some(Receipt {
-                        path: path.into(),
-                        sha256: sha,
-                    }),
-                });
-                mark_explicit_disposed(entry, path)?;
-            }
+            RemovalAction::Dispose => mark_explicit_disposed(
+                entry,
+                path,
+                result["lock_reason"].as_str().ok_or("cleanup token")?,
+                sha,
+                false,
+            )?,
             RemovalAction::KeepPending => return Ok(()),
-            RemovalAction::ClearPending => (),
+            RemovalAction::ClearPending => {
+                entry
+                    .enrollment
+                    .as_object_mut()
+                    .ok_or("invalid enrollment")?
+                    .remove("pending_explicit_cleanup");
+            }
         }
-        entry
-            .enrollment
-            .as_object_mut()
-            .ok_or("invalid enrollment")?
-            .remove("pending_explicit_cleanup");
         manager.save()
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5b18bd702da036a1ea969a2d4ea7e6f1de05a283f46132ee7518687d8d09177 Write the admitted disposal time, status, owner cache release and cleanup path into the native ledger.
-fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
-    entry.disposed_at = Some(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs(),
-    );
-    entry.status = "disposed".into();
-    entry
-        .ownership
-        .as_mut()
-        .ok_or("missing enrollment owner")?
-        .cache_pending = false;
+// verus-boundary 1657916aca9ca68afc9fced14124ecb6177a274849e136b9a6e810b640f0e17e Supply the owner, enrollment, attempt and clock to record_disposal. On success clear the cache flag and pending JSON, then render disposed progress.
+pub fn mark_explicit_disposed(
+    entry: &mut Entry,
+    path: &str,
+    token: &str,
+    sha256: String,
+    existing: bool,
+) -> Result<(), String> {
+    let attempt = Attempt {
+        path: path.into(),
+        token: token.into(),
+        receipt: Some(Receipt {
+            path: path.into(),
+            sha256,
+        }),
+    };
+    let (owner, enrollment) = record_disposal(
+        entry.ownership.as_mut(),
+        entry.enrollment.as_object_mut(),
+        existing,
+        &mut entry.attempts,
+        attempt,
+        &mut entry.status,
+        &mut entry.disposed_at,
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    owner.cache_pending = false;
+    enrollment.remove("pending_explicit_cleanup");
     entry.cleanup = Some(CleanupProgress {
         stage: crate::verified_lifecycle::CleanupStage::Disposed,
         detail: "confirmed explicit cleanup receipt and terminal enrollment".into(),
@@ -7081,7 +7156,7 @@ fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 72bbaf751363ea2355c61e0f3e4f5bae405bb5fa1b4a20089ab9cb218d7a723f Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
+// verus-boundary 87c5639d6ae8dd5edca22e91323ecbc22b8b140338d019e627e7173db816893f Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before mark_explicit_disposed and native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -7340,25 +7415,13 @@ pub(crate) fn reconcile_explicit_cleanup(
         return Ok(());
     }
     let entry = &mut manager.ledger.entries[index];
-    let recovered = Receipt {
-        path: receipt.path.clone(),
-        sha256: receipt.sha256.clone(),
-    };
-    if existing {
-        entry.attempts[0].receipt = Some(recovered);
-    } else {
-        entry.attempts.push(Attempt {
-            path: receipt.path.clone(),
-            token: original_token.into(),
-            receipt: Some(recovered),
-        });
-    }
-    entry
-        .enrollment
-        .as_object_mut()
-        .ok_or("invalid enrollment")?
-        .remove("pending_explicit_cleanup");
-    mark_explicit_disposed(entry, &receipt.path)?;
+    mark_explicit_disposed(
+        entry,
+        &receipt.path,
+        original_token,
+        receipt.sha256.clone(),
+        existing,
+    )?;
     manager.save()
 }
 
@@ -8216,7 +8279,7 @@ fn program_command(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dcef1a5018ddb2965aabe1931b6549d1b833da1cedcdc9ca3e6421176ff54e82 Use bootstrap_adopted on the committed policy and bind both registered paths to native Git blob reads.
+// verus-boundary 4754f26d504441a2557e92239a72c736e351ac875d4211b200fac0a59c13933d Apply bootstrap_bytes to both committed inputs and bootstrap_adopted to the decoded registration.
 fn bootstrap_policy(
     r: &mut Runner,
     root: &Path,
@@ -8229,9 +8292,11 @@ fn bootstrap_policy(
     }
     let head = r.oid(root, "HEAD")?;
     let bytes = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-    if r.blob(root, &head, path)? != bytes {
-        return Err("bootstrap configuration differs from commit".into());
-    }
+    bootstrap_bytes(
+        &bytes,
+        r.blob(root, &head, path),
+        "bootstrap configuration differs from commit",
+    )?;
     let policy = json(&bytes)?;
     if !bootstrap_adopted(
         policy["schema"] == "chrono-bootstrap/v1",
@@ -8246,15 +8311,17 @@ fn bootstrap_policy(
     start::registered_policy(registrations, path, &r.config.report_directory)?;
     start::registered_policy(registrations, script, &r.config.report_directory)?;
     let source = fs::read(no_symlink_parents(root, script)?).map_err(|e| e.to_string())?;
-    if r.blob(root, &head, script)? != source {
-        return Err("bootstrap entrypoint differs from commit".into());
-    }
+    bootstrap_bytes(
+        &source,
+        r.blob(root, &head, script),
+        "bootstrap entrypoint differs from commit",
+    )?;
     Ok(policy)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac3cd76cd9e7a1d3fb3f09fdeb3e3766fb7be98b21ce9cba8da069166097a856 Translate the adopted bootstrap entrypoint to action_command and inject its UTF-8 host root.
-fn bootstrap_command(
+// verus-boundary 3f54c8d1015354e857b6e36798d4f47c945f2fd7df2a58877b111b264f83da70 Pass bootstrap_argv to action_command and inject its UTF-8 host root.
+pub fn bootstrap_command(
     r: &mut Runner,
     root: &Path,
     registrations: &Registrations,
@@ -8264,12 +8331,13 @@ fn bootstrap_command(
     let script = policy["entrypoint"]["script"]
         .as_str()
         .ok_or("bootstrap entrypoint script")?;
-    let action = value!({"tool":policy["entrypoint"]["tool"],"argv":[script,root,path]});
+    let host = root.to_str().ok_or("bootstrap root UTF-8")?;
+    let action =
+        value!({"tool":policy["entrypoint"]["tool"],"argv":bootstrap_argv(script,host,path)});
     let mut command = action_command(root, registrations.config(), &action)?;
-    command.env.insert(
-        "CHRONO_WORKTREE_BOOTSTRAP".into(),
-        root.to_str().ok_or("bootstrap root UTF-8")?.into(),
-    );
+    command
+        .env
+        .insert("CHRONO_WORKTREE_BOOTSTRAP".into(), host.into());
     Ok(command)
 }
 
