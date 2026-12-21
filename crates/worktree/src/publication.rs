@@ -234,6 +234,53 @@ fn observation<E,F: FnOnce() -> E>(code: i32, empty: bool, error: F) -> (out: Re
     Ok(true)
 }
 
+spec fn line_end(bytes: Seq<u8>) -> int {
+    if bytes.len() > 0 && bytes.last() == 10 { bytes.len() - 1 } else { bytes.len() as int }
+}
+
+spec fn no_tab(bytes: Seq<u8>, end: int) -> bool {
+    forall|i:int| 0 <= i < end ==> #[trigger] bytes[i] != 9
+}
+
+/// Git may omit the final LF. A second line is part of the name and must not be ignored.
+fn advertised_oid<'a>(bytes: &'a [u8], reference: &[u8]) -> (out: Result<&'a [u8], &'static str>)
+    ensures ({
+        let end = line_end(bytes@);
+        if no_tab(bytes@,end) { out == Err::<&[u8],&str>("invalid remote advertisement") }
+        else {
+            exists|i:int| 0 <= i < end && #[trigger] bytes@[i] == 9 && no_tab(bytes@,i) &&
+                if bytes@.subrange(i+1,end) != reference@ {
+                    out == Err::<&[u8],&str>("unexpected remote branch advertisement")
+                } else if !super::facts::git_oid(bytes@.take(i)) {
+                    out == Err::<&[u8],&str>("expected full nonzero lowercase commit OID")
+                } else { out.is_ok() && out->Ok_0@ == bytes@.take(i) }
+        }
+    }),
+{
+    let mut end = bytes.len();
+    if end > 0 && bytes[end - 1] == 10 { end -= 1; }
+    let mut i = 0;
+    while i < end && bytes[i] != 9
+        invariant i <= end <= bytes.len(), end == line_end(bytes@), no_tab(bytes@,i as int),
+        decreases end - i,
+    {
+        i += 1;
+    }
+    if i == end { return Err("invalid remote advertisement"); }
+    assert(!no_tab(bytes@,end as int));
+    let (oid, _) = bytes.split_at(i);
+    let (line, _) = bytes.split_at(end);
+    let (_, name) = line.split_at(i+1);
+    assert(name@ =~= bytes@.subrange(i+1,end as int));
+    if !super::facts::equal_bytes(name,reference) {
+        return Err("unexpected remote branch advertisement");
+    }
+    if !super::facts::valid_git_oid(oid) {
+        return Err("expected full nonzero lowercase commit OID");
+    }
+    Ok(oid)
+}
+
 fn ancestry<E,F: FnOnce() -> E>(code: i32, error: F) -> (out: Result<bool,E>)
     requires error.requires(()),
     ensures if code == 0 { out == Ok::<bool,E>(true) }
@@ -318,7 +365,6 @@ pub(crate) use native::{
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::facts::full_oid;
     use crate::process::{CommandSpec, run_process};
     use crate::start::{CheckoutIdentity, Runner};
     use serde_json::{Value, json};
@@ -828,7 +874,7 @@ mod native {
         Ok(url.to_owned())
     }
 
-    // verus-boundary bc0db51f7360a42372cf40fc144ea91e2a69c9be25e897715ae8be02c9b11815 Use observation on Git exit and stdout length before parsing the exact branch and validating the advertised full OID.
+    // verus-boundary de5eb7396151a61e3fd14667a89a596727942b57394e78e566e60ba1067ee9c8 Bind ls-remote status to observation and decoded UTF-8 to advertised_oid before copying the accepted prefix.
     fn remote_tip(
         r: &mut Runner,
         path: &Path,
@@ -845,16 +891,8 @@ mod native {
             return Ok(None);
         }
         let output = String::from_utf8(observed.stdout_bytes).map_err(|e| e.to_string())?;
-        let (oid, name) = output
-            .strip_suffix('\n')
-            .unwrap_or(&output)
-            .split_once('\t')
-            .ok_or("invalid remote advertisement")?;
-        if name != reference {
-            return Err("unexpected remote branch advertisement".into());
-        }
-        full_oid(oid)?;
-        Ok(Some(oid.to_owned()))
+        let oid = super::advertised_oid(output.as_bytes(), reference.as_bytes())?;
+        Ok(Some(output[..oid.len()].to_owned()))
     }
 
     // verus-boundary 13f2af795e0336e059639a5092623701ff2355e36adf89eae014bbe0d3eddb16 Interpret the native merge-base exit and original stderr via ancestry.

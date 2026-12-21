@@ -2,6 +2,8 @@
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 
@@ -250,9 +252,72 @@ fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, failed
 }
 
 
-fn valid_checkout_fields(count:usize, empty:bool) -> (ok:bool)
-    ensures ok==(count==5 && !empty),
-{ count==5 && !empty }
+pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize) }
+
+fn read_limit(read:&GitRead) -> (limit:Option<usize>)
+    ensures limit == match read {
+        GitRead::Immutable(n) => *n, GitRead::Index(n) => Some(*n), _ => None,
+    },
+{
+    match read {
+        GitRead::Immutable(n) => *n, GitRead::Index(n) => Some(*n), _ => None,
+    }
+}
+
+// Preserve the existing receipt for a failed capture. An ordinary nonzero Git
+// exit still completed capture and carries the index label.
+pub fn transport_receipt(read:&GitRead, failed:bool) -> (out:Option<(&'static str,usize)>)
+    ensures match read {
+        GitRead::Index(n) => out == Some((if failed { "immutable_input_transport" }
+            else { "index_observation_transport" }, *n)),
+        GitRead::Immutable(Some(n)) => out == Some(("immutable_input_transport", *n)),
+        _ => out.is_none(),
+    },
+{
+    let limit = read_limit(read)?;
+    let key = if matches!(read, GitRead::Index(_)) && !failed {
+        "index_observation_transport"
+    } else { "immutable_input_transport" };
+    Some((key,limit))
+}
+
+pub fn git_environment<S,F>(read:&GitRead, env:S, set:F) -> (out:S)
+    where F:Fn(S,&'static str,&'static str)->S,
+    requires forall|s:S,k:&'static str| set.requires((s,k,"0")),
+    ensures if read is Literal {
+        exists|a:S,b:S,c:S|
+            set.ensures((env,"GIT_LITERAL_PATHSPECS","0"),a) &&
+            set.ensures((a,"GIT_GLOB_PATHSPECS","0"),b) &&
+            set.ensures((b,"GIT_NOGLOB_PATHSPECS","0"),c) &&
+            set.ensures((c,"GIT_ICASE_PATHSPECS","0"),out)
+    } else { out == env },
+{
+    if !matches!(read, GitRead::Literal) { return env; }
+    let a = set(env,"GIT_LITERAL_PATHSPECS","0");
+    let b = set(a,"GIT_GLOB_PATHSPECS","0");
+    let c = set(b,"GIT_NOGLOB_PATHSPECS","0");
+    set(c,"GIT_ICASE_PATHSPECS","0")
+}
+
+pub fn check_identity_fields(fields:&[&str]) -> (out:Result<(),String>)
+    ensures if fields.len()!=5 || (exists|i:int| 0 <= i < fields.len() && #[trigger] fields@[i]@==""@) {
+        out.is_err() && out->Err_0@=="invalid Git checkout identity observation"@
+    } else if !super::facts::git_oid(fields@[3].spec_bytes()) {
+        out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@
+    } else { out.is_ok() },
+{
+    if fields.len()!=5 { return Err("invalid Git checkout identity observation".to_string()); }
+    let mut i=0;
+    while i<fields.len()
+        invariant i<=fields.len(), fields.len()==5,
+            forall|j:int| 0<=j<i ==> #[trigger] fields@[j]@!=""@,
+        decreases fields.len()-i,
+    {
+        if fields[i]=="" { return Err("invalid Git checkout identity observation".to_string()); }
+        i+=1;
+    }
+    super::facts::full_oid(fields[3])
+}
 
 fn fresh_destination<T>(target:T, observed:Result<(),(bool,String)>) -> (out:Result<T,String>)
     ensures match observed {
@@ -319,6 +384,65 @@ fn clean_paths<T,F>(first:Option<T>, error:F) -> (out:Result<(),String>)
     match first { None=>Ok(()),Some(path)=>Err(error(path)) }
 }
 
+
+#[verifier::prophetic]
+pub open spec fn misses<F:Fn(&String)->bool>(paths:Seq<String>, hit:F, out:Seq<String>) -> bool
+    decreases paths.len(),
+{
+    if paths.len()==0 { out.len()==0 }
+    else {
+        (hit.ensures((&paths.last(),),true) && misses(paths.drop_last(),hit,out)) ||
+        (hit.ensures((&paths.last(),),false) && out.len()>0 && out.last()@==paths.last()@ &&
+            misses(paths.drop_last(),hit,out.drop_last()))
+    }
+}
+
+pub fn pending_paths<F:Fn(&String)->bool>(paths:&[String], hit:F) -> (pending:Vec<String>)
+    requires forall|p:&String| hit.requires((p,)),
+    ensures misses(paths@,hit,pending@),
+{
+    let mut pending = Vec::new();
+    let mut i = 0;
+    while i < paths.len()
+        invariant forall|p:&String| hit.requires((p,)), i <= paths.len(), misses(paths@.take(i as int),hit,pending@),
+        decreases paths.len()-i,
+    {
+        let path = &paths[i];
+        let found = hit(path);
+        assert(paths@.take(i+1).drop_last() =~= paths@.take(i as int));
+        assert(paths@.take(i+1).last() == *path);
+        assert(hit.ensures((path,),found));
+        if !found {
+            let ghost prefix = pending@;
+            pending.push(path.clone());
+            assert(pending@.drop_last() =~= prefix);
+            assert(pending@.last()@ == path@);
+        }
+        assert(misses(paths@.take(i+1),hit,pending@));
+        i += 1;
+    }
+    assert(paths@.take(i as int) =~= paths@);
+    pending
+}
+
+pub fn registry_order<T,F:Fn(&String)->T>(paths:&[String], get:F) -> (out:Vec<(String,T)>)
+    requires forall|p:&String| get.requires((p,)),
+    ensures out.len()==paths.len(), forall|i:int| 0<=i<paths.len() ==>
+        (#[trigger] out@[i]).0@ == paths@[i]@ && get.ensures((&paths@[i],),out@[i].1),
+{
+    let mut out = Vec::with_capacity(paths.len());
+    let mut i = 0;
+    while i < paths.len()
+        invariant forall|p:&String| get.requires((p,)), i<=paths.len(), out.len()==i, forall|j:int| 0<=j<i ==>
+            (#[trigger] out@[j]).0@ == paths@[j]@ && get.ensures((&paths@[j],),out@[j].1),
+        decreases paths.len()-i,
+    {
+        let path = &paths[i];
+        out.push((path.clone(),get(path)));
+        i+=1;
+    }
+    out
+}
 
 pub fn cached_input<S,T,R,W>(state:S, hit:Option<T>, read:R, save:W) -> (out:Result<T,String>)
     where R:FnOnce(S)->Result<(S,T),String>, W:FnOnce(S,&T),
@@ -566,33 +690,35 @@ impl Runner {
     pub(crate) fn command(&mut self, root: &Path, args: &[&str]) -> Result<ProcessResult, String> {
         self.input(root, args, &[])
     }
-    // verus-boundary f36f21116dc601bcffd211939df469102feb3806939cad22c55cbe5330281d92 Bind caller bytes and the configured timeout to observe with standard transport limits.
+    // verus-boundary c61a68d7933ebb12bc77693f5a9301206a61232f5bd60b9f004310b65235225f Bind input bytes to the standard Git read and configured timeout.
     pub(crate) fn input(
         &mut self,
         root: &Path,
         args: &[&str],
         input: &[u8],
     ) -> Result<ProcessResult, String> {
-        self.observe(root, args, input, false, None, self.config.timeout_seconds)
+        self.observe(
+            root,
+            args,
+            input,
+            GitRead::Standard,
+            self.config.timeout_seconds,
+        )
     }
-    // verus-boundary df4acff546f04de720d510baa3afb5ca41b2004e08ee7e4f29e23261a9a1c44a Supply native Git argv, pathspec environment, process evidence and retention scope to stdout_limit and process_record.
+    // verus-boundary ac2d92c4d7590874f6d3fbca0b21a77fe29519daf58c05272de095cf9b91f084 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
     fn observe(
         &mut self,
         root: &Path,
         args: &[&str],
         input: &[u8],
-        literal_inventory: bool,
-        input_limit: Option<usize>,
+        read: GitRead,
         timeout_seconds: u64,
     ) -> Result<ProcessResult, String> {
-        let mut environment = self.environment.clone();
-        if literal_inventory {
-            // Artifact ownership uses literal, case-sensitive registered prefixes.
-            // Record these command-specific overrides in the actual process result.
-            for key in facts::LITERAL_PATHSPEC_CONTROLS {
-                environment.insert(key.into(), "0".into());
-            }
-        }
+        let environment =
+            git_environment(&read, self.environment.clone(), |mut env, key, value| {
+                env.insert(key.into(), value.into());
+                env
+            });
         let mut argv = vec!["--no-replace-objects".into()];
         argv.extend(args.iter().map(|s| (*s).into()));
         let spec = CommandSpec {
@@ -613,7 +739,7 @@ impl Runner {
             &spec,
             input,
             Some(&self.tool.sha256),
-            stdout_limit(input_limit, spec.output_limit_bytes),
+            stdout_limit(read_limit(&read), spec.output_limit_bytes),
         );
         process_record(
             &mut self.processes,
@@ -621,8 +747,8 @@ impl Runner {
             |records, process| {
                 let mut record = value!({"root":root,"argv":argv});
                 record["process"] = process.compact()?;
-                if let Some(limit) = input_limit {
-                    record["immutable_input_transport"] = value!({"stdout_limit_bytes":limit,
+                if let Some((key, limit)) = transport_receipt(&read, process.failure.is_some()) {
+                    record[key] = value!({"stdout_limit_bytes":limit,
                     "stderr_limit_bytes":self.config.output_limit_bytes});
                 }
                 records.push(record);
@@ -638,7 +764,7 @@ impl Runner {
         let process = self.command(root, args)?;
         Self::output(process, args)
     }
-    // verus-boundary 1d6fe2e060d485a32d523c919f962e6ff2ce5fc31b70fc3d12561a3a1f7a250d Bind the host removal path and timeout to observe and accept completion through output.
+    // verus-boundary fa13f7110d0554d6b965ea9e01264462fc8898ad33b67bdf3986935fed1a7fd0 Use standard transport with the removal timeout and literal operand after the option terminator.
     pub(crate) fn remove_host_checkout(
         &mut self,
         root: &Path,
@@ -646,10 +772,10 @@ impl Runner {
         seconds: u64,
     ) -> Result<(), String> {
         let args = ["worktree", "remove", "--", path];
-        let result = self.observe(root, &args, &[], false, None, seconds)?;
+        let result = self.observe(root, &args, &[], GitRead::Standard, seconds)?;
         Self::output(result, &args).map(|_| ())
     }
-    // verus-boundary d49588f55c014cda180004fec9bdcbba0cd413dbbfae931841ac7025824ea335 Supply the bounded index transport to observe and label its native JSON receipt before output.
+    // verus-boundary 48a77cdfc263bbf4f67fa5f2ff8baf33983479183461c00a1259039b2e82c3ac Bind the supplied index limit to the observed process and gate returned bytes through output.
     pub(crate) fn index_observation(
         &mut self,
         root: &Path,
@@ -660,24 +786,24 @@ impl Runner {
             root,
             args,
             &[],
-            false,
-            Some(limit),
+            GitRead::Index(limit),
             self.config.timeout_seconds,
         )?;
-        if let Some(record) = self.processes.last_mut().and_then(Value::as_object_mut) {
-            if let Some(transport) = record.remove("immutable_input_transport") {
-                record.insert("index_observation_transport".into(), transport);
-            }
-        }
         Self::output(result, args)
     }
-    // verus-boundary 90c9f27ef83ba0311fcacdc90aba27699d0ff0430538e258996d6f476c168b22 Use the command-specific literal pathspec environment and gate bytes through output.
+    // verus-boundary 2d00622447570d9f02533b647c84f8a4c51fa1eb9388f11d6a5ec72a6ff496b8 Bind the literal Git read to git_environment through observe and gate returned bytes through output.
     pub(crate) fn literal_inventory(
         &mut self,
         root: &Path,
         args: &[&str],
     ) -> Result<Vec<u8>, String> {
-        let process = self.observe(root, args, &[], true, None, self.config.timeout_seconds)?;
+        let process = self.observe(
+            root,
+            args,
+            &[],
+            GitRead::Literal,
+            self.config.timeout_seconds,
+        )?;
         Self::output(process, args)
     }
     // verus-boundary 29fb984e624377c8c4b7f247990319aadc57b62debf9938d2ad40c9cee703410 Bind process status and stderr formatting to git_output.
@@ -730,7 +856,7 @@ impl Runner {
             },
         )
     }
-    // verus-boundary e67b55a7429cefc18ac7177d724e06124b42154e2f6f8694deeb85824ccc0149 Bind cached_input and select_blob to the configured limits, immutable input reader and Git show.
+    // verus-boundary d314aa23190a8311542ccda902e6693debf546c22d2ff90ac144d21d0cb609a8 Bind cached_input and select_blob to immutable transport limits, Git object reads and the native cache.
     pub(crate) fn blob(&mut self, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned(), path.to_owned());
@@ -750,8 +876,7 @@ impl Runner {
                                 root,
                                 args,
                                 input,
-                                false,
-                                transport,
+                                GitRead::Immutable(transport),
                                 r.config.timeout_seconds,
                             )?;
                             Self::output(process, args)
@@ -766,7 +891,7 @@ impl Runner {
             },
         )
     }
-    // verus-boundary 942f7531d2a5414aed9f78a71a87f1e3627ef221515912b42a48ee5b72e58e3f Pass pending declarations through recover_entries and explicit_read before batching uncached objects and restoring request order.
+    // verus-boundary 167497655f556a8701ab3528bb7e2f4bf8518523b4e166dd4b79a6d72f6a9add Use pending_paths before and after recover_entries and explicit_read. Insert native batch results and retrieve cached bytes in registry_order.
     fn registry_blobs(
         &mut self,
         root: &Path,
@@ -774,17 +899,10 @@ impl Runner {
         paths: &[String],
     ) -> Result<Vec<(String, Vec<u8>)>, String> {
         facts::full_oid(oid)?;
-        let pending = paths
-            .iter()
-            .filter(|path| {
-                !self.immutable_blobs.contains_key(&(
-                    root.to_path_buf(),
-                    oid.into(),
-                    (*path).clone(),
-                ))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let pending = pending_paths(paths, |path| {
+            self.immutable_blobs
+                .contains_key(&(root.to_path_buf(), oid.into(), path.clone()))
+        });
         // Explicit data contracts bypass diagnostic-sized registry batching.
         crate::verified_lifecycle::recover_entries(&mut *self, pending.len(), |runner, i| {
             let path = &pending[i];
@@ -794,14 +912,10 @@ impl Runner {
             )?;
             Ok::<_, String>(runner)
         })?;
-        let pending = pending
-            .into_iter()
-            .filter(|path| {
-                !self
-                    .immutable_blobs
-                    .contains_key(&(root.to_path_buf(), oid.into(), path.clone()))
-            })
-            .collect::<Vec<_>>();
+        let pending = pending_paths(&pending, |path| {
+            self.immutable_blobs
+                .contains_key(&(root.to_path_buf(), oid.into(), path.clone()))
+        });
         let acquired = facts::acquire_registry_blobs(
             oid,
             &pending,
@@ -815,15 +929,9 @@ impl Runner {
             self.immutable_blobs
                 .insert((root.to_path_buf(), oid.into(), path), bytes);
         }
-        Ok(paths
-            .iter()
-            .map(|path| {
-                (
-                    path.clone(),
-                    self.immutable_blobs[&(root.to_path_buf(), oid.into(), path.clone())].clone(),
-                )
-            })
-            .collect())
+        Ok(registry_order(paths, |path| {
+            self.immutable_blobs[&(root.to_path_buf(), oid.into(), path.clone())].clone()
+        }))
     }
     // verus-boundary 237629ce304607c6a8d3344d05034df40ed1fca22fac1fb31880c98f42bafaba Supply the NUL-delimited worktree list to parse_inventory.
     pub(crate) fn inventory(
@@ -836,7 +944,7 @@ impl Runner {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 281815b0e3c43d557acf0dc615cd132115815ac1309e4763d01e3c2041eec4b5 Feed native rev-parse fields to valid_checkout_fields and full_oid before joining paths.
+// verus-boundary eb2f74659a422ea56bc3e39987e5cb86db80df81b6e76be000bb08fc949162ab Split native rev-parse output and run check_identity_fields before joining paths.
 pub(crate) fn checkout_identity(
     root: &Path,
     git: impl FnOnce(&[&str]) -> Result<String, String>,
@@ -851,10 +959,7 @@ pub(crate) fn checkout_identity(
         "HEAD",
     ])?;
     let fields: Vec<_> = observed.trim_end_matches('\n').split('\n').collect();
-    if !valid_checkout_fields(fields.len(), fields.iter().any(|field| field.is_empty())) {
-        return Err("invalid Git checkout identity observation".into());
-    }
-    facts::full_oid(fields[3])?;
+    check_identity_fields(&fields)?;
     Ok(CheckoutIdentity {
         top: root.join(fields[0]),
         common: root.join(fields[1]),
