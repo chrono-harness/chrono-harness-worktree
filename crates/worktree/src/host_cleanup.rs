@@ -1358,6 +1358,18 @@ pub fn receipt_error<T,F>(result:Result<T,String>,legacy:bool,named:bool,report:
     }
 }
 
+pub open spec fn identity_refusal(reason:Seq<char>) -> bool {
+    reason=="repository_identity"@ || reason=="nested_worktree"@ || reason=="foreign_repository"@ ||
+        reason=="git_backlink"@ || reason=="registration_changed"@
+}
+
+pub fn refused_identity(reason:&str) -> (out:bool)
+    ensures out==identity_refusal(reason@),
+{
+    reason=="repository_identity" || reason=="nested_worktree" || reason=="foreign_repository" ||
+        reason=="git_backlink" || reason=="registration_changed"
+}
+
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
     ensures expired == (now as int - head as int > cutoff as int),
@@ -1435,6 +1447,13 @@ pub fn host_notification_outcome(published: bool) -> (result: (u8, &'static str)
 
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
 pub use native::select_exact;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use native::{
+    Decision, consume_request, explicit_item, guarded_disposal, legacy_delete, legacy_due,
+    maintenance_output, manifest_dispatch, manifest_input, manifest_root, registered_entry,
+    removal_confirmed, remove_entry, repair_pointer, settle_requests,
+};
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
     Directory, clean_lanes, clean_manifest, enqueue, legacy_round, notify, primary_checkout,
@@ -1576,7 +1595,7 @@ mod native {
         }
     }
 
-    use super::Selection;
+    use super::{Selection, refused_identity};
     // verus-boundary 3e48376633d075e96a65cdac6d9af7baaf2a0b6a9f7160a7d864319f7e3da37a Forward cleanup_request arguments to the host path and report adapter.
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         let (operation, root, selection, base) = super::cleanup_request(args)?;
@@ -1850,8 +1869,17 @@ mod native {
     use legacy::{LegacySelection, dispose_registered, legacy_explicit};
     #[path = "host_manifest.rs"]
     mod manifest;
+    #[cfg(feature = "producer-birth-test")]
+    pub use legacy::{
+        consume_request, explicit_item, guarded_disposal, legacy_delete, legacy_due,
+        maintenance_output, removal_confirmed, repair_pointer, settle_requests,
+    };
     pub(crate) use manifest::clean_manifest;
     pub use manifest::manifest_eligible;
+    #[cfg(feature = "producer-birth-test")]
+    pub use manifest::{
+        Decision, manifest_dispatch, manifest_input, manifest_root, registered_entry, remove_entry,
+    };
 
     // verus-boundary fea083a86c41fd6d8c8addec723189874d71e2a88524ed958a019b85a15110d6 Use physical_primary, preview_item and round_items with the native inventory, clock, Git timestamp and JSON fields.
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {

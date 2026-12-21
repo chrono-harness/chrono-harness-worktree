@@ -7144,6 +7144,333 @@ fn idle_observes_in_place_writes_below_an_old_directory_without_following_links(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn manifest_locks_only_for_apply_and_preserves_each_error() {
+    use policy::{Decision, manifest_dispatch, manifest_input, registered_entry};
+    assert_eq!(
+        manifest_input(false, || panic!(), || Ok(7)),
+        Ok((None::<u8>, 7))
+    );
+    assert_eq!(
+        manifest_input(true, || Err::<u8, _>("lock".into()), || panic!()),
+        Err::<(Option<u8>, u8), _>((74, "lock".into()))
+    );
+    assert_eq!(
+        manifest_input(true, || Ok(3), || Err::<u8, _>("read".into())),
+        Err((64, "read".into()))
+    );
+    let preview = registered_entry(false, || Ok(()), || panic!(), |_: (), _: ()| panic!());
+    assert!(matches!(preview, Ok(Decision::Selected)));
+    let busy = registered_entry(true, || panic!(), || Ok(None), |_: (), _: ()| panic!());
+    assert!(matches!(busy,Ok(Decision::Keep(s)) if s=="initialization_in_progress"));
+    for reason in [
+        "repository_identity",
+        "nested_worktree",
+        "foreign_repository",
+        "git_backlink",
+        "registration_changed",
+        "disk",
+    ] {
+        let outcome = registered_entry(
+            true,
+            || panic!(),
+            || Ok(Some((1, 2))),
+            |a, b| {
+                assert_eq!((a, b), (1, 2));
+                Err(reason.into())
+            },
+        );
+        if reason == "disk" {
+            assert!(matches!(outcome,Err(s) if s==reason));
+        } else {
+            assert!(matches!(outcome,Ok(Decision::Keep(s)) if s==reason));
+        }
+    }
+    for (nested, main, old, reason) in [
+        (true, true, true, "nested_worktree"),
+        (false, true, true, "main_worktree"),
+        (false, false, false, "too_recent"),
+    ] {
+        assert!(
+            matches!(manifest_dispatch(nested,main,None::<()>,old,true,|_,_|panic!(),||panic!()),Ok(Decision::Keep(s)) if s==reason)
+        );
+    }
+    assert!(matches!(
+        manifest_dispatch(
+            false,
+            false,
+            None::<()>,
+            true,
+            false,
+            |_, _| panic!(),
+            || panic!()
+        ),
+        Ok(Decision::Selected)
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn manifest_rejects_path_and_timestamp_changes_before_unlink() {
+    use policy::{manifest_root, remove_entry};
+    let original = (1, 2, 3, 4);
+    for observed in [(0, 2, 3, 4), (1, 0, 3, 4), (1, 2, 0, 4), (1, 2, 3, 0)] {
+        assert_eq!(
+            remove_entry(
+                true,
+                false,
+                original,
+                observed,
+                false,
+                || panic!(),
+                || panic!()
+            ),
+            Err("temporary entry changed before removal".into())
+        );
+    }
+    for (same, link) in [(false, false), (true, true)] {
+        assert!(
+            remove_entry(
+                same,
+                link,
+                original,
+                original,
+                true,
+                || panic!(),
+                || panic!()
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        remove_entry(
+            true,
+            false,
+            original,
+            original,
+            true,
+            || Err("tree".into()),
+            || panic!()
+        ),
+        Err("tree".into())
+    );
+    assert_eq!(
+        remove_entry(
+            true,
+            false,
+            original,
+            original,
+            false,
+            || panic!(),
+            || Err("file".into())
+        ),
+        Err("file".into())
+    );
+    assert_eq!(
+        manifest_root(None, true, false, || Ok((1, false))),
+        Err("resolved root must be /tmp or under it".into())
+    );
+    assert_eq!(
+        manifest_root::<u8, _>(Some("--root"), false, false, || panic!()),
+        Err("missing value for --root".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_disposal_stops_before_git_on_lease_identity_or_repair_failure() {
+    use policy::{guarded_disposal, legacy_delete, legacy_due, removal_confirmed, repair_pointer};
+    use std::cell::RefCell;
+    for stop in 0..=5 {
+        let visits = RefCell::new(Vec::new());
+        let call = |i: i32| {
+            visits.borrow_mut().push(i);
+            if stop == i {
+                Err(i.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let out = guarded_disposal(
+            true,
+            || call(0),
+            || call(1),
+            || call(2),
+            || call(3),
+            || call(4).map(|_| ("removed", "ok")),
+        );
+        assert_eq!(visits.into_inner(), (0..=stop.min(4)).collect::<Vec<_>>());
+        assert_eq!(
+            out,
+            if stop == 5 {
+                Ok(("removed", "ok"))
+            } else {
+                Err(stop.to_string())
+            }
+        );
+    }
+    assert_eq!(
+        guarded_disposal(
+            false,
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        Ok(("retained", "head_not_older_than_6h"))
+    );
+    assert_eq!(
+        repair_pointer(false, || panic!(), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        repair_pointer(true, || Ok(true), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        repair_pointer(true, || Ok(false), || Err("create".into()), || panic!()),
+        Err("create".into())
+    );
+    assert_eq!(
+        repair_pointer(true, || Ok(false), || Ok(()), || Err("changed".into())),
+        Err("changed".into())
+    );
+    assert_eq!(
+        legacy_delete(
+            true,
+            false,
+            |n| {
+                assert_eq!(n, 1800);
+                Ok(())
+            },
+            || panic!()
+        ),
+        Ok(())
+    );
+    for (named, force) in [(true, true), (false, false)] {
+        assert_eq!(
+            legacy_delete(named, force, |_| panic!(), || Err("git".into())),
+            Err("git".into())
+        );
+    }
+    assert!(removal_confirmed(false, true, || panic!()).is_err());
+    assert!(removal_confirmed(true, false, || Ok(true)).is_err());
+    assert_eq!(legacy_due(None, 10, || panic!()), Ok(true));
+    assert_eq!(legacy_due(Some((20, false)), 10, || Ok(10)), Ok(false));
+    assert_eq!(legacy_due(Some((20, true)), 10, || Ok(10)), Ok(true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_queue_consumes_only_matching_requests_after_success() {
+    use policy::{consume_request, explicit_item, maintenance_output, settle_requests};
+    assert_eq!(consume_request(1, 2, Ok(None), || panic!()), Ok(()));
+    for observed in [(2, 2), (1, 3)] {
+        assert_eq!(
+            consume_request(1, 2, Ok(Some(observed)), || panic!()),
+            Err("queued event identity changed".into())
+        );
+    }
+    assert_eq!(
+        consume_request(1, 2, Ok(Some((1, 2))), || Err("unlink".into())),
+        Err("unlink".into())
+    );
+    assert_eq!(
+        settle_requests(74, 2, || Ok(()), || panic!()),
+        Ok(("failed", 0))
+    );
+    assert_eq!(
+        settle_requests(0, 2, || Err("lease".into()), || panic!()),
+        Err("lease".into())
+    );
+    assert_eq!(
+        settle_requests(0, 2, || Ok(()), || Err("unlink".into())),
+        Err("unlink".into())
+    );
+    assert_eq!(
+        settle_requests(0, 2, || Ok(()), || Ok(())),
+        Ok(("succeeded", 2))
+    );
+    assert_eq!(
+        maintenance_output(Ok((true, "report")), ""),
+        (1, "report", "")
+    );
+    assert_eq!(maintenance_output(Err("error"), ""), (1, "", "error"));
+    assert_eq!(
+        explicit_item(true, Err("nested_worktree".into())).0,
+        "identity_refused"
+    );
+    assert_eq!(
+        explicit_item(false, Err("nested_worktree".into())).0,
+        "failed"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn physical_segments_follow_only_missing_links_with_remaining_depth() {
+    use policy::{checked_component, path_segment, relative_input};
+    assert!(relative_input(b"a/b", || true));
+    assert!(!relative_input(b"../a", || false));
+    for value in [b"".as_slice(), b"a\nb", b"a\0b", b"a\rb", b"a\\b"] {
+        assert!(!relative_input(value, || panic!()));
+    }
+    assert_eq!(
+        checked_component(Err((true, "absent".into())), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        checked_component(Ok(true), || "link".into()),
+        Err("link".into())
+    );
+    assert_eq!(
+        path_segment(
+            1,
+            Err((false, "io")),
+            0,
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ),
+        Err("io")
+    );
+    assert_eq!(
+        path_segment(
+            1,
+            Err((true, "missing")),
+            40,
+            |_| false,
+            |_, _| panic!(),
+            || panic!()
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        path_segment(
+            1,
+            Err((true, "missing")),
+            40,
+            |_| true,
+            |_, _| panic!(),
+            || "depth"
+        ),
+        Err("depth")
+    );
+    assert_eq!(
+        path_segment(
+            1,
+            Err((true, "missing")),
+            39,
+            |_| true,
+            |_, n| Ok(n),
+            || panic!()
+        ),
+        Ok(40)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn ignored_custody_rejects_unsafe_entries_and_incomplete_trees() {
     use policy::{
         blob_count, custody_identity, ignored_mode, metadata_copy, stored_tree, tree_insert,
@@ -10695,6 +11022,30 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         }
         chrono_worktree::run(&args)
     };
+    for (tail, reason) in [
+        (vec!["--min-age-min", "NaN"], "invalid minimum age"),
+        (vec!["--min-age-min", "inf"], "invalid minimum age"),
+        (vec!["--min-age-min"], "missing value for --min-age-min"),
+        (vec!["--unknown", "value"], "unknown option --unknown"),
+        (vec!["--root", "/outside"], "root must be /tmp or under it"),
+    ] {
+        let mut args = vec![
+            "clean-manifest",
+            "--source",
+            main.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--delete",
+        ];
+        args.extend(tail);
+        let output = chrono_worktree::run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(output.exit_code, 64);
+        assert_eq!(output.stderr, format!("clean-manifest: {reason}\n"));
+        assert!(output.stdout.is_empty());
+        assert!(old_dir.is_dir() && listed.is_dir() && recent.is_file());
+    }
     let preview = run_manifest(false, &main);
     assert_eq!(preview.exit_code, 0, "{}", preview.stdout);
     let view: Value = serde_json::from_str(&preview.stdout).unwrap();
@@ -10718,6 +11069,13 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert!(old_dir.is_dir() && listed.is_dir() && recent.is_file());
     let failed = run_manifest(false, &missing);
     assert_eq!(failed.exit_code, 74);
+    let mixed: Value = serde_json::from_str(&failed.stdout).unwrap();
+    assert_eq!(mixed["entries"].as_array().unwrap().len(), 11);
+    assert_eq!(mixed["entries"][0]["state"], "error");
+    assert_eq!(mixed["entries"][1]["reason"], "is_root");
+    assert_eq!(mixed["entries"][9]["reason"], "symlink");
+    assert_eq!(mixed["entries"][10]["reason"], "missing");
+    assert_eq!(mixed["removed"], json!([]));
     let applied = run_manifest(true, &main);
     assert_eq!(applied.exit_code, 0, "{}", applied.stdout);
     let view: Value = serde_json::from_str(&applied.stdout).unwrap();
