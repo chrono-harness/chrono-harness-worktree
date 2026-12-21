@@ -392,7 +392,7 @@ pub(super) fn expire(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8beb3d445241e163fb70a91754b0ec7ed0c3929d5410d9dcac48a7ce20426047 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
+// verus-boundary 2a4f3d93c041abcd72e5a1a8a8efd327ed02859a71b6543ccb683904833257d1 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
 fn expire_locked(
     r: &mut Runner,
     token: &str,
@@ -438,7 +438,11 @@ fn expire_locked(
                 false,
             )?
             .ok_or("enrollment unavailable")?;
-            protected.extend(owner.original_paths(&owner.ledger)?);
+            protected.extend(
+                owner
+                    .originals()
+                    .original_paths(&owner.ledger, |e| owner.policy_binding(e).map(|_| ()))?,
+            );
             Ok::<_, String>((protected, r))
         },
     )?;

@@ -219,14 +219,14 @@ mod automatic_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::{
-    DrainAction, LifecycleOriginals, ManagedProcessOriginals, Receipt, RemovalAction,
-    adopted_original, adoption_matches, anchor_files, bind_process, bootstrap_allowed,
-    complete_status, drain_action, exceeds_history, expiry_check, explicit_generation,
-    finish_process, gate_retry, generation_valid, inventory_entry, live_policy, main_admission,
-    namespace_write, open_records, pending_action, persist_record, policy_format, probe_evidence,
-    process_stream, registered_operation, reminder, removal_action, removal_trace,
-    replace_prepared, row_status, scope_allowed, selected_owner, settle_adoption, status_pass,
-    write_json,
+    Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
+    LifecycleOriginals, ManagedProcessOriginals, Receipt, RemovalAction, adopted_original,
+    adoption_matches, anchor_files, bind_process, bootstrap_allowed, complete_status, drain_action,
+    exceeds_history, expiry_check, explicit_generation, finish_process, gate_retry,
+    generation_valid, inventory_entry, live_policy, main_admission, namespace_write, open_records,
+    pending_action, persist_record, policy_format, probe_evidence, process_stream,
+    registered_operation, reminder, removal_action, removal_trace, replace_prepared, row_status,
+    scope_allowed, selected_owner, settle_adoption, status_pass, write_json,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -4395,6 +4395,35 @@ pub enum AdoptedBirth {
 
 pub enum BirthSource { Invalid, Imported, Adopted, Recovered, Sealed }
 
+pub(crate) fn resolve_birth<R,S>(kind:Option<&str>, adopted:Option<AdoptedBirth>,
+    sealed:bool, recovered:bool, recover:R, read:S) -> (out:Result<Option<AdoptedBirth>,String>)
+    where R:FnOnce()->Result<Option<AdoptedBirth>,String>,
+          S:FnOnce()->Result<Option<AdoptedBirth>,String>,
+    requires recover.requires(()), read.requires(()),
+    ensures if !facts::names(kind,"birth"@) {
+        if adopted.is_some() {
+            out.is_err() && out->Err_0@=="current birth fact belongs to another enrollment kind"@
+        } else {out==Ok(None)}
+    } else if adopted.is_some() {out==Ok(adopted)}
+    else if !sealed && recovered {recover.ensures((),out)}
+    else {read.ensures((),out)},
+{
+    match birth_source(kind,adopted.is_some(),sealed,recovered) {
+        BirthSource::Invalid=>Err("current birth fact belongs to another enrollment kind".to_string()),
+        BirthSource::Imported=>Ok(None),
+        BirthSource::Adopted=>Ok(adopted),
+        BirthSource::Recovered=>recover(),
+        BirthSource::Sealed=>read(),
+    }
+}
+
+pub(crate) fn birth_admitted(fact:Result<Option<AdoptedBirth>,String>) -> (out:Result<(),String>)
+    ensures match fact {Ok(_)=>out==Ok(()),Err(e)=>out==Err(e)},
+{
+    fact?;
+    Ok(())
+}
+
 pub(crate) fn birth_source(kind: Option<&str>, adopted: bool, sealed: bool, recovered: bool)
     -> (source: BirthSource)
     ensures
@@ -5428,6 +5457,26 @@ pub fn lifecycle_bytes<F>(bytes: Vec<u8>, actual: &str, expected: &str, verify: 
 }
 
 /// The report owner, invocation and policy all identify the same automatic cleanup.
+pub(crate) fn cleanup_identity(schema:Option<&str>,operation:Option<&str>,automatic:Option<bool>,
+    host_matches:bool,config:Option<&str>,expected_config:&str,
+    path:Option<&str>,expected_path:&str,token:Option<&str>,expected_token:&str)
+    -> (r:AutomaticCleanupReceipt)
+    ensures r.schema_matches==facts::names(schema,"chrono-worktree-report/v1"@),
+        r.cleanup_operation==facts::names(operation,"cleanup"@),r.automatic==(automatic==Some(true)),
+        r.host_matches==host_matches,r.config_matches==facts::names(config,expected_config@),
+        r.attempt_matches==facts::names(path,expected_path@),
+        r.token_matches==facts::names(token,expected_token@),
+{
+    AutomaticCleanupReceipt {
+        schema_matches:facts::identity_text(schema,"chrono-worktree-report/v1"),
+        cleanup_operation:facts::identity_text(operation,"cleanup"),
+        automatic:matches!(automatic,Some(true)),host_matches,
+        config_matches:facts::identity_text(config,expected_config),
+        attempt_matches:facts::identity_text(path,expected_path),
+        token_matches:facts::identity_text(token,expected_token),
+    }
+}
+
 pub fn automatic_receipt_matches(r: &AutomaticCleanupReceipt) -> (matches: bool)
     ensures matches == (r.schema_matches && r.cleanup_operation && r.automatic && r.host_matches
         && r.config_matches && r.attempt_matches && r.token_matches),

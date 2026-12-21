@@ -193,12 +193,34 @@ fn rejected_finish_leaves_no_address_for_the_next_round() {
     assert!(!base.join("enrollments").try_exists().unwrap());
 
     let record = open("import").unwrap();
+    assert_eq!(
+        record,
+        base.join("enrollments")
+            .join(digest(target.as_os_str().as_encoded_bytes()))
+    );
     assert!(record.is_dir());
     let unknown = record.join("unknown");
     fs::write(&unknown, b"preserve").unwrap();
     assert_eq!(open("finish").unwrap(), record);
     assert_eq!(fs::read(unknown).unwrap(), b"preserve");
     assert_eq!(fs::read_dir(record).unwrap().count(), 1);
+    use std::os::unix::ffi::OsStrExt;
+    let bad = Path::new(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    assert_eq!(
+        prepare_enrollment_directory(&base, bad, &policy::enrollment_access("import")).unwrap_err(),
+        "worktree address is not UTF-8"
+    );
+    let other = base.join("other");
+    let foreign = base.join("foreign");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&foreign).unwrap();
+    std::os::unix::fs::symlink(&foreign, other.join("enrollments")).unwrap();
+    assert!(
+        prepare_enrollment_directory(&other, &target, &policy::enrollment_access("import"))
+            .unwrap_err()
+            .starts_with("symlink path is not allowed:")
+    );
+    assert_eq!(fs::read_dir(foreign).unwrap().count(), 0);
 }
 
 #[cfg(not(verus_keep_ghost))]

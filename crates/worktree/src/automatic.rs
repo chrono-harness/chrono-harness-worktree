@@ -631,6 +631,87 @@ fn persist_json<W:FnOnce(&[u8],bool)->Result<(),String>>(
     Ok(bytes)
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+struct TerminalFacts<'a,P,A,G> {
+    schema: &'static str,
+    path:P,
+    attachment:A,
+    head:&'a str,
+    retained_commit:&'a str,
+    dispose_evidence:bool,
+    artifacts_only:bool,
+    source:&'a Receipt,
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if="Option::is_none"))]
+    artifact_generations:Option<G>,
+}
+
+fn terminal_record<'a,P,A,G>(path:P,attachment:A,head:&'a str,retained_commit:&'a str,
+    dispose_evidence:bool,artifacts_only:bool,source:&'a Receipt,artifact_generations:Option<G>)
+    -> (out:TerminalFacts<'a,P,A,G>)
+    ensures out.schema@=="chrono-worktree-terminal-handoff/v1"@, out.path==path,
+        out.attachment==attachment, out.head==head, out.retained_commit==retained_commit,
+        out.dispose_evidence==dispose_evidence, out.artifacts_only==artifacts_only,
+        out.source==source, out.artifact_generations==artifact_generations,
+{
+    TerminalFacts {schema:"chrono-worktree-terminal-handoff/v1",path,attachment,head,
+        retained_commit,dispose_evidence,artifacts_only,source,artifact_generations}
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+struct BirthOwner<'a> {
+    path:&'a str,
+    id:&'a str,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+struct BirthBinding<'a,P,A,V,C> {
+    path:P,
+    branch:&'a str,
+    attachment:A,
+    policy_sha256:&'a str,
+    observed_head:V,
+    policy_inputs:V,
+    original_receipt:V,
+    ownership:Option<BirthOwner<'a>>,
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if="Option::is_none"))]
+    creator_agent:Option<C>,
+}
+
+fn enrollment_binding<'a,P,A,V,C>(path:P,branch:&'a str,attachment:A,policy_sha256:&'a str,
+    observed_head:V,policy_inputs:V,original_receipt:V,owner:Option<(&'a str,&'a str)>,
+    creator_agent:Option<C>) -> (out:BirthBinding<'a,P,A,V,C>)
+    ensures out.path==path, out.branch==branch, out.attachment==attachment,
+        out.policy_sha256==policy_sha256, out.observed_head==observed_head,
+        out.policy_inputs==policy_inputs, out.original_receipt==original_receipt,
+        out.creator_agent==creator_agent,
+        match owner {
+            None=>out.ownership.is_none(),
+            Some((path,id))=>out.ownership==Some(BirthOwner{path,id}),
+        },
+{
+    let ownership=match owner {None=>None, Some((path,id))=>Some(BirthOwner{path,id})};
+    BirthBinding {path,branch,attachment,policy_sha256,observed_head,policy_inputs,
+        original_receipt,ownership,creator_agent}
+}
+
+fn enrollment_address<H:FnOnce(&str)->String>(target:Option<&str>, hash:H)
+    -> (out:Result<String,String>)
+    requires target.is_some() ==> hash.requires((target.unwrap(),)),
+    ensures match target {
+        None=>out.is_err() && out->Err_0@=="worktree address is not UTF-8"@,
+        Some(t)=>out.is_ok() && exists|s:String| #[trigger] hash.ensures((t,),s)
+            && out->Ok_0@=="enrollments/"@+s@,
+    },
+{
+    let address=match target {
+        Some(t)=>t,
+        None=>return Err("worktree address is not UTF-8".to_string()),
+    };
+    let digest=hash(address);
+    assert(hash.ensures((address,),digest));
+    Ok(original_path("enrollments/",digest.as_str()))
+}
+
 fn original_path(directory:&str,name:&str) -> (path:String)
     ensures path@==directory@+name@,
 {
@@ -1449,7 +1530,7 @@ struct Attachment {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Attempt {
+pub struct Attempt {
     path: String,
     token: String,
     receipt: Option<Receipt>,
@@ -1493,7 +1574,7 @@ use crate::verified_lifecycle::AdoptedBirth;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Entry {
+pub struct Entry {
     path: PathBuf,
     #[serde(default)]
     creator_agent: Option<crate::AgentIdentity>,
@@ -1530,22 +1611,39 @@ struct Entry {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Entry {
-    // verus-boundary bed1048c5a551099ced147a40ff325b704dc289e1f8ac2939e5bd34e8e765d0e Serialize the terminal fixture and its optional generation field into the handoff JSON used by the digest.
+    // verus-boundary c3f0f7a7efbb58f181b553fd31ae007240549f87ca3f6f82398ffdd06caa406c Serialize enrollment_binding with the optional creator and the lease identity, excluding transient cache state.
+    pub fn birth_binding(&self) -> Value {
+        value!(enrollment_binding(
+            &self.path,
+            &self.branch,
+            &self.attachment,
+            &self.policy_sha256,
+            &self.enrollment["observed_head"],
+            &self.enrollment["policy_inputs"],
+            &self.enrollment["receipt"],
+            self.ownership
+                .as_ref()
+                .map(|o| (o.path.as_str(), o.id.as_str())),
+            self.creator_agent.as_ref()
+        ))
+    }
+    // verus-boundary 24950ca63fd0734ba38574689bd28f70566fd816f14b99f5238efcd7837c683e Serialize terminal_record with the original receipt and optional generation map for the handoff digest.
     fn terminal_facts(&self, terminal: &Terminal) -> Value {
-        let mut facts = value!({"schema":"chrono-worktree-terminal-handoff/v1",
-            "path":self.path,"attachment":self.attachment,
-            "head":terminal.head,"retained_commit":terminal.retained_commit,
-            "dispose_evidence":terminal.dispose_evidence,"artifacts_only":terminal.artifacts_only,
-            "source":terminal.receipt});
-        if let Some(generations) = &terminal.artifact_generations {
-            facts["artifact_generations"] = value!(generations);
-        }
-        facts
+        value!(terminal_record(
+            &self.path,
+            &self.attachment,
+            &terminal.head,
+            &terminal.retained_commit,
+            terminal.dispose_evidence,
+            terminal.artifacts_only,
+            &terminal.receipt,
+            terminal.artifact_generations.as_ref()
+        ))
     }
     /// Source addresses are provenance after this durable transfer. They do
     /// not promise the temporary original remains available to a new reader.
-    // verus-boundary 21d322c5ccf10eca3aa316ab19b449e50b5e7134c6c6bac024af01e148d1b17c Project optional ledger values into terminal_payload and terminal_handoff, supply the JSON digest and serialize the verified binding.
-    fn terminal_handoff(&self) -> Result<Option<Value>, String> {
+    // verus-boundary 3994774f900e5beec508b16e6ca35d2bc909a67569d8f0e6ba932cb3e40a62ee Project optional ledger values into terminal_payload and terminal_handoff, supply the JSON digest and serialize the verified binding.
+    pub fn terminal_handoff(&self) -> Result<Option<Value>, String> {
         let terminal = self.terminal.as_ref().map(|t| {
             crate::verified_lifecycle::terminal_payload(t.established.as_deref(), || {
                 self.terminal_facts(t)
@@ -1632,7 +1730,7 @@ struct CleanupProgress {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Ledger {
+pub struct Ledger {
     schema: String,
     coordinator_root: PathBuf,
     common: PathBuf,
@@ -1751,13 +1849,10 @@ fn open_namespace(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f27104b268de481799fa2da1ed3c6ed14066924d9e1e2ec051e3e200237ac32a Encode the UTF-8 address using the native SHA256 library and resolve the enrollment below the symlink-checked owner directory.
+// verus-boundary 3f94b98cf61b25f33842820b895d6e53097263cf0f3011542fb0bb40b986845a Encode the UTF-8 address using the native SHA256 library and resolve the enrollment below the symlink-checked owner directory.
 fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> {
-    let address = target.to_str().ok_or("worktree address is not UTF-8")?;
-    no_symlink_parents(
-        directory,
-        &format!("enrollments/{}", sha256(address.as_bytes())),
-    )
+    let path = enrollment_address(target.to_str(), |addr| sha256(addr.as_bytes()))?;
+    no_symlink_parents(directory, &path)
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 7ff1fd2cefee1fc235362c48b387d745b46a975521119410e8c9f77110844f7b Supply native directory observations to enrollment_initialization and perform its requested directory creation.
@@ -3152,7 +3247,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary e8d05dfab2f652689ebc0553d13a1183c66043ce08ae91959fc3f5dc37d5e16c Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
+    // verus-boundary cbe335bfd967bb482eaf86c9b6c587d9b842295ff26b49fe77c3ddefc46128e7 Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
     fn from_inputs(
         r: &mut Runner,
         inputs: PolicyInputs,
@@ -3371,7 +3466,8 @@ impl Manager {
                 Ok(m)
             },
             |m| {
-                m.protect_originals()?;
+                m.originals()
+                    .protect_originals(&m.ledger, |e| m.policy_binding(e).map(|_| ()))?;
                 Ok(m)
             },
         )
@@ -3379,105 +3475,6 @@ impl Manager {
     /// The enrollment is an actual durable consumer, independently of any
     /// invocation's read scope. These are the fields owned by this schema;
     /// neither JSON traversal nor a directory scan defines dependencies.
-    // verus-boundary 1cabe9fe0b40f3275a7ca312ac6979a02ddefa7652af414e225dc08083af5350 Project ledger and JSON fields into enrollment_originals and the receipt, handoff, attempt and use selectors. Decode typed receipts and collect their native paths in the ordered set.
-    fn original_paths(&self, ledger: &Ledger) -> Result<BTreeSet<String>, String> {
-        use crate::verified_lifecycle as policy;
-        let mut paths = BTreeSet::new();
-        policy::recover_entries(&mut paths, ledger.entries.len(), |paths, i| {
-            let e = &ledger.entries[i];
-            let receipt = &e.enrollment["receipt"];
-            let (birth, report) = policy::enrollment_originals(
-                e.enrollment["kind"].as_str().unwrap_or(""),
-                e.adopted_birth.is_some(),
-                e.has_adopted_policy(),
-                e.cache_only,
-                !e.uses.is_empty(),
-                e.report_handoff_pending(),
-                receipt["source_root"].is_null(),
-                || receipt["source_root"] == value!(self.inputs.policy.coordinator_root),
-                receipt["report_path"].as_str(),
-                || self.policy_binding(e).map(|_| ()),
-            )?;
-            paths.extend(report.map(str::to_owned));
-            policy::recover_entries(&mut *paths, policy::ORIGINAL_RECEIPTS, |set, index| {
-                policy::original_receipt_slot(
-                    set,
-                    index,
-                    birth,
-                    |set, field| {
-                        let receipt: Option<Receipt> =
-                            serde_json::from_value(e.enrollment[field].clone())
-                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
-                        set.extend(receipt.map(|r| r.path));
-                        Ok::<_, String>(set)
-                    },
-                    |set, field| {
-                        let receipts: Option<Vec<Receipt>> =
-                            serde_json::from_value(e.enrollment[field].clone())
-                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
-                        set.extend(receipts.into_iter().flatten().map(|r| r.path));
-                        Ok(set)
-                    },
-                )
-            })?;
-            paths.extend(
-                policy::terminal_dependency(e.terminal.as_ref().map(|t| &t.receipt.path), || {
-                    e.terminal_handoff()
-                })?
-                .cloned(),
-            );
-            let observed = &e.enrollment["observed_explicit_removal"];
-            let explicit = policy::explicit_originals(
-                !observed.is_null(),
-                observed["cleanup"]["path"].as_str(),
-                observed["intent"]["path"].as_str(),
-                observed["terminal_receipt"]["path"].as_str(),
-                e.enrollment["pending_explicit_cleanup"]["path"].as_str(),
-            )?;
-            paths.extend(explicit.into_iter().flatten().map(str::to_owned));
-            let retired = !e.enrollment["age_retirement"].is_null();
-            let last_pending = e.attempts.last().is_some_and(|a| a.receipt.is_none());
-            paths.extend(e.attempts.iter().enumerate().filter_map(|(index, a)| {
-                policy::attempt_dependency(
-                    &a.path,
-                    retired,
-                    a.receipt.is_none(),
-                    last_pending,
-                    index,
-                    e.attempts.len(),
-                )
-                .cloned()
-            }));
-            paths.extend(
-                e.cache_attempts
-                    .iter()
-                    .flat_map(|a| [a.intent.path.clone(), a.path.clone()]),
-            );
-            paths.extend(
-                e.policy_migrations
-                    .iter()
-                    .chain(&e.main_cache_adoptions)
-                    .map(|r| r.path.clone()),
-            );
-            paths.extend(
-                policy::disposed_dependency(
-                    e.cleanup
-                        .as_ref()
-                        .map(|p| (&p.stage, p.report_path.as_deref())),
-                )
-                .map(str::to_owned),
-            );
-            policy::recover_entries(&mut *paths, e.uses.len(), |set, index| {
-                let token = &e.uses[index];
-                set.extend(policy::use_dependencies(relative_path(token), |prefix| {
-                    format!("{}{prefix}{token}.json", self.inputs.policy.state_directory)
-                })?);
-                Ok::<_, String>(set)
-            })?;
-            Ok::<_, String>(paths)
-        })?;
-        Ok(paths)
-    }
     // verus-boundary 071a573a511db75ce45969cb0796db87be1673d02e4f299bf7a46bc14bcc83eb Borrow the coordinator, state directory, enrollment scope and live leases from this manager without reacquiring locks.
     fn originals(&self) -> LifecycleOriginals<'_> {
         LifecycleOriginals {
@@ -3487,19 +3484,6 @@ impl Manager {
             namespace: &self._namespace,
             gate: self._gate.lease.as_ref(),
         }
-    }
-    // verus-boundary 21ee96799bbcec3a5e6169a036499269b1c4138c7253b8a8ceda9cbaedbefdaf Bind native inventory acquisition and the ledger set, prune and reference APIs to protect_references.
-    fn protect_originals(&self) -> Result<(), String> {
-        crate::verified_lifecycle::protect_references(
-            crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root),
-            || {
-                self.original_paths(&self.ledger)
-                    .map(|paths| paths.into_iter().collect::<Vec<_>>())
-            },
-            || self.originals().original_role(),
-            |inventory, role, paths| inventory.prune_reference_paths(role, paths),
-            |inventory, role, paths| inventory.reference_paths(role, paths),
-        )
     }
     // verus-boundary c2e386b9918bac6fa755e02204fb45dbbb2c341790bbb07d0f94517396c4f09c Read the native receipt, guarded file and JSON fields and supply the inventory and dependency APIs to result_document, result_report_matches and bind_published_result.
     fn published_result(
@@ -3593,27 +3577,10 @@ impl Manager {
         })
     }
 
-    // verus-boundary 70c9db728439595020050d377a4d2ca6785c8656f1fa074c8670a4b9bfbf711a Project serde_json fields and native host path, configuration and attempt identifiers into AutomaticCleanupReceipt.
-    fn cleanup_receipt_identity(
-        &self,
-        report: &Value,
-        attempt: &Attempt,
-    ) -> crate::verified_lifecycle::AutomaticCleanupReceipt {
-        crate::verified_lifecycle::AutomaticCleanupReceipt {
-            schema_matches: report["schema"] == "chrono-worktree-report/v1",
-            cleanup_operation: report["operation"] == "cleanup",
-            automatic: report["automatic_cleanup"] == true,
-            host_matches: report["source_root"] == value!(self.inputs.policy.coordinator_root),
-            config_matches: report["config_path"] == self.inputs.config_path,
-            attempt_matches: report["report_path"] == attempt.path,
-            token_matches: report["lock_reason"] == attempt.token,
-        }
-    }
-
     /// A sealed producer can outlive its caller's ledger update. Recover only
     /// the original result reference; cleanup effects still require their own
     /// identity, ownership and Git checks in the normal execution path.
-    // verus-boundary ab26629625d11523ab5de3b92375a420a43ab2a538cf856122cc25ef5dc297b1 Supply typed ledger fields, producer JSON, guarded receipt I/O and native storage to pending_cleanup, defer_cleanup, read_cleanup_result, confirm_cleanup and persist_handoff.
+    // verus-boundary 165dc1f2492111176af8c79e352fc8ea4e237b54caf8489e7cb45a4eb689b953 Supply typed ledger fields, producer JSON, guarded receipt I/O and native storage to pending_cleanup, defer_cleanup, read_cleanup_result, confirm_cleanup and persist_handoff.
     fn reconcile_cleanup_results(&mut self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let root = self.inputs.policy.coordinator_root.clone();
@@ -3666,7 +3633,11 @@ impl Manager {
                                 |bytes, report| {
                                     policy::confirm_cleanup(
                                         policy::published_cleanup_receipt(
-                                            &state.cleanup_receipt_identity(report, attempt),
+                                            &attempt.cleanup_receipt_identity(
+                                                report,
+                                                &state.inputs.policy.coordinator_root,
+                                                &state.inputs.config_path,
+                                            ),
                                             report["status"].as_str().unwrap_or(""),
                                             report
                                                 .get("terminal_handoff")
@@ -3704,7 +3675,7 @@ impl Manager {
     /// Older terminals can predate the retention store. An already published
     /// cleanup which read those exact bytes can identify the terminal facts
     /// for completed artifacts-only history. It cannot establish tree removal.
-    // verus-boundary 28a11f7790a8408a3f2cc3921dafd1aa47592d91cedf38366949607bdf989261 Supply the last native attempt, report configuration, JSON fields and retention I/O to cleanup_candidate, guarded_receipt, consume_cleanup and preserved_cleanup_consumed_terminal.
+    // verus-boundary 2b04ada824dbfa583151e849db2e271ce028019ce74bd6769c66b06b45f8af8e Supply the last native attempt, report configuration, JSON fields and retention I/O to cleanup_candidate, guarded_receipt, consume_cleanup and preserved_cleanup_consumed_terminal.
     fn cleanup_consumed_terminal(
         &self,
         entry: &Entry,
@@ -3751,7 +3722,11 @@ impl Manager {
                     records[0]["sealed"].as_bool(),
                 );
                 policy::preserved_cleanup_consumed_terminal(
-                    &self.cleanup_receipt_identity(result, attempt),
+                    &attempt.cleanup_receipt_identity(
+                        result,
+                        &self.inputs.policy.coordinator_root,
+                        &self.inputs.config_path,
+                    ),
                     released,
                     result["destination"] == value!(entry.path),
                     result["head"] == terminal.head,
@@ -3769,7 +3744,7 @@ impl Manager {
         )
     }
 
-    // verus-boundary 7e3555b5cd654124e9ebb4f4ccbf518595a31808307c4e7561279e606c10319c Supply ledger references, JSON projections, retention I/O and native assignment to recover_entries, guarded_receipt, terminal_transfer, publication_digest and save_transfer.
+    // verus-boundary e138d2a7066399d0c7c66d9c72d3bdfd99b0a79007fa76236ae8e5c8b5f7cae7 Supply ledger references, JSON projections, retention I/O and native assignment to recover_entries, guarded_receipt, terminal_transfer, publication_digest and save_transfer.
     fn reconcile_terminal_handoffs(&mut self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let role = self.originals().original_role()?;
@@ -3799,7 +3774,7 @@ impl Manager {
                             policy::absence_original(
                                 &e.status,
                                 e.enrollment["absent_adoption"] == value!(terminal.receipt),
-                                original["binding"] == Self::birth_binding(e),
+                                original["binding"] == e.birth_binding(),
                                 original["head"].as_str(),
                                 &terminal.head,
                                 &terminal.retained_commit,
@@ -3859,9 +3834,9 @@ impl Manager {
         })
     }
 
-    // verus-boundary 7315f2a5fbf0109f4f6d113b7751b59a1b55afe14066224502b2c87aafca842a Use live_policy to select current-target validation and retained input restoration for the observed enrollment.
+    // verus-boundary f7a7ffa470d9be8ba446e38974f8e2082e755056aceaffe454bf8a35fa578bd9 Use live_policy to select current-target validation and retained input restoration for the observed enrollment.
     fn adopt_live_policy(&mut self, r: &mut Runner) -> Result<(), String> {
-        let (original, imported) = if let Some(i) = self.current_entry(&self.scope) {
+        let (original, imported) = if let Some(i) = self.ledger.current_entry(&self.scope) {
             let entry = &self.ledger.entries[i];
             (
                 self.policy_binding(entry)?.policy_source.is_some(),
@@ -3909,9 +3884,10 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary be4563409d0f04f7be273cade765f914fbc45abab32c4d51edee0e48c53fd2e6 Use managed_import and restore_present_import to select the retained original or live policy.
+    // verus-boundary 893cc5b602502cd207789621bba75a1e8c6979d4bf1b9ee2f93baf27b44d0490 Use managed_import and restore_present_import to select the retained original or live policy.
     fn adopt_cleanup_policy(&mut self, r: &mut Runner, maintenance: bool) -> Result<(), String> {
         let imported = self
+            .ledger
             .current_entry(&self.scope)
             .is_some_and(|i| self.ledger.entries[i].enrollment["kind"] == "import");
         // An optional retention owner supplies the identity-bound original.
@@ -3941,9 +3917,9 @@ impl Manager {
     /// Imports retain the caller's adopted policy until explicit migration.
     /// Interrupted removal uses the same fixed inputs after checkout removal.
     /// Only candidate code executes; target configuration stays bound raw data.
-    // verus-boundary 506da1e0a1db64d9075aec2a2df7774ddf15a58ad53bb4c08d29b2baedec2e52 Apply adopted_policy_source, imported_policy_receipt_valid, adopted_inputs and recover_entries to pinned blobs and registrations.
+    // verus-boundary 0eb2f13c423e1144c756a86ed54bfc7b40d73f6d4449a75b308f22456ecdd3f2 Apply adopted_policy_source, imported_policy_receipt_valid, adopted_inputs and recover_entries to pinned blobs and registrations.
     fn restore_adopted_policy(&mut self, r: &mut Runner) -> Result<(), String> {
-        let Some(i) = self.current_entry(&self.scope) else {
+        let Some(i) = self.ledger.current_entry(&self.scope) else {
             return Ok(());
         };
         let entry = &self.ledger.entries[i];
@@ -4120,13 +4096,18 @@ impl Manager {
             || no_symlink_parents(&self.record_directory, "ledger.json"),
         )
     }
-    // verus-boundary 90303a344ca41b567a3bb6587fa067252b16f51546a17b62a60e9ccc7299445a Read the prior ledger and supply the native path-set inclusion result and write callback to require_match and after_check.
+    // verus-boundary b84934b778f7328facf004b564b0947e78bbc873de5630d1c5bf013807e21808 Read the prior ledger and supply the native path-set inclusion result and write callback to require_match and after_check.
     fn save_result_handoff(&self) -> Result<(), String> {
         let path = self.update_path()?;
         let previous: Ledger = decode(&fs::read(&path).map_err(|e| e.to_string())?)?;
         let preserved = self
-            .original_paths(&self.ledger)?
-            .is_subset(&self.original_paths(&previous)?);
+            .originals()
+            .original_paths(&self.ledger, |e| self.policy_binding(e).map(|_| ()))?
+            .is_subset(
+                &self
+                    .originals()
+                    .original_paths(&previous, |e| self.policy_binding(e).map(|_| ()))?,
+            );
         // The existing role is deliberately unchanged on either side of this
         // write. A failed or interrupted write preserves the old recovery roots;
         // the next open prunes only what the durable ledger no longer consumes.
@@ -4138,7 +4119,7 @@ impl Manager {
             || write_json(&path, &self.ledger, false).map(|_| ()),
         )
     }
-    // verus-boundary bd81d38c828f3b19f3c8c7606061866bc2a394f78dd002673f49c680f3fcc584 Supply inventory acquisition, ledger decoding, native path sets and reference writes to save_enrollment and publish_enrollment_record.
+    // verus-boundary 1d29e060d9ded7ee6b84921336e99471a412795e933d4da90938c2de54762a42 Supply inventory acquisition, ledger decoding, native path sets and reference writes to save_enrollment and publish_enrollment_record.
     fn save(&self) -> Result<(), String> {
         let path = self.update_path()?;
         crate::verified_lifecycle::save_enrollment(
@@ -4146,8 +4127,12 @@ impl Manager {
             || write_json(&path, &self.ledger, false).map(|_| ()),
             |inventory, write| {
                 let previous: Ledger = decode(&fs::read(&path).map_err(|e| e.to_string())?)?;
-                let previous = self.original_paths(&previous)?;
-                let next = self.original_paths(&self.ledger)?;
+                let previous = self
+                    .originals()
+                    .original_paths(&previous, |e| self.policy_binding(e).map(|_| ()))?;
+                let next = self
+                    .originals()
+                    .original_paths(&self.ledger, |e| self.policy_binding(e).map(|_| ()))?;
                 let grows = !next.is_subset(&previous);
                 let role = self.originals().original_role()?;
                 let (_, result) = publish_enrollment_record(
@@ -4429,21 +4414,9 @@ impl Manager {
         })
         .map_err(|(_, error)| error)
     }
-    // verus-boundary fa8506b7f9ab5fe5eecd9f658df2bc22f1a95bdfca280c62bb6dbb00600fce07 Expose native Path equality and the ledger status at the index requested by current_enrollment.
-    fn current_entry(&self, target: &Path) -> Option<usize> {
-        crate::verified_lifecycle::current_enrollment(self.ledger.entries.len(), |i| {
-            let e = &self.ledger.entries[i];
-            (e.path == target, e.status.as_str())
-        })
-    }
-    // verus-boundary 90f2513546ffcde68e76385f874964329609acdafcfe790957b9c7029a05e002 Convert the native ledger lookup into enrollment_available and own its diagnostic for the runner.
-    fn enrollment_available(&self, target: &Path) -> Result<(), String> {
-        crate::verified_lifecycle::enrollment_available(self.current_entry(target))
-            .map_err(String::from)
-    }
-    // verus-boundary d1f4741cfb7e961c5fb86dd4fdcf6ea9c00b422bf860108c7d5a6827cbdc41a4 Read symlink metadata and Git worktree rows for birth_admission and attached_destination after enrollment_available.
+    // verus-boundary 5f10eea70a93e51c70defb4f0dbdb175bca28241d04860edd99f6a74093f2bae Read symlink metadata and Git worktree rows for birth_admission and attached_destination after enrollment_available.
     fn preflight_birth(&self, r: &mut Runner, target: &Path) -> Result<(), String> {
-        self.enrollment_available(target)?;
+        self.ledger.enrollment_available(target)?;
         let destination = match fs::symlink_metadata(target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.to_string()),
@@ -4466,7 +4439,7 @@ impl Manager {
             "birth destination still has a Git attachment; preserve it".into(),
         )
     }
-    // verus-boundary 6dde047277988f7aea6fcdfeae27bd0d39db915a0320d06c6b5d7bcd3c374001 Use literal_checkout, main_admission, accepts_enrollment_branch, birth_inputs and recover_entries before saving the native checkout binding.
+    // verus-boundary fac47f1ffe01285d437d35892946ca31145067769b2c34f46f006fa90531fc54 Use literal_checkout, main_admission, accepts_enrollment_branch, birth_inputs and recover_entries before saving the native checkout binding.
     fn enroll(
         &mut self,
         r: &mut Runner,
@@ -4481,7 +4454,7 @@ impl Manager {
             self.adopt_live_policy(r)?;
         }
         let target = absolute(target, false)?;
-        self.enrollment_available(&target)?;
+        self.ledger.enrollment_available(&target)?;
         let cache_only = kind == "main-cache";
         let observed = r.checkout_identity(&target)?;
         let branch = if literal_checkout(cache_only, kind, &observed.branch) {
@@ -4679,21 +4652,6 @@ impl Manager {
         r.birth_lease = birth_lease;
         Ok(())
     }
-    // verus-boundary 13d703b3ee5baf194d994eaa0778d739cbf70c4bc8d40038267a0bc842e3e070 Serialize the ledger, optional creator and ownership fields for the recovered_birth binding comparison.
-    fn birth_binding(e: &Entry) -> Value {
-        let mut binding = value!({"path":e.path,"branch":e.branch,"attachment":e.attachment,
-            "policy_sha256":e.policy_sha256,"observed_head":e.enrollment["observed_head"],
-            "policy_inputs":e.enrollment["policy_inputs"],"original_receipt":e.enrollment["receipt"],
-            "ownership":e.ownership.as_ref().map(|o| value!({"path":o.path,"id":o.id}))});
-        if let Some(agent) = &e.creator_agent {
-            binding["creator_agent"] = value!(agent);
-        }
-        binding
-    }
-    // verus-boundary 6713cb498f0eed86f4dfc7a2d8341e48973e01fb9d7690dd393635cee356a109 Discard the decoded birth fact payload while forwarding the receipt check result to cleanup.
-    fn birth_ready(&self, e: &Entry) -> Result<(), String> {
-        self.birth_fact(e).map(|_| ())
-    }
     // verus-boundary c55a793dbbc43520446e1f1af30b97a75469e000925ab34a9b722719775e7b14 Acquire a retention guard at the JSON receipt address selected by birth_guard_field.
     fn birth_original_guard(&self, e: &Entry) -> Result<Option<crate::retention::Guard>, String> {
         let Some(field) = crate::verified_lifecycle::birth_guard_field(
@@ -4710,48 +4668,6 @@ impl Manager {
             &receipt.path,
             &self.originals().original_role()?,
         )
-    }
-    // verus-boundary 5efcd96003dedfd675bdd623b1dc7fe3ed54beaa94c88c10cf4fe23197aef916 Read and decode the receipt selected by birth_source and supply native JSON fields to recovered_birth or sealed_birth.
-    fn birth_fact(&self, e: &Entry) -> Result<Option<AdoptedBirth>, String> {
-        use crate::verified_lifecycle::{BirthSource, birth_source, recovered_birth, sealed_birth};
-        match birth_source(
-            e.enrollment["kind"].as_str(),
-            e.adopted_birth.is_some(),
-            !e.enrollment["sealed_receipt"].is_null(),
-            !e.enrollment["recovered_receipt"].is_null(),
-        ) {
-            BirthSource::Invalid => {
-                Err("current birth fact belongs to another enrollment kind".into())
-            }
-            BirthSource::Imported => Ok(None),
-            BirthSource::Adopted => Ok(e.adopted_birth),
-            BirthSource::Recovered => {
-                let receipt: Receipt =
-                    serde_json::from_value(e.enrollment["recovered_receipt"].clone())
-                        .map_err(|_| "invalid recovered birth receipt")?;
-                let recovered = json(&self.originals().receipt(&receipt)?)?;
-                recovered_birth(
-                    recovered["schema"].as_str(),
-                    recovered["binding"] == Self::birth_binding(e),
-                    recovered["original_outcome"].as_str(),
-                    recovered["terminal_handoff"].as_str(),
-                )
-                .map_err(String::from)
-            }
-            BirthSource::Sealed => {
-                let receipt: Receipt =
-                    serde_json::from_value(e.enrollment["sealed_receipt"].clone())
-                        .map_err(|_| "birth has no completed original receipt; preserve it")?;
-                let original = json(&self.originals().receipt(&receipt)?)?;
-                sealed_birth(
-                    original["status"].as_str(),
-                    original["destination"] == value!(e.path),
-                    original["branch_ref"].as_str(),
-                    &e.branch,
-                )
-                .map_err(String::from)
-            }
-        }
     }
     // verus-boundary 6cd2744b942a9d93e409ff8822245876af78bd10f189151feee9009f769cf34a Read adopted birth and receipt JSON and provide both native lease checks and inventory access to release_interrupted_birth.
     fn release_birth_recovery(&self, i: usize, lease: &Lease) -> Result<(), String> {
@@ -4773,7 +4689,7 @@ impl Manager {
             || lease.stable(),
         )
     }
-    // verus-boundary 4557f975eb526912a14383d1f93a0e48a2ebbb9aac216f5bb467e9786dafb314 Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
+    // verus-boundary cba0f01068412741dcac3e04c4190b87292825f5c5ec8519e62c0ae50834dceb Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
     fn reconcile_birth(&mut self, r: &mut Runner, i: usize, lease: &Lease) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let e = self.ledger.entries[i].clone();
@@ -4782,7 +4698,7 @@ impl Manager {
             e.enrollment["kind"].as_str(),
             !e.enrollment["sealed_receipt"].is_null(),
             !e.enrollment["recovered_receipt"].is_null(),
-            || self.birth_ready(&e),
+            || self.originals().birth_ready(&e),
         )? {
             return self.release_birth_recovery(i, lease);
         }
@@ -4807,7 +4723,7 @@ impl Manager {
             &self.inputs.policy.coordinator_root,
             &format!("{}{name}", self.inputs.policy.state_directory),
         )?;
-        let binding = Self::birth_binding(&e);
+        let binding = e.birth_binding();
         // Reuse an already-published reconciliation on repeated interruption.
         // Its original missing/partial outcome is immutable, even if another
         // report becomes available later.
@@ -4896,6 +4812,166 @@ pub struct LifecycleOriginals<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl LifecycleOriginals<'_> {
+    // verus-boundary 06a001a1b788e22bca601fb86546cd0f4f90876c07a8344707cf7fb2203adf24 Project ledger and JSON fields into enrollment_originals and the receipt, handoff, attempt and use selectors. Decode typed receipts and collect their native paths in the ordered set.
+    pub fn original_paths(
+        &self,
+        ledger: &Ledger,
+        validate: impl Fn(&Entry) -> Result<(), String>,
+    ) -> Result<BTreeSet<String>, String> {
+        use crate::verified_lifecycle as policy;
+        let mut paths = BTreeSet::new();
+        policy::recover_entries(&mut paths, ledger.entries.len(), |paths, i| {
+            let e = &ledger.entries[i];
+            let receipt = &e.enrollment["receipt"];
+            let (birth, report) = policy::enrollment_originals(
+                e.enrollment["kind"].as_str().unwrap_or(""),
+                e.adopted_birth.is_some(),
+                e.has_adopted_policy(),
+                e.cache_only,
+                !e.uses.is_empty(),
+                e.report_handoff_pending(),
+                receipt["source_root"].is_null(),
+                || receipt["source_root"] == value!(self.root),
+                receipt["report_path"].as_str(),
+                || validate(e),
+            )?;
+            paths.extend(report.map(str::to_owned));
+            policy::recover_entries(&mut *paths, policy::ORIGINAL_RECEIPTS, |set, index| {
+                policy::original_receipt_slot(
+                    set,
+                    index,
+                    birth,
+                    |set, field| {
+                        let receipt: Option<Receipt> =
+                            serde_json::from_value(e.enrollment[field].clone())
+                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
+                        set.extend(receipt.map(|r| r.path));
+                        Ok::<_, String>(set)
+                    },
+                    |set, field| {
+                        let receipts: Option<Vec<Receipt>> =
+                            serde_json::from_value(e.enrollment[field].clone())
+                                .map_err(|error| format!("invalid enrollment {field}: {error}"))?;
+                        set.extend(receipts.into_iter().flatten().map(|r| r.path));
+                        Ok(set)
+                    },
+                )
+            })?;
+            paths.extend(
+                policy::terminal_dependency(e.terminal.as_ref().map(|t| &t.receipt.path), || {
+                    e.terminal_handoff()
+                })?
+                .cloned(),
+            );
+            let observed = &e.enrollment["observed_explicit_removal"];
+            let explicit = policy::explicit_originals(
+                !observed.is_null(),
+                observed["cleanup"]["path"].as_str(),
+                observed["intent"]["path"].as_str(),
+                observed["terminal_receipt"]["path"].as_str(),
+                e.enrollment["pending_explicit_cleanup"]["path"].as_str(),
+            )?;
+            paths.extend(explicit.into_iter().flatten().map(str::to_owned));
+            let retired = !e.enrollment["age_retirement"].is_null();
+            let last_pending = e.attempts.last().is_some_and(|a| a.receipt.is_none());
+            paths.extend(e.attempts.iter().enumerate().filter_map(|(index, a)| {
+                policy::attempt_dependency(
+                    &a.path,
+                    retired,
+                    a.receipt.is_none(),
+                    last_pending,
+                    index,
+                    e.attempts.len(),
+                )
+                .cloned()
+            }));
+            paths.extend(
+                e.cache_attempts
+                    .iter()
+                    .flat_map(|a| [a.intent.path.clone(), a.path.clone()]),
+            );
+            paths.extend(
+                e.policy_migrations
+                    .iter()
+                    .chain(&e.main_cache_adoptions)
+                    .map(|r| r.path.clone()),
+            );
+            paths.extend(
+                policy::disposed_dependency(
+                    e.cleanup
+                        .as_ref()
+                        .map(|p| (&p.stage, p.report_path.as_deref())),
+                )
+                .map(str::to_owned),
+            );
+            policy::recover_entries(&mut *paths, e.uses.len(), |set, index| {
+                let token = &e.uses[index];
+                set.extend(policy::use_dependencies(relative_path(token), |prefix| {
+                    format!("{}{prefix}{token}.json", self.directory)
+                })?);
+                Ok::<_, String>(set)
+            })?;
+            Ok::<_, String>(paths)
+        })?;
+        Ok(paths)
+    }
+    // verus-boundary 0e3be068e6c059169681d3fba8ed65263db36a200d4a327dd1b56eff169c3041 Bind native inventory acquisition and the ledger set, prune and reference APIs to protect_references.
+    pub fn protect_originals(
+        &self,
+        ledger: &Ledger,
+        validate: impl Fn(&Entry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::verified_lifecycle::protect_references(
+            crate::retention::Inventory::adopted(self.root),
+            || {
+                self.original_paths(ledger, validate)
+                    .map(|paths| paths.into_iter().collect::<Vec<_>>())
+            },
+            || self.original_role(),
+            |inventory, role, paths| inventory.prune_reference_paths(role, paths),
+            |inventory, role, paths| inventory.reference_paths(role, paths),
+        )
+    }
+    // verus-boundary f6a7544002f1f2813ac3166e5c0f50ff4d33793268f72240ccd908faf77fbfef Use birth_admitted to preserve the receipt error before cleanup.
+    pub fn birth_ready(&self, e: &Entry) -> Result<(), String> {
+        crate::verified_lifecycle::birth_admitted(self.birth_fact(e))
+    }
+    // verus-boundary f07e7981698ce1a2c64a46286eb97a046d9ede6b66cfbba1e398be4dbd69f1ba Read and decode the receipt selected by resolve_birth and supply native JSON fields to recovered_birth or sealed_birth.
+    pub fn birth_fact(&self, e: &Entry) -> Result<Option<AdoptedBirth>, String> {
+        use crate::verified_lifecycle::{recovered_birth, resolve_birth, sealed_birth};
+        resolve_birth(
+            e.enrollment["kind"].as_str(),
+            e.adopted_birth,
+            !e.enrollment["sealed_receipt"].is_null(),
+            !e.enrollment["recovered_receipt"].is_null(),
+            || {
+                let receipt: Receipt =
+                    serde_json::from_value(e.enrollment["recovered_receipt"].clone())
+                        .map_err(|_| "invalid recovered birth receipt")?;
+                let recovered = json(&self.receipt(&receipt)?)?;
+                recovered_birth(
+                    recovered["schema"].as_str(),
+                    recovered["binding"] == e.birth_binding(),
+                    recovered["original_outcome"].as_str(),
+                    recovered["terminal_handoff"].as_str(),
+                )
+                .map_err(String::from)
+            },
+            || {
+                let receipt: Receipt =
+                    serde_json::from_value(e.enrollment["sealed_receipt"].clone())
+                        .map_err(|_| "birth has no completed original receipt; preserve it")?;
+                let original = json(&self.receipt(&receipt)?)?;
+                sealed_birth(
+                    original["status"].as_str(),
+                    original["destination"] == value!(e.path),
+                    original["branch_ref"].as_str(),
+                    &e.branch,
+                )
+                .map_err(String::from)
+            },
+        )
+    }
     // verus-boundary 7ca2533ca4451e9e5831d0a076a84d90128457d505c579d6afc721c969d0b821 Supply the native checkout UTF-8 address and SHA-256 operation to enrollment_role.
     fn original_role(&self) -> Result<String, String> {
         crate::verified_lifecycle::enrollment_role(self.scope.to_str(), |addr| {
@@ -5054,6 +5130,45 @@ impl LifecycleOriginals<'_> {
             },
         )?;
         Ok(value!(result))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Attempt {
+    // verus-boundary 2c6f4a392c0739943c521e84696ab84ee3bf5c4ef2a78fb7809f0487da131b11 Supply cleanup_identity with native report fields, exact coordinator equality and this attempt's expected path and token.
+    pub fn cleanup_receipt_identity(
+        &self,
+        report: &Value,
+        root: &Path,
+        config: &str,
+    ) -> crate::verified_lifecycle::AutomaticCleanupReceipt {
+        crate::verified_lifecycle::cleanup_identity(
+            report["schema"].as_str(),
+            report["operation"].as_str(),
+            report["automatic_cleanup"].as_bool(),
+            report["source_root"] == value!(root),
+            report["config_path"].as_str(),
+            config,
+            report["report_path"].as_str(),
+            &self.path,
+            report["lock_reason"].as_str(),
+            &self.token,
+        )
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+impl Ledger {
+    // verus-boundary 087ba8f92497efdcfb2b3ee3920626db0c8c39f49aa0be1d9903ffae9bcabdf1 Expose native Path equality and the ledger status at the index requested by current_enrollment.
+    fn current_entry(&self, target: &Path) -> Option<usize> {
+        crate::verified_lifecycle::current_enrollment(self.entries.len(), |i| {
+            let e = &self.entries[i];
+            (e.path == target, e.status.as_str())
+        })
+    }
+    // verus-boundary 5582a46fb7f7a4450c7204f8e257df0b11569b1f4022dbf12eb27faf8393e89e Convert the native ledger lookup into enrollment_available and own its diagnostic for the runner.
+    pub fn enrollment_available(&self, target: &Path) -> Result<(), String> {
+        crate::verified_lifecycle::enrollment_available(self.current_entry(target))
+            .map_err(String::from)
     }
 }
 
@@ -5279,7 +5394,7 @@ impl Manager {
             manager.check_entry(r, &e, &head, None)
         })
     }
-    // verus-boundary 96ace0c972489ac7e064ce468f0718c1ae06dcb95649cd1ed462670eca4109e4 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
+    // verus-boundary 4bf480c260830f945afd2eef3b7ea14eb034fda26a74ee4740021de2e3ec7930 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
     fn finish(
         &mut self,
         r: &mut Runner,
@@ -5292,6 +5407,7 @@ impl Manager {
     ) -> Result<(), String> {
         let target = absolute(target, false)?;
         let i = self
+            .ledger
             .current_entry(&target)
             .ok_or("worktree is not enrolled; use exact import for existing work")?;
         let _lease = crate::verified_lifecycle::finish_recovery(
@@ -5364,7 +5480,7 @@ impl Manager {
             )?;
             return Ok(());
         }
-        self.birth_ready(&e)?;
+        self.originals().birth_ready(&e)?;
         let head = r.oid(&target, "HEAD")?;
         self.check_entry(r, &e, &head, None)?;
         let retained_commit = r.oid(
@@ -6614,7 +6730,7 @@ pub(crate) fn create(
 /// Complete custody at the repaired HEAD. Historical Git creation stays in the
 /// original start report. The import records who took custody during recovery.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fd1c7e1e96de030153606f539a61199d4b358e71dae21e8280dbd95b255c3651 Apply resumes_import to the durable source receipt before reusing an enrolled checkout and its lease.
+// verus-boundary bffab4b64d594a704d77d3237faf4bd84c454301718daa13f8752cb4b9f22325 Apply resumes_import to the durable source receipt before reusing an enrolled checkout and its lease.
 pub(crate) fn resume_start(
     r: &mut Runner,
     root: &Path,
@@ -6642,7 +6758,7 @@ pub(crate) fn resume_start(
         &[target_regs.config()],
     )?;
     let source = &report["prior_report"]["receipt"];
-    if let Some(i) = manager.current_entry(target) {
+    if let Some(i) = manager.ledger.current_entry(target) {
         let entry = &manager.ledger.entries[i];
         if !resumes_import(
             &entry.status,
@@ -6667,6 +6783,7 @@ pub(crate) fn resume_start(
     report["cleanup_enrollment"] = value!({"coordinator_root":manager.inputs.policy.coordinator_root,
         "state_directory":manager.inputs.policy.state_directory,"kind":"import"});
     let index = manager
+        .ledger
         .current_entry(target)
         .ok_or("missing resumed enrollment")?;
     let entry = &manager.ledger.entries[index];
@@ -6689,7 +6806,7 @@ pub(crate) struct ExplicitCleanup {
 
 #[cfg(not(verus_keep_ghost))]
 impl ExplicitCleanup {
-    // verus-boundary 8fe982a77a02c07a99b7951d3ea14d9a6e8bdfa1b6ef035cf263af3367e97f7b Use explicit_generation, explicit_admission and retain_evidence on native handoff, work and attachment observations before reserving the attempt.
+    // verus-boundary 9bc42b3bed5fae898e11c65ef550233744f876c627d0dad521cf19e3e57e2faa Use explicit_generation, explicit_admission and retain_evidence on native handoff, work and attachment observations before reserving the attempt.
     pub(crate) fn prepare(
         r: &mut Runner,
         root: &Path,
@@ -6712,7 +6829,7 @@ impl ExplicitCleanup {
         else {
             return Ok(None);
         };
-        let Some(index) = manager.current_entry(&cleanup.path) else {
+        let Some(index) = manager.ledger.current_entry(&cleanup.path) else {
             // Hold the address gate through explicit removal so a simultaneous import
             // cannot enroll this checkout after the empty ledger was observed.
             return Ok(Some(Self {
@@ -6886,7 +7003,7 @@ fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 234c920c121f0619afd7ba031417fc307742dcea387bd1d968c75aa1db21bb86 Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
+// verus-boundary 72bbaf751363ea2355c61e0f3e4f5bae405bb5fa1b4a20089ab9cb218d7a723f Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -6926,7 +7043,10 @@ pub(crate) fn reconcile_explicit_cleanup(
         .terminal_handoff()?
         .ok_or("terminal facts were not established")?;
     if !explicit_generation(
-        manager.current_entry(path).is_none_or(|i| i == index),
+        manager
+            .ledger
+            .current_entry(path)
+            .is_none_or(|i| i == index),
         entry.cache_only,
         terminal.head == head,
         terminal.artifacts_only,
@@ -7247,7 +7367,7 @@ fn verify_explicit_git_removal(
 
 /// Preserve the original producer report at the surviving anchor before admitting use/finish.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 921570e3749860d3c0a6e2f8992127f16b847115b6363dd0a6887c4ee1718594 Supply native manager, enrollment and report fields to with_pending, seal_enrollment and sealed_birth and persist the resulting receipt.
+// verus-boundary b774a477846f411a6c5480ada422901b9b8ccbd413c1da6ed55dab494f159312 Supply native manager, enrollment and report fields to with_pending, seal_enrollment and sealed_birth and persist the resulting receipt.
 pub(crate) fn seal_birth(
     r: &mut Runner,
     root: &Path,
@@ -7263,6 +7383,7 @@ pub(crate) fn seal_birth(
         (),
         |mut manager| {
             let i = manager
+                .ledger
                 .current_entry(target)
                 .ok_or("birth enrollment missing")?;
             let entry = &manager.ledger.entries[i];
@@ -7288,7 +7409,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4043cde570c935ade7e77f5d175f767acbaf4ef0cfb147011c9345480a449fe3 Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary d615c0d8f052ba0aac9fadc748c0c255fb255969e627bce4b271847730383e8f Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -7490,7 +7611,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         (manager, result)
                     },
                     |manager| {
-                        let result = manager.protect_originals();
+                        let result = manager.originals().protect_originals(&manager.ledger, |e| {
+                            manager.policy_binding(e).map(|_| ())
+                        });
                         (manager, result)
                     },
                 );
@@ -7560,7 +7683,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                 "use" | "check" | "bootstrap" => {
                     let target = target.as_ref().unwrap();
                     if cache_start(
-                        manager.current_entry(target).is_none(),
+                        manager.ledger.current_entry(target).is_none(),
                         target == &manager.inputs.policy.coordinator_root,
                         manager.inputs.policy.main_cache_only,
                     ) {
@@ -7590,7 +7713,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     } else {
                         vec![]
                     };
-                    let i = match manager.current_entry(target) {
+                    let i = match manager.ledger.current_entry(target) {
                         Some(i) => i,
                         None if matches!(operation.as_str(), "check" | "bootstrap")
                             && target == &manager.inputs.policy.coordinator_root =>
@@ -7655,7 +7778,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         manager.reconcile_birth(r, i, &lease)?;
                     }
                     let e = manager.ledger.entries[i].clone();
-                    manager.birth_ready(&e)?;
+                    manager.originals().birth_ready(&e)?;
                     let head = r.oid(target, "HEAD")?;
                     manager.check_entry(r, &e, &head, None)?;
                     let host_config =
@@ -7787,6 +7910,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     report["managed_use_receipt"] = value!(receipt);
                     crate::recovery::bind_report_inputs(&coordinator, report)?;
                     let i = manager
+                        .ledger
                         .current_entry(target)
                         .ok_or("managed enrollment disappeared")?;
                     let current = &manager.ledger.entries[i];
