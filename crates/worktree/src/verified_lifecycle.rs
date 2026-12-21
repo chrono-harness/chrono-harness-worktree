@@ -221,12 +221,12 @@ mod automatic_verification;
 pub use crate::automatic::{
     Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
     LifecycleOriginals, ManagedProcessOriginals, Manager, Policy, PolicyInputs, Receipt,
-    RemovalAction, adopted_original, adoption_matches, anchor_files, bind_process,
-    bootstrap_allowed, complete_status, drain_action, exceeds_history, expiry_check,
-    explicit_generation, finish_process, gate_retry, generation_valid, inventory_entry,
-    live_policy, main_admission, mark_explicit_disposed, namespace_write, open_records,
-    pending_action, persist_record, policy_format, policy_namespace, probe_evidence,
-    process_stream, registered_operation, reminder, removal_action, removal_trace,
+    RemovalAction, adopted_original, adoption_matches, anchor_files, attachment, bind_process,
+    bootstrap_allowed, bootstrap_command, complete_status, drain_action, exceeds_history,
+    expiry_check, explicit_generation, finish_process, gate_retry, generation_valid,
+    inventory_entry, live_policy, main_admission, mark_explicit_disposed, namespace_write,
+    open_records, pending_action, persist_record, policy_format, policy_namespace, probe_evidence,
+    process_stream, record_disposal, registered_operation, reminder, removal_action, removal_trace,
     replace_prepared, row_status, scope_allowed, selected_owner, settle_adoption, status_pass,
     write_json,
 };

@@ -4921,12 +4921,21 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     let selected = ".chrono-harness/local.json";
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let selector = json!({"schema":"chrono-git-configs/v1","platforms":{(platform):selected}});
+    let bootstrap = ".chrono-harness/ci/bootstrap.json";
+    let script = ".chrono-harness/ci/start.sh";
+    let adoption = json!({"schema":"chrono-bootstrap/v1","participation":{},
+        "entrypoint":{"script":script,"tool":"launcher"}})
+    .to_string();
+    let source = "exit 0\n";
     let config = json!({"schema_version":5,
+        "tools":[{"id":"launcher","program":git}],
+        "environment":{"inherit":[],"values":{"BASE":"kept","CHRONO_WORKTREE_BOOTSTRAP":"old"}},
+        "protocol":{"timeout_seconds":17,"stdout_limit_bytes":8192},
         "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
         "artifacts":[{"path":"reports/","tracked":false}]});
     let projects = json!({"projects":[{"id":"worktree"}]});
     let workflow = json!({"target_branch":"dev"});
-    let raw = json!({"files":[{"path":"local"}]});
+    let raw = json!({"files":[{"path":"local"},{"path":bootstrap},{"path":script}]});
     let effective = json!({"files":[{"path":"expanded"}]});
     let head = "a".repeat(64);
     let historical = "b".repeat(64);
@@ -5174,6 +5183,47 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
                 at_target(&["--no-replace-objects", "ls-files", "-z"], "", ""),
             ]);
+            let metadata = root.join(".git/worktrees/topic");
+            let query = ["--no-replace-objects", "rev-parse", "--absolute-git-dir"];
+            let mut git_error = at_target(&query, "", "");
+            git_error["exit"] = json!(128);
+            git_error["stderr"] = json!("no attachment");
+            plan.push(git_error);
+            for _ in 0..2 {
+                plan.push(at_target(&query, "", &format!("{}\n", metadata.display())));
+            }
+            let at_head = || {
+                step(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        "HEAD",
+                    ],
+                    "",
+                    &head,
+                )
+            };
+            plan.extend([
+                at_head(),
+                step(
+                    &[
+                        "--no-replace-objects",
+                        "show",
+                        &format!("{head}:{bootstrap}"),
+                    ],
+                    "",
+                    &adoption,
+                ),
+                at_head(),
+                step(
+                    &["--no-replace-objects", "show", &format!("{head}:{script}")],
+                    "",
+                    source,
+                ),
+                at_head(),
+            ]);
             let inventory = [
                 "--no-replace-objects",
                 "worktree",
@@ -5244,6 +5294,41 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     assert!(attempt.get("recovery_intent").is_none());
                     assert_eq!(cleanup().disposal_paths(runner,&target)?,[target.join("reports")]);
                     assert_eq!(fs::read(target.join("reports/keep")).unwrap(),b"original");
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata=root.join(".git/worktrees/topic");
+                    fs::create_dir_all(&metadata).unwrap();
+                    let marker=target.join(".git");
+                    assert_eq!(policy::attachment(runner,&target).err().unwrap(),"Git rev-parse exited 128: no attachment");
+                    let bytes=format!("gitdir: {}\n",metadata.display());
+                    fs::write(&marker,&bytes).unwrap();
+                    let identity=|path:&std::path::Path| {
+                        let m=fs::symlink_metadata(path).unwrap();
+                        format!("{}:{}",m.dev(),m.ino())
+                    };
+                    let observed=policy::attachment(runner,&target)?;
+                    assert_eq!(json!(observed),json!({"gitfile_sha256":hex::encode(Sha256::digest(bytes.as_bytes())),
+                        "gitfile_id":identity(&marker),"metadata":metadata,"metadata_id":identity(&metadata)}));
+                    let saved=target.join("original-gitfile");
+                    fs::rename(&marker,&saved).unwrap();
+                    symlink(&saved,&marker).unwrap();
+                    assert_eq!(policy::attachment(runner,&target).err().unwrap(),"only an existing linked worktree can enroll");
+                    assert_eq!(fs::read_to_string(&saved).unwrap(),bytes);
+
+                    fs::create_dir_all(root.join(".chrono-harness/ci")).unwrap();
+                    let launch=|runner:&mut policy::Runner,path:&str| policy::bootstrap_command(runner,&root,&snapshot,path);
+                    assert_eq!(launch(runner,"outside").err().unwrap(),"bootstrap configuration must be a registered CI policy");
+                    fs::write(root.join(bootstrap),"changed").unwrap();
+                    assert_eq!(launch(runner,bootstrap).err().unwrap(),"bootstrap configuration differs from commit");
+                    fs::write(root.join(bootstrap),&adoption).unwrap();
+                    fs::write(root.join(script),"changed").unwrap();
+                    assert_eq!(launch(runner,bootstrap).err().unwrap(),"bootstrap entrypoint differs from commit");
+                    fs::write(root.join(script),source).unwrap();
+                    let command=launch(runner,bootstrap)?;
+                    assert_eq!(command.program,git);
+                    assert_eq!(command.args,[script,root.to_str().unwrap(),bootstrap]);
+                    assert_eq!(command.env["BASE"],"kept");
+                    assert_eq!(command.env["CHRONO_WORKTREE_BOOTSTRAP"],root.to_str().unwrap());
+                    assert_eq!((command.timeout_seconds,command.output_limit_bytes),(17,8192));
                     observe_fixed_registration(runner, snapshot, digest, &root, &target)?;
                 }
                 Ok(())
@@ -16891,10 +16976,102 @@ fn missing_explicit_owner_preserves_the_entire_terminal_entry() {
     let mut entry: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
     let before = serde_json::to_value(&entry).unwrap();
     assert_eq!(
-        policy::mark_explicit_disposed(&mut entry, "original"),
+        policy::mark_explicit_disposed(&mut entry, "original", "token", "digest".into(), false),
         Err("missing enrollment owner".into())
     );
     assert_eq!(serde_json::to_value(&entry).unwrap(), before);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disposal_admits_the_owner_and_single_attempt_before_reading_the_clock() {
+    for (owner, enrollment, replace, expected) in [
+        (None, None, true, "missing enrollment owner"),
+        (Some(1), None, true, "invalid enrollment"),
+        (
+            Some(1),
+            Some(2),
+            true,
+            "conflicting disposal attempt or enrollment status",
+        ),
+        (Some(1), Some(2), false, "clock unavailable"),
+    ] {
+        let (mut attempts, mut status, mut at) = (Vec::new(), String::from("terminal"), None);
+        let result = policy::record_disposal(
+            owner,
+            enrollment,
+            replace,
+            &mut attempts,
+            7,
+            &mut status,
+            &mut at,
+            || {
+                assert_eq!(expected, "clock unavailable");
+                Err("clock unavailable".into())
+            },
+        );
+        assert_eq!(result, Err(expected.to_string()));
+        assert!(attempts.is_empty());
+        assert_eq!(status, "terminal");
+        assert!(at.is_none());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn explicit_disposal_replaces_only_one_admitted_receipt_and_clears_pending() {
+    use serde_json::json;
+    let mut row = lifecycle_row();
+    row["status"] = json!("terminal");
+    row["ownership"] = json!({"path":"lease","id":"id","generation":3,"cache_pending":true});
+    row["enrollment"]["pending_explicit_cleanup"] =
+        json!({"path":"original","token":"token","terminal":"binding"});
+    for existing in [false, true] {
+        let attempt = json!({"path":"original","token":"token","receipt":{"path":"original","sha256":"digest"}});
+        if existing {
+            row["attempts"] = json!([attempt]);
+        }
+        for fault in ["owner", "enrollment", "count", "none"] {
+            let mut input = row.clone();
+            if fault == "owner" {
+                input["ownership"] = json!(null);
+            }
+            if fault == "enrollment" {
+                input["enrollment"] = json!(null);
+            }
+            if fault == "count" {
+                input["attempts"] = json!([attempt, attempt]);
+            }
+            let mut entry: policy::LifecycleEntry = serde_json::from_value(input).unwrap();
+            let before = serde_json::to_value(&entry).unwrap();
+            let result = policy::mark_explicit_disposed(
+                &mut entry,
+                "original",
+                "token",
+                "digest".into(),
+                existing,
+            );
+            let after = serde_json::to_value(&entry).unwrap();
+            if fault != "none" {
+                assert!(result.is_err());
+                assert_eq!(after, before);
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(after["attempts"], json!([attempt]));
+            assert_eq!(after["status"], "disposed");
+            assert!(after["disposed_at"].is_u64());
+            assert_eq!(after["ownership"]["cache_pending"], false);
+            assert_eq!(after["ownership"]["generation"], 3);
+            assert!(
+                after["enrollment"]
+                    .get("pending_explicit_cleanup")
+                    .is_none()
+            );
+            assert_eq!(after["cleanup"]["stage"], "disposed");
+            assert_eq!(after["cleanup"]["report_path"], "original");
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
