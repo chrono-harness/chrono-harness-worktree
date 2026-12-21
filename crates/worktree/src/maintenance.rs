@@ -6,6 +6,8 @@ use super::facts;
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub(crate) fn failed_report_identity(
@@ -135,6 +137,72 @@ pub fn retention_proof<F: FnOnce() -> Result<(), String>>(actual: &str, head: &s
             Ok(())
         },
     }
+}
+
+/// The --revs-only command can succeed with missing rows. Check the entire
+/// response before comparing any reference or making an ancestry query.
+fn retention_rows(same_tree:bool, rows:&[&str]) -> (out:Result<(),String>)
+    ensures if rows.len() != (if same_tree {4int} else {2int}) {
+        out.is_err() && out->Err_0@=="cleanup retention inputs did not resolve to the expected object IDs"@
+    } else if forall|i:int| 0<=i<rows.len() ==> facts::git_oid(#[trigger] rows@[i].spec_bytes()) {
+        out.is_ok()
+    } else { out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@ },
+{
+    if let Err(e) = retention_count(same_tree,rows.len()) { return Err(e.to_string()); }
+    let mut i=0;
+    while i<rows.len()
+        invariant i<=rows.len(), rows.len()==(if same_tree {4int} else {2int}),
+            forall|j:int| 0<=j<i ==> facts::git_oid(#[trigger] rows@[j].spec_bytes()),
+        decreases rows.len()-i,
+    {
+        facts::full_oid(rows[i])?;
+        i+=1;
+    }
+    Ok(())
+}
+
+#[verifier::prophetic]
+spec fn saved_result<S,A:FnOnce(S)->Result<(),String>>(state:S, actual:&str, head:&str,
+    trees:Option<(&str,&str)>, ancestor:A, out:Result<(),String>) -> bool
+{
+    if actual@!=head@ { out.is_err() && out->Err_0@=="cleanup HEAD is not a commit"@ }
+    else { match trees {
+        None => ancestor.ensures((state,),out),
+        Some((a,b)) => if a@==b@ { out.is_ok() }
+            else { out.is_err() && out->Err_0@=="retained commit does not preserve the exact worktree tree"@ },
+    }}
+}
+
+fn saved_observation<S,R,A>(state:S, rows:&[&str], head:&str, retained:&str,
+    same_tree:bool, advance:bool, reachable:R, ancestor:A) -> (out:Result<(),String>)
+    where R:FnOnce(S,&str,&str)->Result<S,String>, A:FnOnce(S)->Result<(),String>,
+    requires forall|current:&str| reachable.requires((state,retained,current)),
+        forall|s:S| ancestor.requires((s,)),
+    ensures if rows.len() != (if same_tree {4int} else {2int}) {
+        out.is_err() && out->Err_0@=="cleanup retention inputs did not resolve to the expected object IDs"@
+    } else if !(forall|i:int| 0<=i<rows.len() ==> facts::git_oid(#[trigger] rows@[i].spec_bytes())) {
+        out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@
+    } else {
+        let trees=if same_tree { Some((rows@[2],rows@[3])) } else { None };
+        if rows@[0]@==retained@ { saved_result(state,rows@[1],head,trees,ancestor,out) }
+        else if !advance { out.is_err() && out->Err_0@=="retained reference changed"@ }
+        else { (out.is_err() && reachable.ensures((state,retained,rows@[0]),Err(out->Err_0))) ||
+            (exists|s:S| #[trigger] reachable.ensures((state,retained,rows@[0]),Ok(s)) &&
+                saved_result(s,rows@[1],head,trees,ancestor,out)) }
+    },
+{
+    retention_rows(same_tree,rows)?;
+    let ready=if retained_reference_ancestor_required(rows[0]==retained,advance)? {
+        let s=reachable(state,retained,rows[0])?;
+        assert(reachable.ensures((state,retained,rows@[0]),Ok(s)));
+        s
+    } else { state };
+    let trees=if same_tree { Some((rows[2],rows[3])) } else { None };
+    let result=retention_proof(rows[1],head,trees,|| -> (out:Result<(),String>)
+        ensures ancestor.ensures((ready,),out),
+    { ancestor(ready) });
+    assert(saved_result(ready,rows@[1],head,trees,ancestor,result));
+    result
 }
 
 pub fn recovery_index(observed: &str, expected: &str, released: bool)
@@ -597,7 +665,7 @@ enum Plan {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Retention {
+pub enum Retention {
     Ancestor,
     SameTree,
 }
@@ -1444,31 +1512,21 @@ pub(crate) fn retained_commit_reachable(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75554db71b8d09ddc707e7e1d1efa896caea8c80d87fbb53fe79166b3834b61e Forward the native retention inputs with reference advances disabled.
+// verus-boundary 55385daa2085bdfd305944562f8cfdc1dc427fed870d8189b178c58464de4e2b Forward the native retention inputs with reference advances disabled.
 pub(crate) fn saved_commit(
-    r: &mut Runner,
-    root: &Path,
+    git: impl FnMut(&[&str]) -> Result<Vec<u8>, String>,
     head: &str,
     retained_ref: &str,
     retained_commit: &str,
     retention: &Retention,
 ) -> Result<(), String> {
-    saved_commit_with_reference(
-        r,
-        root,
-        head,
-        retained_ref,
-        retained_commit,
-        retention,
-        false,
-    )
+    saved_commit_with_reference(git, head, retained_ref, retained_commit, retention, false)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8e8cb29297eec1d5b6b130c05b19423ea76719972393f1d640f21a69a578688c Use retention_count, recover_entries, retained_reference_ancestor_required and retention_proof on actual Git revision results.
+// verus-boundary 432ca35d0210ac7cb437c5546ccdc2889306cdeed3ad16a1f0728dd213371a1c Bind the rev-parse request, UTF-8 lines and Git ancestry queries to saved_observation.
 pub(crate) fn saved_commit_with_reference(
-    r: &mut Runner,
-    root: &Path,
+    mut git: impl FnMut(&[&str]) -> Result<Vec<u8>, String>,
     head: &str,
     retained_ref: &str,
     retained_commit: &str,
@@ -1491,38 +1549,38 @@ pub(crate) fn saved_commit_with_reference(
     }
     // Resolve these read-only inputs together at every existing guard. Missing
     // revisions can exit zero under --revs-only, so require the exact result set.
-    let observed = r.text(root, &argv)?;
+    let observed = String::from_utf8(git(&argv)?).map_err(|_| "Git output is not UTF-8")?;
     let oids: Vec<_> = observed.lines().collect();
-    retention_count(same_tree, oids.len())?;
-    crate::verified_lifecycle::recover_entries((), oids.len(), |(), i| facts::full_oid(oids[i]))?;
-    if retained_reference_ancestor_required(
-        identity_text(Some(oids[0]), retained_commit),
+    saved_observation(
+        &mut git,
+        &oids,
+        head,
+        retained_commit,
+        same_tree,
         allow_retained_ref_advance,
-    )? {
-        retained_commit_reachable(r, root, retained_commit, oids[0])?;
-    }
-    let trees = same_tree.then(|| (oids[2], oids[3]));
-    retention_proof(oids[1], head, trees, || {
-        r.git(
-            root,
-            &["merge-base", "--is-ancestor", head, retained_commit],
-        )?;
-        Ok(())
-    })
+        |git, pinned, current| {
+            git(&["merge-base", "--is-ancestor", pinned, current])?;
+            Ok(git)
+        },
+        |git| {
+            git(&["merge-base", "--is-ancestor", head, retained_commit])?;
+            Ok(())
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Cleanup {
-    pub(crate) path: PathBuf,
-    pub(crate) branch: String,
-    pub(crate) head: String,
-    pub(crate) retained_ref: String,
-    pub(crate) retained_commit: String,
-    pub(crate) retention: Retention,
-    pub(crate) allow_retained_ref_advance: bool,
-    pub(crate) discard_artifacts: Vec<String>,
-    pub(crate) remove_branch: bool,
-    pub(crate) allow_absent_worktree: bool,
+pub struct Cleanup {
+    pub path: PathBuf,
+    pub branch: String,
+    pub head: String,
+    pub retained_ref: String,
+    pub retained_commit: String,
+    pub retention: Retention,
+    pub allow_retained_ref_advance: bool,
+    pub discard_artifacts: Vec<String>,
+    pub remove_branch: bool,
+    pub allow_absent_worktree: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Cleanup {
@@ -1530,11 +1588,10 @@ impl Cleanup {
     fn disposal_paths(&self, r: &mut Runner, target: &Path) -> Result<Vec<PathBuf>, String> {
         crate::artifact_disposal::paths(r, target, &self.head, &self.discard_artifacts)
     }
-    // verus-boundary 13741dec61ec94f27fa160f4062ecf25e10c53608f77c8466f3be416934ce4cc Pass this checkout's retained reference, policy and advance permission to saved_commit_with_reference.
-    fn saved(&self, r: &mut Runner, root: &Path) -> Result<(), String> {
+    // verus-boundary a3453958b17c0e065fb67e5e99686fafe4dacccee23493aca17c7995791865e8 Pass this checkout's retained reference, policy and advance permission to saved_commit_with_reference.
+    pub fn saved(&self, git: impl FnMut(&[&str]) -> Result<Vec<u8>, String>) -> Result<(), String> {
         saved_commit_with_reference(
-            r,
-            root,
+            git,
             &self.head,
             &self.retained_ref,
             &self.retained_commit,
@@ -1599,7 +1656,7 @@ impl Cleanup {
             start::cleanliness,
         )
     }
-    // verus-boundary d8e9b48edf49db7b31b756e0d8a4c542b2337f0b6a4192a673163c36a0c1902a Drive cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
+    // verus-boundary 50b4d7a25c955e2223bc7900f042c0064753c45ff3b93b9ba3811baa83446dd6 Drive cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
     pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
@@ -1648,7 +1705,7 @@ impl Cleanup {
             .map_err(|e| e.to_string())?;
         let target = parent.join(self.path.file_name().ok_or("cleanup path has no name")?);
         self.path = target.clone();
-        self.saved(r, root)?;
+        self.saved(|args| r.git(root, args))?;
         report["destination"] = value!(target);
         report["branch_ref"] = value!(self.branch);
         report["head"] = value!(self.head);
@@ -1695,7 +1752,7 @@ impl Cleanup {
                         CleanupStep::LockedIdentity => {
                             identity(r, root, &target, &self.branch, &self.head, Some(token))?;
                         }
-                        CleanupStep::Saved => self.saved(r, root)?,
+                        CleanupStep::Saved => self.saved(|args| r.git(root, args))?,
                         CleanupStep::Source => verify_source(r, &target, &disposal)?,
                         CleanupStep::Dispose => {
                             let artifacts = self.disposal_paths(r, &target)?;
@@ -1725,7 +1782,7 @@ impl Cleanup {
             report["worktree_removed"] = value!(true);
             report["worktree_removal"] = value!("verified-absent");
         }
-        self.saved(r, root)?;
+        self.saved(|args| r.git(root, args))?;
         if self.remove_branch {
             let lookup = r.command(root, &["show-ref", "--verify", "--quiet", &branch_ref])?;
             match fetch_ref_action(lookup.exit_code, self.allow_absent_worktree) {
@@ -1770,7 +1827,7 @@ impl Cleanup {
             }
         }
         guard(r)?;
-        self.saved(r, root)?;
+        self.saved(|args| r.git(root, args))?;
         self.absent(r, root)
     }
 }
@@ -1832,7 +1889,7 @@ fn cleanup_fetch(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8f62f73cd763dc2c87efe103cb73b02418ed9e72ec87e694eaca8855f2684dd2 Apply direct_reference, fetch_ref_action, delete_matching_ref and fetch_absence to retained commits and the native Git reference.
+// verus-boundary 5ba48b728c3be9703af23c1ea308f8e3f1f7cace7b3fbeacf8f05032ec34672d Apply direct_reference, fetch_ref_action, delete_matching_ref and fetch_absence to retained commits and the native Git reference.
 fn cleanup_fetch_ref(
     r: &mut Runner,
     root: &Path,
@@ -1854,8 +1911,7 @@ fn cleanup_fetch_ref(
     report["retained_ref"] = value!(retained_ref);
     report["retained_commit"] = value!(retained_commit);
     saved_commit(
-        r,
-        root,
+        |args| r.git(root, args),
         head,
         retained_ref,
         retained_commit,
@@ -1878,8 +1934,7 @@ fn cleanup_fetch_ref(
                 |r| {
                     stable()?;
                     saved_commit(
-                        r,
-                        root,
+                        |args| r.git(root, args),
                         head,
                         retained_ref,
                         retained_commit,
@@ -1921,8 +1976,7 @@ fn cleanup_fetch_ref(
         }
     }
     saved_commit(
-        r,
-        root,
+        |args| r.git(root, args),
         head,
         retained_ref,
         retained_commit,

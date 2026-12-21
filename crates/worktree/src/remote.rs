@@ -115,24 +115,23 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Cleanup {
-    pub(crate) head: String,
-    pub(crate) retained_commit: String,
-    pub(crate) branch: String,
-    pub(crate) expected_url: String,
-    pub(crate) retained_ref: String,
-    pub(crate) retention: Retention,
-    pub(crate) allow_absent_ref: bool,
+pub struct Cleanup {
+    pub head: String,
+    pub retained_commit: String,
+    pub branch: String,
+    pub expected_url: String,
+    pub retained_ref: String,
+    pub retention: Retention,
+    pub allow_absent_ref: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Cleanup {
-    // verus-boundary b06e0d275b5f767b787404522616d221b0308a27a60fb988832ac138388a5c44 Forward the pinned commit expression, saved head and retention mode to the Git saved-work check.
-    fn saved(&self, r: &mut Runner, root: &Path) -> Result<(), String> {
+    // verus-boundary c88c938131ee3f7d544e4cf8db63caeb6ca4bf6e67ab5bc04c9a587d66dab19f Forward the pinned commit expression, saved head and retention mode to the Git saved-work check.
+    pub fn saved(&self, git: impl FnMut(&[&str]) -> Result<Vec<u8>, String>) -> Result<(), String> {
         // The remote target is bound by observed(); only the pinned commit is local.
         saved_commit(
-            r,
-            root,
+            git,
             &self.head,
             &format!("{}^{{commit}}", self.retained_commit),
             &self.retained_commit,
@@ -140,7 +139,7 @@ impl Cleanup {
         )
     }
 
-    // verus-boundary 1ab3cf8790d2fec9dae5bd479162ac7128008d2748dc5a5bdaf1ecfdd02befdd Supply Git ref format results, workflow JSON, prefix and URL observations to remote_target and remote_admission and bind the native dispatcher and report.
+    // verus-boundary 825228b4ea78ec092d1416af5b59877485a1a94118342f68cf9ba9ffe96695ca Supply Git ref format results, workflow JSON, prefix and URL observations to remote_target and remote_admission and bind the native dispatcher and report.
     pub(crate) fn execute(
         &self,
         r: &mut Runner,
@@ -189,7 +188,7 @@ impl Cleanup {
         };
         selection.run(report, |check| match check {
             RemoteCheck::Git(argv) => r.git(root, argv),
-            RemoteCheck::Saved => self.saved(r, root).map(|()| Vec::new()),
+            RemoteCheck::Saved => self.saved(|args| r.git(root, args)).map(|()| Vec::new()),
             RemoteCheck::Stable => stable().map(|()| Vec::new()),
         })?;
 

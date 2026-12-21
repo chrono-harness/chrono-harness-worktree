@@ -1419,7 +1419,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary ba19ac7e46b7d05933569716d8745d85cb033fe08ec8861b98f84d7fca2ab12b Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary 93a3005be7b3318fd1716e0ffdba0c078ba4c95fe18715f472a209e3c52df6ca Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,
@@ -1533,8 +1533,7 @@ impl Manager {
                 )?;
                 self.verify_age_refs(r, &intent["source_preservation"])?;
                 maintenance::saved_commit(
-                    r,
-                    &self.inputs.policy.coordinator_root,
+                    |args| r.git(&self.inputs.policy.coordinator_root, args),
                     head,
                     reference,
                     head,

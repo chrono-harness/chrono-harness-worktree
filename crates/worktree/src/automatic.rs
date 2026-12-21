@@ -5992,7 +5992,7 @@ impl Manager {
         });
         self.save()
     }
-    // verus-boundary 2b021aa04f34c8e9c19a6f280696c8fff9e42054ef34fe7d94c983b91f02320b Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
+    // verus-boundary 466e9faf8511182f25bc76a5caca02cf9aa1e6356236cd506546df99ed89c82e Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
     fn execute_entry(
         &mut self,
         r: &mut Runner,
@@ -6176,8 +6176,7 @@ impl Manager {
             self.check_entry(r, &e, &t.head, None)?;
             if preserved.is_none() {
                 if let Err(error) = maintenance::saved_commit_with_reference(
-                    r,
-                    &self.inputs.policy.coordinator_root,
+                    |args| r.git(&self.inputs.policy.coordinator_root, args),
                     &t.head,
                     &self.inputs.policy.retained_ref,
                     &t.retained_commit,
@@ -6657,7 +6656,7 @@ fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ad55894d3d44cb9a8de993cb48eba6b705511a62005867a12d1144f4fb551e5d Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
+// verus-boundary d0cd0848a98ac3a019991fba50253b96e50294755efc3b1099b18aafc27db36d Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -6849,8 +6848,7 @@ pub(crate) fn reconcile_explicit_cleanup(
     facts::full_oid(retained)?;
     maintenance::retained_commit_reachable(r, root, &terminal.retained_commit, retained)?;
     maintenance::saved_commit_with_reference(
-        r,
-        root,
+        |args| r.git(root, args),
         head,
         &manager.inputs.policy.retained_ref,
         retained,
