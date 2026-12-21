@@ -345,6 +345,154 @@ pub fn retained_identity(expected: &str, observed: &str) -> (same: bool)
 {
     expected == observed
 }
+
+/// Reflog-only commits need their own direct refs. A symbolic ref is never custody.
+pub fn retained_history(symbolic: &str, observed: &str, expected: &str)
+    -> (out: Result<(), &'static str>)
+    ensures out == if symbolic@ != ""@ { Err("source custody requires a direct retained branch") }
+        else if observed@ != expected@ { Err("retained source branch changed") } else { Ok(()) },
+{
+    if symbolic != "" { return Err("source custody requires a direct retained branch"); }
+    if !retained_identity(observed, expected) { return Err("retained source branch changed"); }
+    Ok(())
+}
+
+/// Prefer HEAD even when both saved trees coincide.
+pub enum SourceCommit { Head, Index, Create }
+
+pub fn source_commit(tree: &str, head: &str, index: Option<&str>) -> (choice: SourceCommit)
+    ensures
+        (choice is Head) == (tree@ == head@),
+        (choice is Index) == (tree@ != head@ && index.is_some() && tree@ == index.unwrap()@),
+        (choice is Create) == (tree@ != head@ && (index.is_none() || tree@ != index.unwrap()@)),
+{
+    if tree == head { return SourceCommit::Head; }
+    match index {
+        Some(saved) if tree == saved => SourceCommit::Index,
+        _ => SourceCommit::Create,
+    }
+}
+
+pub fn created_commit<F: FnOnce() -> Result<String,String>, E: FnOnce() -> String>(
+    exit: i32, validate: F, failure: E,
+) -> (out: Result<String,String>)
+    requires validate.requires(()), failure.requires(()),
+    ensures if exit == 0 { validate.ensures((), out) }
+        else { out.is_err() && failure.ensures((), out->Err_0) },
+{
+    if exit != 0 { return Err(failure()); }
+    validate()
+}
+
+pub fn cache_generation(old: u64) -> (out: Result<u64,&'static str>)
+    ensures if old == u64::MAX { out == Err("age cache generation overflow") }
+        else { out.is_ok() && out->Ok_0 as int == old as int + 1 },
+{
+    if old == u64::MAX { return Err("age cache generation overflow"); }
+    Ok(old + 1)
+}
+
+/// Deletion failure defers only retirement. A failed source check must never
+/// authorize deletion, and a failed intent publication must never run cleanup.
+pub enum AgeAction { Reuse, Defer(String), Retire }
+
+pub fn age_action<F: FnOnce() -> Result<Result<(),String>,String>>(expired: bool, verify: F)
+    -> (out: Result<AgeAction,String>)
+    requires verify.requires(()),
+    ensures match out {
+        Err(e) => expired && verify.ensures((), Err(e)),
+        Ok(AgeAction::Reuse) => !expired,
+        Ok(AgeAction::Retire) => expired && verify.ensures((), Ok(Ok(()))),
+        Ok(AgeAction::Defer(e)) => expired && verify.ensures((), Ok(Err(e))),
+    },
+{
+    if !expired { return Ok(AgeAction::Reuse); }
+    let checked = verify()?;
+    assert(verify.ensures((), Ok(checked)));
+    match checked {
+        Ok(_unit) => {
+            assert(_unit == ());
+            assert(checked == Ok::<(),String>(()));
+            assert(verify.ensures((), Ok(Ok(()))));
+            return Ok(AgeAction::Retire);
+        },
+        Err(e) => return Ok(AgeAction::Defer(e)),
+    }
+}
+
+pub fn retirement_identity(schema: Option<&str>, binding: bool, head: &str, receipt: &str,
+    terminal: Option<(&str,&str)>) -> (valid: bool)
+    ensures valid == (schema.is_some() && schema.unwrap()@ == "chrono-worktree-age-retirement/v1"@
+        && binding && terminal.is_some() && terminal.unwrap().0@ == head@
+        && terminal.unwrap().1@ == receipt@),
+{
+    match (schema, terminal) {
+        (Some(kind), Some((saved, path))) => kind == "chrono-worktree-age-retirement/v1"
+            && binding && saved == head && path == receipt,
+        _ => false,
+    }
+}
+
+pub fn age_lock_matches(lock: Option<&str>, token: &str, allow_free: bool) -> (matches: bool)
+    ensures matches == match lock { None => allow_free, Some(owner) => owner@ == token@ },
+{
+    match lock { None => allow_free, Some(owner) => owner == token }
+}
+
+pub fn retirement_check<S, A, C>(state: S, present: Result<bool,String>, age: A, verify: C)
+    -> (out: Result<(),String>)
+    where A: FnOnce() -> Result<bool,String>, C: FnOnce(S) -> Result<(),String>,
+    requires age.requires(()), verify.requires((state,)),
+    ensures match present {
+        Err(e) => out == Err(e),
+        Ok(exists) => if !exists { out == Ok(()) }
+            else { (out.is_err() && (age.ensures((), Err(out->Err_0)) ||
+                (age.ensures((), Ok(false)) && out->Err_0@ ==
+                    "checkout no longer has verified deletion age"@))) ||
+                (age.ensures((), Ok(true)) && verify.ensures((state,), out)) },
+    },
+{
+    if !present? { return Ok(()); }
+    if !age()? { return Err("checkout no longer has verified deletion age".to_string()); }
+    verify(state)
+}
+
+pub fn preserve_or_settle<S,T,N,P>(state: S, clean: Result<bool,String>, settle: N, preserve: P)
+    -> (out: Result<Option<T>, String>)
+    where N: FnOnce(S) -> Result<(),String>, P: FnOnce(S) -> Result<T,String>,
+    requires settle.requires((state,)), preserve.requires((state,)),
+    ensures match clean {
+        Err(e) => out == Err(e),
+        Ok(done) => if done {
+            match out {
+                Ok(value) => value.is_none() && settle.ensures((state,),Ok(())),
+                Err(e) => settle.ensures((state,),Err(e)),
+            }
+        } else {
+            match out {
+                Ok(value) => value.is_some() && preserve.ensures((state,),Ok(value.unwrap())),
+                Err(e) => preserve.ensures((state,),Err(e)),
+            }
+        },
+    },
+{
+    if clean? {
+        settle(state)?;
+        return Ok(None);
+    }
+    Ok(Some(preserve(state)?))
+}
+
+pub fn require_reuse_age(eligible: Result<bool,String>) -> (out: Result<(),String>)
+    ensures match eligible {
+        Err(e) => out == Err(e),
+        Ok(ready) => if ready { out == Ok(()) }
+            else { out.is_err() && out->Err_0@ == "checkout has not passed its reuse age"@ },
+    },
+{
+    if !eligible? { return Err("checkout has not passed its reuse age".to_string()); }
+    Ok(())
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -986,6 +1134,7 @@ impl Manager {
 
     /// Preserve HEAD, the original index tree and current source bytes as actual
     /// branch commits. Generated directories never enter the source commit.
+    // verus-boundary 24783e91c9ef35176009d153b62f1bd6ec531770d76123ae9e90a3072d0166c9 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
     fn preserve_age_source(
         &self,
         r: &mut Runner,
@@ -1018,25 +1167,31 @@ impl Manager {
             .lines()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|commit| *commit != head)
+            .filter(|commit| !retained_identity(commit, &head))
             .collect();
-        for commit in &commits {
-            facts::full_oid(commit)?;
-        }
-        let mut reflog_refs = BTreeMap::new();
-        // The retained HEAD already covers its ancestors. Keep argv below 9 KiB
-        // even for SHA-256 OIDs instead of passing an unbounded reflog to Git.
-        for batch in commits.chunks(128) {
-            let mut args = vec!["merge-base", "--independent", &head];
-            args.extend_from_slice(batch);
-            for commit in r.text(&e.path, &args)?.lines() {
-                facts::full_oid(commit)?;
-                if commit != head {
-                    let reference = format!("{prefix}reflog-{commit}");
-                    reflog_refs.insert(reference, commit.to_owned());
-                }
-            }
-        }
+        use super::retirement::walk_directory;
+        walk_directory(AgeRows(commits.iter()), (), |(), commit| {
+            facts::full_oid(commit)
+        })?;
+        // Keep argv below 9 KiB even for SHA-256 OIDs.
+        let (reflog_refs, r) = walk_directory(
+            AgeRows(commits.chunks(128)),
+            (BTreeMap::new(), r),
+            |(refs, r), batch| {
+                let mut args = vec!["merge-base", "--independent", &head];
+                args.extend_from_slice(batch);
+                let independent = r.text(&e.path, &args)?;
+                let refs =
+                    walk_directory(AgeRows(independent.lines()), refs, |mut refs, commit| {
+                        facts::full_oid(commit)?;
+                        if !retained_identity(commit, &head) {
+                            refs.insert(format!("{prefix}reflog-{commit}"), commit.to_owned());
+                        }
+                        Ok(refs)
+                    })?;
+                Ok((refs, r))
+            },
+        )?;
         if !reflog_refs.is_empty() {
             let retained = r.text(
                 &self.inputs.policy.coordinator_root,
@@ -1046,32 +1201,35 @@ impl Manager {
                     &prefix,
                 ],
             )?;
-            let mut observed = BTreeSet::new();
-            for line in retained.lines() {
-                let (reference, identity) = line
-                    .split_once(' ')
-                    .ok_or("invalid retained branch inventory")?;
-                let Some(commit) = reflog_refs.get(reference) else {
-                    continue;
-                };
-                let (oid, symbolic) = identity
-                    .split_once(' ')
-                    .ok_or("invalid retained branch identity")?;
-                if !symbolic.is_empty() {
-                    return Err("source custody requires a direct retained branch".into());
-                }
-                if oid != commit {
-                    return Err("retained source branch changed".into());
-                }
-                observed.insert(reference);
-            }
-            // Git omits dangling symbolic refs from this inventory. New refs
-            // still need the original direct-ref check and compare-and-create.
-            for (reference, commit) in &reflog_refs {
-                if !observed.contains(reference.as_str()) {
-                    self.retained_branch(r, reference, commit)?;
-                }
-            }
+            let observed = walk_directory(
+                AgeRows(retained.lines()),
+                BTreeSet::new(),
+                |mut observed, line| {
+                    let (reference, identity) = line
+                        .split_once(' ')
+                        .ok_or("invalid retained branch inventory")?;
+                    let Some(commit) = reflog_refs.get(reference) else {
+                        return Ok(observed);
+                    };
+                    let (oid, symbolic) = identity
+                        .split_once(' ')
+                        .ok_or("invalid retained branch identity")?;
+                    retained_history(symbolic, oid, commit)?;
+                    observed.insert(reference);
+                    Ok(observed)
+                },
+            )?;
+            // Missing rows can still be dangling symbolic refs.
+            walk_directory(
+                AgeRows(reflog_refs.iter()),
+                &mut *r,
+                |r, (reference, commit)| {
+                    if !observed.contains(reference.as_str()) {
+                        self.retained_branch(r, reference, commit)?;
+                    }
+                    Ok(r)
+                },
+            )?;
         }
         let host_config = r.config.host_config.clone();
         let (regs, _) = start::registrations(r, &e.path, &head, &host_config)?;
@@ -1080,50 +1238,52 @@ impl Manager {
         let commit_tree =
             |r: &mut Runner, tree: &str, parent: &str, message: &[u8]| -> Result<String, String> {
                 let result = r.input(&e.path, &["commit-tree", tree, "-p", parent], message)?;
-                if result.exit_code != 0 {
-                    return Err(format!(
-                        "source preservation commit failed: {}",
-                        result.stderr
-                    ));
-                }
-                let commit = result.stdout.trim().to_owned();
-                facts::full_oid(&commit)?;
-                Ok(commit)
+                created_commit(
+                    result.exit_code,
+                    || {
+                        let commit = result.stdout.trim().to_owned();
+                        facts::full_oid(&commit)?;
+                        Ok(commit)
+                    },
+                    || format!("source preservation commit failed: {}", result.stderr),
+                )
             };
         let head_tree = r.oid(&e.path, &format!("{head}^{{tree}}"))?;
-        let (index_commit, index_ref) = if head_tree == index {
-            (head.clone(), original_ref.clone())
-        } else {
-            let commit = commit_tree(
-                r,
-                &index,
-                &head,
-                b"Preserve lifecycle index before age reuse\n",
-            )?;
-            let reference = format!("{prefix}index-{commit}");
-            self.retained_branch(r, &reference, &commit)?;
-            (commit, reference)
-        };
+        let (index_commit, index_ref) =
+            if matches!(source_commit(&index, &head_tree, None), SourceCommit::Head) {
+                (head.clone(), original_ref.clone())
+            } else {
+                let commit = commit_tree(
+                    r,
+                    &index,
+                    &head,
+                    b"Preserve lifecycle index before age reuse\n",
+                )?;
+                let reference = format!("{prefix}index-{commit}");
+                self.retained_branch(r, &reference, &commit)?;
+                (commit, reference)
+            };
         let working = working_tree(r, &e.path, regs.config(), &staged, None)?;
-        let tree = if working == staged {
-            index.clone()
-        } else {
-            store_tree(r, &e.path, &working, &head)?
-        };
-        let (saved, reference) = if head_tree == tree {
-            (head.clone(), original_ref.clone())
-        } else if index == tree {
-            (index_commit.clone(), index_ref.clone())
-        } else {
-            let commit = commit_tree(
-                r,
-                &tree,
-                &head,
-                b"Preserve source before automatic worktree age reuse\n",
-            )?;
-            let reference = format!("{prefix}source-{commit}");
-            self.retained_branch(r, &reference, &commit)?;
-            (commit, reference)
+        let tree = store_snapshot(
+            &mut *r,
+            working == staged,
+            |_| Ok(index.clone()),
+            |r| store_tree(r, &e.path, &working, &head),
+        )?;
+        let (saved, reference) = match source_commit(&tree, &head_tree, Some(&index)) {
+            SourceCommit::Head => (head.clone(), original_ref.clone()),
+            SourceCommit::Index => (index_commit.clone(), index_ref.clone()),
+            SourceCommit::Create => {
+                let commit = commit_tree(
+                    r,
+                    &tree,
+                    &head,
+                    b"Preserve source before automatic worktree age reuse\n",
+                )?;
+                let reference = format!("{prefix}source-{commit}");
+                self.retained_branch(r, &reference, &commit)?;
+                (commit, reference)
+            }
         };
         self.check_entry(r, e, &head, None)?;
         report["source_preservation"] = value!({"original_head":head,"original_ref":original_ref,"reflog_refs":reflog_refs,
@@ -1134,6 +1294,7 @@ impl Manager {
         Ok((head, original_ref))
     }
 
+    // verus-boundary 8ede16962a588ed0053572328793e58b13f33732e59ed281420d66baf9be1d1b Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
@@ -1142,9 +1303,7 @@ impl Manager {
         report: &mut Value,
     ) -> Result<(), String> {
         let e = self.ledger.entries[i].clone();
-        if !self.age_eligible(&e, false)? {
-            return Err("checkout has not passed its reuse age".into());
-        }
+        require_reuse_age(self.age_eligible(&e, false))?;
         self.birth_ready(&e)?;
         report["age_policy"] = value!(self.inputs.policy.age_policy);
         report["age_policy"]["clock"] = value!(if self.idle_mode(&e) {
@@ -1153,39 +1312,53 @@ impl Manager {
             "physical-checkout-creation"
         });
         report["age_policy"]["task_completion"] = value!("not-claimed");
-        if self.age_has_no_effect(&e)? {
-            let head = r.oid(&e.path, "HEAD")?;
-            self.check_entry(r, &e, &head, None)?;
-            report["source_preservation"] = value!({"status":"not-needed",
-                "reason":"all disposable roots absent; retained file prevents checkout retirement"});
-            report["age_outcome"] = value!("no-disposable-output-retained-checkout");
-            if let Some(owner) = &mut self.ledger.entries[i].ownership {
-                owner.cache_pending = false;
-            }
-            return self.save();
-        }
-        let (head, reference) = self.preserve_age_source(r, &e, report)?;
+        let clean = self.age_has_no_effect(&e);
+        let Some((head, reference)) = preserve_or_settle(
+            (&mut *self, &mut *r, &mut *report),
+            clean,
+            |(manager, r, report)| {
+                let head = r.oid(&e.path, "HEAD")?;
+                manager.check_entry(r, &e, &head, None)?;
+                report["source_preservation"] = value!({"status":"not-needed",
+                    "reason":"all disposable roots absent; retained file prevents checkout retirement"});
+                report["age_outcome"] = value!("no-disposable-output-retained-checkout");
+                if let Some(owner) = &mut manager.ledger.entries[i].ownership {
+                    owner.cache_pending = false;
+                }
+                manager.save()
+            },
+            |(manager, r, report)| manager.preserve_age_source(r, &e, report),
+        )?
+        else {
+            return Ok(());
+        };
         let expired_source_preserved = self.age_eligible(&e, true)?;
-        if expired_source_preserved {
-            let names: Vec<_> = self
-                .inputs
-                .policy
-                .artifacts
-                .iter()
-                .filter(|a| select_artifact(&a.disposition, true, false))
-                .map(|a| a.path.clone())
+        let action = age_action(expired_source_preserved, || {
+            let artifacts = &self.inputs.policy.artifacts;
+            let selected = super::inventory::action_indices(artifacts.len(), |j| {
+                select_artifact(&artifacts[j].disposition, true, false)
+            });
+            let names: Vec<_> = selected
+                .into_iter()
+                .map(|j| artifacts[j].path.clone())
                 .collect();
             let host_config = r.config.host_config.clone();
             let (regs, _) = start::registrations(r, &e.path, &head, &host_config)?;
             let mut disposal = regs.config().clone();
-            disposal["artifacts"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|a| names.iter().any(|n| a["path"] == *n));
-            if let Err(error) = verify_source(r, &e.path, &disposal, &report["source_preservation"])
-            {
-                report["age_deletion_deferred"] = value!(error);
-            } else {
+            disposal["artifacts"].as_array_mut().unwrap().retain(|a| {
+                super::producer::loaded_index(names.len(), |j| a["path"] == names[j]).is_some()
+            });
+            Ok(verify_source(
+                r,
+                &e.path,
+                &disposal,
+                &report["source_preservation"],
+            ))
+        })?;
+        match action {
+            AgeAction::Reuse => (),
+            AgeAction::Defer(error) => report["age_deletion_deferred"] = value!(error),
+            AgeAction::Retire => {
                 let mut record = value!({
                     "schema":"chrono-worktree-age-retirement/v1","binding":Self::birth_binding(&e),
                     "path":e.path,"attachment":e.attachment,
@@ -1204,29 +1377,41 @@ impl Manager {
                     }
                 }
                 let intent = self.immutable(&format!("age-retirement-{token}.json"), &record)?;
-                self.ledger.entries[i].enrollment["age_retirement"] = value!(intent);
-                self.ledger.entries[i].terminal = Some(Terminal {
-                    head: head.clone(),
-                    retained_commit: head,
-                    dispose_evidence: false,
-                    artifacts_only: false,
-                    artifact_generations: None,
-                    receipt: intent,
-                    established: None,
-                });
-                self.ledger.entries[i].status = "terminal".into();
-                self.save()?;
-                return self.execute_age_retirement(r, i, token, report);
+                return crate::verified_lifecycle::record_recovery(
+                    self,
+                    intent,
+                    |manager, intent| {
+                        let entry = &mut manager.ledger.entries[i];
+                        entry.enrollment["age_retirement"] = value!(intent);
+                        entry.terminal = Some(Terminal {
+                            head: head.clone(),
+                            retained_commit: head,
+                            dispose_evidence: false,
+                            artifacts_only: false,
+                            artifact_generations: None,
+                            receipt: intent,
+                            established: None,
+                        });
+                        entry.status = "terminal".into();
+                        Ok(manager)
+                    },
+                    |manager| {
+                        manager.save()?;
+                        Ok(manager)
+                    },
+                    |manager| {
+                        manager.execute_age_retirement(r, i, token, report)?;
+                        Ok(manager)
+                    },
+                )
+                .map(|_| ());
             }
         }
         let owner = self.ledger.entries[i]
             .ownership
             .as_mut()
             .ok_or("age reuse ownership missing")?;
-        owner.generation = owner
-            .generation
-            .checked_add(1)
-            .ok_or("age cache generation overflow")?;
+        owner.generation = cache_generation(owner.generation)?;
         owner.cache_pending = true;
         self.save()?;
         self.execute_cache(r, i, token, report, expired_source_preserved)?;
@@ -1234,6 +1419,7 @@ impl Manager {
         Ok(())
     }
 
+    // verus-boundary ba19ac7e46b7d05933569716d8745d85cb033fe08ec8861b98f84d7fca2ab12b Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,
@@ -1250,12 +1436,15 @@ impl Manager {
         let reference = intent["retained_ref"]
             .as_str()
             .ok_or("age retained branch missing")?;
-        if intent["schema"] != "chrono-worktree-age-retirement/v1"
-            || intent["binding"] != Self::birth_binding(&e)
-            || e.terminal
+        if !retirement_identity(
+            intent["schema"].as_str(),
+            intent["binding"] == Self::birth_binding(&e),
+            head,
+            &receipt.path,
+            e.terminal
                 .as_ref()
-                .is_none_or(|t| t.head != head || t.receipt.path != receipt.path)
-        {
+                .map(|t| (t.head.as_str(), t.receipt.path.as_str())),
+        ) {
             return Err("age retirement identity changed".into());
         }
         self.verify_age_refs(r, &intent["source_preservation"])?;
@@ -1266,12 +1455,14 @@ impl Manager {
         if let Some(prior) = e.attempts.last() {
             report["prior_age_result"] = self.result_input(&prior.path, prior.receipt.as_ref())?;
             if e.path.exists() {
-                let lock = r
-                    .inventory(&self.inputs.policy.coordinator_root)?
-                    .into_iter()
-                    .find(|row| row.get("worktree").is_some_and(|p| Path::new(p) == e.path))
-                    .and_then(|row| row.get("locked").cloned());
-                if lock.as_deref() == Some(&prior.token) {
+                let rows = r.inventory(&self.inputs.policy.coordinator_root)?;
+                let lock = super::producer::loaded_index(rows.len(), |j| {
+                    rows[j]
+                        .get("worktree")
+                        .is_some_and(|p| Path::new(p) == e.path)
+                })
+                .and_then(|j| rows[j].get("locked"));
+                if age_lock_matches(lock.map(String::as_str), &prior.token, false) {
                     let raw = crate::recovery::retained_bytes(
                         &self.inputs.policy.coordinator_root,
                         report["prior_age_result"]
@@ -1300,13 +1491,13 @@ impl Manager {
             receipt: None,
         });
         self.save()?;
-        let names: Vec<String> = self
-            .inputs
-            .policy
-            .artifacts
-            .iter()
-            .filter(|a| select_artifact(&a.disposition, true, false))
-            .map(|a| a.path.clone())
+        let artifacts = &self.inputs.policy.artifacts;
+        let selected = super::inventory::action_indices(artifacts.len(), |j| {
+            select_artifact(&artifacts[j].disposition, true, false)
+        });
+        let names: Vec<_> = selected
+            .into_iter()
+            .map(|j| artifacts[j].path.clone())
             .collect();
         let initial = if self.idle_mode(&e) && e.path.try_exists().map_err(|err| err.to_string())? {
             existing_outputs(&e.path, &names)?
@@ -1335,9 +1526,11 @@ impl Manager {
             |r| {
                 self.stable(r)?;
                 self.git_locks(&e, None)?;
-                if self.receipt(&receipt)? != bytes {
-                    return Err("age intent changed".into());
-                }
+                crate::verified_lifecycle::ledger_snapshot(
+                    self.receipt(&receipt),
+                    &bytes,
+                    "age intent changed".to_string(),
+                )?;
                 self.verify_age_refs(r, &intent["source_preservation"])?;
                 maintenance::saved_commit(
                     r,
@@ -1347,27 +1540,31 @@ impl Manager {
                     head,
                     &Retention::Ancestor,
                 )?;
-                if e.path.try_exists().map_err(|err| err.to_string())? {
-                    if !self.age_after_disposals(&e, true, &initial)? {
-                        return Err("checkout no longer has verified deletion age".into());
-                    }
-                    let lock = r
-                        .inventory(&self.inputs.policy.coordinator_root)?
-                        .into_iter()
-                        .find(|row| row.get("worktree").is_some_and(|p| Path::new(p) == e.path))
-                        .and_then(|row| row.get("locked").cloned());
-                    if lock.as_deref().is_some_and(|owner| owner != token) {
-                        return Err("unrecognized worktree lock during retirement".into());
-                    }
-                    self.check_entry(r, &e, head, lock.as_deref())?;
-                    verify_source(
-                        r,
-                        &e.path,
-                        self.inputs.registrations.config(),
-                        &intent["source_preservation"],
-                    )?;
-                }
-                Ok(())
+                retirement_check(
+                    r,
+                    e.path.try_exists().map_err(|err| err.to_string()),
+                    || self.age_after_disposals(&e, true, &initial),
+                    |r| {
+                        let rows = r.inventory(&self.inputs.policy.coordinator_root)?;
+                        let lock = super::producer::loaded_index(rows.len(), |j| {
+                            rows[j]
+                                .get("worktree")
+                                .is_some_and(|p| Path::new(p) == e.path)
+                        })
+                        .and_then(|j| rows[j].get("locked"))
+                        .map(String::as_str);
+                        if !age_lock_matches(lock, token, true) {
+                            return Err("unrecognized worktree lock during retirement".into());
+                        }
+                        self.check_entry(r, &e, head, lock)?;
+                        verify_source(
+                            r,
+                            &e.path,
+                            self.inputs.registrations.config(),
+                            &intent["source_preservation"],
+                        )
+                    },
+                )
             },
             |r, target, disposal| {
                 verify_source(r, target, disposal, &intent["source_preservation"])

@@ -91,6 +91,89 @@ pub(crate) fn recovery_inventory_matches(
             None => reported_lock.is_none(),
         }
 }
+
+pub fn report_field<'a, E: FnOnce() -> String>(value: Option<&'a str>, error: E)
+    -> (out: Result<&'a str,String>)
+    requires error.requires(()),
+    ensures if value.is_some() && value.unwrap()@ != ""@ {out == Ok(value.unwrap())}
+        else {out.is_err() && error.ensures((),out->Err_0)},
+{
+    match value {Some(s) if s != "" => Ok(s), _ => Err(error())}
+}
+
+pub fn reach_commit<F: FnOnce() -> Result<(),String>>(retained: &str, current: &str, ancestor: F)
+    -> (out: Result<(),String>)
+    requires ancestor.requires(()),
+    ensures if retained@ == current@ {out == Ok(())} else {ancestor.ensures((), out)},
+{
+    if retained == current { Ok(()) } else { ancestor() }
+}
+
+pub fn retention_count(same_tree: bool, count: usize) -> (out: Result<(), &'static str>)
+    ensures out == if count == (if same_tree {4int} else {2int}) { Ok(()) }
+        else { Err("cleanup retention inputs did not resolve to the expected object IDs") },
+{
+    if count == (if same_tree {4usize} else {2usize}) { return Ok(()); }
+    Err("cleanup retention inputs did not resolve to the expected object IDs")
+}
+
+pub fn retention_proof<F: FnOnce() -> Result<(), String>>(actual: &str, head: &str,
+    trees: Option<(&str,&str)>, ancestor: F) -> (out: Result<(),String>)
+    requires ancestor.requires(()),
+    ensures if actual@ != head@ { out.is_err() && out->Err_0@ == "cleanup HEAD is not a commit"@ }
+        else { match trees {
+            None => ancestor.ensures((), out),
+            Some((a,b)) => if a@ == b@ { out == Ok(()) }
+                else {out.is_err() && out->Err_0@ == "retained commit does not preserve the exact worktree tree"@},
+        }},
+{
+    if actual != head { return Err("cleanup HEAD is not a commit".to_string()); }
+    match trees {
+        None => ancestor(),
+        Some((a,b)) => {
+            if a != b { return Err("retained commit does not preserve the exact worktree tree".to_string()); }
+            Ok(())
+        },
+    }
+}
+
+pub fn recovery_index(observed: &str, expected: &str, released: bool)
+    -> (out: Result<(), &'static str>)
+    ensures out == if observed@ == expected@ { Ok(()) }
+        else if released { Err("index changed while releasing recovery lock") }
+        else { Err("reconciled index tree mismatch") },
+{
+    if observed == expected { return Ok(()); }
+    if released { Err("index changed while releasing recovery lock") }
+    else { Err("reconciled index tree mismatch") }
+}
+
+/// An error before unlock prevents release. After release recheck the checkout
+/// before invoking the same original-evidence guard for a second time.
+pub fn guarded_unlock<S,F,U,V>(state: S, stable: F, unlock: U, inspect: V)
+    -> (out: Result<(),String>)
+    where F: Fn() -> Result<(),String>, U: FnOnce(S) -> Result<S,String>,
+        V: FnOnce(S) -> Result<(),String>,
+    requires stable.requires(()), unlock.requires((state,)), forall|s: S| inspect.requires((s,)),
+    ensures (out.is_err() && stable.ensures((),out)) ||
+        (stable.ensures((),Ok(())) && (
+            (out.is_err() && unlock.ensures((state,),Err(out->Err_0))) ||
+            (exists|s: S| #[trigger] unlock.ensures((state,),Ok(s)) &&
+                ((out.is_err() && inspect.ensures((s,),out)) ||
+                    (inspect.ensures((s,),Ok(())) && stable.ensures((),out)))))),
+{
+    stable()?;
+    let unlocked = unlock(state)?;
+    inspect(unlocked)?;
+    stable()
+}
+
+pub fn registration_conflict(inside: bool, contains: bool, detached: bool, branch: bool)
+    -> (conflict: bool)
+    ensures conflict == (inside || contains || (!detached && branch)),
+{
+    inside || contains || (!detached && branch)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -927,11 +1010,9 @@ pub(crate) fn identity(
     Ok(observed)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0461a14870a31e15d0fd1a074cc7f668c981374e4495a58c8a4911ab81d468bd Extract a native JSON string and use report_field to reject missing or empty originals.
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str, String> {
-    v[name]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("original report lacks {name}"))
+    report_field(v[name].as_str(), || format!("original report lacks {name}"))
 }
 #[cfg(not(verus_keep_ghost))]
 fn failed_report(
@@ -1001,6 +1082,7 @@ fn recover(
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5015fa829f7771ad6c8cf0920ce447a0594a1a79f3a012bbef92c7e436047d59 Apply recovery_index on both sides of guarded_unlock with native Git checkout, attachment and receipt checks.
 pub(crate) fn release_reconciled(
     r: &mut Runner,
     root: &Path,
@@ -1020,25 +1102,29 @@ pub(crate) fn release_reconciled(
     let config_path = r.config.host_config.clone();
     let (target_registrations, _) = start::registrations(r, target, head, &config_path)?;
     start::exact_checkout(r, target, tree)?;
-    if !identity_text(Some(r.text(target, &["write-tree"])?.trim()), tree) {
-        return Err("reconciled index tree mismatch".into());
-    }
+    recovery_index(r.text(target, &["write-tree"])?.trim(), tree, false)?;
     start::untracked(r, target, target_registrations.config())?;
     identity(r, root, target, branch, head, Some(lock))?;
-    stable()?;
-    start::unlock(
+    guarded_unlock(
         r,
-        root,
-        target.to_str().ok_or("worktree path is not UTF-8")?,
-        &checkout_reference(branch),
-        head,
+        stable,
+        |r| {
+            start::unlock(
+                r,
+                root,
+                target.to_str().ok_or("worktree path is not UTF-8")?,
+                &checkout_reference(branch),
+                head,
+            )?;
+            Ok(r)
+        },
+        |r| {
+            recovery_index(r.text(target, &["write-tree"])?.trim(), tree, true)?;
+            start::exact_checkout(r, target, tree)?;
+            start::untracked(r, target, target_registrations.config())?;
+            Ok(())
+        },
     )?;
-    if !identity_text(Some(r.text(target, &["write-tree"])?.trim()), tree) {
-        return Err("index changed while releasing recovery lock".into());
-    }
-    start::exact_checkout(r, target, tree)?;
-    start::untracked(r, target, target_registrations.config())?;
-    stable()?;
     report["destination"] = value!(target);
     report["branch_ref"] = value!(branch);
     report["head"] = value!(head);
@@ -1047,13 +1133,14 @@ pub(crate) fn release_reconciled(
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c238b68192ca5e742d57a701d72b1f4a4941b90474c08cf22963b5536b254d3 Use reach_commit to run the native ancestry query only when the recorded commits differ.
 pub(crate) fn retained_commit_reachable(
     r: &mut Runner,
     root: &Path,
     retained_commit: &str,
     current_commit: &str,
 ) -> Result<(), String> {
-    if !identity_text(Some(current_commit), retained_commit) {
+    reach_commit(retained_commit, current_commit, || {
         r.git(
             root,
             &[
@@ -1063,11 +1150,12 @@ pub(crate) fn retained_commit_reachable(
                 current_commit,
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 75554db71b8d09ddc707e7e1d1efa896caea8c80d87fbb53fe79166b3834b61e Forward the native retention inputs with reference advances disabled.
 pub(crate) fn saved_commit(
     r: &mut Runner,
     root: &Path,
@@ -1088,6 +1176,7 @@ pub(crate) fn saved_commit(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e8cb29297eec1d5b6b130c05b19423ea76719972393f1d640f21a69a578688c Use retention_count, recover_entries, retained_reference_ancestor_required and retention_proof on actual Git revision results.
 pub(crate) fn saved_commit_with_reference(
     r: &mut Runner,
     root: &Path,
@@ -1107,42 +1196,30 @@ pub(crate) fn saved_commit_with_reference(
         retained_ref,
         &commit,
     ];
-    if matches!(retention, Retention::SameTree) {
+    let same_tree = matches!(retention, Retention::SameTree);
+    if same_tree {
         argv.extend([head_tree.as_str(), retained_tree.as_str()]);
     }
     // Resolve these read-only inputs together at every existing guard. Missing
     // revisions can exit zero under --revs-only, so require the exact result set.
     let observed = r.text(root, &argv)?;
     let oids: Vec<_> = observed.lines().collect();
-    if oids.len() != argv.len() - 3 {
-        return Err("cleanup retention inputs did not resolve to the expected object IDs".into());
-    }
-    for oid in &oids {
-        facts::full_oid(oid)?;
-    }
+    retention_count(same_tree, oids.len())?;
+    crate::verified_lifecycle::recover_entries((), oids.len(), |(), i| facts::full_oid(oids[i]))?;
     if retained_reference_ancestor_required(
         identity_text(Some(oids[0]), retained_commit),
         allow_retained_ref_advance,
     )? {
         retained_commit_reachable(r, root, retained_commit, oids[0])?;
     }
-    if !identity_text(Some(oids[1]), head) {
-        return Err("cleanup HEAD is not a commit".into());
-    }
-    match retention {
-        Retention::Ancestor => {
-            r.git(
-                root,
-                &["merge-base", "--is-ancestor", head, retained_commit],
-            )?;
-        }
-        Retention::SameTree => {
-            if !identity_text(Some(oids[2]), oids[3]) {
-                return Err("retained commit does not preserve the exact worktree tree".into());
-            }
-        }
-    }
-    Ok(())
+    let trees = same_tree.then(|| (oids[2], oids[3]));
+    retention_proof(oids[1], head, trees, || {
+        r.git(
+            root,
+            &["merge-base", "--is-ancestor", head, retained_commit],
+        )?;
+        Ok(())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1160,9 +1237,11 @@ pub(crate) struct Cleanup {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Cleanup {
+    // verus-boundary 2aa5cde164f069a52f60249ad8d52fc6f8fa750298669e096854d72aa0c1d8f5 Bind checkout path and head to the registered artifact_disposal paths lookup.
     fn disposal_paths(&self, r: &mut Runner, target: &Path) -> Result<Vec<PathBuf>, String> {
         crate::artifact_disposal::paths(r, target, &self.head, &self.discard_artifacts)
     }
+    // verus-boundary 13741dec61ec94f27fa160f4062ecf25e10c53608f77c8466f3be416934ce4cc Pass this checkout's retained reference, policy and advance permission to saved_commit_with_reference.
     fn saved(&self, r: &mut Runner, root: &Path) -> Result<(), String> {
         saved_commit_with_reference(
             r,
@@ -1174,32 +1253,42 @@ impl Cleanup {
             self.allow_retained_ref_advance,
         )
     }
+    // verus-boundary 41859a205eeb5fa64c4d4c06261357a2e2c90abb95c0898645e3fe5e32937130 Feed lstat absence and the first inventory conflict from inspect_locks and registration_conflict into removed_checkout.
     fn absent(&self, r: &mut Runner, root: &Path) -> Result<(), String> {
         let path_absent = matches!(fs::symlink_metadata(&self.path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         if !path_absent {
             return Err("cleanup destination still exists".into());
         }
-        let mut conflicting_registration = false;
-        for row in r.inventory(root)? {
-            let path = Path::new(
-                row.get("worktree")
-                    .ok_or("worktree inventory has no path")?,
-            );
-            if path.starts_with(&self.path)
-                || self.path.starts_with(path)
-                || (self.branch != "HEAD"
-                    && row.get("branch") == Some(&checkout_reference(&self.branch)))
-            {
-                conflicting_registration = true;
-                break;
+        let rows = r.inventory(root)?;
+        let conflict = crate::verified_lifecycle::inspect_locks(rows.len(), |i| {
+            let row = &rows[i];
+            let Some(path) = row.get("worktree") else {
+                return Some(Err("worktree inventory has no path"));
+            };
+            let path = Path::new(path);
+            let detached = self.branch == "HEAD";
+            registration_conflict(
+                path.starts_with(&self.path),
+                self.path.starts_with(path),
+                detached,
+                !detached && row.get("branch") == Some(&checkout_reference(&self.branch)),
+            )
+            .then_some(Ok(()))
+        });
+        let conflicting_registration = match conflict {
+            Ok(()) => false,
+            Err((_, result)) => {
+                result?;
+                true
             }
-        }
+        };
         if !removed_checkout(path_absent, conflicting_registration) {
             return Err("cleanup path or branch remains in use by a registered worktree".into());
         }
         Ok(())
     }
+    // verus-boundary 78f8a2a57c67bc3a0833b269198fa2f887849e0e03b8521991f29e9ba1d3f865 Select the native cleanliness callback for execute_with_source and forward the original guard.
     pub(crate) fn execute_checked(
         self,
         r: &mut Runner,
