@@ -7144,6 +7144,296 @@ fn idle_observes_in_place_writes_below_an_old_directory_without_following_links(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn ignored_custody_rejects_unsafe_entries_and_incomplete_trees() {
+    use policy::{
+        blob_count, custody_identity, ignored_mode, metadata_copy, stored_tree, tree_insert,
+        verify_ignored_ref,
+    };
+    assert!(ignored_mode("outside", false, || panic!()).is_err());
+    assert!(ignored_mode("link", true, || Ok((false, 0o777))).is_err());
+    assert_eq!(ignored_mode("a", true, || Ok((true, 0o600))), Ok("100644"));
+    for bit in [0o100, 0o010, 0o001] {
+        assert_eq!(ignored_mode("x", true, || Ok((true, bit))), Ok("100755"));
+    }
+    assert!(custody_identity(false, || panic!()).is_err());
+    assert!(custody_identity(true, || Ok(false)).is_err());
+    assert_eq!(custody_identity(true, || Ok(true)), Ok(()));
+    assert!(blob_count(64, 63).is_err());
+    assert!(blob_count(1, 2).is_err());
+    assert_eq!(blob_count(64, 64), Ok(()));
+    assert_eq!(
+        tree_insert((), None::<u8>, |_, _| panic!(), |_| true),
+        Err("duplicate retained file".into())
+    );
+    assert_eq!(
+        tree_insert((), Some(1), |_, _| Err("child".into()), |_| panic!()),
+        Err("child".into())
+    );
+    assert_eq!(
+        stored_tree(128, "git", "", |_| panic!()),
+        Err("could not store retained file tree: git".into())
+    );
+    assert_eq!(
+        stored_tree(0, "", "bad", |s| Err(s.into())),
+        Err("bad".into())
+    );
+    assert!(metadata_copy(false, false, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        metadata_copy(true, false, || panic!(), || Err("recurse".into())),
+        Err("recurse".into())
+    );
+    assert!(verify_ignored_ref("changed", "saved").is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn recovery_stops_at_first_failure_before_relocating_source() {
+    use policy::{intent_matches, move_residue, preserve_residue, recovery_path};
+    use std::cell::RefCell;
+    assert_eq!(
+        recovery_path(Err((true, "missing".into()))),
+        Ok(Some(false))
+    );
+    assert_eq!(
+        recovery_path(Err((false, "denied".into()))),
+        Err("denied".into())
+    );
+    assert_eq!(recovery_path(Ok(false)), Ok(None));
+    assert_eq!(
+        intent_matches(false, true, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        intent_matches(true, true, || Ok(false), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        intent_matches(true, false, || Ok(true), || panic!()),
+        Ok(true)
+    );
+    for stop in 0..=5 {
+        let seen = RefCell::new(Vec::new());
+        let step = |i| {
+            seen.borrow_mut().push(i);
+            if stop == i {
+                Err(format!("stage {i}"))
+            } else {
+                Ok(())
+            }
+        };
+        let out = preserve_residue(
+            true,
+            || step(0),
+            || step(1).map(|_| true),
+            || step(2),
+            || step(3),
+            || step(4),
+        );
+        assert_eq!(seen.into_inner(), (0..=stop.min(4)).collect::<Vec<_>>());
+        assert_eq!(
+            out,
+            if stop < 5 {
+                Err(format!("stage {stop}"))
+            } else {
+                Ok(())
+            }
+        );
+    }
+    assert!(
+        preserve_residue(
+            true,
+            || Ok(()),
+            || Ok(false),
+            || panic!(),
+            || panic!(),
+            || panic!()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        preserve_residue(
+            false,
+            || Ok(()),
+            || Ok(true),
+            || Ok(()),
+            || Ok(()),
+            || panic!()
+        ),
+        Ok(())
+    );
+    assert!(move_residue(false, || panic!(), || panic!()).is_err());
+    assert!(move_residue(true, || Ok(false), || panic!()).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn deletion_is_unreachable_on_drift_or_failed_intent_and_needs_confirmation() {
+    use policy::{
+        confirm_removal, preview_or_store, recorded_removal, unchanged_source, unregister_checkout,
+    };
+    for (leased, attached, pending) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        assert!(unregister_checkout(leased, attached, pending, || panic!()).is_err());
+    }
+    assert_eq!(
+        unregister_checkout(true, true, false, || Err("git".into())),
+        Err("git".into())
+    );
+    assert_eq!(
+        recorded_removal(|| Err("sync".into()), || panic!()),
+        Err("sync".into())
+    );
+    assert_eq!(
+        recorded_removal(|| Ok(()), || Err("git".into())),
+        Err("git".into())
+    );
+    assert_eq!(
+        preview_or_store(true, || Ok(()), || Ok(()), || panic!()),
+        Ok(None::<u8>)
+    );
+    assert_eq!(
+        preview_or_store(false, || panic!(), || panic!(), || Ok(7)),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        unchanged_source("h", "h", "b", "b", true, Some("old"), None),
+        (true, true)
+    );
+    assert_eq!(
+        unchanged_source("h", "h", "b", "c", true, Some("a"), Some("a")),
+        (false, false)
+    );
+    assert!(confirm_removal((), false, true, |_| panic!(), |_| panic!()).is_err());
+    assert!(confirm_removal((), true, false, |s| Ok((s, true)), |_| panic!()).is_err());
+    assert!(confirm_removal((), true, false, |s| Ok((s, false)), |_| Ok(false)).is_err());
+    assert_eq!(
+        confirm_removal(1, false, false, |s| Ok((s + 1, false)), |s| Ok(s == 2)),
+        Ok(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cleanup_checks_the_first_marker_and_each_index_record() {
+    use policy::{
+        age_retention, observation_limit, preview_admin, preview_item, source_status, unfinished,
+    };
+    let names = ["lock", "merge", "later"];
+    assert_eq!(
+        unfinished(&names, |s| match s {
+            "lock" => Ok(false),
+            "merge" => Ok(true),
+            _ => panic!(),
+        }),
+        Ok(Some("merge"))
+    );
+    assert_eq!(
+        unfinished(&names, |s| match s {
+            "lock" => Err("read".into()),
+            _ => panic!(),
+        }),
+        Err("read".into())
+    );
+    assert_eq!(
+        source_status(b"H a\0s b\0", || panic!()),
+        Ok(Some("index contains hidden, unmerged, or sparse paths"))
+    );
+    assert_eq!(
+        source_status(b"\0H a\0H b\0", || Ok(true)),
+        Ok(Some("pending tracked or untracked source"))
+    );
+    assert_eq!(source_status(b"H h\0", || Ok(false)), Ok(None));
+    assert!(observation_limit(0).is_err());
+    assert!(observation_limit(67108865).is_err());
+    assert_eq!(observation_limit(67108864), Ok(67108864));
+    assert_eq!(
+        age_retention(16, 10, 5, 7),
+        Some("HEAD age below configured host removal threshold")
+    );
+    assert_eq!(age_retention(18, 10, 5, 7), None);
+    assert_eq!(
+        preview_item(false, 16, false, 6, || Ok(10)).unwrap().0,
+        "retained"
+    );
+    assert_eq!(
+        preview_item(false, 16, true, 6, || Ok(10)).unwrap().0,
+        "would_remove"
+    );
+    assert!(preview_item(true, 16, true, 6, || panic!()).is_err());
+    assert!(preview_admin::<(), _>(true, || panic!()).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn force_and_legacy_require_the_requested_scope_and_keep_display_labels_separate() {
+    use policy::{lane_action, lane_dispatch, lane_request, legacy_request, receipt_error};
+    let args = [
+        "--legacy",
+        "--host-root",
+        "root",
+        "--base",
+        "HEAD",
+        "--report-base",
+        "label",
+        "--force",
+    ]
+    .map(String::from);
+    assert_eq!(
+        lane_request(&args),
+        Some(("root", "HEAD", "label", true, true))
+    );
+    assert!(lane_request(&args[..7]).is_none());
+    assert_eq!(
+        lane_request(&args[1..7]),
+        Some(("root", "HEAD", "label", false, false))
+    );
+    assert_eq!(
+        lane_dispatch(false, false, || panic!(), || panic!(), || Ok(1)),
+        Ok(1)
+    );
+    assert_eq!(
+        lane_dispatch(false, true, || panic!(), || Ok(2), || panic!()),
+        Ok(2)
+    );
+    assert_eq!(
+        lane_dispatch(true, true, || Ok(3), || panic!(), || panic!()),
+        Ok(3)
+    );
+    let words = [
+        "sweep-expired",
+        "--legacy",
+        "--host-root",
+        "root",
+        "--base",
+        "HEAD",
+        "--report-base",
+        "label",
+    ]
+    .map(String::from);
+    assert_eq!(
+        legacy_request(&words),
+        Ok(("root", None, Some("HEAD"), false))
+    );
+    assert!(legacy_request(&words[..7]).is_err());
+    assert_eq!(
+        receipt_error(Err::<String, _>("bad".into()), true, false, |_| panic!()),
+        Err("bad".into())
+    );
+    assert_eq!(
+        receipt_error(Err("bad".into()), true, true, |s| s),
+        Ok("bad".to_string())
+    );
+    assert_eq!(
+        lane_action(Some("retained"), Some("HEAD age below removal threshold")),
+        ("skipped", Some("head_not_older_than_6h"))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn request_acknowledgement_requires_complete_verification_and_deletion() {
     use policy::{event_candidate, event_identity, event_name, event_pass, finish_events};
     use std::cell::RefCell;
@@ -10882,9 +11172,40 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         "registration has no interrupted host removal"
     );
     assert!(interrupted.is_dir() && admin.is_dir());
-    fs::write(&intent, stamp).unwrap();
     fs::write(interrupted.join("new-source"), b"remaining bytes").unwrap();
     let index = fs::read(admin.join("index")).unwrap();
+    let verify_refusal = |outcome: &str, reason: &str| {
+        let report = invoke("remove-named", "--names", "interrupted", 2);
+        let row = &report["items"][0];
+        assert_eq!(row["outcome"], outcome);
+        assert_eq!(row["reason"], reason);
+        assert_eq!(
+            fs::read(interrupted.join("new-source")).unwrap(),
+            b"remaining bytes"
+        );
+        assert_eq!(fs::read(admin.join("index")).unwrap(), index);
+        assert!(intent.is_file());
+        assert_eq!(git_ref("refs/heads/interrupted"), head);
+    };
+    let mut changed: Value = serde_json::from_slice(&stamp).unwrap();
+    changed["registration_identity"][1] =
+        json!(changed["registration_identity"][1].as_u64().unwrap() ^ 1);
+    fs::write(&intent, serde_json::to_vec(&changed).unwrap()).unwrap();
+    verify_refusal(
+        "retained",
+        "interrupted removal identifies a different checkout",
+    );
+    fs::write(&intent, &stamp).unwrap();
+    fs::write(admin.join("index.lock"), b"in progress").unwrap();
+    verify_refusal(
+        "retained",
+        "checkout metadata contains an unfinished operation",
+    );
+    fs::remove_file(admin.join("index.lock")).unwrap();
+    let foreign = admin.join("foreign-link");
+    std::os::unix::fs::symlink(interrupted.join("new-source"), &foreign).unwrap();
+    verify_refusal("failed", "checkout metadata contains a non-regular path");
+    fs::remove_file(foreign).unwrap();
     let recovered = invoke("remove-named", "--names", "interrupted", 0);
     let item = &recovered["items"][0];
     assert_eq!(item["retained_ignored_ref"], retained);
