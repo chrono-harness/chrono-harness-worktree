@@ -201,6 +201,71 @@ fn local_capture_requires_a_released_directory_and_protects_other_roots() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn input_recheck_preserves_read_errors_and_rejects_changed_presence_hash_or_size() {
+    use input_policy::verify_input_identity;
+    let original = Some(("original".to_owned(), 7));
+    assert_eq!(verify_input_identity(&None, Ok(None)), Ok(()));
+    assert_eq!(
+        verify_input_identity(&original, Ok(original.clone())),
+        Ok(())
+    );
+    assert_eq!(
+        verify_input_identity(&original, Err("unreadable".into())),
+        Err("unreadable".into())
+    );
+    for (before, after) in [
+        (None, original.clone()),
+        (original.clone(), None),
+        (original.clone(), Some(("changed".into(), 7))),
+        (original.clone(), Some(("original".into(), 8))),
+    ] {
+        assert_eq!(
+            verify_input_identity(&before, Ok(after)).unwrap_err(),
+            "declared input changed during local preparation"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn workspace_markers_bind_both_directories_and_the_leaf_before_removal() {
+    use chrono_worktree::InputWorkspace;
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::MetadataExt, path::Path};
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let identity = |path: &Path| {
+        let meta = fs::symlink_metadata(path).unwrap();
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    let a = InputWorkspace::allocate(root).unwrap();
+    let b = InputWorkspace::allocate(root).unwrap();
+    let original = |path: &Path| {
+        let label = path.file_name().unwrap().to_str().unwrap();
+        let fields = [
+            "chrono-input-workspace/v1",
+            &identity(root),
+            label,
+            &identity(path),
+        ];
+        let expected = hex::encode(Sha256::digest(serde_json::to_vec(&fields).unwrap()));
+        let bytes = fs::read(path.join("owner")).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+        bytes
+    };
+    let left = a.path().to_owned();
+    let right = b.path().to_owned();
+    let (first, second) = (original(&left), original(&right));
+    fs::write(left.join("owner"), &second).unwrap();
+    fs::write(right.join("owner"), &first).unwrap();
+    assert!(!a.finish(true).unwrap());
+    assert!(!b.finish(true).unwrap());
+    assert_eq!(fs::read(left.join("owner")).unwrap(), second);
+    assert_eq!(fs::read(right.join("owner")).unwrap(), first);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories() {
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, os::unix::fs::symlink};

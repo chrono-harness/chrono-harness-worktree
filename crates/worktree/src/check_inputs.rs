@@ -307,65 +307,101 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+verus! {
 /// 完整检查登记创建原件和上下文。范围检查只登记收集清单。
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-pub enum Policy {
-    Full(FullPolicy),
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(untagged, deny_unknown_fields))]
+pub enum InputPolicy<R> {
+    Full(FullInputs<R>),
     Scoped {
         collection_manifest: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
         optional_input_file: Option<String>,
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-pub struct FullPolicy {
-    #[serde(default = "default_observation_age_program")]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub struct FullInputs<R> {
+    #[cfg_attr(not(verus_keep_ghost), serde(default = "default_observation_age_program"))]
     pub observation_age_program: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
     pub inputs_program: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
     pub optional_input_file: Option<String>,
     pub origin_path: String,
     pub context_path: String,
     pub collection_manifest: String,
-    pub roles: BTreeMap<String, String>,
+    pub roles: R,
+}
+
+fn default_observation_age_program() -> (out:String)
+    ensures out@ == "chrono-judge-workflow"@,
+{ "chrono-judge-workflow".to_string() }
+
+impl<R> InputPolicy<R> {
+    pub fn optional_input_file(&self) -> (out: Option<&str>)
+        ensures ({
+            let name = match self {
+                Self::Full(p) => p.optional_input_file,
+                Self::Scoped { optional_input_file, .. } => *optional_input_file,
+            };
+            match name {
+                Some(value) => out.is_some() && out.unwrap()@ == value@,
+                None => out.is_none(),
+            }
+        }),
+    {
+        let name = match self {
+            Self::Full(p) => &p.optional_input_file,
+            Self::Scoped { optional_input_file, .. } => optional_input_file,
+        };
+        match name { Some(value) => Some(value.as_str()), None => None }
+    }
+
+    pub fn collection_manifest(&self) -> (out: &str)
+        ensures out@ == match self {
+            Self::Full(p) => p.collection_manifest@,
+            Self::Scoped { collection_manifest, .. } => collection_manifest@,
+        },
+    {
+        match self {
+            Self::Full(p) => p.collection_manifest.as_str(),
+            Self::Scoped { collection_manifest, .. } => collection_manifest.as_str(),
+        }
+    }
+}
+
+fn identity(value: &(String, u64)) -> (out: (&str, u64))
+    ensures out.0@ == value.0@ && out.1 == value.1,
+{ (value.0.as_str(), value.1) }
+
+pub fn verify_input_identity(first:&Option<(String,u64)>, observed:Result<Option<(String,u64)>,String>)
+    -> (out:Result<(),String>)
+    ensures match observed {
+        Err(e) => out == Err(e),
+        Ok(last) => if match (*first,last) {
+            (Some(a),Some(b)) => a.0@ == b.0@ && a.1 == b.1,
+            (None,None) => true,
+            _ => false,
+        } { out == Ok::<(),String>(()) }
+        else { out.is_err() && (out->Err_0)@ == "declared input changed during local preparation"@ },
+    },
+{
+    let last = observed?;
+    let initial = match first { Some(v) => Some(identity(v)), None => None };
+    let current = match &last { Some(v) => Some(identity(v)), None => None };
+    if !unchanged_input(initial,current) {
+        return Err("declared input changed during local preparation".to_string());
+    }
+    Ok(())
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8cdc92784d2c99e67afa696e2c844d4b268360678d6fc641915420e3b562b3ea Supply the serde default executable name for native workflow resolution.
-fn default_observation_age_program() -> String {
-    "chrono-judge-workflow".into()
-}
-
+pub type Policy = InputPolicy<BTreeMap<String, String>>;
 #[cfg(not(verus_keep_ghost))]
-impl Policy {
-    // verus-boundary abbeb47657d4b59ecac972a483762971b4a8bf9e4f5977612f5ab1a8ea660d3e Borrow the optional input filename from either decoded policy variant.
-    fn optional_input_file(&self) -> Option<&str> {
-        match self {
-            Self::Full(policy) => policy.optional_input_file.as_deref(),
-            Self::Scoped {
-                optional_input_file,
-                ..
-            } => optional_input_file.as_deref(),
-        }
-    }
-
-    // verus-boundary 06e477f73c16ea5089f4fa96bb2f59f12168e50e294aeef0a372e27773b05302 Borrow the collection manifest field of the decoded policy variant.
-    fn collection_manifest(&self) -> &str {
-        match self {
-            Self::Full(full) => &full.collection_manifest,
-            Self::Scoped {
-                collection_manifest,
-                ..
-            } => collection_manifest,
-        }
-    }
-}
+pub type FullPolicy = FullInputs<BTreeMap<String, String>>;
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 9160b1aaa3a666fa8c8294b16ca3ffe9c2fea4f70e8576c5e76a6a19d08be035 Apply dedicated_input_path, capture_program, full_paths_distinct and input_roles to the native path, bytes and ordered map entries.
@@ -534,7 +570,7 @@ pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8], replace: bool) -> R
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cc8bd57e4b34364619d6e1512f646b820d65be79dc90846e3c7cf3b792554a22 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation and finish_preparation. Native code owns JSON, locks and artifact paths.
+// verus-boundary 993b224cbedb824da4641c912aaebbe8c5008de7bb25873d3f4f9a8601f72d14 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Native code owns JSON, locks and artifact paths.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -602,19 +638,7 @@ fn produce(
             if let Some(path) = &input {
                 report["optional_input_file"] = json!({"path":path,"identity":initial_input});
             }
-            let verify_input = || -> Result<(), String> {
-                // verus-boundary fa2c24e352d46d23b0ccb5ec575600390ff12e68baa239c71fec07426f19f753 Borrow the observed file digest and copy the byte count for unchanged_input.
-                fn identity((hash, bytes): &(String, u64)) -> (&str, u64) {
-                    (hash.as_str(), *bytes)
-                }
-                if !unchanged_input(
-                    initial_input.as_ref().map(identity),
-                    observe()?.as_ref().map(identity),
-                ) {
-                    return Err("declared input changed during local preparation".into());
-                }
-                Ok(())
-            };
+            let verify_input = || verify_input_identity(&initial_input, observe());
             start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
             let parents =
                 facts::commit_parents(&r.git(root, &["cat-file", "commit", &candidate])?)?;
