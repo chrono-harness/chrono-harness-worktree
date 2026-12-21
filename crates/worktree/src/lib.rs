@@ -5,6 +5,173 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+
+fn start_mode(command: Option<&str>, count: usize) -> (mode: Option<bool>)
+    ensures mode == match command {
+        Some(c) => if c@ == "start"@ && count == 11 { Some(false) }
+            else if c@ == "reconstruct"@ && count == 13 { Some(true) } else { None },
+        None => None,
+    },
+{
+    match command {
+        Some(c) if c == "start" && count == 11 => Some(false),
+        Some(c) if c == "reconstruct" && count == 13 => Some(true),
+        _ => None,
+    }
+}
+
+fn start_option(plan: bool, key: &str, value: &str, duplicate: bool) -> (valid: bool)
+    ensures valid == (!duplicate && value@ != ""@ && (key@ == "--host-root"@
+        || key@ == "--config"@ || key@ == "--kind"@ || key@ == "--name"@
+        || key@ == "--path"@ || (plan && key@ == "--plan"@))),
+{
+    !duplicate && value != "" && (key == "--host-root" || key == "--config" ||
+        key == "--kind" || key == "--name" || key == "--path" || (plan && key == "--plan"))
+}
+
+fn valid_branch(kind: &str, name: &str) -> (ok: bool)
+    ensures ok == ((kind@ == "feature"@ || kind@ == "integration"@) && name@ != ""@),
+{ (kind == "feature" || kind == "integration") && name != "" }
+
+fn configured_inputs<E,F: FnOnce() -> Result<bool,E>>(schema: &str, decoded: bool, field: F)
+    -> (out: Result<bool,E>)
+    requires field.requires(()),
+    ensures if schema@ == "chrono-worktree-config/v1"@ {
+        match out { Ok(allowed) => field.ensures((),Ok(!allowed)), Err(e) => field.ensures((),Err(e)) }
+    } else { out == Ok::<bool,E>(schema@ != "chrono-worktree-config/v2"@ || decoded) },
+{
+    if schema == "chrono-worktree-config/v1" { return Ok(!field()?); }
+    Ok(schema != "chrono-worktree-config/v2" || decoded)
+}
+
+fn policy_fields(schema: &str, remote: &str, option: bool, control: bool,
+    host: bool, state: bool, directory: bool) -> (ok: bool)
+    ensures ok == ((schema@ == "chrono-worktree-config/v1"@ || schema@ == "chrono-worktree-config/v2"@
+        || schema@ == "chrono-worktree-config/v3"@) && remote@ != ""@ && !option && !control
+        && host && state && directory),
+{
+    (schema == "chrono-worktree-config/v1" || schema == "chrono-worktree-config/v2"
+        || schema == "chrono-worktree-config/v3") && remote != "" && !option && !control
+        && host && state && directory
+}
+
+fn cleanup_input(registered: bool, transient: bool) -> (ok: bool)
+    ensures ok == (registered && !transient),
+{ registered && !transient }
+
+fn immutable_limit(limit: usize) -> (ok: bool)
+    ensures ok == (1 <= limit <= 67108864),
+{ limit > 0 && limit <= 64 * 1024 * 1024 }
+
+fn installed_path<T,F: FnOnce() -> Option<T>>(name: T, on_path: bool, adjacent: F) -> (out: T)
+    requires !on_path ==> adjacent.requires(()),
+    ensures if on_path { out == name } else {
+        adjacent.ensures((),Some(out)) || (adjacent.ensures((),None) && out == name)
+    },
+{
+    if !on_path {
+        if let Some(local) = adjacent() { return local; }
+    }
+    name
+}
+
+fn compact_publication(args: &[String]) -> (compact: bool)
+    ensures compact == ((args.len() == 5 || args.len() == 6) &&
+        args@[0]@ == "checkpoint"@ && args@[1]@ == "--host-root"@
+        && args@[3]@ == "--message-file"@ && (args.len() == 5 || args@[5]@ == "--wait-for-maintenance"@)
+        || args.len() == 7 && args@[1]@ == "--host-root"@ && args@[3]@ == "--branch"@
+        && ((args@[0]@ == "publish"@ && args@[5]@ == "--commit"@) ||
+            (args@[0]@ == "finalize"@ && args@[5]@ == "--writers-joined"@))),
+{
+    if args.len() < 5 || args[1].as_str() != "--host-root" { return false; }
+    let op = args[0].as_str();
+    if op == "checkpoint" {
+        proof {
+            reveal_strlit("checkpoint"); reveal_strlit("publish"); reveal_strlit("finalize");
+            assert("checkpoint"@.len() != "publish"@.len() && "checkpoint"@.len() != "finalize"@.len());
+        }
+        return args[3].as_str() == "--message-file" && (args.len() == 5 ||
+            (args.len() == 6 && args[5].as_str() == "--wait-for-maintenance"));
+    }
+    args.len() == 7 && args[3].as_str() == "--branch" &&
+        ((op == "publish" && args[5].as_str() == "--commit") ||
+         (op == "finalize" && args[5].as_str() == "--writers-joined"))
+}
+enum Route { Cleanup, Publication, Sync, Allocation, Detached, Service, Automatic, Maintenance, Creation }
+
+fn report_route(cmd: &str) -> (route: Route)
+    ensures route ==
+    if cmd@ == "remove-named"@ ||
+        cmd@ == "remove-exact"@ ||
+        cmd@ == "preview-expired"@ ||
+        cmd@ == "sweep-expired"@ ||
+        cmd@ == "host-maintenance"@ { Route::Cleanup } else
+    if cmd@ == "checkpoint"@ ||
+        cmd@ == "publish"@ ||
+        cmd@ == "finalize"@ ||
+        cmd@ == "mark-stale"@ { Route::Publication } else
+    if cmd@ == "sync-default"@ { Route::Sync } else
+    if cmd@ == "allocate"@ { Route::Allocation } else
+    if cmd@ == "checkout-detached"@ { Route::Detached } else
+    if cmd@ == "maintenance-service"@ { Route::Service } else
+    if cmd@ == "finish"@ ||
+        cmd@ == "maintain"@ ||
+        cmd@ == "status"@ ||
+        cmd@ == "import"@ ||
+        cmd@ == "migrate"@ ||
+        cmd@ == "use"@ ||
+        cmd@ == "check"@ ||
+        cmd@ == "bootstrap"@ ||
+        cmd@ == "deploy-owner"@ { Route::Automatic } else
+    if cmd@ == "inspect-rebind"@ ||
+        cmd@ == "rebind"@ ||
+        cmd@ == "resume-rebind"@ ||
+        cmd@ == "resume-start"@ ||
+        cmd@ == "recover"@ ||
+        cmd@ == "recover-interrupted"@ ||
+        cmd@ == "cleanup"@ ||
+        cmd@ == "reconcile-cleanup"@ ||
+        cmd@ == "cleanup-fetch"@ ||
+        cmd@ == "cleanup-fetch-interrupted"@ ||
+        cmd@ == "cleanup-remote"@ ||
+        cmd@ == "retire-evidence"@ { Route::Maintenance } else { Route::Creation },
+{
+    if cmd == "remove-named" ||
+        cmd == "remove-exact" ||
+        cmd == "preview-expired" ||
+        cmd == "sweep-expired" ||
+        cmd == "host-maintenance" { Route::Cleanup } else
+    if cmd == "checkpoint" ||
+        cmd == "publish" ||
+        cmd == "finalize" ||
+        cmd == "mark-stale" { Route::Publication } else
+    if cmd == "sync-default" { Route::Sync } else
+    if cmd == "allocate" { Route::Allocation } else
+    if cmd == "checkout-detached" { Route::Detached } else
+    if cmd == "maintenance-service" { Route::Service } else
+    if cmd == "finish" ||
+        cmd == "maintain" ||
+        cmd == "status" ||
+        cmd == "import" ||
+        cmd == "migrate" ||
+        cmd == "use" ||
+        cmd == "check" ||
+        cmd == "bootstrap" ||
+        cmd == "deploy-owner" { Route::Automatic } else
+    if cmd == "inspect-rebind" ||
+        cmd == "rebind" ||
+        cmd == "resume-rebind" ||
+        cmd == "resume-start" ||
+        cmd == "recover" ||
+        cmd == "recover-interrupted" ||
+        cmd == "cleanup" ||
+        cmd == "reconcile-cleanup" ||
+        cmd == "cleanup-fetch" ||
+        cmd == "cleanup-fetch-interrupted" ||
+        cmd == "cleanup-remote" ||
+        cmd == "retire-evidence" { Route::Maintenance } else { Route::Creation }
+}
+
 /// The event worker locks only after observing a pending datagram.
 /// Manifest options are resolved separately by the manifest parser.
 pub fn direct_cleanup(command: &str, force: bool) -> (needed: bool)
@@ -140,6 +307,9 @@ mod rebind_resume;
 mod rebind_steps;
 #[cfg(not(verus_keep_ghost))]
 mod reconstruct;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use reconstruct::{apply_patch as apply_reconstruction_patch, complete_reconstruction};
 #[cfg(not(verus_keep_ghost))]
 mod recovery;
 #[cfg(not(verus_keep_ghost))]
@@ -218,12 +388,14 @@ pub struct Git {
 
 // A deployed null is an empty declaration. No value can reach the executor.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d82c44a832c51a81f57414cfc1771799d70530ae296f664a990a2d75ac5d1723 Use native serde unit deserialization for the optional null declaration and report the version field on failure.
 fn no_git_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
     <()>::deserialize(input).map_err(|_| {
         serde::de::Error::custom("remove git.expected_version from worktree configuration")
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5881de1a4e506284aa3948115156bef0648ffd2d4eb3f386de1e0d562e6a1aef Use native serde unit deserialization for the optional null declaration and report the digest field on failure.
 fn no_git_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
     <()>::deserialize(input)
         .map_err(|_| serde::de::Error::custom("remove git.sha256 from worktree configuration"))
@@ -231,12 +403,14 @@ fn no_git_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Er
 
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
 #[doc(hidden)]
+// verus-boundary 6e1dde5749caab317699f93239a3880c933a3b5a2c09f02068406e62ec6108dc Drain the thread-local test instrumentation for native file identity observations.
 pub fn identity_reads() -> Vec<(PathBuf, u64)> {
     document::IDENTITY_READS.with(|reads| reads.take())
 }
 
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
 #[doc(hidden)]
+// verus-boundary 07df43734fcd4e1ae5911364060bf6760c74074e05cb656ea628d35316944f6e Exercise the bounded native Git version observation with the supplied environment and serialize its receipt for tests.
 pub fn observe_git(
     root: &Path,
     program: &str,
@@ -248,6 +422,7 @@ pub fn observe_git(
 
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
 #[doc(hidden)]
+// verus-boundary 21479c3a1f775c29b1dde276852242eaa0f5c9e3bc763450bca43cfb9a71b627 Expose the selected path from the native policy reader to the test consumer.
 pub fn selected_policy(
     entry: &str,
     historical: bool,
@@ -304,6 +479,7 @@ pub struct Config {
     pub report_directory: String,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3be17bf0c62471f1d19d3de8f4856dca1af1c46d48f4047ef7771cb25cd6abda Provide the enabled default for absent native serde synchronization settings.
 fn sync_default_branch_by_default() -> bool {
     true
 }
@@ -370,20 +546,19 @@ pub struct Start {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6b83e077f5c46030b6af1b48186c95c9d5fe99733478907cd73c6a73f05d7dd9 Bind start_mode and start_option to decoded arguments and map the checked pairs to canonical native paths.
 fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
-    let reconstruction = args.first().map(String::as_str) == Some("reconstruct");
-    if (!reconstruction && args.first().map(String::as_str) != Some("start"))
-        || args.len() != if reconstruction { 13 } else { 11 }
-    {
+    let Some(reconstruction) = start_mode(args.first().map(String::as_str), args.len()) else {
         return Err("usage: chrono-worktree start|reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--plan STATE_PATH (required for reconstruct)]".into());
-    }
+    };
     let mut values = BTreeMap::new();
     for pair in args[1..].chunks_exact(2) {
-        if !["--host-root", "--config", "--kind", "--name", "--path"].contains(&pair[0].as_str())
-            && !(reconstruction && pair[0] == "--plan")
-            || pair[1].is_empty()
-            || values.insert(pair[0].as_str(), pair[1].as_str()).is_some()
-        {
+        if !start_option(
+            reconstruction,
+            &pair[0],
+            &pair[1],
+            values.insert(pair[0].as_str(), pair[1].as_str()).is_some(),
+        ) {
             return Err("E_WORKTREE_ARGUMENT: unknown, repeated or empty argument".into());
         }
     }
@@ -400,6 +575,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 55232cfac1fbea00a8fec707fd7f0437c606c8735a7135c0be2a3143ba55e2a7 Use direct_cleanup before taking the machine lease, compact_publication and report_route to dispatch commands, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let force = args.last().is_some_and(|arg| arg == "--force");
     let _machine = if args.first().is_some_and(|cmd| direct_cleanup(cmd, force)) {
@@ -550,22 +726,7 @@ pub fn run(args: &[String]) -> CliOutput {
         return host_cleanup::receipt(&args[..args.len() - 1]);
     }
     if let Some((last, command)) = args.split_last() {
-        let compact = match command {
-            [cmd, host, _, message, _, options @ ..] if cmd == "checkpoint" => {
-                host == "--host-root"
-                    && message == "--message-file"
-                    && (options.is_empty()
-                        || matches!(options, [wait] if wait == "--wait-for-maintenance"))
-            }
-            [cmd, host, _, branch, _, option, _] => {
-                host == "--host-root"
-                    && branch == "--branch"
-                    && ((cmd == "publish" && option == "--commit")
-                        || (cmd == "finalize" && option == "--writers-joined"))
-            }
-            _ => false,
-        };
-        if compact && last == "--summary" {
+        if last == "--summary" && compact_publication(command) {
             return publication::summary(command);
         }
     }
@@ -578,68 +739,19 @@ pub fn run(args: &[String]) -> CliOutput {
     {
         return host_cleanup::round_receipt(&args[..args.len() - 1]);
     }
-    let result = if matches!(
-        args.first().map(String::as_str),
-        Some(
-            "remove-named"
-                | "remove-exact"
-                | "preview-expired"
-                | "sweep-expired"
-                | "host-maintenance"
-        )
-    ) {
-        host_cleanup::run(args)
-    } else if matches!(
-        args.first().map(String::as_str),
-        Some("checkpoint" | "publish" | "finalize" | "mark-stale")
-    ) {
-        publication::run(args)
-    } else if args.first().map(String::as_str) == Some("sync-default") {
-        default_branch::run(&args[1..])
-    } else if args.first().map(String::as_str) == Some("allocate") {
-        allocation::run(args)
-    } else if args.first().map(String::as_str) == Some("checkout-detached") {
-        start::detached(args)
-    } else if args.first().map(String::as_str) == Some("maintenance-service") {
-        automatic::service::dispatch(args)
-    } else if matches!(
-        args.first().map(String::as_str),
-        Some(
-            "finish"
-                | "maintain"
-                | "status"
-                | "import"
-                | "migrate"
-                | "use"
-                | "check"
-                | "bootstrap"
-                | "deploy-owner"
-        )
-    ) {
-        automatic::dispatch(args)
-    } else if matches!(
-        args.first().map(String::as_str),
-        Some(
-            "inspect-rebind"
-                | "rebind"
-                | "resume-rebind"
-                | "resume-start"
-                | "recover"
-                | "recover-interrupted"
-                | "cleanup"
-                | "reconcile-cleanup"
-                | "cleanup-fetch"
-                | "cleanup-fetch-interrupted"
-                | "cleanup-remote"
-                | "retire-evidence"
-        )
-    ) {
-        maintenance::run(args)
-    } else {
-        arguments(args).and_then(|(options, plan)| match plan {
+    let result = match report_route(args.first().map_or("", String::as_str)) {
+        Route::Cleanup => host_cleanup::run(args),
+        Route::Publication => publication::run(args),
+        Route::Sync => default_branch::run(&args[1..]),
+        Route::Allocation => allocation::run(args),
+        Route::Detached => start::detached(args),
+        Route::Service => automatic::service::dispatch(args),
+        Route::Automatic => automatic::dispatch(args),
+        Route::Maintenance => maintenance::run(args),
+        Route::Creation => arguments(args).and_then(|(options, plan)| match plan {
             Some(path) => reconstruct(options, &path),
             None => start(options),
-        })
+        }),
     };
     match result {
         Ok(report) => CliOutput {
@@ -659,6 +771,7 @@ pub fn run(args: &[String]) -> CliOutput {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2870330674e1b6134aab140b473e08c7d5b28c27c628d81bdb560a50138bbba7 Require a relative host configuration path in the harness directory and read it without symlink parents for parse_configuration.
 fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), String> {
     relative_path(config_path)?;
     if !config_path.starts_with(".chrono-harness/") {
@@ -668,40 +781,42 @@ fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), St
     parse_configuration(bytes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 21078d44690971dd4d2f0fd757204113fc08e37f15938d9006a33c6601d86e26 Use configured_inputs on raw and decoded presence, policy_fields on schema and native path observations, cleanup_input and immutable_limit before resolving registered paths.
 fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
     let config: Config = decode(&bytes)?;
     if let Some(p) = &config.check_inputs {
         check_inputs::validate(p)?;
     }
-    if (config.schema == "chrono-worktree-config/v1"
-        && crate::document::json(&bytes)?.get("check_inputs").is_some())
-        || (config.schema == "chrono-worktree-config/v2" && config.check_inputs.is_none())
-    {
+    if !configured_inputs(&config.schema, config.check_inputs.is_some(), || {
+        crate::document::json(&bytes).map(|value| value.get("check_inputs").is_some())
+    })? {
         return Err("worktree v2 requires check_inputs; v1 does not accept it".into());
     }
-    if !matches!(
-        config.schema.as_str(),
-        "chrono-worktree-config/v1" | "chrono-worktree-config/v2" | "chrono-worktree-config/v3"
-    ) || config.remote.is_empty()
-        || config.remote.starts_with('-')
-        || config.remote.contains(['\0', '\n', '\r'])
-        || !config.host_config.starts_with(".chrono-harness/")
-        || !config
+    if !policy_fields(
+        &config.schema,
+        &config.remote,
+        config.remote.starts_with('-'),
+        config.remote.contains(['\0', '\n', '\r']),
+        config.host_config.starts_with(".chrono-harness/"),
+        config
             .report_directory
-            .starts_with(".chrono-harness/state/")
-        || !config.report_directory.ends_with('/')
-    {
+            .starts_with(".chrono-harness/state/"),
+        config.report_directory.ends_with('/'),
+    ) {
         return Err("invalid worktree configuration or branch kind/name".into());
     }
     if let Some(path) = &config.automatic_cleanup {
         relative_path(path)?;
-        if !path.starts_with(".chrono-harness/") || path.starts_with(".chrono-harness/state/") {
+        if !cleanup_input(
+            path.starts_with(".chrono-harness/"),
+            path.starts_with(".chrono-harness/state/"),
+        ) {
             return Err("automatic cleanup policy must be a tracked .chrono-harness input".into());
         }
     }
     for (path, limit) in &config.immutable_input_limits {
         relative_path(path)?;
-        if *limit == 0 || *limit > 64 * 1024 * 1024 {
+        if !immutable_limit(*limit) {
             return Err("invalid declared immutable input limit".into());
         }
     }
@@ -710,16 +825,18 @@ fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
     Ok((config, bytes))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ef4cbcd14bbf0db1a758396f3f05fc0813783c866e948bcd11111bb9e7390470 Apply valid_branch before loading the native configuration and calling creation without a plan.
 pub fn start(options: Start) -> Result<serde_json::Value, String> {
-    if !matches!(options.kind.as_str(), "feature" | "integration") || options.name.is_empty() {
+    if !valid_branch(&options.kind, &options.name) {
         return Err("invalid worktree branch kind/name".into());
     }
     let (config, bytes) = configuration(&options.root, &options.config_path)?;
     start::create(options, config, bytes, None)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 13ddbd59cadcaa8275faa43affd45d4d8007b90f073f1f1a62e18b77b541f61c Apply valid_branch before reading the native plan and passing it to creation under the registered configuration.
 pub fn reconstruct(options: Start, plan_path: &str) -> Result<serde_json::Value, String> {
-    if !matches!(options.kind.as_str(), "feature" | "integration") || options.name.is_empty() {
+    if !valid_branch(&options.kind, &options.name) {
         return Err("invalid worktree branch kind/name".into());
     }
     let (config, bytes) = configuration(&options.root, &options.config_path)?;
@@ -765,14 +882,13 @@ pub use automatic::service::run_with_socket as run_maintenance_service_socket;
 pub use automatic::service::validate_activation as validate_maintenance_activation;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 349b656e1227187fa2f2231ae3d4e446b31eddf305f44436d1f2506aef881e9e Supply native PATH file observations and absolute sibling lookup to installed_path.
 pub fn installed_tool(name: &str) -> std::path::PathBuf {
     use std::path::{Path, PathBuf};
     let name = Path::new(name);
     let on_path = std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()));
-    if on_path {
-        name.to_owned()
-    } else {
+    installed_path(name.to_owned(), on_path, || {
         std::env::args_os()
             .next()
             .map(PathBuf::from)
@@ -782,6 +898,6 @@ pub fn installed_tool(name: &str) -> std::path::PathBuf {
                     .map(Path::to_owned)
             })
             .and_then(|dir| std::path::absolute(dir).ok())
-            .map_or_else(|| name.to_owned(), |dir| dir.join(name))
-    }
+            .map(|dir| dir.join(name))
+    })
 }

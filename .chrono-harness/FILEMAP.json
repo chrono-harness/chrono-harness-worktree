@@ -3219,6 +3219,7 @@
   "execution_plans": {
     "test:worktree-tests": {
       "operations": [
+        "validate.worktree-contracts",
         "verify.owner-publication",
         "verify.worktree-lifecycle",
         "verify.worktree-attention",

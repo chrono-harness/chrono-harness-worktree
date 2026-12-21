@@ -15,6 +15,32 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 verus! {
+
+fn expiry_reply<E,D,F>(exit: i32, decode: D, contradictory: F)
+    -> (out: Result<Option<LogRetention>,E>)
+    where D: FnOnce() -> Result<Option<LogRetention>,E>, F: FnOnce() -> E,
+    requires decode.requires(()), contradictory.requires(()),
+    ensures match out {
+        Ok(logs) => decode.ensures((),Ok(logs)) && match logs {
+            None => exit == 0,
+            Some(r) => if r.errors.len() == 0 { exit == 0 } else { exit == 1 },
+        },
+        Err(e) => decode.ensures((),Err(e)) || (contradictory.ensures((),e) &&
+            exists|logs:Option<LogRetention>| #[trigger] decode.ensures((),Ok(logs)) &&
+                match logs {
+                    None => exit != 0,
+                    Some(r) => if r.errors.len() == 0 { exit != 0 } else { exit != 1 },
+                }),
+    },
+{
+    let logs = decode()?;
+    assert(decode.ensures((),Ok(logs)));
+    match accept_owner_report(exit,logs) {
+        Ok(result) => Ok(result),
+        Err(()) => Err(contradictory()),
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, serde::Deserialize, serde::Serialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct LogRetention {
@@ -44,6 +70,7 @@ pub fn accept_owner_report(exit: i32, report: Option<LogRetention>)
 
 /// Invoke the installed log owner, preserving partial results and original diagnostics.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 75e1437424f5e3f3400f7056c96740ac92bea5383c2f4974b4586feaba93dea4 Pass native expiry exit and stderr to log_owner_can_report before expiry_reply decodes the original counters and validates the error list.
 pub fn expire(
     root: &Path,
     executable: &str,
@@ -69,7 +96,9 @@ pub fn expire(
             String::from_utf8_lossy(&stderr).trim_end()
         ));
     }
-    let result: Option<LogRetention> = crate::document::decode(&stdout)?;
-    accept_owner_report(exit, result)
-        .map_err(|()| format!("log owner exit {exit} contradicts its expiry report"))
+    expiry_reply(
+        exit,
+        || crate::document::decode(&stdout),
+        || format!("log owner exit {exit} contradicts its expiry report"),
+    )
 }

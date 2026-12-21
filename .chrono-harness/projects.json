@@ -15,6 +15,16 @@
       "root": "crates/worktree",
       "test_project": "worktree-tests",
       "actions": {
+        "verify-contracts": {
+          "operation": "validate.worktree-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json",
+            "--candidate",
+            "{candidate}"
+          ]
+        },
         "verify_owner_publication": {
           "operation": "verify.owner-publication",
           "tool": "verus",
