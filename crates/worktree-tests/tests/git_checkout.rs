@@ -4681,9 +4681,10 @@ fn fetch_intent_binds_the_original_bytes_before_fetch_and_refuses_overwrite() {
     );
     let mut conflict = input;
     conflict["remote"] = json!("other");
-    let result = policy::after_intent(policy::publish_fetch_intent(&root, &mut conflict), || {
-        panic!("fetch after publication error")
-    });
+    let result: Result<(), String> =
+        policy::after_intent(policy::publish_fetch_intent(&root, &mut conflict), || {
+            panic!("fetch after publication error")
+        });
     assert!(result.unwrap_err().contains("recovery intent publication"));
     assert!(conflict.get("fetch_intent").is_none());
     assert_eq!(fs::read(root.join(path)).unwrap(), original);
