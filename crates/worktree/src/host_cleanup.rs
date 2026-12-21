@@ -21,6 +21,55 @@ pub use manifest::manifest_eligible;
 pub use native::manifest_eligible;
 
 verus! {
+pub fn host_argument(args:&[String]) -> (out:Result<&str,String>)
+    ensures if args.len()==2 && args@[0]@ == "--host-root"@ {
+        out.is_ok() && out->Ok_0@ == args@[1]@
+    } else { out.is_err() && out->Err_0@ == "expected --host-root ROOT"@ },
+{
+    if args.len()==2 && args[0].as_str()=="--host-root" { Ok(args[1].as_str()) }
+    else { Err("expected --host-root ROOT".to_string()) }
+}
+
+pub fn allocation_queue<P,T,F>(enrolled:bool, allocation:Option<P>, resolve:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce(P) -> Result<T,String>,
+    requires !enrolled && allocation.is_some() ==> resolve.requires((allocation.unwrap(),)),
+    ensures if enrolled { out.is_err() && out->Err_0@ == "cleanup is assigned to the enrolled worktree owner"@ }
+    else { match allocation {
+        None => out.is_err() && out->Err_0@ == "host allocation policy is missing"@,
+        Some(p) => resolve.ensures((p,),out),
+    }},
+{
+    if enrolled { return Err("cleanup is assigned to the enrolled worktree owner".to_string()); }
+    match allocation {
+        Some(p) => resolve(p),
+        None => Err("host allocation policy is missing".to_string()),
+    }
+}
+
+pub fn request_id(bytes:[u8;16]) -> (out:[u8;16])
+    ensures out@[6] == (bytes@[6] & 0x0fu8) | 0x40u8,
+        out@[8] == (bytes@[8] & 0x3fu8) | 0x80u8,
+        forall|i:int| 0<=i<16 && i!=6 && i!=8 ==> #[trigger] out@[i] == bytes@[i],
+{
+    let mut id=bytes;
+    id[6]=(id[6] & 0x0f) | 0x40;
+    id[8]=(id[8] & 0x3f) | 0x80;
+    id
+}
+
+pub fn submit_request<F>(id:[u8;16], installed:bool, create:F) -> (out:Result<bool,String>)
+    where F:FnOnce([u8;16]) -> Result<(),String>,
+    requires create.requires((id,)),
+    ensures match out {
+        Ok(b) => b == installed && create.ensures((id,),Ok(())),
+        Err(e) => create.ensures((id,),Err(e)),
+    },
+{
+    create(id)?;
+    Ok(installed)
+}
+
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
     ensures expired == (now as int - head as int > cutoff as int),
@@ -130,11 +179,9 @@ mod native {
         WouldRemove,
     }
 
+    // verus-boundary 317780fbc969c2f2ca64875e5dbdad61bb28c28ff40e93c98e1d5ef727558709 Encode the host_argument and enqueue outcome using host_notification_outcome for the notification JSON response.
     pub(crate) fn notify(args: &[String]) -> crate::CliOutput {
-        let published = match args {
-            [option, root] if option == "--host-root" => enqueue(Path::new(root)),
-            _ => Err("expected --host-root ROOT".into()),
-        };
+        let published = super::host_argument(args).and_then(|root| enqueue(Path::new(root)));
         let (exit_code, status) = super::host_notification_outcome(published.is_ok());
         let receipt = match published {
             Ok(installed) => json!({"status":status,"service_installed":installed}),
@@ -147,19 +194,19 @@ mod native {
         }
     }
 
+    // verus-boundary b90ac1e1f350e86c58f063c122f06fe171cde5982ae647340f2488d237dbdbd0 Read the primary committed configuration and bind allocation_queue to the configured queue directory.
     pub(crate) fn queue_for_checkout(root: &Path) -> Result<PathBuf, String> {
         let common = crate::publication::git_common_dir(root, None)?;
         // The primary checkout owns the worker even when the caller is on another branch.
         let (config, _) = committed_configuration(&common)?;
-        if config.automatic_cleanup.is_some() {
-            return Err("cleanup is assigned to the enrolled worktree owner".into());
-        }
-        let policy = config
-            .allocation
-            .ok_or("host allocation policy is missing")?;
-        policy.queue_directory(&common)
+        super::allocation_queue(
+            config.automatic_cleanup.is_some(),
+            config.allocation,
+            |policy| policy.queue_directory(&common),
+        )
     }
 
+    // verus-boundary 514061183fe4a529762786717645029b26ae799e7551e5d8a226ba384844ec8c Supply OS entropy and native exclusive file creation to request_id and submit_request.
     pub(crate) fn enqueue(root: &Path) -> Result<bool, String> {
         use std::io::Read;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -177,15 +224,15 @@ mod native {
             .and_then(|mut random| random.read_exact(&mut id))
             .map_err(|e| e.to_string())?;
         // The queue protocol uses the simple hexadecimal form of a version 4 UUID.
-        id[6] = (id[6] & 0x0f) | 0x40;
-        id[8] = (id[8] & 0x3f) | 0x80;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(requests.join(hex::encode(id)))
-            .map_err(|e| e.to_string())?;
-        Ok(installed)
+        super::submit_request(super::request_id(id), installed, |id| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(requests.join(hex::encode(id)))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn optional_record(state: &Path, name: &str) -> Result<Value, String> {
@@ -221,11 +268,9 @@ mod native {
         Ok(json!({"service":service,"last_run":last_run,"pending":pending}))
     }
 
+    // verus-boundary 910b1b341287278ce0a6cf6de2fd826bb444bcc6c7f26647f34809b88767f11f Bind host_argument and the native status read to host_status_stream and JSON output.
     pub(crate) fn status(args: &[String]) -> crate::CliOutput {
-        let result = match args {
-            [option, root] if option == "--host-root" => read_status(Path::new(root)),
-            _ => Err("expected --host-root ROOT".into()),
-        };
+        let result = super::host_argument(args).and_then(|root| read_status(Path::new(root)));
         let document = result
             .map(|receipt| format!("{receipt}\n"))
             .map_err(|reason| {

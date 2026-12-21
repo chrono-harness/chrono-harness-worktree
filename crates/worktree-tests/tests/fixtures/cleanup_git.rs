@@ -92,7 +92,7 @@ fn main() -> ExitCode {
         };
         println!(
             "{}",
-            serde_json::json!({"installed":true,"program":"chrono-worktree","path":source,"sha256":digest,"size":bytes.len()})
+            serde_json::json!({"installed":true,"program":"chrono-worktree","path":source,"sha256":digest,"size":bytes.len() + usize::from(case.join("wrong-worker-size").exists())})
         );
         return ExitCode::SUCCESS;
     }
@@ -115,6 +115,13 @@ fn main() -> ExitCode {
                 b"replacement",
             )
             .unwrap();
+        }
+        if (arguments.starts_with("bootstrap ") || arguments.starts_with("--user enable "))
+            && case.join("reject-next-activation").exists()
+        {
+            fs::remove_file(case.join("reject-next-activation")).unwrap();
+            eprintln!("activation refused once");
+            return ExitCode::from(1);
         }
         if case.join("reject-service-control").exists() {
             eprintln!("fixture manager refused");
