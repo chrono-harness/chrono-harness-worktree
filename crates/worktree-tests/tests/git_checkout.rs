@@ -146,6 +146,242 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn paged_activation_rechecks_prepared_bytes_after_archiving() {
+    use chrono_worktree::TemporaryHost;
+    use serde_json::{Value, json};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    drop(TemporaryHost::allocate(&dir, "tests", &["target/".into()], "fixture-").unwrap());
+    let owner_path = dir.join("objects.json");
+    let mut owner: Value = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+    owner["record_layout"] = json!("sha256-nibble/v1");
+    let bytes = serde_json::to_vec(&owner).unwrap();
+    fs::write(&owner_path, &bytes).unwrap();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let records = dir.join("producer-records");
+    let flat = fs::read_dir(&records)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let name = flat.file_name().unwrap().to_str().unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(&flat).unwrap()).unwrap();
+    record["owner_sha256"] = json!(digest);
+    let original = serde_json::to_vec(&record).unwrap();
+    let bucket = records.join(&name[..1]);
+    fs::create_dir(&bucket).unwrap();
+    fs::rename(&flat, bucket.join(name)).unwrap();
+    fs::write(bucket.join(name), &original).unwrap();
+    let mut prepared = None;
+    let err = chrono_worktree::RetainedArtifact::partition_with_observer(
+        &dir,
+        "tests",
+        "candidate",
+        |stage| {
+            if stage == "paged-buckets-archived" {
+                prepared = Some(fs::read(&flat).unwrap());
+                fs::write(&flat, b"changed").unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "producer partition prepared registration changed");
+    assert_eq!(fs::read(&owner_path).unwrap(), bytes);
+    let archive = dir.join(format!("producer-partition-source-{digest}"));
+    let archived = archive.join(&name[..1]).join(name);
+    assert_eq!(fs::read(&archived).unwrap(), original);
+    assert_eq!(fs::read(&flat).unwrap(), b"changed");
+    fs::write(&flat, prepared.unwrap()).unwrap();
+    let output = chrono_worktree::RetainedArtifact::partition_with_observer(
+        &dir,
+        "tests",
+        "candidate",
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(output["status"], "partitioned");
+    assert_eq!(output["objects"], 1);
+    assert_eq!(fs::read(&archived).unwrap(), original);
+    assert_eq!(fs::read(archive.join("owner.json")).unwrap(), bytes);
+    assert_ne!(fs::read(owner_path).unwrap(), bytes);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn copied_member_rechecks_winner_and_changed_original_before_registration() {
+    use chrono_worktree::TemporaryHost;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let host = TemporaryHost::allocate(&dir, "tests", &["target/".into()], "run-").unwrap();
+    let source = dir.join("input");
+    let destination = host.path().join("nested/member");
+    fs::write(&source, b"one").unwrap();
+    let winner = dir.join(format!(
+        "body-inputs/{}.bin",
+        hex::encode(Sha256::digest(b"one"))
+    ));
+    let record = fs::read_dir(dir.join("producer-records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = fs::read(&record).unwrap();
+    let run = |phase: &str, bytes: &[u8]| {
+        TemporaryHost::register_copy_with_observer(
+            &dir,
+            "tests",
+            &source,
+            &destination,
+            None,
+            "fixture",
+            |stage| {
+                if stage == phase {
+                    fs::write(&winner, bytes).unwrap();
+                }
+            },
+        )
+    };
+    assert_eq!(
+        run("copy-original-publish", b"two").unwrap_err(),
+        "retained copied-input original differs; preserve bodies"
+    );
+    assert_eq!(fs::read(&winner).unwrap(), b"two");
+    assert_eq!(fs::read(&record).unwrap(), before);
+    fs::write(&winner, b"one").unwrap();
+    assert_eq!(
+        run("copy-original-prepared", b"two").unwrap_err(),
+        "retained copied-input original changed before registration"
+    );
+    assert_eq!(fs::read(&record).unwrap(), before);
+    fs::write(&winner, b"one").unwrap();
+    assert_eq!(run("", b"").unwrap(), winner);
+    let published = fs::read(&record).unwrap();
+    assert_ne!(published, before);
+    fs::create_dir(destination.parent().unwrap()).unwrap();
+    fs::write(&destination, b"two").unwrap();
+    let relocate = || {
+        TemporaryHost::relocate_copies(
+            &dir,
+            "tests",
+            destination.parent().unwrap(),
+            &host.path().join("new"),
+        )
+    };
+    relocate().unwrap();
+    assert_eq!(fs::read(&record).unwrap(), published);
+    fs::write(&destination, b"one").unwrap();
+    relocate().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    assert!(value["object"]["bodies"]["new/member"].is_object());
+    assert_eq!(fs::read(&winner).unwrap(), b"one");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn directory_scan_rejects_nested_git_and_does_not_follow_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let tree = dir.join("owned");
+    fs::create_dir_all(tree.join("a/b")).unwrap();
+    fs::write(tree.join("a/b/file"), "original").unwrap();
+    fs::create_dir_all(dir.join("outside/.git")).unwrap();
+    symlink(dir.join("outside"), tree.join("a/link")).unwrap();
+    assert!(policy::idle_seconds(&tree).unwrap().is_some());
+    assert_eq!(policy::idle_seconds(&tree.join("a/link")).unwrap(), None);
+    fs::create_dir(tree.join("a/b/.GiT")).unwrap();
+    assert_eq!(policy::idle_seconds(&tree).unwrap(), None);
+    assert_eq!(
+        policy::idle_seconds(&dir.join("missing"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disposal_rechecks_exact_identity_after_custody_callback() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("body");
+    fs::write(&file, b"old").unwrap();
+    let identity = policy::disposal_identity(&file).unwrap();
+    assert_eq!(
+        policy::dispose_entry(dir, "body", &identity, || Err("live".into())),
+        Err("live".into())
+    );
+    let previous = dir.join("retained");
+    let err = policy::dispose_entry(dir, "body", &identity, || {
+        fs::rename(&file, &previous).unwrap();
+        fs::write(&file, b"new").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err, "artifact identity changed before effect");
+    assert_eq!(fs::read(&previous).unwrap(), b"old");
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    policy::dispose_entry(
+        dir,
+        "body",
+        &policy::disposal_identity(&file).unwrap(),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(!file.exists());
+    assert_eq!(fs::read(previous).unwrap(), b"old");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retirement_stops_before_rename_or_release_on_each_failed_binding() {
+    assert!(!policy::disposal_intent(
+        true,
+        "chrono-rolling-directory-disposal/v1",
+        true,
+        true,
+        true,
+        false
+    ));
+    assert!(policy::physical_allocation(false, true, || panic!()).is_err());
+    policy::physical_allocation(true, true, || panic!()).unwrap();
+    assert_eq!(
+        policy::allow_missing(true, false, "missing".into(), || panic!()),
+        Err("missing".into())
+    );
+    assert_eq!(
+        policy::allow_missing(true, true, "missing".into(), || false),
+        Ok(false)
+    );
+    assert!(policy::before_unlink(false, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        policy::before_unlink(true, || Err("source".into()), || panic!()),
+        Err("source".into())
+    );
+    assert!(policy::before_unlink(true, || Ok(()), || Ok(false)).is_err());
+    assert!(policy::trash_owner(false, || panic!(), || Ok(vec![1]), |_| Ok(false)).is_err());
+    assert!(policy::trash_entry(false, false, false).is_err());
+    assert_eq!(policy::trash_entry(false, false, true), Ok(false));
+    assert!(!policy::retirement_ready(true, false, || panic!()));
+    assert!(policy::retirement_ready(true, true, || false));
+    assert!(policy::stage_retirement(true, || panic!(), || panic!(), || true).is_err());
+    assert!(policy::stage_retirement(false, || Ok(false), || panic!(), || panic!()).is_err());
+    policy::stage_retirement(false, || Ok(true), || Ok(()), || panic!()).unwrap();
+    let mut guard = Some(42);
+    assert!(policy::finish_retirement(false, &mut guard, || panic!(), || panic!()).is_err());
+    assert_eq!(guard, Some(42));
+    assert!(policy::finish_retirement(true, &mut guard, || Ok(()), || false).is_err());
+    assert_eq!(guard, None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn drain_preserves_busy_objects_and_checks_late_errors_before_disposal() {
     use policy::{DrainRoute, SnapshotAdmission};
     assert!(matches!(

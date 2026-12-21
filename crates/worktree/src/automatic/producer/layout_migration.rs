@@ -1,10 +1,12 @@
 //! 显式转换仍被实际消费者保管的旧分页登记；普通运行不读取旧形状。
+#[cfg(not(verus_keep_ghost))]
+use super::super::retirement::{Entries, walk_directory};
 #[cfg(verus_keep_ghost)]
 use super::facts;
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::facts;
+use crate::{facts, verified_lifecycle::replay_entries};
 use vstd::{prelude::*, string::StringExecFns};
 
 verus! {
@@ -212,6 +214,46 @@ pub fn prepared_registration_matches(actual: &[u8], expected: &[u8]) -> (matches
 {
     facts::equal_bytes(actual, expected)
 }
+
+pub fn read_original<T,F:FnOnce()->Result<T,String>>(regular:bool, read:F) -> (out:Result<T,String>)
+    requires read.requires(()),
+    ensures if regular { read.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "producer partition requires physical regular originals"@ },
+{
+    if !regular { return Err("producer partition requires physical regular originals".to_string()); }
+    read()
+}
+
+pub fn keep_prepared<F:FnOnce()->Result<(),String>>(existing:Result<Option<bool>,String>, write:F)
+    -> (out:Result<(),String>)
+    requires write.requires(()),
+    ensures match existing {
+        Err(e) => out == Err(e), Ok(None) => write.ensures((),out),
+        Ok(Some(true)) => out == Ok(()),
+        Ok(Some(false)) => out.is_err() && out->Err_0@ == "producer partition cannot replace an unknown registration"@,
+    },
+{
+    match existing? {
+        None => write(),
+        Some(true) => Ok(()),
+        Some(false) => Err("producer partition cannot replace an unknown registration".to_string()),
+    }
+}
+
+/// Each transition checks the source first, then every prepared registration.
+pub fn page_transition<E,P:FnOnce()->Result<(),E>,W:FnOnce()->Result<(),E>>(
+    source:Result<(),E>,prepared:P,apply:W) -> (out:Result<(),E>)
+    requires prepared.requires(()), apply.requires(()),
+    ensures match source {
+        Err(e) => out == Err(e),
+        Ok(()) => (out.is_err() && prepared.ensures((),out)) ||
+            (prepared.ensures((),Ok(())) && apply.ensures((),out)),
+    },
+{
+    source?;
+    prepared()?;
+    apply()
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -254,129 +296,157 @@ struct PreviousRecord {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ea017789a9133ac4dd61f5278706edd5a5445af37978b22ae5ee622cffc4f89 Use read_original to gate native reads on regular metadata.
 fn regular(path: &Path) -> Result<Vec<u8>, String> {
-    if !fs::symlink_metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_file()
-    {
-        return Err("producer partition requires physical regular originals".into());
-    }
-    fs::read(path).map_err(|e| e.to_string())
+    read_original(
+        fs::symlink_metadata(path)
+            .map_err(|e| e.to_string())?
+            .is_file(),
+        || fs::read(path).map_err(|e| e.to_string()),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bf368736849207c30d053f87d55a672942cbf3e637dbc38ca4526e2ebf003a61 Feed existing physical bytes to keep_prepared and use exclusive native creation on absence.
 fn keep(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) if prepared_registration_matches(&regular(path)?, bytes) => Ok(()),
-        Ok(_) => Err("producer partition cannot replace an unknown registration".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_bytes(path, bytes, true),
-        Err(e) => Err(e.to_string()),
-    }
+    keep_prepared(
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(Some(prepared_registration_matches(&regular(path)?, bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
+        || write_bytes(path, bytes, true),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4cc247510abcd18abcc2fbf4ffd7689a7b53148b6e293aa88712ef144fd972bd Visit both parents and each bucket via replay_entries and walk_directory, applying the exact page binding checks to native declarations.
 fn snapshot(
     records: &Path,
     archive: &Path,
     owner_sha: &str,
 ) -> Result<(BTreeMap<String, String>, Vec<PreviousRecord>), String> {
-    let mut buckets = BTreeMap::new();
-    let mut result = Vec::new();
-    for parent in [records, archive] {
-        for entry in fs::read_dir(parent).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "producer partition name is not UTF8")?;
-            match page_entry(
-                page_bucket(name.as_bytes()),
-                parent == records,
-                name.strip_suffix(".json").is_some_and(|digest| {
-                    crate::verified_owner_publication::valid_stage_digest(digest.as_bytes())
-                }),
-                &name,
-            ) {
-                PageEntry::Bucket => (),
-                PageEntry::Prepared | PageEntry::ArchiveBinding => continue,
-                PageEntry::Reject => {
-                    return Err(
-                        "producer partition has unknown metadata; preserve originals".into(),
-                    );
-                }
-            }
-            let path = no_symlink_parents(parent, &name)?;
-            unique_page_attachment(buckets.insert(name.clone(), directory_id(&path)?))?;
-            for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let physical = no_symlink_parents(
-                    &path,
-                    entry
+    let parents = [records, archive];
+    let (buckets, mut result) =
+        replay_entries((BTreeMap::new(), Vec::new()), parents.len(), |state, i| {
+            let parent = parents[i];
+            walk_directory(
+                Entries(fs::read_dir(parent).map_err(|e| e.to_string())?),
+                state,
+                |(mut buckets, result), entry| {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let name = entry
                         .file_name()
-                        .to_str()
-                        .ok_or("producer partition name is not UTF8")?,
-                )?;
-                let bytes = regular(&physical)?;
-                let mut record: ObjectRecord<Value> = decode(&bytes)?;
-                if !page_record_bound(&record.schema, &record.owner_sha256, owner_sha) {
-                    return Err("producer partition original owner binding differs".into());
-                }
-                let object = record
-                    .object
-                    .as_object_mut()
-                    .ok_or("producer partition object is not a map")?;
-                let mut custody = serde_json::Map::new();
-                for key in [
-                    "captures",
-                    "copy_intents",
-                    "original_release",
-                    "shared_originals",
-                    "retiring",
-                    "metadata_directory",
-                    "metadata_identity",
-                    "born_nanos",
-                    "disposable_directory",
-                    "directory_custody",
-                ] {
-                    if let Some(value) = object.remove(key) {
-                        custody.insert(key.into(), value);
+                        .into_string()
+                        .map_err(|_| "producer partition name is not UTF8")?;
+                    match page_entry(
+                        page_bucket(name.as_bytes()),
+                        parent == records,
+                        name.strip_suffix(".json").is_some_and(|digest| {
+                            crate::verified_owner_publication::valid_stage_digest(digest.as_bytes())
+                        }),
+                        &name,
+                    ) {
+                        PageEntry::Bucket => (),
+                        PageEntry::Prepared | PageEntry::ArchiveBinding => {
+                            return Ok((buckets, result));
+                        }
+                        PageEntry::Reject => {
+                            return Err(
+                                "producer partition has unknown metadata; preserve originals"
+                                    .into(),
+                            );
+                        }
                     }
-                }
-                let custody: PreviousCustody =
-                    serde_json::from_value(Value::Object(custody)).map_err(|e| e.to_string())?;
-                let object: Object =
-                    serde_json::from_value(record.object).map_err(|e| e.to_string())?;
-                let current_name = Store::record_name(&object.path)?;
-                let file = Path::new(&current_name)
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap();
-                if !accepts_page_record(
-                    name.as_bytes(),
-                    entry.file_name().as_encoded_bytes(),
-                    file.as_bytes(),
-                    object.rolling.is_some(),
-                    !object.consumers.is_empty(),
-                    object.cache_lease.is_some(),
-                ) {
-                    return Err("producer partition original address differs".into());
-                }
-                result.push(PreviousRecord {
-                    name: format!("{name}/{file}"),
-                    identity: fingerprint(&physical)?,
-                    bytes,
-                    object,
-                    custody,
-                });
-            }
-        }
-    }
+                    let path = no_symlink_parents(parent, &name)?;
+                    unique_page_attachment(buckets.insert(name.clone(), directory_id(&path)?))?;
+                    let result = walk_directory(
+                        Entries(fs::read_dir(&path).map_err(|e| e.to_string())?),
+                        result,
+                        |mut result, entry| {
+                            let entry = entry.map_err(|e| e.to_string())?;
+                            let physical = no_symlink_parents(
+                                &path,
+                                entry
+                                    .file_name()
+                                    .to_str()
+                                    .ok_or("producer partition name is not UTF8")?,
+                            )?;
+                            let bytes = regular(&physical)?;
+                            let mut record: ObjectRecord<Value> = decode(&bytes)?;
+                            if !page_record_bound(&record.schema, &record.owner_sha256, owner_sha) {
+                                return Err(
+                                    "producer partition original owner binding differs".into()
+                                );
+                            }
+                            let object = record
+                                .object
+                                .as_object_mut()
+                                .ok_or("producer partition object is not a map")?;
+                            let keys = [
+                                "captures",
+                                "copy_intents",
+                                "original_release",
+                                "shared_originals",
+                                "retiring",
+                                "metadata_directory",
+                                "metadata_identity",
+                                "born_nanos",
+                                "disposable_directory",
+                                "directory_custody",
+                            ];
+                            let (_, custody) = super::super::inventory::inventory_pass(
+                                (object, serde_json::Map::new()),
+                                keys.len(),
+                                |(object, mut custody), i| {
+                                    let key = keys[i];
+                                    if let Some(value) = object.remove(key) {
+                                        custody.insert(key.into(), value);
+                                    }
+                                    (object, custody)
+                                },
+                            );
+                            let custody: PreviousCustody =
+                                serde_json::from_value(Value::Object(custody))
+                                    .map_err(|e| e.to_string())?;
+                            let object: Object =
+                                serde_json::from_value(record.object).map_err(|e| e.to_string())?;
+                            let current_name = Store::record_name(&object.path)?;
+                            let file = Path::new(&current_name)
+                                .file_name()
+                                .unwrap()
+                                .to_str()
+                                .unwrap();
+                            if !accepts_page_record(
+                                name.as_bytes(),
+                                entry.file_name().as_encoded_bytes(),
+                                file.as_bytes(),
+                                object.rolling.is_some(),
+                                !object.consumers.is_empty(),
+                                object.cache_lease.is_some(),
+                            ) {
+                                return Err("producer partition original address differs".into());
+                            }
+                            result.push(PreviousRecord {
+                                name: format!("{name}/{file}"),
+                                identity: fingerprint(&physical)?,
+                                bytes,
+                                object,
+                                custody,
+                            });
+                            Ok(result)
+                        },
+                    )?;
+                    Ok((buckets, result))
+                },
+            )
+        })?;
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((buckets, result))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 38df8f914ca08df78b7fd72c9179bf1be5eb3597675ea78a2ff22403b3bd5e5a Use ordered replay_entries, walk_directory, source_inventory_matches and page_transition around archive moves and final owner publication.
 pub(super) fn partition(
     directory: &Path,
     producer: &str,
@@ -457,51 +527,55 @@ pub(super) fn partition(
     }
     let archive_id = directory_id(&archive)?;
     let (buckets, originals) = snapshot(&records, &archive, &owner_sha)?;
-    let mut directories = Vec::new();
-    let mut leases = Vec::new();
-    for original in &originals {
-        let object = &original.object;
-        if let Some((path, identity)) = page_metadata(
-            original.custody.metadata_directory.as_deref(),
-            original.custody.metadata_identity.as_deref(),
-        )? {
-            page_metadata_address(path, &sha256(object.path.as_bytes()))?;
-            let path = no_symlink_parents(directory, path)?;
-            page_directory_binding(PageDirectory::Metadata, &directory_id(&path)?, identity)?;
-            directories.push(
-                DirectoryGate::available(&path)?
-                    .ok_or("producer partition has live object metadata writers")?,
-            );
-        }
-        let allocation = no_symlink_parents(directory, &object.path)?;
-        match fs::symlink_metadata(&allocation) {
-            Ok(_) => {
-                page_directory_binding(
-                    PageDirectory::Allocation,
-                    &directory_id(&allocation)?,
-                    &object.identity,
-                )?;
+    let (directories, leases) = replay_entries(
+        (Vec::new(), Vec::new()),
+        originals.len(),
+        |(mut directories, mut leases), i| {
+            let original = &originals[i];
+            let object = &original.object;
+            if let Some((path, identity)) = page_metadata(
+                original.custody.metadata_directory.as_deref(),
+                original.custody.metadata_identity.as_deref(),
+            )? {
+                page_metadata_address(path, &sha256(object.path.as_bytes()))?;
+                let path = no_symlink_parents(directory, path)?;
+                page_directory_binding(PageDirectory::Metadata, &directory_id(&path)?, identity)?;
                 directories.push(
-                    DirectoryGate::available(&allocation)?
+                    DirectoryGate::available(&path)?
                         .ok_or("producer partition has live object metadata writers")?,
                 );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.to_string()),
-        }
-        if let Some(lease) = &object.cache_lease {
-            leases.push(
-                Lease::acquire(
-                    &no_symlink_parents(directory, &lease.path)?,
-                    Some(&lease.id),
-                    false,
-                    true,
-                    None,
-                )?
-                .ok_or("producer partition has live allocation consumers")?,
-            );
-        }
-    }
+            let allocation = no_symlink_parents(directory, &object.path)?;
+            match fs::symlink_metadata(&allocation) {
+                Ok(_) => {
+                    page_directory_binding(
+                        PageDirectory::Allocation,
+                        &directory_id(&allocation)?,
+                        &object.identity,
+                    )?;
+                    directories.push(
+                        DirectoryGate::available(&allocation)?
+                            .ok_or("producer partition has live object metadata writers")?,
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+            if let Some(lease) = &object.cache_lease {
+                leases.push(
+                    Lease::acquire(
+                        &no_symlink_parents(directory, &lease.path)?,
+                        Some(&lease.id),
+                        false,
+                        true,
+                        None,
+                    )?
+                    .ok_or("producer partition has live allocation consumers")?,
+                );
+            }
+            Ok::<_, String>((directories, leases))
+        },
+    )?;
     let stable = || -> Result<(), String> {
         gate.stable()?;
         let owner_matches = continue_binding(
@@ -527,20 +601,16 @@ pub(super) fn partition(
         })? {
             return Err("producer partition original owner changed".into());
         }
-        for d in &directories {
-            d.stable()?;
-        }
-        for lease in &leases {
-            lease.stable()?;
-        }
-        for original in &originals {
+        replay_entries((), directories.len(), |(), i| directories[i].stable())?;
+        replay_entries((), leases.len(), |(), i| leases[i].stable())?;
+        replay_entries((), originals.len(), |(), i| {
             Store::stable_in(
                 directory,
                 producer,
                 &previous.directory_id,
-                &original.object,
-            )?;
-        }
+                &originals[i].object,
+            )
+        })?;
         let (current_buckets, current) = snapshot(&records, &archive, &owner_sha)?;
         if !source_inventory_matches(
             current_buckets == buckets,
@@ -572,56 +642,68 @@ pub(super) fn partition(
     };
     let mut owner_bytes = serde_json::to_vec_pretty(&owner).map_err(|e| e.to_string())?;
     owner_bytes.push(b'\n');
-    let mut declarations = Vec::new();
-    let mut prepared = BTreeMap::new();
-    for original in &originals {
-        let name = Store::record_name(&original.object.path)?;
-        let next = ObjectRecord {
-            schema: "chrono-retained-producer-object/v1".into(),
-            owner_sha256: sha256(&owner_bytes),
-            object: &original.object,
-        };
-        let next_bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-        keep(&no_symlink_parents(directory, &name)?, &next_bytes)?;
-        prepared.insert(
-            Path::new(&name).file_name().unwrap().to_owned(),
-            next_bytes.clone(),
-        );
-        declarations.push(value!({"path":name,"sha256":sha256(&next_bytes),
+    let (declarations, prepared) = replay_entries(
+        (Vec::new(), BTreeMap::new()),
+        originals.len(),
+        |(mut declarations, mut prepared), i| {
+            let original = &originals[i];
+            let name = Store::record_name(&original.object.path)?;
+            let next = ObjectRecord {
+                schema: "chrono-retained-producer-object/v1".into(),
+                owner_sha256: sha256(&owner_bytes),
+                object: &original.object,
+            };
+            let next_bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+            keep(&no_symlink_parents(directory, &name)?, &next_bytes)?;
+            prepared.insert(
+                Path::new(&name).file_name().unwrap().to_owned(),
+                next_bytes.clone(),
+            );
+            declarations.push(value!({"path":name,"sha256":sha256(&next_bytes),
             "original":{"path":format!("{archive_name}/{}",original.name),"sha256":sha256(&original.bytes),
                 "length":original.bytes.len(),"identity":original.identity}}));
-    }
+            Ok::<_, String>((declarations, prepared))
+        },
+    )?;
     let prepared_stable = || -> Result<(), String> {
-        let mut seen = BTreeSet::new();
-        for entry in fs::read_dir(&records).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if page_bucket(entry.file_name().as_encoded_bytes()) {
-                continue;
-            }
-            let file = entry.file_name();
-            let expected = prepared_member(prepared.get(&file))?;
-            let actual = regular(&no_symlink_parents(
-                &records,
-                file.to_str().ok_or("producer partition name is not UTF8")?,
-            )?)?;
-            if !prepared_registration_matches(&actual, expected) {
-                return Err("producer partition prepared registration changed".into());
-            }
-            seen.insert(file);
-        }
+        let seen = walk_directory(
+            Entries(fs::read_dir(&records).map_err(|e| e.to_string())?),
+            BTreeSet::new(),
+            |mut seen, entry| {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if page_bucket(entry.file_name().as_encoded_bytes()) {
+                    return Ok(seen);
+                }
+                let file = entry.file_name();
+                let expected = prepared_member(prepared.get(&file))?;
+                let actual = regular(&no_symlink_parents(
+                    &records,
+                    file.to_str().ok_or("producer partition name is not UTF8")?,
+                )?)?;
+                if !prepared_registration_matches(&actual, expected) {
+                    return Err("producer partition prepared registration changed".into());
+                }
+                seen.insert(file);
+                Ok(seen)
+            },
+        )?;
         complete_prepared(seen.len(), prepared.len())?;
         Ok(())
     };
     prepared_stable()?;
     observer("paged-records-published")?;
-    stable()?;
-    prepared_stable()?;
-    for name in buckets.keys() {
-        let path = no_symlink_parents(&records, name)?;
-        if path.exists() {
-            fs::rename(&path, no_symlink_parents(&archive, name)?).map_err(|e| e.to_string())?;
-        }
-    }
+    page_transition(stable(), prepared_stable, || {
+        replay_entries(buckets.keys(), buckets.len(), |mut keys, _| {
+            let name = keys.next().unwrap();
+            let path = no_symlink_parents(&records, name)?;
+            if path.exists() {
+                fs::rename(&path, no_symlink_parents(&archive, name)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>(keys)
+        })?;
+        Ok(())
+    })?;
     observer("paged-buckets-archived")?;
     stable()?;
     prepared_stable()?;
@@ -632,9 +714,9 @@ pub(super) fn partition(
         "historical_custody":"retained-in-originals; no additional deletion eligibility",
         "historical_outcomes":"unchanged","disposal":"not-performed","task_completion":"not-claimed"});
     let receipt = Store::receipt_in(directory, "producer-partition", &record)?;
-    stable()?;
-    prepared_stable()?;
-    write_bytes(&owner_path, &owner_bytes, false)?;
+    page_transition(stable(), prepared_stable, || {
+        write_bytes(&owner_path, &owner_bytes, false)
+    })?;
     Ok(
         value!({"status":"partitioned","producer":producer,"receipt":receipt,
         "objects":originals.len(),"disposal":"not-performed","historical_outcomes":"unchanged"}),
