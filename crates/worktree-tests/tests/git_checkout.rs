@@ -8715,6 +8715,188 @@ fn immutable_reads_verify_exact_git_identity_and_keep_data_limit_separate() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn checkout_cache_never_publishes_a_failed_read_or_reopens_a_hit() {
+    use policy::{cached_input, select_blob};
+    assert_eq!(
+        cached_input((), Some(3), |_| panic!("read"), |_, _| panic!("write")),
+        Ok(3)
+    );
+    let failed = cached_input::<_, u8, _, _>(
+        (),
+        None,
+        |_| Err("read failure".into()),
+        |_, _| panic!("write"),
+    );
+    assert_eq!(failed, Err("read failure".into()));
+    let mut saved = Vec::new();
+    let observed = cached_input(
+        &mut saved,
+        None,
+        |cache| {
+            cache.push(1);
+            Ok((cache, 2))
+        },
+        |cache, n| cache.push(*n),
+    );
+    assert_eq!(observed, Ok(2));
+    assert_eq!(saved, [1, 2]);
+    assert_eq!(
+        select_blob((), Some(8), |_, limit| Ok(limit), |_| panic!("show")),
+        Ok(8)
+    );
+    assert_eq!(
+        select_blob((), None, |_, _| panic!("bounded"), |_| Ok(9)),
+        Ok(9)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn checkout_identity_stops_before_later_git_and_filesystem_reads() {
+    use policy::{check_untracked, checkout_lock, live_checkout};
+    assert!(checkout_lock(1, true, true, true, false));
+    assert!(!checkout_lock(2, true, true, true, false));
+    assert!(!checkout_lock(1, true, true, false, false));
+    assert!(!checkout_lock(1, true, true, true, true));
+    assert_eq!(
+        live_checkout((), false, |_| panic!("branch"), |_| panic!("top")),
+        Ok(false)
+    );
+    assert_eq!(
+        live_checkout((), true, |_| Ok(((), false)), |_| panic!("top")),
+        Ok(false)
+    );
+    assert_eq!(
+        live_checkout((), true, |_| Err("branch".into()), |_| panic!("top")),
+        Err("branch".into())
+    );
+    assert_eq!(
+        live_checkout((), true, |_| Ok(((), true)), |_| Err("top".into())),
+        Err("top".into())
+    );
+    assert_eq!(
+        check_untracked(Err("snapshot".into()), || panic!("untracked")),
+        Err("snapshot".into())
+    );
+    assert_eq!(
+        check_untracked(Ok(()), || Err("outside".into())),
+        Err("outside".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registry_budget_and_fallback_preserve_path_order_and_first_error() {
+    let paths = ["first", "middle", "last"].map(String::from);
+    let mut calls = Vec::new();
+    let result = acquire_registry_blobs(COMMIT, &paths, 272, |args, input| {
+        assert!(input.is_empty());
+        calls.push(args.join(" "));
+        if calls.len() == 2 {
+            Err("missing original".into())
+        } else {
+            Ok(vec![])
+        }
+    });
+    assert_eq!(result.unwrap_err(), "missing original");
+    assert_eq!(
+        calls,
+        [
+            format!("show {COMMIT}:first"),
+            format!("show {COMMIT}:middle")
+        ]
+    );
+    let mut calls = 0;
+    let large = vec![b'x'; 230];
+    let mut bytes = b"blob 230\0".to_vec();
+    bytes.extend_from_slice(&large);
+    let id = hex::encode(Sha256::digest(&bytes));
+    let commit = "a".repeat(64);
+    let empty = hex::encode(Sha256::digest(b"blob 0\0"));
+    let result = acquire_registry_blobs(&commit, &paths, 273, |args, input| {
+        calls += 1;
+        match calls {
+            1 => {
+                assert_eq!(args, ["cat-file", "--batch-check"]);
+                Ok(format!("{id} blob 230\n{empty} blob 0\n{empty} blob 0\n").into_bytes())
+            }
+            2 => {
+                assert_eq!(args, ["show", &format!("{commit}:first")]);
+                Ok(large.clone())
+            }
+            3 => {
+                assert_eq!(args, ["cat-file", "--batch"]);
+                assert_eq!(input, format!("{empty}\n{empty}\n").as_bytes());
+                Ok(format!("{empty} blob 0\n\n").repeat(2).into_bytes())
+            }
+            _ => panic!("unexpected read"),
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        result,
+        vec![
+            ("first".into(), large),
+            ("middle".into(), vec![]),
+            ("last".into(), vec![])
+        ]
+    );
+    assert_eq!(
+        acquire_registry_blobs(COMMIT, &["x".into(), "x".into()], 273, |_, _| panic!(
+            "read"
+        )),
+        Err("duplicate registered blob path".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn checkout_records_preserve_literal_paths_and_reject_ambiguous_input() {
+    let rows = policy::parse_inventory("worktree /a b\0locked\0\0worktree /b\0\0").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["worktree"], "/a b");
+    assert_eq!(rows[0]["locked"], "");
+    assert_eq!(
+        policy::parse_inventory("worktree a\0worktree b").unwrap_err(),
+        "duplicate Git worktree inventory field"
+    );
+    assert_eq!(
+        policy::parse_inventory("HEAD x").unwrap_err(),
+        "missing Git worktree inventory path"
+    );
+    assert_eq!(
+        policy::git_paths(vec![255]).unwrap_err(),
+        "Git path is not UTF-8"
+    );
+    assert_eq!(
+        policy::git_paths(b"file".to_vec()).unwrap_err(),
+        "incomplete Git path inventory"
+    );
+    assert_eq!(
+        policy::git_paths(b"a\0a\0".to_vec()).unwrap_err(),
+        "duplicate Git path"
+    );
+    assert_eq!(policy::git_paths(b"a\0\0b c\0".to_vec()).unwrap().len(), 2);
+    let line = format!("100644 blob {CONTENT}\talias/f\0");
+    assert_eq!(
+        parse_tree(line.repeat(2).as_bytes()).unwrap_err(),
+        "duplicate Git tree path"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let physical_dir = root.path().join("dir");
+    fs::create_dir(&physical_dir).unwrap();
+    fs::write(physical_dir.join("f"), b"hello\n").unwrap();
+    symlink(&physical_dir, root.path().join("alias")).unwrap();
+    let tree = parse_tree(line.as_bytes()).unwrap();
+    let index = format!("100644 {CONTENT} 0\talias/f\0");
+    assert_eq!(
+        checkout_changes(root.path(), &tree, index.as_bytes()).unwrap(),
+        ["alias/f"]
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn registration_batches_reject_wrong_count_body_and_framing() {
     let paths = ["one", "two", "three"].map(String::from);
     let header = format!("{EMPTY} blob 0\n");
