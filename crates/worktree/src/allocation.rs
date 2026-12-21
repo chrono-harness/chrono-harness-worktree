@@ -611,38 +611,48 @@ mod native {
         ))
     }
 
+    // verus-boundary 40c4f3c6540a1506dd8d113b3b4cb216652d988bbba4f28158446dc3215fe821 Supply the allocator report to allocation_reply and render the selected native JSON receipt, optional advisory and process diagnostic.
     pub(crate) fn contributor_allocation(args: &[String]) -> crate::CliOutput {
         // Exit 78 hands an unmodified selection to the host's existing allocator.
-        let result = run(args);
-        match result {
-            Ok(ref report) if let Some(reason) = report["contributor_refusal"].as_str() => {
+        use crate::verified_lifecycle::{AllocationReply, advisory_text, allocation_reply};
+        let report = match run(args) {
+            Ok(report) => report,
+            Err(error) => {
+                return crate::CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!("E_WORKTREE: {error}\n"),
+                };
+            }
+        };
+        let reason = report["contributor_refusal"].as_str();
+        match allocation_reply(
+            reason,
+            report["contributor_started"] == true,
+            report["fresh_conflict"] == true,
+            report["status"].as_str(),
+            report["prepared"].is_object(),
+        ) {
+            AllocationReply::Refused(exit_code, reason) => {
                 let mut stderr = format!("WORKTREE_FAILED {reason}\n");
                 if let Ok(routes) = std::env::var("CHRONO_WORKTREE_REFUSAL_ROUTES") {
-                    match crate::contributor::refusal_advisory(args, &routes) {
-                        Ok(advisory) => stderr.push_str(&advisory.stderr),
-                        Err(reason) => stderr.push_str(&format!("{reason}\n")),
-                    }
+                    stderr = advisory_text(
+                        stderr,
+                        crate::contributor::refusal_advisory(args, &routes).map(|a| a.stderr),
+                    );
                 }
                 crate::CliOutput {
-                    exit_code: if report["contributor_started"] == true {
-                        73
-                    } else {
-                        2
-                    },
+                    exit_code,
                     stdout: disk_stdout(&report),
                     stderr,
                 }
             }
-            Ok(report)
-                if report["contributor_started"] != true && report["fresh_conflict"] != true =>
-            {
-                crate::CliOutput {
-                    exit_code: 78,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }
-            }
-            Ok(report) if report["status"] == "succeeded" && report["prepared"].is_object() => {
+            AllocationReply::Unavailable => crate::CliOutput {
+                exit_code: 78,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            AllocationReply::Prepared => {
                 let receipt = json!({"event":"worktree_init","status":"succeeded","path":report["path"],
                     "branch":report["branch"],"base_revision":report["requested_base"],"removed_worktrees":[],
                     "validation":report["validation"],"preparation":report["prepared"],"maintenance":report["maintenance"]});
@@ -652,7 +662,7 @@ mod native {
                     stderr: String::new(),
                 }
             }
-            Ok(report) if report["status"] == "claimed" && report["prepared"].is_object() => {
+            AllocationReply::Claimed => {
                 let receipt = json!({"event":"worktree_init","status":"claimed","path":report["path"],
                     "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
                     "previous_branch":report["previous_branch"],"previous_head":report["previous_head"],
@@ -664,7 +674,7 @@ mod native {
                     stderr: String::new(),
                 }
             }
-            Ok(report) if report["status"] == "reused" => {
+            AllocationReply::Reused => {
                 let receipt = json!({"event":"worktree_init","status":"reused","path":report["path"],
                     "branch":report["branch"],"base_revision":report["base_revision"],"removed_worktrees":[],
                     "candidate_refusals":report["candidate_refusals"],"maintenance":report["maintenance"]});
@@ -674,7 +684,7 @@ mod native {
                     stderr: String::new(),
                 }
             }
-            Ok(report) => crate::CliOutput {
+            AllocationReply::Failed => crate::CliOutput {
                 exit_code: 2,
                 stdout: String::new(),
                 stderr: if args.first().is_some_and(|mode| mode == "create-prepared") {
@@ -686,28 +696,21 @@ mod native {
                     format!("WORKTREE_FAILED {report}\n")
                 },
             },
-            Err(error) => crate::CliOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!("E_WORKTREE: {error}\n"),
-            },
         }
     }
 
+    // verus-boundary 133bb3f74c18a1d95dceed78a70e110353d02942d023b9e02dab4aed081a470b Render the native JSON receipt after disk samples using contributor_line.
     fn contributor_stdout(report: &Value, receipt: &Value) -> String {
-        let mut stdout = disk_stdout(report);
-        stdout.push_str(&format!("{receipt}\n"));
-        stdout
+        crate::verified_lifecycle::contributor_line(disk_stdout(report), &receipt.to_string())
     }
 
+    // verus-boundary 9909b8f60631e20e9a77daba407620220aa7958d899323ec506bb66e883f93ac Pass the JSON disk array and serializer to sample_lines.
     fn disk_stdout(report: &Value) -> String {
-        let mut stdout = String::new();
-        if let Some(samples) = report["disk"].as_array() {
-            for sample in samples {
-                stdout.push_str(&format!("{sample}\n"));
-            }
-        }
-        stdout
+        let samples = report["disk"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        crate::verified_lifecycle::sample_lines(samples.len(), |i| samples[i].to_string())
     }
 
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
@@ -1868,10 +1871,12 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary ed66b79f35c9f5251fd6d4f6bcc4f71ac1ce108485870853daa07bfd3595abd1 Forward the ordinary target as both measured and displayed path to record_disk_for_target.
     fn record_disk(req: &Request, policy: &Policy, report: &mut Value) -> Result<(), String> {
         record_disk_for_target(req, policy, report, &req.target, &req.target)
     }
 
+    // verus-boundary 56d51003ed98154a0fac033bd65b73f342956fda6deae35c864258e64ea5de91 Supply root and target disk observations to disk_events and store the completed JSON pair.
     fn record_disk_for_target(
         req: &Request,
         policy: &Policy,
@@ -1879,24 +1884,25 @@ mod native {
         target: &Path,
         displayed: &Path,
     ) -> Result<(), String> {
-        if req.allow_low_disk {
-            let mut events = Vec::new();
-            for (path, label) in [
-                (req.root.as_path(), req.root.as_path()),
-                (target, displayed),
-            ] {
-                let (_, mut sample) =
-                    sample_disk(path, policy.minimum_available_percent as u8, true)
-                        .map_err(|(_, message)| message)?;
-                sample["event"] = json!("worktree_disk");
-                sample["path"] = json!(label);
-                events.push(sample);
-            }
+        let events = crate::verified_lifecycle::disk_events(req.allow_low_disk, |second| {
+            let (path, label) = if second {
+                (target, displayed)
+            } else {
+                (req.root.as_path(), req.root.as_path())
+            };
+            let (_, mut sample) = sample_disk(path, policy.minimum_available_percent as u8, true)
+                .map_err(|(_, message)| message)?;
+            sample["event"] = json!("worktree_disk");
+            sample["path"] = json!(label);
+            Ok(sample)
+        })?;
+        if let Some(events) = events {
             report["disk"] = json!(events);
         }
         Ok(())
     }
 
+    // verus-boundary 508c6671438de2acd7de7d62de9048ede0696b478bde534fb560f5a1b3969de1 Supply the requested path and disk result to contributor_refusal and publish the native report field.
     fn refuse_contributor(
         req: &Request,
         policy: &Policy,
@@ -1905,15 +1911,16 @@ mod native {
     ) -> Result<(), String> {
         report["contributor_started"] = json!(true);
         let requested = req.root.join(req.requested_path);
-        record_disk_for_target(
+        let recorded = record_disk_for_target(
             req,
             policy,
             report,
             &requested,
             Path::new(req.requested_path),
-        )?;
-        report["contributor_refusal"] = json!(reason);
-        Err(reason)
+        );
+        crate::verified_lifecycle::contributor_refusal(recorded, reason, |r| {
+            report["contributor_refusal"] = json!(r)
+        })
     }
 
     pub(crate) fn config_value(

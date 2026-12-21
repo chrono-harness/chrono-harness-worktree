@@ -24,9 +24,9 @@ pub(crate) use native::{dispatch, refusal_advisory};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{ProviderOutcome, provider_outcome};
     use crate::document::{decode, no_symlink_parents};
     use crate::process::{CommandSpec, observed, validate_command};
+    use crate::verified_lifecycle as policy;
     use crate::{CliOutput, configuration};
     use serde::Deserialize;
     use std::collections::BTreeMap;
@@ -49,60 +49,69 @@ mod native {
         present: Option<Vec<String>>,
     }
 
+    // verus-boundary b6591d8e7d06f3717e3c50dac51130012d6460feea0be048ac9927684c47aea9 Supply the captured process fields to provider_exit and render the native diagnostic or CliOutput.
     fn execute(root: &Path, command: &CommandSpec, input: &[u8]) -> Result<CliOutput, String> {
         let result = observed(root, command, input, None, command.output_limit_bytes, None)?;
-        if result.failure.is_some()
-            || !result.owned_work_joined
-            || !result.stdout_complete
-            || !result.stderr_complete
-        {
-            return Err(format!(
-                "incomplete contributor operation {}: {:?} {}",
-                command.program, result.failure, result.stderr
-            ));
-        }
+        let exit_code = policy::provider_exit(
+            result.exit_code,
+            result.failure.is_some(),
+            result.owned_work_joined,
+            result.stdout_complete,
+            result.stderr_complete,
+        )
+        .map_err(|incomplete| {
+            if incomplete {
+                format!(
+                    "incomplete contributor operation {}: {:?} {}",
+                    command.program, result.failure, result.stderr
+                )
+            } else {
+                "invalid provider exit".to_owned()
+            }
+        })?;
         Ok(CliOutput {
-            exit_code: u8::try_from(result.exit_code).map_err(|_| "invalid provider exit")?,
+            exit_code,
             stdout: result.stdout,
             stderr: result.stderr,
         })
     }
 
+    // verus-boundary ff27a6e03431a03a4298f1e9a2d05a24af59bfc95dc5c0411a0062fd8ea13cbd Bind literal, environment and relative host path observations to contributor_token and provider_environment.
     fn expand(token: &str, values: &BTreeMap<&str, &str>, host: &Path) -> Result<String, String> {
-        if let Some(value) = values.get(token) {
-            return Ok((*value).to_owned());
-        }
-        if let Some(name) = token
-            .strip_prefix("{env:")
-            .and_then(|value| value.strip_suffix('}'))
-        {
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err(format!("invalid contributor environment name {name:?}"));
-            }
-            return std::env::var(name).map_err(|e| format!("contributor environment {name}: {e}"));
-        }
-        if let Some(path) = token.strip_prefix("{host}/") {
-            crate::document::relative_path(path)?;
-            return host
-                .join(path)
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "non-UTF8 host path".into());
-        }
-        Ok(token.to_owned())
+        policy::contributor_token(
+            token,
+            values.get(token).copied(),
+            token
+                .strip_prefix("{env:")
+                .and_then(|v| v.strip_suffix('}')),
+            token.strip_prefix("{host}/"),
+            |name| {
+                if !policy::provider_environment(name.as_bytes()) {
+                    return Err(format!("invalid contributor environment name {name:?}"));
+                }
+                std::env::var(name).map_err(|e| format!("contributor environment {name}: {e}"))
+            },
+            |path| {
+                crate::document::relative_path(path)?;
+                host.join(path)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "non-UTF8 host path".into())
+            },
+        )
     }
 
     /// An owned refusal uses the same host-declared pending command as a completed allocation.
+    // verus-boundary 1794be815869f50ef8d7a701bb015ea2080f3d7ce8dc00227d72e31fc3f6fef1 Supply the native allocation arguments and route file to refusal_request and invoke advisory-only routing.
     pub(crate) fn refusal_advisory(args: &[String], routes: &str) -> Result<CliOutput, String> {
-        let allocation = args.get(1..15).ok_or("missing allocation arguments")?;
-        let mut request = allocation.to_vec();
-        request.splice(2..2, ["--routes".to_owned(), routes.to_owned()]);
-        routed(&request, true)
+        routed(&policy::refusal_request(args, routes)?, true)
     }
 
+    // verus-boundary c8a0faaca89ca9555a2ae64ff053a1ea35cbecab8e6f0ae870400fdb2e288f7a Pass the contributor command arguments to the normal native route.
     pub(crate) fn dispatch(args: &[String]) -> Result<CliOutput, String> {
         routed(args, false)
     }
+    // verus-boundary b3428891f6013e7175555cc8d73815e1edb964764fb5a2bc6444190d69a111dc Project the fixed CLI fields, host policy and JSON commands into provider_options, contributor_route and resolve_commands with native command validation and execution.
     fn routed(args: &[String], advisory_only: bool) -> Result<CliOutput, String> {
         let [
             root_key,
@@ -125,32 +134,20 @@ mod native {
         else {
             return Err("invalid allocate-contributor arguments".into());
         };
-        if [
-            root_key,
-            routes_key,
-            kind_key,
-            name_key,
-            path_key,
-            base_key,
-            selection_key,
-            disk_key,
-        ]
-        .map(String::as_str)
-            != [
-                "--host-root",
-                "--routes",
-                "--kind",
-                "--name",
-                "--path",
-                "--base",
-                "--selection",
-                "--allow-low-disk",
-            ]
-            || !matches!(selection.as_str(), "exact" | "any")
-            || !matches!(disk.as_str(), "0" | "1")
-        {
-            return Err("invalid allocate-contributor request".into());
-        }
+        policy::provider_options(
+            [
+                root_key,
+                routes_key,
+                kind_key,
+                name_key,
+                path_key,
+                base_key,
+                selection_key,
+                disk_key,
+            ],
+            selection,
+            disk,
+        )?;
         let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
         let host = root.to_str().ok_or("non-UTF8 host root")?;
         let (config, _) = configuration(&root, ".chrono-harness/worktree.json")?;
@@ -175,10 +172,7 @@ mod native {
             let (program, tail) = argv.split_first().ok_or("empty contributor command")?;
             let command = CommandSpec {
                 program: expand(program, &values, &root)?,
-                args: tail
-                    .iter()
-                    .map(|arg| expand(arg, &values, &root))
-                    .collect::<Result<_, _>>()?,
+                args: policy::resolve_commands(tail.len(), |i| expand(&tail[i], &values, &root))?,
                 env: BTreeMap::new(),
                 timeout_seconds: routes.timeout_seconds,
                 output_limit_bytes: config.output_limit_bytes,
@@ -186,70 +180,42 @@ mod native {
             validate_command(&command)?;
             Ok(command)
         };
-        if advisory_only {
-            return execute(&root, &spec(&routes.pending)?, &[]);
-        }
-        let fallback = spec(&routes.fallback)?;
-        if !policy.kinds.contains(kind)
-            || name.is_empty()
-            || name.contains('/')
-            || base.is_empty()
-            || base.starts_with('-')
-        {
-            return execute(&root, &fallback, &[]);
-        }
-        let pending = spec(&routes.pending)?;
-        let selected = if selection == "exact" {
-            &routes.exact
-        } else {
-            &routes.any
-        };
-        // Validate all declared commands in the selected route before its first effect.
-        let providers = selected
-            .iter()
-            .map(|route| {
-                Ok((
-                    spec(&route.command)?,
-                    route.present.as_deref().map(&spec).transpose()?,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut diagnostics = String::new();
-        for (command, presenter) in providers {
-            let mut result = execute(&root, &command, &[])?;
-            diagnostics.push_str(&result.stderr);
-            match provider_outcome(result.exit_code) {
-                ProviderOutcome::Unavailable => continue,
-                ProviderOutcome::Failed => {
-                    return Ok(CliOutput {
-                        stderr: diagnostics,
-                        ..result
-                    });
-                }
-                ProviderOutcome::Accepted => {
-                    if let Some(presenter) = presenter {
-                        result = execute(&root, &presenter, result.stdout.as_bytes())?;
-                        diagnostics.push_str(&result.stderr);
-                    }
-                    if result.exit_code == 0 {
-                        // The allocation is committed. Preserve its status when the advisory fails.
-                        match execute(&root, &pending, &[]) {
-                            Ok(advisory) => diagnostics.push_str(&advisory.stderr),
-                            Err(error) => diagnostics.push_str(&format!("{error}\n")),
-                        }
-                    }
-                    return Ok(CliOutput {
-                        stderr: diagnostics,
-                        ..result
-                    });
-                }
-            }
-        }
-        let result = execute(&root, &fallback, &[])?;
-        diagnostics.push_str(&result.stderr);
+        let eligible = policy::provider_eligible(
+            policy.kinds.contains(kind),
+            name,
+            name.contains('/'),
+            base,
+            base.starts_with('-'),
+        );
+        let (exit_code, stdout, stderr) = policy::contributor_route(
+            advisory_only,
+            eligible,
+            |advisory| {
+                spec(if advisory {
+                    &routes.pending
+                } else {
+                    &routes.fallback
+                })
+            },
+            || {
+                let selected = policy::provider_list(selection, &routes.exact, &routes.any);
+                policy::resolve_commands(selected.len(), |i| {
+                    let route = &selected[i];
+                    Ok((
+                        spec(&route.command)?,
+                        route.present.as_deref().map(&spec).transpose()?,
+                    ))
+                })
+            },
+            |command, input| {
+                let result = execute(&root, command, input.map_or(&[], |s| s.as_bytes()))?;
+                Ok((result.exit_code, result.stdout, result.stderr))
+            },
+        )?;
         Ok(CliOutput {
-            stderr: diagnostics,
-            ..result
+            exit_code,
+            stdout,
+            stderr,
         })
     }
 }
