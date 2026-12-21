@@ -348,6 +348,123 @@ fn closing_the_maintenance_notice_reader_preserves_the_handoff() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn pending_publication_rechecks_branch_before_replacement() {
+    use policy::agent_pending::{publish_state, registration_stable};
+    use std::cell::RefCell;
+    let trace = RefCell::new(Vec::new());
+    let step = |name| {
+        trace.borrow_mut().push(name);
+        Ok::<_, &str>(())
+    };
+    let cleanup = || trace.borrow_mut().push("unlink");
+    let fail = publish_state(
+        || step("sync"),
+        || step("verify"),
+        || Err("changed"),
+        || panic!(),
+        cleanup,
+    );
+    assert_eq!(fail, Err("changed"));
+    assert_eq!(trace.take(), ["sync", "verify", "unlink"]);
+    let failed = publish_state(
+        || Err("write"),
+        || panic!(),
+        || panic!(),
+        || panic!(),
+        cleanup,
+    );
+    assert_eq!(failed, Err("write"));
+    assert_eq!(trace.take(), ["unlink"]);
+    publish_state(
+        || step("sync"),
+        || step("verify"),
+        || step("branch"),
+        || step("rename"),
+        || panic!(),
+    )
+    .unwrap();
+    assert_eq!(trace.take(), ["sync", "verify", "branch", "rename"]);
+    assert_eq!(
+        registration_stable::<(), _, _>(false, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        registration_stable(true, || Err("target"), || panic!()),
+        Err("target")
+    );
+    assert_eq!(
+        registration_stable::<(), _, _>(true, || Ok(true), || Ok(false)),
+        Ok(false)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scan_skips_primary_and_stops_at_budget_error() {
+    use policy::agent_pending::scan_linked;
+    let mut visited = Vec::new();
+    scan_linked((), 1, |_, _| -> Result<(), ()> { panic!() }).unwrap();
+    let res = scan_linked(&mut visited, 4, |rows, i| {
+        rows.push(i);
+        if i == 2 {
+            return Err("budget");
+        }
+        Ok(rows)
+    });
+    assert_eq!(res, Err("budget"));
+    assert_eq!(visited, [1, 2]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn pending_command_rejects_duplicates_and_invalid_keys_before_scanning() {
+    let run = |suffix: &[&str]| {
+        let mut args = vec!["agent-pending", "--host-root", ".", "--stale-key", "Key"];
+        args.extend_from_slice(suffix);
+        chrono_worktree::run(&args.into_iter().map(String::from).collect::<Vec<_>>())
+    };
+    let repeated = run(&["--host-root", "other"]);
+    assert_eq!(repeated.exit_code, 2);
+    assert!(
+        repeated
+            .stderr
+            .contains("invalid agent-pending option --host-root")
+    );
+    assert_eq!(run(&["--identity-env"]).exit_code, 2);
+    let invalid = chrono_worktree::run(
+        &[
+            "agent-pending",
+            "--host-root",
+            ".",
+            "--stale-key",
+            "unsafe.key",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(invalid.exit_code, 2);
+    assert!(
+        invalid
+            .stderr
+            .contains("invalid agent-pending option --stale-key")
+    );
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn pending_reply_keeps_capture_failures() {
+    use policy::agent_pending::{git_observation,Observation};
+    let failed=git_observation(true,true,Some(1),true,true,true);
+    let absent=git_observation(false,true,Some(1),true,true,true);
+    let error=git_observation(false,false,Some(1),true,true,true);
+    let partial=git_observation(false,true,Some(0),false,true,true);
+    let complete=git_observation(false,true,Some(0),true,true,true);
+    assert(failed is Failed && absent is Missing && error is Stderr);
+    assert(partial is Incomplete && complete is Decode);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     use serde_json::{Value, json};
     use std::{
@@ -510,6 +627,11 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     assert!(!advisory().contains("  cd "));
     assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
     assert_eq!(missing["unknown"][0]["reason"], "creator_unknown");
+    fs::write(&record, vec![b'x'; 16385]).unwrap();
+    assert_eq!(
+        view(None, Some("creator"))["unknown"][0]["reason"],
+        "agent_state_too_large"
+    );
     let allocated_only = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":null,"allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
     fs::write(&record, serde_json::to_vec(&allocated_only).unwrap()).unwrap();
     let partial = view(Some("codex:claimant"), None);
