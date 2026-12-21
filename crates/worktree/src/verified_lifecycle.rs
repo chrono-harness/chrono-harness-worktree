@@ -160,10 +160,11 @@ pub(crate) mod start_verification;
 #[doc(hidden)]
 pub use crate::allocation::{
     Rejection, acquire_pair, allocation_source, candidate_at, complete_preparation,
-    contributor_command, create_directory, disk_capacity, disk_pair, fresh_route, initialized,
-    lease_result, new_space, notify_refusal, owned_resume, pending_retry, pool_busy, pool_entry,
-    preparation_result, prepare_step, prepared_identity, rejection, release_reservation,
-    request_mode, switch_checkout, vacant_target, valid_stale_key, validate_preparation,
+    contributor_command, create_directory, disk_capacity, disk_pair, fresh_route, head_timestamp,
+    initialized, lease_result, new_space, notify_refusal, owned_resume, pending_retry, pool_busy,
+    pool_entry, preparation_result, prepare_step, prepared_identity, rejection,
+    release_reservation, request_mode, switch_checkout, vacant_target, valid_stale_key,
+    validate_preparation,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -175,7 +176,8 @@ pub use crate::start::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::start::{
-    after_intent, prepare_report, publication_result, registered_policy_inputs, write_report,
+    after_intent, cleanliness, prepare_report, publication_result, registered_policy_inputs,
+    with_report, write_report,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};
@@ -501,6 +503,9 @@ mod publication;
 pub use crate::publication::{
     checkpoint_change, finalization_allowed, finalize_checkpoint_allowed, retained_relation,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::{fetch_recovery::publish as publish_fetch_intent, publication::bootstrap_capture};
 #[cfg(verus_keep_ghost)]
 pub use publication::{
     checkpoint_change, finalization_allowed, finalize_checkpoint_allowed, retained_relation,

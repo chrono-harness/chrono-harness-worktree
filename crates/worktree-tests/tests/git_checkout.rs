@@ -4626,6 +4626,71 @@ fn standalone_registration_requires_v3_without_an_explicit_program() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn bootstrap_dispatch_preserves_deadlines_and_failure_sources() {
+    for (given, expected) in [(None, 30), (Some(90), 90), (Some(0), 0)] {
+        assert_eq!(
+            policy::bootstrap_capture(given, |seconds| {
+                assert_eq!(seconds, expected);
+                Ok((0, b"ok", "ignored"))
+            }),
+            Ok(b"ok")
+        );
+        assert_eq!(
+            policy::bootstrap_capture(given, |_| Ok((128, (), "stderr"))),
+            Err("stderr")
+        );
+        assert_eq!(
+            policy::bootstrap_capture::<(), _, _>(given, |_| Err("timeout")),
+            Err("timeout")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fetch_intent_binds_the_original_bytes_before_fetch_and_refuses_overwrite() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let input = json!({"operation":"start","source_root":root,"source_commit":COMMIT,
+        "source_registry_digest":"registered","config_path":".chrono-harness/worktree.json",
+        "config_sha256":"config","fetch_ref":"refs/chrono-harness/fetch/start-1","remote":"origin",
+        "target_ref":"refs/heads/dev","lock_reason":"start-1","report_path":".chrono-harness/state/start-1.json"});
+    let path = ".chrono-harness/state/start-1.json.fetch-intent.json";
+    let mut missing = input.clone();
+    missing["remote"] = Value::Null;
+    assert_eq!(
+        policy::publish_fetch_intent(&root, &mut missing).unwrap_err(),
+        "recovery intent lacks remote"
+    );
+    assert!(!root.join(path).exists());
+    let mut report = input.clone();
+    report["base"] = json!("not yet observed");
+    policy::publish_fetch_intent(&root, &mut report).unwrap();
+    let original = fs::read(root.join(path)).unwrap();
+    let mut expected = input.clone();
+    expected["schema"] = json!("chrono-worktree-fetch-intent/v1");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap(),
+        expected
+    );
+    assert_eq!(
+        report["fetch_intent"],
+        json!({"path":path,"sha256":hex::encode(Sha256::digest(&original))})
+    );
+    let mut conflict = input;
+    conflict["remote"] = json!("other");
+    let result = policy::after_intent(policy::publish_fetch_intent(&root, &mut conflict), || {
+        panic!("fetch after publication error")
+    });
+    assert!(result.unwrap_err().contains("recovery intent publication"));
+    assert!(conflict.get("fetch_intent").is_none());
+    assert_eq!(fs::read(root.join(path)).unwrap(), original);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn interrupted_fetch_binds_the_configuration_and_original_report_address() {
     let schema = "chrono-worktree-fetch-intent/v1";
     let check = |kind, op, root, hash, registration, remote| {
@@ -12281,6 +12346,92 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             .collect();
         json!({"call":{"cwd":cwd,"argv":argv,"stdin":""},"stdout":stdout,"exit":0})
     };
+    // Use the same bounded Runner and mock executable as the publication entry.
+    let probe = home.join("observations");
+    fs::create_dir(&probe).unwrap();
+    fs::write(probe.join(".gitmodules"), []).unwrap();
+    let mut probe_config: Value = serde_json::from_str(&config).unwrap();
+    for key in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        probe_config["environment"]["values"][key] = json!("1");
+    }
+    let timestamp = ["show", "-s", "--format=%ct", "HEAD"];
+    let list = [
+        "ls-files",
+        "--others",
+        "--directory",
+        "--no-empty-directory",
+        "-z",
+        "--",
+        ".",
+    ];
+    let resolve = ["rev-parse", "--verify", "--end-of-options", "HEAD"];
+    let mut literal = git(&probe, &list, "artifact\0");
+    literal["pathspec_controls"] = json!("0");
+    let mut ordinary = git(&probe, &timestamp, " 18446744073709551615\n");
+    ordinary["pathspec_controls"] = json!("1");
+    let mut failed = git(&probe, &resolve, "");
+    failed["exit"] = json!(128);
+    failed["stderr"] = json!("unresolved");
+    let plan = [
+        json!({"call":{"cwd":probe,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+        literal,
+        ordinary,
+        git(&probe, &timestamp, "-1\n"),
+        git(&probe, &timestamp, "18446744073709551616\n"),
+        failed,
+        git(&probe, &resolve, &format!("{BASE}\n")),
+        git(
+            &probe,
+            &["ls-tree", "-rz", "--full-tree", BASE],
+            &format!("100644 blob {EMPTY}\t.gitmodules\x00160000 commit {BASE}\tmodule\0"),
+        ),
+        git(
+            &probe,
+            &["ls-files", "--stage", "-z"],
+            &format!("100644 {EMPTY} 0\t.gitmodules\x00160000 {BASE} 0\tmodule\0"),
+        ),
+    ];
+    fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(home.join("git-trace"), []).unwrap();
+    let result = policy::with_report(
+        &probe,
+        CONFIG,
+        serde_json::from_value(probe_config.clone()).unwrap(),
+        &serde_json::to_vec(&probe_config).unwrap(),
+        "inspect",
+        "observed",
+        |runner, _, _| {
+            assert_eq!(runner.literal_inventory(&probe, &list)?, b"artifact\0");
+            assert_eq!(policy::head_timestamp(runner, &probe)?, u64::MAX);
+            assert!(policy::head_timestamp(runner, &probe).is_err());
+            assert!(policy::head_timestamp(runner, &probe).is_err());
+            assert_eq!(
+                policy::cleanliness(runner, &probe, &probe_config).unwrap_err(),
+                "Git rev-parse exited 128: unresolved"
+            );
+            let rejected = policy::cleanliness(runner, &probe, &probe_config).unwrap_err();
+            assert!(
+                rejected.starts_with("E_SNAPSHOT_DIRTY:") && rejected.contains("\"module\""),
+                "{rejected}"
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(result["status"], "observed", "{result}");
+    assert_eq!(
+        fs::read_to_string(home.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
+    );
+
     let exit = |mut step: Value, code: u8, stderr: &str| {
         step["exit"] = json!(code);
         step["stderr"] = json!(stderr);

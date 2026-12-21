@@ -410,6 +410,40 @@ fn module_output<T,F>(code:i32, stdout_empty:bool, stderr_empty:bool, empty:T, p
     if empty_declarations(code,stdout_empty,stderr_empty) { Ok(empty) } else { parse() }
 }
 
+fn live_snapshot<S,H,C>(state:S, resolve:H, check:C) -> (out:Result<(),String>)
+    where H:FnOnce(S,&'static str)->Result<(S,String),String>, C:FnOnce(S,&str)->Result<(),String>,
+    requires resolve.requires((state,"HEAD")), forall|s:S,h:&str| check.requires((s,h)),
+    ensures (out.is_err() && resolve.ensures((state,"HEAD"),Err(out->Err_0))) ||
+        (exists|s:S,h:String| #[trigger] resolve.ensures((state,"HEAD"),Ok((s,h))) &&
+            (exists|text:&str| text@==h@ && #[trigger] check.ensures((s,text),out))),
+{
+    let (ready,head)=resolve(state,"HEAD")?;
+    assert(resolve.ensures((state,"HEAD"),Ok((ready,head))));
+    let text=head.as_str();
+    let result=check(ready,text);
+    assert(check.ensures((ready,text),result));
+    result
+}
+
+/// The index is a live observation. Only request it after the selected tree loads.
+fn snapshot_inputs<S,T,I,L,G>(state:S, tree:&str, load:L, git:G) -> (out:Result<(T,I),String>)
+    where L:FnOnce(S,&str)->Result<(S,T),String>,
+        G:FnOnce(S,[&'static str;3])->Result<I,String>,
+    requires load.requires((state,tree)),
+        forall|s:S| git.requires((s,["ls-files","--stage","-z"])),
+    ensures (out.is_err() && load.ensures((state,tree),Err(out->Err_0))) ||
+        (exists|s:S,t:T| #[trigger] load.ensures((state,tree),Ok((s,t))) &&
+            match out {
+                Ok((actual,index))=>actual==t && git.ensures((s,["ls-files","--stage","-z"]),Ok(index)),
+                Err(e)=>git.ensures((s,["ls-files","--stage","-z"]),Err(e)),
+            }),
+{
+    let (ready,expected)=load(state,tree)?;
+    assert(load.ensures((state,tree),Ok((ready,expected))));
+    let index=git(ready,["ls-files","--stage","-z"])?;
+    Ok((expected,index))
+}
+
 fn clean_paths<T,F>(first:Option<T>, error:F) -> (out:Result<(),String>)
     where F:FnOnce(T)->String,
     requires first.is_some() ==> error.requires((first->Some_0,)),
@@ -673,7 +707,7 @@ use std::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Runner {
+pub struct Runner {
     pub(crate) report_guard: Option<crate::ownership::DirectoryLease>,
     registration_root: PathBuf,
     registration_client: Option<Arc<crate::registration::Client>>,
@@ -838,12 +872,8 @@ impl Runner {
         )?;
         Self::output(result, args)
     }
-    // verus-boundary 2d00622447570d9f02533b647c84f8a4c51fa1eb9388f11d6a5ec72a6ff496b8 Bind the literal Git read to git_environment through observe and gate returned bytes through output.
-    pub(crate) fn literal_inventory(
-        &mut self,
-        root: &Path,
-        args: &[&str],
-    ) -> Result<Vec<u8>, String> {
+    // verus-boundary db0d4c6380bb3447f0de748c43441299d8252b57d322804b9ede7ffe540783fc Bind the literal Git read to git_environment through observe and gate returned bytes through output.
+    pub fn literal_inventory(&mut self, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let process = self.observe(
             root,
             args,
@@ -1225,10 +1255,16 @@ pub fn paths(bytes: Vec<u8>) -> Result<BTreeSet<String>, String> {
     Ok(paths)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b89f3b836bdbe7fb708c521847a1a9897710deeaf226c60c22a6d53112cd2128 Resolve the current HEAD through oid and pass the live value to cleanliness_at.
-pub(crate) fn cleanliness(r: &mut Runner, target: &Path, config: &Value) -> Result<(), String> {
-    let head = r.oid(target, "HEAD")?;
-    cleanliness_at(r, target, &head, config)
+// verus-boundary fb2a871f451c024eaedd2b1dbc04f415b8e101d6d1c2f505a47090d5d00876dc Bind the live HEAD resolution and cleanliness_at to live_snapshot.
+pub fn cleanliness(r: &mut Runner, target: &Path, config: &Value) -> Result<(), String> {
+    live_snapshot(
+        r,
+        |runner, reference| {
+            let head = runner.oid(target, reference)?;
+            Ok((runner, head))
+        },
+        |runner, head| cleanliness_at(runner, target, head, config),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 04387ed65d89cfee7b7525587ee892130f7c3d9d3b30b2d49345e3494735fbfc Run check_untracked after exact_checkout for lifecycle consumers.
@@ -1260,15 +1296,22 @@ pub(crate) fn check_input_cleanliness(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4a781f559ddc2c9883ce9371bc06de3785f5388b1849e333605f7554177d8ad5 Bind admit_gitlink, module_source and module_output to the native declaration cache, config reads and checkout observer before clean_paths.
+// verus-boundary c70ca8945522cf9f33ac64f0676651986f5f9287fa432acf1b3e45ccad0b0400 Use snapshot_inputs before gitlink admission, lazy declaration reads and clean_paths.
 fn observe_checkout(
     r: &mut Runner,
     target: &Path,
     tree: &str,
     observe_submodules: bool,
 ) -> Result<(), String> {
-    let expected = r.tree(target, tree)?;
-    let index = r.git(target, &["ls-files", "--stage", "-z"])?;
+    let (expected, index) = snapshot_inputs(
+        &mut *r,
+        tree,
+        |runner, oid| {
+            let entries = runner.tree(target, oid)?;
+            Ok((runner, entries))
+        },
+        |runner, args| runner.git(target, &args),
+    )?;
     let mut declarations = None;
     let changes = facts::checkout_changes_with_gitlinks(target, &expected, &index, |path, oid| {
         let result = admit_gitlink(
@@ -1625,8 +1668,8 @@ pub(super) fn create(
     Ok(report)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b748b25a31822948487eae65045ceae51e78be7724c128e95111c4d2b6ebd10b Forward ordinary execution and its invoking root through with_report_for_consumer without a separate consumer.
-pub(crate) fn with_report(
+// verus-boundary 57b5c0eb3374a7eff62e52aa343e30f5cde959f08fae15f7ff537436691ae650 Forward ordinary execution and its invoking root through with_report_for_consumer without a separate consumer.
+pub fn with_report(
     root: &Path,
     config_path: &str,
     config: Config,

@@ -806,6 +806,9 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 }
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+pub use native::head_timestamp;
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
     Policy, acquire_maintenance, admission, config_value, contributor_allocation, disk_check,
@@ -2684,8 +2687,8 @@ mod native {
         )
     }
 
-    // verus-boundary f3afbf722b00ca98b366b12e838b6bbcb0408872442eb84a2c52881894051933 Parse the native Git HEAD committer timestamp as unsigned decimal seconds.
-    fn head_timestamp(r: &mut Runner, path: &Path) -> Result<u64, String> {
+    // verus-boundary 2a3325fcbfa6d55aff2e22c6c5b7d7639603fd93a7913fd481e884a68db26c5d Parse the native Git HEAD committer timestamp as unsigned decimal seconds.
+    pub fn head_timestamp(r: &mut Runner, path: &Path) -> Result<u64, String> {
         r.text(path, &["show", "-s", "--format=%ct", "HEAD"])?
             .trim()
             .parse::<u64>()
