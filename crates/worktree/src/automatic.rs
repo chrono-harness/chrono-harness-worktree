@@ -602,6 +602,13 @@ pub fn persist_record<T,W,S,P>(file:T,immutable:bool,write:W,sync:S,persist:P) -
     persist(sync(write(file)?)?,immutable)
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(Clone,serde::Serialize,serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub struct Receipt {
+    path: String,
+    sha256: String,
+}
+
 fn persist_json<W:FnOnce(&[u8],bool)->Result<(),String>>(
     encoded:Result<Vec<u8>,String>, immutable:bool, write:W) -> (out:Result<Vec<u8>,String>)
     requires forall|b:&[u8]| write.requires((b,immutable)),
@@ -623,6 +630,131 @@ fn persist_json<W:FnOnce(&[u8],bool)->Result<(),String>>(
     result?;
     Ok(bytes)
 }
+
+fn original_path(directory:&str,name:&str) -> (path:String)
+    ensures path@==directory@+name@,
+{
+    let mut path=directory.to_string();
+    path.push_str(name);
+    path
+}
+
+fn published_receipt<H:FnOnce(&Vec<u8>)->String>(path:String, saved:Result<Vec<u8>,String>, hash:H)
+    -> (out:Result<Receipt,String>)
+    requires forall|b:&Vec<u8>| hash.requires((b,)),
+    ensures match saved {
+        Err(e)=>out==Err(e),
+        Ok(bytes)=>out.is_ok() && out->Ok_0.path==path &&
+            hash.ensures((&bytes,),out->Ok_0.sha256),
+    },
+{
+    let bytes=saved?;
+    let b=&bytes;
+    let sha256=hash(b);
+    assert(hash.ensures((b,),sha256));
+    Ok(Receipt {path,sha256})
+}
+
+fn retain_content<'a,T,P,D>(directory:&str, digest:&str, bytes:&'a [u8], publish:P, describe:D)
+    -> (out:Result<T,String>)
+    where P:FnOnce(&str,&'a [u8],bool)->Result<(),String>,
+          D:FnOnce(&str,&'a [u8],&str)->T,
+    requires forall|p:&str| publish.requires((p,bytes,true)),
+        forall|p:&str| describe.requires((p,bytes,"bytes")),
+    ensures match out {
+        Err(e)=>exists|p:&str| p@==directory@+"input-"@+digest@+".bin"@ &&
+            #[trigger] publish.ensures((p,bytes,true),Err(e)),
+        Ok(t)=>exists|p:&str| p@==directory@+"input-"@+digest@+".bin"@ &&
+            #[trigger] publish.ensures((p,bytes,true),Ok(())) &&
+            describe.ensures((p,bytes,"bytes"),t),
+    },
+{
+    let mut path=original_path(directory,"input-");
+    path.push_str(digest);
+    path.push_str(".bin");
+    let p=path.as_str();
+    let saved=publish(p,bytes,true);
+    assert(publish.ensures((p,bytes,true),saved));
+    saved?;
+    let input=describe(p,bytes,"bytes");
+    assert(describe.ensures((p,bytes,"bytes"),input));
+    Ok(input)
+}
+
+fn verify_scoped<V:FnOnce(Option<&str>)->Result<(),String>>(role:Result<String,String>,verify:V)
+    -> (out:Result<(),String>)
+    requires forall|s:&str| verify.requires((Some(s),)),
+    ensures match role {
+        Err(e)=>out==Err(e),
+        Ok(r)=>exists|s:&str| s@==r@ && #[trigger] verify.ensures((Some(s),),out),
+    },
+{
+    let role=role?;
+    let addr=role.as_str();
+    let result=verify(Some(addr));
+    assert(verify.ensures((Some(addr),),result));
+    result
+}
+
+// An unsealed file may be readable without proving a command outcome.
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(untagged))]
+enum OriginalResult<'a,T> {
+    Sealed {presence:String, sha256:String, input:T, receipt:&'a Receipt},
+    Unsealed {presence:String, sha256:String, input:T, original_outcome:String},
+    Absent {presence:String, original_outcome:String},
+}
+
+fn sealed_result<'a,T,H,D>(receipt:&'a Receipt, read:Result<Vec<u8>,String>, hash:H, describe:D)
+    -> (out:Result<OriginalResult<'a,T>,String>)
+    where H:FnOnce(&Vec<u8>)->String, D:FnOnce(&Vec<u8>,&str)->T,
+    requires read.is_ok() ==> hash.requires((&read->Ok_0,)) && describe.requires((&read->Ok_0,"receipt")),
+    ensures match read {
+        Err(e)=>out==Err(e),
+        Ok(bytes)=>match out {
+            Ok(OriginalResult::Sealed{presence,sha256,input,receipt:r})=>
+                presence@=="present"@ && receipt==r && hash.ensures((&bytes,),sha256) &&
+                    describe.ensures((&bytes,"receipt"),input),
+            _=>false,
+        },
+    },
+{
+    let bytes=read?;
+    let b=&bytes;
+    let sha256=hash(b);
+    let input=describe(b,"receipt");
+    assert(hash.ensures((b,),sha256) && describe.ensures((b,"receipt"),input));
+    Ok(OriginalResult::Sealed{presence:"present".to_string(),sha256,input,receipt})
+}
+
+fn unsealed_result<'a,T,H,R>(bytes:Vec<u8>, hash:H, retain:R)
+    -> (out:Result<OriginalResult<'a,T>,String>)
+    where H:FnOnce(&Vec<u8>)->String, R:FnOnce(&Vec<u8>)->Result<T,String>,
+    requires hash.requires((&bytes,)), retain.requires((&bytes,)),
+    ensures match out {
+        Err(e)=>retain.ensures((&bytes,),Err(e)),
+        Ok(OriginalResult::Unsealed{presence,sha256,input,original_outcome})=>
+            presence@=="present"@ && original_outcome@=="unknown"@ &&
+                hash.ensures((&bytes,),sha256) && retain.ensures((&bytes,),Ok(input)),
+        _=>false,
+    },
+{
+    let b=&bytes;
+    let sha256=hash(b);
+    let saved=retain(b);
+    assert(hash.ensures((b,),sha256) && retain.ensures((b,),saved));
+    let input=saved?;
+    Ok(OriginalResult::Unsealed{presence:"present".to_string(),sha256,input,
+        original_outcome:"unknown".to_string()})
+}
+
+fn absent_result<'a,T>() -> (out:OriginalResult<'a,T>)
+    ensures match out {
+        OriginalResult::Absent{presence,original_outcome}=>
+            presence@=="absent"@ && original_outcome@=="unknown"@,
+        _=>false,
+    },
+{ OriginalResult::Absent{presence:"absent".to_string(),original_outcome:"unknown".to_string()} }
 
 /// A newly reserved process directory remains pending until the report binds it.
 pub fn bind_process<T,B:FnOnce(bool)->Result<(),String>>(reserved:Result<T,String>, bind:B)
@@ -1313,13 +1445,6 @@ struct Attachment {
     gitfile_id: String,
     metadata: PathBuf,
     metadata_id: String,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-struct Receipt {
-    path: String,
-    sha256: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3353,13 +3478,17 @@ impl Manager {
         })?;
         Ok(paths)
     }
-    // verus-boundary 7ca2533ca4451e9e5831d0a076a84d90128457d505c579d6afc721c969d0b821 Supply the native checkout UTF-8 address and SHA-256 operation to enrollment_role.
-    fn original_role(&self) -> Result<String, String> {
-        crate::verified_lifecycle::enrollment_role(self.scope.to_str(), |addr| {
-            sha256(addr.as_bytes())
-        })
+    // verus-boundary 071a573a511db75ce45969cb0796db87be1673d02e4f299bf7a46bc14bcc83eb Borrow the coordinator, state directory, enrollment scope and live leases from this manager without reacquiring locks.
+    fn originals(&self) -> LifecycleOriginals<'_> {
+        LifecycleOriginals {
+            root: &self.inputs.policy.coordinator_root,
+            directory: &self.inputs.policy.state_directory,
+            scope: &self.scope,
+            namespace: &self._namespace,
+            gate: self._gate.lease.as_ref(),
+        }
     }
-    // verus-boundary 9ab03420f1514ae22adc3e7b1787093d0f20a60c82c4da079bf3d3a832e14e13 Bind native inventory acquisition and the ledger set, prune and reference APIs to protect_references.
+    // verus-boundary 21ee96799bbcec3a5e6169a036499269b1c4138c7253b8a8ceda9cbaedbefdaf Bind native inventory acquisition and the ledger set, prune and reference APIs to protect_references.
     fn protect_originals(&self) -> Result<(), String> {
         crate::verified_lifecycle::protect_references(
             crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root),
@@ -3367,12 +3496,12 @@ impl Manager {
                 self.original_paths(&self.ledger)
                     .map(|paths| paths.into_iter().collect::<Vec<_>>())
             },
-            || self.original_role(),
+            || self.originals().original_role(),
             |inventory, role, paths| inventory.prune_reference_paths(role, paths),
             |inventory, role, paths| inventory.reference_paths(role, paths),
         )
     }
-    // verus-boundary d1f2f142124bd4f73129b6453ae536023fd77a501ab4b906c0bedfb51d4aa15a Read the native receipt, guarded file and JSON fields and supply the inventory and dependency APIs to result_document, result_report_matches and bind_published_result.
+    // verus-boundary c2e386b9918bac6fa755e02204fb45dbbb2c341790bbb07d0f94517396c4f09c Read the native receipt, guarded file and JSON fields and supply the inventory and dependency APIs to result_document, result_report_matches and bind_published_result.
     fn published_result(
         &self,
         receipt: &Receipt,
@@ -3388,7 +3517,7 @@ impl Manager {
         use crate::verified_lifecycle as policy;
         let root = &self.inputs.policy.coordinator_root;
         let receipt_guard = crate::retention::consumer_read_guard(root, &receipt.path, role)?;
-        let original = json(&self.receipt(receipt)?)?;
+        let original = json(&self.originals().receipt(receipt)?)?;
         policy::with_pending(original["report_path"].as_str(), None, |path| {
             let physical = no_symlink_parents(root, path)?;
             let report_guard = crate::retention::consumer_read_guard(root, path, role)?;
@@ -3417,10 +3546,10 @@ impl Manager {
     /// These are pending report handoffs, not an additional command history.
     /// A full original accepting this receipt ends only its interim ledger
     /// reference. The report's own consumers and dependency edges remain.
-    // verus-boundary 17ad8a812c96dca78787a855ee0893a98403ddafb7c049dd26b50198b1d67d2e Supply ledger rows, typed pending lists and native JSON updates to recover_entries, result_fields and finish_pending_result with both read guards.
+    // verus-boundary 893cdb4c3ec79a4582f0b3c6be48f44aa0c9ac5299cd0fb0c76cd079e83e51a4 Supply ledger rows, typed pending lists and native JSON updates to recover_entries, result_fields and finish_pending_result with both read guards.
     fn reconcile_published_results(&mut self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
-        let role = self.original_role()?;
+        let role = self.originals().original_role()?;
         let count = self.ledger.entries.len();
         policy::recover_entries(&mut *self, count, |manager, i| {
             policy::recover_entries(&mut *manager, policy::RESULT_KINDS, |state, kind| {
@@ -3484,7 +3613,7 @@ impl Manager {
     /// A sealed producer can outlive its caller's ledger update. Recover only
     /// the original result reference; cleanup effects still require their own
     /// identity, ownership and Git checks in the normal execution path.
-    // verus-boundary 4217ca5eb70380fe9461d909d4f41fe24a1e82afc656edced7923a85de260473 Supply typed ledger fields, producer JSON, guarded receipt I/O and native storage to pending_cleanup, defer_cleanup, read_cleanup_result, confirm_cleanup and persist_handoff.
+    // verus-boundary ab26629625d11523ab5de3b92375a420a43ab2a538cf856122cc25ef5dc297b1 Supply typed ledger fields, producer JSON, guarded receipt I/O and native storage to pending_cleanup, defer_cleanup, read_cleanup_result, confirm_cleanup and persist_handoff.
     fn reconcile_cleanup_results(&mut self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let root = self.inputs.policy.coordinator_root.clone();
@@ -3492,7 +3621,7 @@ impl Manager {
             crate::retention::Inventory::adopted(&root)?,
             (),
             |inventory| {
-                let role = self.original_role()?;
+                let role = self.originals().original_role()?;
                 let config: crate::Config = decode(&self.inputs.anchor_config_bytes)?;
                 let count = self.ledger.entries.len();
                 policy::recover_entries(self, count, |state, i| {
@@ -3551,7 +3680,7 @@ impl Manager {
                                                 bytes.len() as u64,
                                             )
                                         },
-                                        || state.verify_inputs(report),
+                                        || state.originals().verify_inputs(report),
                                     )
                                 },
                                 |bytes| sha256(bytes),
@@ -3575,7 +3704,7 @@ impl Manager {
     /// Older terminals can predate the retention store. An already published
     /// cleanup which read those exact bytes can identify the terminal facts
     /// for completed artifacts-only history. It cannot establish tree removal.
-    // verus-boundary d55683e2042da4663e862be940cc0ede69a81cac79944e71f1618ba994e4069b Supply the last native attempt, report configuration, JSON fields and retention I/O to cleanup_candidate, guarded_receipt, consume_cleanup and preserved_cleanup_consumed_terminal.
+    // verus-boundary 28a11f7790a8408a3f2cc3921dafd1aa47592d91cedf38366949607bdf989261 Supply the last native attempt, report configuration, JSON fields and retention I/O to cleanup_candidate, guarded_receipt, consume_cleanup and preserved_cleanup_consumed_terminal.
     fn cleanup_consumed_terminal(
         &self,
         entry: &Entry,
@@ -3605,7 +3734,7 @@ impl Manager {
         let original = policy::guarded_receipt(
             candidate,
             |(_, receipt)| crate::retention::consumer_read_guard(root, &receipt.path, role),
-            |(_, receipt)| self.receipt(receipt),
+            |(_, receipt)| self.originals().receipt(receipt),
         );
         policy::consume_cleanup(
             original,
@@ -3630,16 +3759,20 @@ impl Manager {
                     result["worktree_removal"].as_str().unwrap_or(""),
                     result["terminal_receipt"] == value!(terminal.receipt),
                     result["terminal_input"]
-                        == self.retained_input(&terminal.receipt.path, terminal_bytes, "receipt"),
+                        == self.originals().retained_input(
+                            &terminal.receipt.path,
+                            terminal_bytes,
+                            "receipt",
+                        ),
                 )
             },
         )
     }
 
-    // verus-boundary 4e53ba2f11911cbee27211b9a7379927c056a9a023303c93cbd342b1bc0909ee Supply ledger references, JSON projections, retention I/O and native assignment to recover_entries, guarded_receipt, terminal_transfer, publication_digest and save_transfer.
+    // verus-boundary 7e3555b5cd654124e9ebb4f4ccbf518595a31808307c4e7561279e606c10319c Supply ledger references, JSON projections, retention I/O and native assignment to recover_entries, guarded_receipt, terminal_transfer, publication_digest and save_transfer.
     fn reconcile_terminal_handoffs(&mut self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
-        let role = self.original_role()?;
+        let role = self.originals().original_role()?;
         let count = self.ledger.entries.len();
         policy::recover_entries(self, count, |manager, i| {
             let root = &manager.inputs.policy.coordinator_root;
@@ -3654,7 +3787,7 @@ impl Manager {
                 |terminal| {
                     crate::retention::consumer_read_guard(root, &terminal.receipt.path, &role)
                 },
-                |terminal| manager.receipt(&terminal.receipt),
+                |terminal| manager.originals().receipt(&terminal.receipt),
             );
             let transfer = policy::terminal_transfer(
                 original,
@@ -3808,7 +3941,7 @@ impl Manager {
     /// Imports retain the caller's adopted policy until explicit migration.
     /// Interrupted removal uses the same fixed inputs after checkout removal.
     /// Only candidate code executes; target configuration stays bound raw data.
-    // verus-boundary 5b5c92ec3cd049361b7bb1d2d6f3302083dc9a7dba97e7bca39787d1a663cbc9 Apply adopted_policy_source, imported_policy_receipt_valid, adopted_inputs and recover_entries to pinned blobs and registrations.
+    // verus-boundary 506da1e0a1db64d9075aec2a2df7774ddf15a58ad53bb4c08d29b2baedec2e52 Apply adopted_policy_source, imported_policy_receipt_valid, adopted_inputs and recover_entries to pinned blobs and registrations.
     fn restore_adopted_policy(&mut self, r: &mut Runner) -> Result<(), String> {
         let Some(i) = self.current_entry(&self.scope) else {
             return Ok(());
@@ -3839,12 +3972,15 @@ impl Manager {
                     let path = entry.enrollment["receipt"]["report_path"]
                         .as_str()
                         .ok_or("import enrollment lacks its original report path")?;
-                    _original_guard =
-                        crate::retention::consumer_read_guard(&root, path, &self.original_role()?)?;
+                    _original_guard = crate::retention::consumer_read_guard(
+                        &root,
+                        path,
+                        &self.originals().original_role()?,
+                    )?;
                     let bytes = crate::recovery::state_bytes_for_consumer(
                         &root,
                         path,
-                        Some(&self.original_role()?),
+                        Some(&self.originals().original_role()?),
                     )?;
                     let inventory = crate::retention::Inventory::adopted(&root)?
                         .ok_or("import policy restoration requires its published original")?;
@@ -3868,7 +4004,7 @@ impl Manager {
                     ) {
                         return Err("import policy original does not bind this adoption".into());
                     }
-                    self.verify_inputs(&report)?;
+                    self.originals().verify_inputs(&report)?;
                     binding.head = crate::verified_lifecycle::imported_policy_source_commit(
                         report.get("policy_source_commit").is_some(),
                         report["policy_source_commit"].as_str(),
@@ -4002,7 +4138,7 @@ impl Manager {
             || write_json(&path, &self.ledger, false).map(|_| ()),
         )
     }
-    // verus-boundary e144927e6f9d2ef294e9283fbd8143f9aaef329d09c04e031489a0ce282b66de Supply inventory acquisition, ledger decoding, native path sets and reference writes to save_enrollment and publish_enrollment_record.
+    // verus-boundary bd81d38c828f3b19f3c8c7606061866bc2a394f78dd002673f49c680f3fcc584 Supply inventory acquisition, ledger decoding, native path sets and reference writes to save_enrollment and publish_enrollment_record.
     fn save(&self) -> Result<(), String> {
         let path = self.update_path()?;
         crate::verified_lifecycle::save_enrollment(
@@ -4013,7 +4149,7 @@ impl Manager {
                 let previous = self.original_paths(&previous)?;
                 let next = self.original_paths(&self.ledger)?;
                 let grows = !next.is_subset(&previous);
-                let role = self.original_role()?;
+                let role = self.originals().original_role()?;
                 let (_, result) = publish_enrollment_record(
                     (),
                     grows,
@@ -4558,7 +4694,7 @@ impl Manager {
     fn birth_ready(&self, e: &Entry) -> Result<(), String> {
         self.birth_fact(e).map(|_| ())
     }
-    // verus-boundary eae863253769acf47cc3df614d0eeac61e4ff4310a6ef0388019f0c170972b15 Acquire a retention guard at the JSON receipt address selected by birth_guard_field.
+    // verus-boundary c55a793dbbc43520446e1f1af30b97a75469e000925ab34a9b722719775e7b14 Acquire a retention guard at the JSON receipt address selected by birth_guard_field.
     fn birth_original_guard(&self, e: &Entry) -> Result<Option<crate::retention::Guard>, String> {
         let Some(field) = crate::verified_lifecycle::birth_guard_field(
             e.enrollment["kind"].as_str(),
@@ -4572,10 +4708,10 @@ impl Manager {
         crate::retention::consumer_read_guard(
             &self.inputs.policy.coordinator_root,
             &receipt.path,
-            &self.original_role()?,
+            &self.originals().original_role()?,
         )
     }
-    // verus-boundary ff2db12b3f2f14d8b5801fd45956a25d2fff5b014df3fed605b014b4f0a4bfd8 Read and decode the receipt selected by birth_source and supply native JSON fields to recovered_birth or sealed_birth.
+    // verus-boundary 5efcd96003dedfd675bdd623b1dc7fe3ed54beaa94c88c10cf4fe23197aef916 Read and decode the receipt selected by birth_source and supply native JSON fields to recovered_birth or sealed_birth.
     fn birth_fact(&self, e: &Entry) -> Result<Option<AdoptedBirth>, String> {
         use crate::verified_lifecycle::{BirthSource, birth_source, recovered_birth, sealed_birth};
         match birth_source(
@@ -4593,7 +4729,7 @@ impl Manager {
                 let receipt: Receipt =
                     serde_json::from_value(e.enrollment["recovered_receipt"].clone())
                         .map_err(|_| "invalid recovered birth receipt")?;
-                let recovered = json(&self.receipt(&receipt)?)?;
+                let recovered = json(&self.originals().receipt(&receipt)?)?;
                 recovered_birth(
                     recovered["schema"].as_str(),
                     recovered["binding"] == Self::birth_binding(e),
@@ -4606,7 +4742,7 @@ impl Manager {
                 let receipt: Receipt =
                     serde_json::from_value(e.enrollment["sealed_receipt"].clone())
                         .map_err(|_| "birth has no completed original receipt; preserve it")?;
-                let original = json(&self.receipt(&receipt)?)?;
+                let original = json(&self.originals().receipt(&receipt)?)?;
                 sealed_birth(
                     original["status"].as_str(),
                     original["destination"] == value!(e.path),
@@ -4637,7 +4773,7 @@ impl Manager {
             || lease.stable(),
         )
     }
-    // verus-boundary 298f8a6042640e2e2cf2c332c6a56e13e51ed60fbb0f9a80b3374ade22e4d1cb Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
+    // verus-boundary 4557f975eb526912a14383d1f93a0e48a2ebbb9aac216f5bb467e9786dafb314 Provide native Git, policy, JSON, retained bytes and ledger access to birth_recovery_needed, reconcile_file, reconciled_birth and record_recovery.
     fn reconcile_birth(&mut self, r: &mut Runner, i: usize, lease: &Lease) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let e = self.ledger.entries[i].clone();
@@ -4683,7 +4819,7 @@ impl Manager {
                 policy::reconciled_birth(
                     original["schema"].as_str(),
                     original["binding"] == binding,
-                    || self.verify_inputs(&original),
+                    || self.originals().verify_inputs(&original),
                 )?;
                 Ok(Receipt {
                     path: format!("{}{name}", self.inputs.policy.state_directory),
@@ -4702,7 +4838,7 @@ impl Manager {
                         .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
                     |bytes| {
                         Ok(
-                            value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?}),
+                            value!({"presence":"present","sha256":sha256(&bytes),"input":self.originals().retain_bytes(&bytes)?}),
                         )
                     },
                     || Ok(value!({"presence":"absent"})),
@@ -4710,13 +4846,14 @@ impl Manager {
                 let sealed_original =
                     policy::with_pending(e.enrollment["receipt"]["token"].as_str(), None, |t| {
                         relative_path(t)?;
-                        self.result_input(
-                            &format!("{}birth-{t}.json", self.inputs.policy.state_directory),
-                            None,
-                        )
-                        .map(Some)
+                        self.originals()
+                            .result_input(
+                                &format!("{}birth-{t}.json", self.inputs.policy.state_directory),
+                                None,
+                            )
+                            .map(Some)
                     })?;
-                self.immutable(&name, &value!({"schema":"chrono-worktree-interrupted-birth/v2","binding":binding,
+                self.originals().immutable(&name, &value!({"schema":"chrono-worktree-interrupted-birth/v2","binding":binding,
                     "original_report":{"source_root":source,"path":report_path,"result":original_result},
                     "unreferenced_original_receipt":sealed_original,"original_outcome":"not-established",
                     "state":"registered-consumers-quiescent","terminal_handoff":"not-claimed","task_completion":"not-claimed"}))
@@ -4745,19 +4882,38 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary e13b146420611fc375e1169da31a0383764ce9af8aa91b1971d24e8bb9141780 Serialize one native JSON original with its newline and derive the receipt hash from the same published bytes.
-    fn immutable(&self, name: &str, v: &Value) -> Result<Receipt, String> {
-        relative_path(name)?;
-        let path = format!("{}{name}", self.inputs.policy.state_directory);
-        let mut b = serde_json::to_vec_pretty(v).map_err(|error| error.to_string())?;
-        b.push(b'\n');
-        self.publish_original(&path, &b, Some(v), false)?;
-        Ok(Receipt {
-            path,
-            sha256: sha256(&b),
+}
+
+// Only the live manager's namespace and optional gate may authorize publication.
+#[cfg(not(verus_keep_ghost))]
+pub struct LifecycleOriginals<'a> {
+    pub root: &'a Path,
+    pub directory: &'a str,
+    pub scope: &'a Path,
+    pub namespace: &'a Lease,
+    pub gate: Option<&'a Lease>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl LifecycleOriginals<'_> {
+    // verus-boundary 7ca2533ca4451e9e5831d0a076a84d90128457d505c579d6afc721c969d0b821 Supply the native checkout UTF-8 address and SHA-256 operation to enrollment_role.
+    fn original_role(&self) -> Result<String, String> {
+        crate::verified_lifecycle::enrollment_role(self.scope.to_str(), |addr| {
+            sha256(addr.as_bytes())
         })
     }
-    // verus-boundary 9b1c7bcf1f2b9f85eff5c49db39a90b02116c250af30c46e26abad97086ea689 Supply namespace and gate guards, inventory operations, target and bytes to reuse_original, original_owner and publish_automatic.
+    // verus-boundary 17123923c50e91bdbd982a16b2d3cf289df771ae959aeabc9473d988e4a6a486 Supply checked names and JSON to original_path, persist_json and published_receipt for exclusive publication.
+    pub fn immutable(&self, name: &str, v: &Value) -> Result<Receipt, String> {
+        relative_path(name)?;
+        let path = original_path(self.directory, name);
+        let saved = persist_json(
+            serde_json::to_vec_pretty(v).map_err(|error| error.to_string()),
+            true,
+            |bytes, immutable| self.publish_original(&path, bytes, Some(v), !immutable),
+        );
+        published_receipt(path, saved, |bytes| sha256(bytes))
+    }
+    // verus-boundary 3369ad9ea8e36dee4cb7f9c51136d3d02f9c7ddac7c8f7ce00bbbd2e1d7476fa Supply namespace and gate guards, inventory operations, target and bytes to reuse_original, original_owner and publish_automatic.
     fn publish_original(
         &self,
         path: &str,
@@ -4766,9 +4922,9 @@ impl Manager {
         reuse: bool,
     ) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
-        self._namespace.stable()?;
-        policy::with_pending(self._gate.lease.as_ref(), (), |lease| lease.stable())?;
-        let root = &self.inputs.policy.coordinator_root;
+        self.namespace.stable()?;
+        policy::with_pending(self.gate, (), |lease| lease.stable())?;
+        let root = self.root;
         let target = no_symlink_parents(root, path)?;
         policy::reuse_original(
             reuse,
@@ -4810,11 +4966,11 @@ impl Manager {
             },
         )
     }
-    // verus-boundary e62aaa6dc67b356ce53c396237cf8cafd0fd92cf5f618a90bb31595fdf93ff02 Hold the native reader while reconcile_file selects validated JSON reuse and dependency binding or exclusive publication.
-    fn immutable_reconciled(&self, name: &str, value: &Value) -> Result<Receipt, String> {
+    // verus-boundary 3a8ae0fda54b5ccb81c8837c2bd788d1b95b5845e706695c3c8673618e93af20 Hold the native reader while reconcile_file selects validated JSON reuse and dependency binding or exclusive publication.
+    pub fn immutable_reconciled(&self, name: &str, value: &Value) -> Result<Receipt, String> {
         use crate::verified_lifecycle as policy;
-        let path = format!("{}{name}", self.inputs.policy.state_directory);
-        let root = &self.inputs.policy.coordinator_root;
+        let path = original_path(self.directory, name);
+        let root = self.root;
         let physical = no_symlink_parents(root, &path)?;
         let _input = crate::retention::read_guard(root, &path)?;
         policy::reconcile_file(
@@ -4835,18 +4991,15 @@ impl Manager {
                         )
                     },
                 )?;
-                Ok(Receipt {
-                    path,
-                    sha256: sha256(&bytes),
-                })
+                published_receipt(path, Ok(bytes), |b| sha256(b))
             },
             || self.immutable(name, value),
         )
     }
-    // verus-boundary e54f6f229ac5b6580fe5b74a95d70853941a6ec1d4e329dc8ef35ea0aa85dfff Supply retained bytes, observed SHA-256 and the JSON input verifier to lifecycle_bytes.
-    fn receipt(&self, receipt: &Receipt) -> Result<Vec<u8>, String> {
+    // verus-boundary 2d75f6d3a8e2d8e30199ba07d018c0a5a9343acf96b03578fc9baa43923b9179 Supply retained bytes, observed SHA-256 and the JSON input verifier to lifecycle_bytes.
+    pub fn receipt(&self, receipt: &Receipt) -> Result<Vec<u8>, String> {
         let b = crate::recovery::state_bytes_for_consumer(
-            &self.inputs.policy.coordinator_root,
+            self.root,
             &receipt.path,
             Some(&self.original_role()?),
         )?;
@@ -4855,29 +5008,57 @@ impl Manager {
             self.verify_inputs(&json(bytes)?)
         })
     }
-    // verus-boundary 30d7db789b978123abb91573940014a3a3685f066153ead99827a86d074f18bc Serialize the coordinator path and receipt bytes through recovery::retained_input for the native JSON identity comparison.
+    // verus-boundary 0357b906969990eef754db0c45a7c0f2db12f50d1a44d50f5f7f5b7b845fcde8 Serialize the coordinator path and receipt bytes through recovery::retained_input for the native JSON identity comparison.
     fn retained_input(&self, path: &str, bytes: &[u8], format: &str) -> Value {
-        crate::recovery::retained_input(&self.inputs.policy.coordinator_root, path, bytes, format)
+        crate::recovery::retained_input(self.root, path, bytes, format)
     }
     /// Preserve partial/unsealed bytes independently of their mutable source.
-    // verus-boundary b2475cd0ecb86df913eae735fdead1ec87b944825e633ea847e30d77519fdf60 Derive the native content address, publish reusable bytes and serialize their retained input descriptor.
-    fn retain_bytes(&self, bytes: &[u8]) -> Result<Value, String> {
-        let path = format!(
-            "{}input-{}.bin",
-            self.inputs.policy.state_directory,
-            sha256(bytes)
-        );
-        self.publish_original(&path, bytes, None, true)?;
-        Ok(self.retained_input(&path, bytes, "bytes"))
-    }
-    // verus-boundary d39d631fc95269069e9cb45deae85c350d709ce7be0b9eb306e257785cac76b6 Supply the coordinator root and exact original role to the nested input verifier.
-    fn verify_inputs(&self, report: &Value) -> Result<(), String> {
-        crate::recovery::verify_inputs_for_consumer(
-            &self.inputs.policy.coordinator_root,
-            report,
-            Some(&self.original_role()?),
+    // verus-boundary 41ddb4823e56156262183046d60c0d6880f6256bf4e811d9943d1a6a37a387d1 Supply the digest, publisher and retained input serializer to retain_content.
+    pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value, String> {
+        retain_content(
+            self.directory,
+            &sha256(bytes),
+            bytes,
+            |path, content, reuse| self.publish_original(path, content, None, reuse),
+            |path, content, format| self.retained_input(path, content, format),
         )
     }
+    // verus-boundary e0edb65a7ba0af501d00fe6b69e35ecf3cd55c3fb04581533f25bdc91d0d5108 Use verify_scoped with the enrollment role and the native nested verifier at this root.
+    pub fn verify_inputs(&self, report: &Value) -> Result<(), String> {
+        verify_scoped(self.original_role(), |role| {
+            crate::recovery::verify_inputs_for_consumer(self.root, report, role)
+        })
+    }
+    // verus-boundary 291e57c4d8e546af2808cbf810bb2c7edfc9440d7250a3d56de201969997fd5b Serialize sealed_result, unsealed_result or absent_result selected by lifecycle_result and reconcile_file.
+    pub fn result_input(&self, path: &str, receipt: Option<&Receipt>) -> Result<Value, String> {
+        use crate::verified_lifecycle as policy;
+        let result = policy::lifecycle_result(
+            path,
+            receipt.map(|r| (r.path.as_str(), r)),
+            |r| {
+                sealed_result(
+                    r,
+                    self.receipt(r),
+                    |bytes| sha256(bytes),
+                    |bytes, format| self.retained_input(path, bytes, format),
+                )
+            },
+            || {
+                let physical = no_symlink_parents(self.root, path)?;
+                policy::reconcile_file(
+                    fs::read(physical)
+                        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+                    |bytes| unsealed_result(bytes, |b| sha256(b), |b| self.retain_bytes(b)),
+                    || Ok(absent_result()),
+                )
+            },
+        )?;
+        Ok(value!(result))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Manager {
     // verus-boundary edc7a538db7144a7e48f875d96ed5b27119b720711019a77f701ee1589813e67 Supply native owner paths, kernel identity and acquisition options to managed_lease.
     fn lease(&self, e: &Entry, exclusive: bool) -> Result<Option<Lease>, String> {
         crate::verified_lifecycle::managed_lease(
@@ -4894,7 +5075,7 @@ impl Manager {
             },
         )
     }
-    // verus-boundary 8c267e960c42318f5116671209c2eb261ea1337134e9fb4d467505081bdd835b Supply native use tokens, intent fields, retained receipt, history writes and process release to recover_entries, interrupted_use_binding and record_recovery.
+    // verus-boundary d0980eea8e5975d47b91188cfa9c2fcb7a3c9a8329a32d4560d25158ce794219 Supply native use tokens, intent fields, retained receipt, history writes and process release to recover_entries, interrupted_use_binding and record_recovery.
     fn reconcile_uses(&mut self, i: usize, lease: &Lease) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         lease.stable()?;
@@ -4922,8 +5103,8 @@ impl Manager {
                 }),
             )?;
             let path = format!("{}use-{token}.json", manager.inputs.policy.state_directory);
-            let original = manager.result_input(&path, None)?;
-            let receipt = manager.immutable_reconciled(&format!("interrupted-use-{token}.json"), &value!({
+            let original = manager.originals().result_input(&path, None)?;
+            let receipt = manager.originals().immutable_reconciled(&format!("interrupted-use-{token}.json"), &value!({
                 "schema":"chrono-worktree-interrupted-use/v2", "path":e.path, "token":token,
                 "intent":{"path":intent_path,"sha256":sha256(&intent_bytes)}, "original_result":original,
                 "state":"registered-consumers-quiescent", "command_outcome":"result-unavailable-unless-original-proves-it",
@@ -4963,34 +5144,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary 502c557a5023525992efbe8d581051ff198852aa07d53c0d1787870af22b4bb8 Serialize sealed or unsealed native inputs chosen by lifecycle_result and reconcile_file, preserving unknown unsealed outcomes.
-    fn result_input(&self, path: &str, receipt: Option<&Receipt>) -> Result<Value, String> {
-        use crate::verified_lifecycle as policy;
-        policy::lifecycle_result(
-            path,
-            receipt.map(|r| (r.path.as_str(), r)),
-            |r| {
-                let bytes = self.receipt(r)?;
-                Ok(
-                    value!({"presence":"present","sha256":sha256(&bytes),"input":self.retained_input(path, &bytes, "receipt"),"receipt":r}),
-                )
-            },
-            || {
-                let physical = no_symlink_parents(&self.inputs.policy.coordinator_root, path)?;
-                policy::reconcile_file(
-                    fs::read(physical)
-                        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
-                    |bytes| {
-                        Ok(
-                            value!({"presence":"present","sha256":sha256(&bytes),"input":self.retain_bytes(&bytes)?,"original_outcome":"unknown"}),
-                        )
-                    },
-                    || Ok(value!({"presence":"absent","original_outcome":"unknown"})),
-                )
-            },
-        )
-    }
-    // verus-boundary fabcb7c7f024c4ef020c85b49167365d8b97bb554d74692b54b20319cd9f027b Use reusable_release and expiry_check before cache intent publication and during native output disposal.
+    // verus-boundary 710e53aa44b3109cdbfd490c313f5e0d00ad154bd66afe65e659a89c6b4b325c Use reusable_release and expiry_check before cache intent publication and during native output disposal.
     fn execute_cache(
         &mut self,
         r: &mut Runner,
@@ -5076,14 +5230,14 @@ impl Manager {
             .last()
             .filter(|a| a.generation == owner.generation)
         {
-            let bytes = self.receipt(&prior.intent)?;
+            let bytes = self.originals().receipt(&prior.intent)?;
             let intent = json(&bytes)?;
             if intent["binding"] != binding {
                 return Err("interrupted cache disposal bindings changed; preserve original intent and work".into());
             }
-            report["prior_cache_attempt"] = value!({"intent":prior.intent,"intent_input":self.retained_input(&prior.intent.path, &bytes, "receipt"),"result":self.result_input(&prior.path, prior.receipt.as_ref())?});
+            report["prior_cache_attempt"] = value!({"intent":prior.intent,"intent_input":self.originals().retained_input(&prior.intent.path, &bytes, "receipt"),"result":self.originals().result_input(&prior.path, prior.receipt.as_ref())?});
         }
-        let intent = self.immutable(&format!("cache-intent-{token}.json"), &value!({"schema":"chrono-worktree-cache-intent/v2","binding":binding,"report_path":report["report_path"],"terminal_handoff":"not-claimed"}))?;
+        let intent = self.originals().immutable(&format!("cache-intent-{token}.json"), &value!({"schema":"chrono-worktree-cache-intent/v2","binding":binding,"report_path":report["report_path"],"terminal_handoff":"not-claimed"}))?;
         self.ledger.entries[i].cache_attempts.push(CacheAttempt {
             path: report["report_path"]
                 .as_str()
@@ -5125,7 +5279,7 @@ impl Manager {
             manager.check_entry(r, &e, &head, None)
         })
     }
-    // verus-boundary e9f885a6a8702451944de7514c43dc792f58005b9eb8b862775a1db232acd912 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
+    // verus-boundary 96ace0c972489ac7e064ce468f0718c1ae06dcb95649cd1ed462670eca4109e4 Supply native Git, artifact and ledger operations to finish_recovery, finish_error, finish_route, landing_pin, finish_artifact, previous_terminal and record_recovery.
     fn finish(
         &mut self,
         r: &mut Runner,
@@ -5166,7 +5320,7 @@ impl Manager {
             let owner = e.ownership.as_ref().ok_or("main cache ownership missing")?;
             let generation = cache_adoption::custody_generation(owner.generation)
                 .ok_or("main cache release generation overflow")?;
-            let receipt = self.immutable(
+            let receipt = self.originals().immutable(
                 &format!("main-release-{token}.json"),
                 &value!({
                     "schema":"chrono-main-cache-release/v1","path":target,"head":head,"report_path":report["report_path"],
@@ -5257,7 +5411,7 @@ impl Manager {
         } else {
             None
         };
-        let receipt=self.immutable(&format!("terminal-{token}.json"),&value!({
+        let receipt=self.originals().immutable(&format!("terminal-{token}.json"),&value!({
             "schema":"chrono-worktree-terminal/v1","path":target,"branch":e.current_branch(),"head":head,"attachment":e.attachment,
             "policy_sha256":self.policy_binding(&e)?.policy_sha256,"retained_ref":self.inputs.policy.retained_ref,"retained_commit":retained_commit,
             "dispose_evidence":dispose_evidence,"artifacts_only":artifacts_only,
@@ -5314,7 +5468,7 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary 10e3d0315c013b1457384a43c2bc3ef3da17863125cd56cb829805b92738feee Replay entries with select_drain, drain_target, idle_probe, drain_action, matching_effect and observed_cleanup_result on leased native records.
+    // verus-boundary bffb5d43fd9173978d47ef59ed483925a59c5028ad1340a4a7cef10c0628c3b1 Replay entries with select_drain, drain_target, idle_probe, drain_action, matching_effect and observed_cleanup_result on leased native records.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -5462,11 +5616,11 @@ impl Manager {
                         for name in ["cleanup", "terminal_receipt"] {
                             let receipt: Receipt = serde_json::from_value(observed[name].clone())
                                 .map_err(|e| e.to_string())?;
-                            manager.receipt(&receipt)?;
+                            manager.originals().receipt(&receipt)?;
                         }
                         let intent: Receipt = serde_json::from_value(observed["intent"].clone())
                             .map_err(|e| e.to_string())?;
-                        manager.receipt(&intent)?;
+                        manager.originals().receipt(&intent)?;
                         manager.check_absent_enrollment(
                             &e,
                             &r.inventory(&manager.inputs.policy.coordinator_root)?,
@@ -5641,7 +5795,7 @@ impl Manager {
                         let b = crate::recovery::state_bytes_for_consumer(
                             &root,
                             &path,
-                            Some(&manager.original_role()?),
+                            Some(&manager.originals().original_role()?),
                         )?;
                         let crate::verified_lifecycle::CleanupOutcome {
                             cache: cache_outcome,
@@ -5725,7 +5879,7 @@ impl Manager {
                         report["drain"].as_array_mut().unwrap().push(value!({
                             "path":e.path,"status":result["status"],"error":result["error"],
                             "receipt":{"path":path,"sha256":sha256(&b)},
-                            "input":manager.retained_input(&path, &b, "receipt")
+                            "input":manager.originals().retained_input(&path, &b, "receipt")
                         }));
                     }
                     Err(error) => {
@@ -5747,7 +5901,7 @@ impl Manager {
         )?;
         Ok(failures)
     }
-    // verus-boundary d11e400a2e0ea744a2547c9ae0dc2a60d38501942d4107782b46b9fd90656ea5 Project original intent, result and owner fields into cache_history_result before rotation.
+    // verus-boundary 12a5ac671debc784ddd5c9deda5b2c521c3e4faa5cbe6ea102f49376171c5928 Project original intent, result and owner fields into cache_history_result before rotation.
     fn verify_cache_history(
         &self,
         entry: &Entry,
@@ -5758,8 +5912,8 @@ impl Manager {
             .receipt
             .as_ref()
             .ok_or("cache history result missing")?;
-        let result = json(&self.receipt(receipt)?)?;
-        let intent = json(&self.receipt(&attempt.intent)?)?;
+        let result = json(&self.originals().receipt(receipt)?)?;
+        let intent = json(&self.originals().receipt(&attempt.intent)?)?;
         let binding = crate::verified_lifecycle::CacheHistoryBinding {
             receipt_matches: receipt.path == attempt.path,
             result_checkout_matches: result["destination"] == value!(entry.path),
@@ -5881,7 +6035,7 @@ impl Manager {
         }
         Ok(failures)
     }
-    // verus-boundary aff8d8f1084c69f3418942e9aa2b794d49c12d764b97ac6725b1b6b26bd6551e Replay serialized record sizes and apply exceeds_history, retire_history and terminal_history_result before durable replacement.
+    // verus-boundary 91866300448a074d40dbc57e41328652d0d97636c1575bad7eb0e6ad168260c6 Replay serialized record sizes and apply exceeds_history, retire_history and terminal_history_result before durable replacement.
     fn rotate_history(
         &mut self,
         r: &mut Runner,
@@ -5951,11 +6105,11 @@ impl Manager {
                     .last()
                     .and_then(|attempt| attempt.receipt.as_ref())
                     .ok_or("disposed history lacks its original cleanup result")?;
-                let original = json(&self.receipt(receipt)?)?;
+                let original = json(&self.originals().receipt(receipt)?)?;
                 let handoff = entry.terminal_handoff()?;
                 let inline = handoff.map(|facts| original["terminal_handoff"] == facts);
                 let original_matches = if inline.is_none() {
-                    let facts = json(&self.receipt(&terminal.receipt)?)?;
+                    let facts = json(&self.originals().receipt(&terminal.receipt)?)?;
                     facts["path"] == value!(entry.path)
                         && facts["attachment"] == value!(entry.attachment)
                         && facts["head"] == terminal.head
@@ -6068,7 +6222,7 @@ impl Manager {
         });
         self.save()
     }
-    // verus-boundary 466e9faf8511182f25bc76a5caca02cf9aa1e6356236cd506546df99ed89c82e Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
+    // verus-boundary 6aa0bbc1c014790a78c76d1e729c47f3d3312ab1d0764a438b20103348e82ad5 Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
     fn execute_entry(
         &mut self,
         r: &mut Runner,
@@ -6181,7 +6335,7 @@ impl Manager {
                     let tree = r.oid(&e.path, &format!("{}^{{tree}}", t.head))?;
                     let source = match (&prior.receipt, &interrupted) {
                         (Some(receipt), None) => {
-                            let original = json(&self.receipt(receipt)?)?;
+                            let original = json(&self.originals().receipt(receipt)?)?;
                             maintenance::release_reconciled(
                                 r,
                                 root,
@@ -6189,7 +6343,7 @@ impl Manager {
                                 &original,
                                 &t.head,
                                 &tree,
-                                || self.receipt(receipt).map(|_| ()),
+                                || self.originals().receipt(receipt).map(|_| ()),
                             )?;
                             value!(receipt)
                         }
@@ -6643,7 +6797,7 @@ impl ExplicitCleanup {
         Ok(())
     }
 
-    // verus-boundary ad6799070b7df8b94648e6b93ad2f1aab9b7b4992c133f967a90f6888272d31e Bind published bytes and pending owner through admitted_attempt and removal_action before changing the saved attempt.
+    // verus-boundary 3e11ae8be35d4add27588e23258bad82db525244b8f40a541a450f0e0eb5f739 Bind published bytes and pending owner through admitted_attempt and removal_action before changing the saved attempt.
     pub(crate) fn complete(self, result: &Value) -> Result<(), String> {
         let Self { mut manager, owner } = self;
         let Some((index, lease)) = owner else {
@@ -6654,7 +6808,7 @@ impl ExplicitCleanup {
             .as_str()
             .ok_or("missing explicit cleanup address")?;
         let root = &manager.inputs.policy.coordinator_root;
-        let role = manager.original_role()?;
+        let role = manager.originals().original_role()?;
         let _guard = crate::retention::consumer_read_guard(root, path, &role)?;
         let bytes = crate::recovery::state_bytes_for_consumer(root, path, Some(&role))?;
         if json(&bytes)? != *result {
@@ -6732,7 +6886,7 @@ fn mark_explicit_disposed(entry: &mut Entry, path: &str) -> Result<(), String> {
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d0cd0848a98ac3a019991fba50253b96e50294755efc3b1099b18aafc27db36d Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
+// verus-boundary 234c920c121f0619afd7ba031417fc307742dcea387bd1d968c75aa1db21bb86 Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -6893,7 +7047,7 @@ pub(crate) fn reconcile_explicit_cleanup(
     if binding == ExplicitRemovalBinding::Historical {
         // Older producers observed the Git attachment and the successful removal.
         // Keep that evidence distinct from a pre-removal physical inode binding.
-        let terminal_original = json(&manager.receipt(&terminal.receipt)?)?;
+        let terminal_original = json(&manager.originals().receipt(&terminal.receipt)?)?;
         if terminal_original["attachment"] != value!(entry.attachment)
             || terminal_original["path"] != value!(path)
             || terminal_original["head"] != head
@@ -7093,7 +7247,7 @@ fn verify_explicit_git_removal(
 
 /// Preserve the original producer report at the surviving anchor before admitting use/finish.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f9f6ca98fcc033e7404bf335d87420e86cc53c389d496a74053f7763ade46253 Supply native manager, enrollment and report fields to with_pending, seal_enrollment and sealed_birth and persist the resulting receipt.
+// verus-boundary 921570e3749860d3c0a6e2f8992127f16b847115b6363dd0a6887c4ee1718594 Supply native manager, enrollment and report fields to with_pending, seal_enrollment and sealed_birth and persist the resulting receipt.
 pub(crate) fn seal_birth(
     r: &mut Runner,
     root: &Path,
@@ -7123,7 +7277,9 @@ pub(crate) fn seal_birth(
                 report["branch_ref"].as_str(),
                 &entry.branch,
             )?;
-            let receipt = manager.immutable(&format!("birth-{token}.json"), report)?;
+            let receipt = manager
+                .originals()
+                .immutable(&format!("birth-{token}.json"), report)?;
             manager.ledger.entries[i].enrollment["sealed_receipt"] = value!(receipt);
             manager.ledger.entries[i].adopted_birth = fact;
             manager.save()
@@ -7132,7 +7288,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary abce70858712eedab11957ef01ec4b36596b97edd09dd4523dda6adef952812d Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary 4043cde570c935ade7e77f5d175f767acbaf4ef0cfb147011c9345480a449fe3 Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -7552,7 +7708,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         }
                         owner.cache_pending = true;
                         let owner = owner.clone();
-                        let intent = manager.immutable(&format!("use-intent-{token}.json"), &value!({"schema":"chrono-worktree-managed-use-intent/v2","path":target,"attachment":e.attachment,"lease_path":owner.path,"lease_id":owner.id,"operation":use_operation,"report_path":report["report_path"],"managed_process_original":report["managed_process_original"]}))?;
+                        let intent = manager.originals().immutable(&format!("use-intent-{token}.json"), &value!({"schema":"chrono-worktree-managed-use-intent/v2","path":target,"attachment":e.attachment,"lease_path":owner.path,"lease_id":owner.id,"operation":use_operation,"report_path":report["report_path"],"managed_process_original":report["managed_process_original"]}))?;
                         report["managed_use_intent"] = value!(intent);
                     }
                     manager.ledger.entries[i].enrollment["idle_observation"] = Value::Null;
@@ -7627,7 +7783,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         false,
                     )?;
                     manager.restore_absent_policy(r)?;
-                    let receipt=manager.immutable(&format!("use-{token}.json"),&value!({"schema":"chrono-worktree-managed-use-result/v1","path":target,"operation":use_operation,"report_path":report["report_path"],"process":report["managed_process"],"managed_process_original":report["managed_process_original"]}))?;
+                    let receipt=manager.originals().immutable(&format!("use-{token}.json"),&value!({"schema":"chrono-worktree-managed-use-result/v1","path":target,"operation":use_operation,"report_path":report["report_path"],"process":report["managed_process"],"managed_process_original":report["managed_process_original"]}))?;
                     report["managed_use_receipt"] = value!(receipt);
                     crate::recovery::bind_report_inputs(&coordinator, report)?;
                     let i = manager

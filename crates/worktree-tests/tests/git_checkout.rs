@@ -16403,3 +16403,211 @@ fn original_protection_prunes_before_admission_and_preserves_the_first_error() {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn immutable_originals_bind_the_published_bytes_and_reconcile_without_overwrite() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let directory = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(directory)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory,
+        scope: root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let name = "use.json";
+    let path = format!("{directory}{name}");
+    let file = root.join(&path);
+    let value = json!({"status":"held"});
+    let raw = b"{\n  \"status\": \"held\"\n}\n";
+    assert!(store.immutable("../escape", &value).is_err());
+    assert_eq!(fs::read_dir(root.join(directory)).unwrap().count(), 0);
+    let receipt = store.immutable(name, &value).unwrap();
+    assert_eq!(
+        json!(&receipt),
+        json!({"path":path,"sha256":hex::encode(Sha256::digest(raw))})
+    );
+    assert_eq!(store.receipt(&receipt).unwrap(), raw);
+    assert!(store.immutable(name, &value).is_err());
+    assert_eq!(fs::read(&file).unwrap(), raw);
+    let compact = br#"{"status":"held"}"#;
+    fs::write(&file, compact).unwrap();
+    assert_eq!(
+        store.receipt(&receipt).unwrap_err(),
+        "original lifecycle receipt changed"
+    );
+    let reused = store.immutable_reconciled(name, &value).unwrap();
+    assert_eq!(store.receipt(&reused).unwrap(), compact);
+    assert_eq!(
+        json!(&reused)["sha256"],
+        hex::encode(Sha256::digest(compact))
+    );
+    assert_eq!(
+        store
+            .immutable_reconciled(name, &json!(null))
+            .err()
+            .unwrap(),
+        "interrupted use reconciliation receipt changed"
+    );
+    assert_eq!(fs::read(&file).unwrap(), compact);
+    fs::write(&file, b"{").unwrap();
+    assert!(store.immutable_reconciled(name, &value).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"{");
+    fs::remove_file(&file).unwrap();
+    let reconstructed = store.immutable_reconciled(name, &value).unwrap();
+    assert_eq!(store.receipt(&reconstructed).unwrap(), raw);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unsealed_results_preserve_unknown_and_refuse_a_changed_content_address() {
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let directory = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(directory)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory,
+        scope: root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let path = ".chrono-harness/state/result";
+    let file = root.join(path);
+    assert_eq!(
+        store.result_input(path, None).unwrap(),
+        json!({"presence":"absent","original_outcome":"unknown"})
+    );
+    fs::create_dir(&file).unwrap();
+    assert_eq!(
+        store.result_input(path, None).unwrap_err(),
+        fs::read(&file).unwrap_err().to_string()
+    );
+    fs::remove_dir(&file).unwrap();
+    symlink(root.join("outside"), &file).unwrap();
+    assert!(
+        store
+            .result_input(path, None)
+            .unwrap_err()
+            .starts_with("symlink path is not allowed:")
+    );
+    fs::remove_file(&file).unwrap();
+    for raw in [&b"\xff\0partial"[..], &br#"{"exit_code":0}"#[..], &b""[..]] {
+        fs::write(&file, raw).unwrap();
+        let hash = hex::encode(Sha256::digest(raw));
+        let address = format!("{directory}input-{hash}.bin");
+        let kept = root.join(&address);
+        let input = json!({"schema":"chrono-worktree-retained-input/v1","source_root":root,
+            "path":address,"format":"bytes","byte_length":raw.len(),"sha256":hash});
+        assert_eq!(
+            store.result_input(path, None).unwrap(),
+            json!({"presence":"present",
+            "original_outcome":"unknown","input":input,"sha256":hash})
+        );
+        let inode = fs::metadata(&kept).unwrap().ino();
+        assert_eq!(store.retain_bytes(raw).unwrap(), input);
+        assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+        fs::write(&file, b"changed source").unwrap();
+        assert_eq!(policy::retained_bytes(root, &input).unwrap(), raw);
+        fs::write(&kept, b"foreign").unwrap();
+        assert_eq!(
+            store.retain_bytes(raw).unwrap_err(),
+            "retained lifecycle input changed"
+        );
+        assert_eq!(fs::read(&kept).unwrap(), b"foreign");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sealed_results_verify_nested_inputs_and_stop_before_publication_on_lease_loss() {
+    use serde_json::json;
+    use std::{os::unix::ffi::OsStrExt, path::Path};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let directory = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(directory)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let gate = policy::Lease::acquire(&root.join("gate"), None, true, true, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory,
+        scope: root,
+        namespace: &namespace,
+        gate: Some(&gate),
+    };
+    let leaf = store.retain_bytes(b"partial").unwrap();
+    let report = json!({"terminal_input":leaf});
+    let path = ".chrono-harness/state/cache.json";
+    let receipt = store.immutable("cache.json", &report).unwrap();
+    let raw = fs::read(root.join(path)).unwrap();
+    let hash = hex::encode(Sha256::digest(&raw));
+    assert_eq!(
+        store.result_input(path, Some(&receipt)).unwrap(),
+        json!({
+            "presence":"present","sha256":hash,"receipt":receipt,
+            "input":{"schema":"chrono-worktree-retained-input/v1","source_root":root,"path":path,
+                "sha256":hash,"format":"receipt","byte_length":raw.len()}
+        })
+    );
+    let invalid = Path::new(std::ffi::OsStr::from_bytes(b"\xff"));
+    let bad_scope = policy::LifecycleOriginals {
+        scope: invalid,
+        ..store
+    };
+    assert_eq!(
+        bad_scope.verify_inputs(&json!({})).unwrap_err(),
+        "enrollment address UTF-8"
+    );
+    let kept = root.join(leaf["path"].as_str().unwrap());
+    fs::write(&kept, b"changed").unwrap();
+    assert_eq!(
+        store.result_input(path, Some(&receipt)).unwrap_err(),
+        "original lifecycle receipt changed: retained input mismatch"
+    );
+    fs::remove_file(&kept).unwrap();
+    assert_eq!(
+        store.result_input(path, Some(&receipt)).unwrap_err(),
+        fs::read(&kept).unwrap_err().to_string()
+    );
+    fs::write(root.join(path), b"{").unwrap();
+    assert_eq!(
+        store.result_input(path, Some(&receipt)).unwrap_err(),
+        "original lifecycle receipt changed"
+    );
+    assert_eq!(
+        store.result_input("other", Some(&receipt)).unwrap_err(),
+        "original lifecycle result path changed"
+    );
+    fs::rename(root.join("gate"), root.join("old-gate")).unwrap();
+    fs::write(root.join("gate"), b"replacement").unwrap();
+    assert_eq!(
+        store.immutable("blocked", &report).err().unwrap(),
+        "held ownership lease identity changed"
+    );
+    fs::remove_file(root.join("namespace")).unwrap();
+    assert_eq!(
+        store.retain_bytes(b"missing namespace").unwrap_err(),
+        fs::symlink_metadata(root.join("namespace"))
+            .unwrap_err()
+            .to_string()
+    );
+    assert_eq!(fs::read_dir(root.join(directory)).unwrap().count(), 1);
+    assert_eq!(fs::read(root.join(path)).unwrap(), b"{");
+}

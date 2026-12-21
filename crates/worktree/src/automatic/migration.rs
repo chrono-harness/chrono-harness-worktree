@@ -374,7 +374,7 @@ impl Manager {
         })
     }
 
-    // verus-boundary 7fbae1584ab618acf5aae50fc9fcbad55e8d2857a52e522dc4ba754ac50697eb JSON receipts, birth identity and map equality feed replay_entries and migration_receipt.
+    // verus-boundary 6edbaf68d152caf2b4cd11292c33fc661878746da1bbef42ed7806d4145fb8c0 JSON receipts, birth identity and map equality feed replay_entries and migration_receipt.
     pub(super) fn policy_binding(&self, e: &Entry) -> Result<PolicyBinding, String> {
         if let Some(binding) = &e.adopted_policy {
             if policy_state_conflict(true, !e.policy_migrations.is_empty()) {
@@ -397,7 +397,7 @@ impl Manager {
             binding,
             e.policy_migrations.len(),
             |binding, i| {
-                let report = json(&self.receipt(&e.policy_migrations[i])?)?;
+                let report = json(&self.originals().receipt(&e.policy_migrations[i])?)?;
                 if !migration_receipt(
                     report["schema"].as_str().unwrap_or_default(),
                     report["binding"] == Self::birth_binding(e),
@@ -514,7 +514,7 @@ impl Manager {
         Ok(retained)
     }
 
-    // verus-boundary f6e97b2e2c5e47b7f75c08244a783d220a56e65f6cd8a379821b09e2fa6b9bfa Git, registration, leases and ledger IO for checkout_change, settle_migration, publish_adoption and record_recovery.
+    // verus-boundary e0f451d090331f301a71c31d0191e61fa056ec3eb3941e182dfe024a7fd662aa Git, registration, leases and ledger IO for checkout_change, settle_migration, publish_adoption and record_recovery.
     pub(super) fn migrate(
         &mut self,
         r: &mut Runner,
@@ -697,7 +697,7 @@ impl Manager {
                 "policy-migration-{}.json",
                 crate::document::digest(&record)?
             );
-            Some(self.immutable_reconciled(&name, &record)?)
+            Some(self.originals().immutable_reconciled(&name, &record)?)
         } else {
             None
         };
