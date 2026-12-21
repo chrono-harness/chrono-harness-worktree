@@ -1568,8 +1568,8 @@ pub(crate) fn execute(
     finish_creation(keep_locked, || unlock(r, source, path, &branch_ref, &base))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6da95a5fc0157cdd3a72988a516f2af9e469412c92753ad4227eb95a4592f12 Supply the resolved config and FILEMAP JSON to registered_policy_inputs.
-pub(crate) fn registered_policy(
+// verus-boundary 88838a0936a8aacd01633850d589d532cb01522316fc24c9f76e199d9cd3e406 Supply the resolved config and FILEMAP JSON to registered_policy_inputs.
+pub fn registered_policy(
     registrations: &Registrations,
     policy: &str,
     report_directory: &str,
@@ -1908,8 +1908,8 @@ pub(crate) fn with_report_for_consumer<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dc019e4844a03f61a964f356bb29fd0f3c6df0b24ae292f9d7de0ba9594ee2bf Request current policy from fixed_registrations with the caller's fixed commit.
-pub(crate) fn registrations(
+// verus-boundary fa3f0acee67c900ae2a339fd4be67d319ebefd1ba73f43799144136ede538c48 Request current policy from fixed_registrations with the caller's fixed commit.
+pub fn registrations(
     r: &mut Runner,
     root: &Path,
     head: &str,
@@ -1919,7 +1919,7 @@ pub(crate) fn registrations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 02da8b9c7774c390d08f1c58a9d290cff3f0472fc9505bd993c892b12550b10c Use replay_entries and need_registry on registered roles and sibling paths. Native client reads blobs and computes the digest.
+// verus-boundary 26f2475511c535eefaeb55f0e965ccb5b2825ffc1d39ff8909bd814e437cc535 Use registered to request sibling paths, replay_entries and need_registry for roles. Git reads and the digest are native.
 pub(crate) fn fixed_registrations(
     r: &mut Runner,
     root: &Path,
@@ -1944,7 +1944,7 @@ pub(crate) fn fixed_registrations(
             }
             Ok::<_, String>(pending)
         })?;
-    if matches!(client.as_ref(), crate::registration::Client::Registered(_)) {
+    if client.registered().is_some() {
         let filemap = values[&resolved.selected]["registries"]["filemap"]
             .as_str()
             .ok_or("missing filemap registry")?;

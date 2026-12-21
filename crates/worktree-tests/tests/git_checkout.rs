@@ -4385,6 +4385,19 @@ fn selected_host_document_validates_every_platform_before_reading_the_target() {
     let (result, reads) = select(selector.clone(), v5.clone(), false);
     assert_eq!(result.unwrap(), target);
     assert_eq!(reads, [entry, target]);
+    let historical =
+        json!({"schema_version":4,"artifacts":[{"path":"historical/","tracked":false}]});
+    let resolved = policy::read_policy(entry, true, |path| {
+        let document = if path == entry {
+            &selector
+        } else {
+            assert_eq!(path, target);
+            &historical
+        };
+        Ok(serde_json::to_vec(document).unwrap())
+    })
+    .unwrap();
+    assert_eq!(resolved.into_selected().unwrap(), historical);
     for invalid in [
         json!(null),
         json!({"schema":null}),
@@ -4581,6 +4594,165 @@ fn local_admission_and_prepared_original_fallback_are_fail_closed() {
         policy::retain_prepared("path", Ok(false), || Ok(())),
         Ok("path".into())
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let entry = ".chrono-harness/config.json";
+    let selected = ".chrono-harness/local.json";
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let selector = json!({"schema":"chrono-git-configs/v1","platforms":{(platform):selected}});
+    let config = json!({"schema_version":5,
+        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
+        "artifacts":[{"path":"reports/","tracked":false}]});
+    let projects = json!({"projects":[{"id":"worktree"}]});
+    let workflow = json!({"target_branch":"dev"});
+    let raw = json!({"files":[{"path":"local"}]});
+    let effective = json!({"files":[{"path":"expanded"}]});
+    let head = "a".repeat(64);
+    let historical = "b".repeat(64);
+    let missing = "c".repeat(64);
+    let mut documents = json!({(entry):selector,(selected):config});
+    let (mut check, mut headers, mut input, mut data) =
+        (String::new(), String::new(), String::new(), String::new());
+    for (name, doc) in [
+        ("judges", &json!({})),
+        ("projects", &projects),
+        ("files", &raw),
+        ("workflow", &workflow),
+    ] {
+        let bytes = doc.to_string();
+        let oid = hex::encode(Sha256::digest(format!("blob {}\0{bytes}", bytes.len())));
+        let header = format!("{oid} blob {}\n", bytes.len());
+        check.push_str(&format!("{head}:{name}\n"));
+        headers.push_str(&header);
+        input.push_str(&format!("{oid}\n"));
+        data.push_str(&format!("{header}{bytes}\n"));
+        documents[name] = doc.clone();
+    }
+    let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
+    for reply in [None, Some(selected), Some(entry)] {
+        let mut settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,
+            "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+            "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":"reports/"});
+        let mut plan = vec![
+            step(&["--version"], "", "git version 2.49.0\n"),
+            step(
+                &["--no-replace-objects", "show", &format!("{head}:{entry}")],
+                "",
+                &selector.to_string(),
+            ),
+            step(
+                &[
+                    "--no-replace-objects",
+                    "show",
+                    &format!("{head}:{selected}"),
+                ],
+                "",
+                &config.to_string(),
+            ),
+        ];
+        if reply.is_none() {
+            let old = step(
+                &[
+                    "--no-replace-objects",
+                    "show",
+                    &format!("{historical}:{entry}"),
+                ],
+                "",
+                r#"{"schema_version":4}"#,
+            );
+            let mut absent = step(
+                &[
+                    "--no-replace-objects",
+                    "show",
+                    &format!("{missing}:{entry}"),
+                ],
+                "",
+                "",
+            );
+            absent["exit"] = json!(128);
+            absent["stderr"] = json!("missing policy");
+            plan.splice(1..1, [old, absent]);
+        }
+        if reply.is_some() {
+            settings["registration_program"] = json!(git);
+            plan.push(step(
+                &[
+                    "--no-replace-objects",
+                    "ls-tree",
+                    "-rz",
+                    "--full-tree",
+                    &head,
+                ],
+                "",
+                "",
+            ));
+        }
+        plan.push(step(
+            &["--no-replace-objects", "cat-file", "--batch-check"],
+            &check,
+            &headers,
+        ));
+        plan.push(step(
+            &["--no-replace-objects", "cat-file", "--batch"],
+            &input,
+            &data,
+        ));
+        if let Some(path) = reply {
+            plan.push(step(
+                &["worktree-inputs-v1"],
+                &json!({"operation":"snapshot","entry":entry,"documents":documents}).to_string(),
+                &json!({"effective_config":path,"filemap":effective}).to_string(),
+            ));
+        }
+        fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        fs::write(root.join("git-trace"), []).unwrap();
+        let report = policy::with_report(&root,".chrono-harness/worktree.json",
+            serde_json::from_value(settings.clone()).unwrap(), &serde_json::to_vec(&settings).unwrap(),
+            "inspect","observed", |runner, _, _| {
+                if reply.is_none() {
+                    assert_eq!(policy::registrations(runner,&root,&historical,entry).err().unwrap(),
+                        format!("{entry}: expected direct host schema_version 5 (3/4 only as historical data), got 4"));
+                    assert_eq!(policy::registrations(runner,&root,&missing,entry).err().unwrap(),
+                        "Git show exited 128: missing policy");
+                }
+                let result = policy::registrations(runner,&root,&head,entry);
+                if reply == Some(entry) {
+                    assert_eq!(result.err().unwrap(), "registration and worktree selected different fixed policies");
+                    return Ok(());
+                }
+                let (snapshot,digest) = result?;
+                assert_eq!(digest, policy::digest(&documents)?);
+                assert_eq!(snapshot.entry_path(),entry);
+                assert_eq!(snapshot.config(),&config);
+                assert_eq!(snapshot.projects(),&projects);
+                assert_eq!(snapshot.workflow(),&workflow);
+                let (map, accepted, rejected) = if reply.is_some() {
+                    (&effective,"expanded","local")
+                } else { (&raw,"local","expanded") };
+                assert_eq!(snapshot.filemap(),map);
+                policy::registered_policy(&snapshot,accepted,"reports/start/")?;
+                assert_eq!(policy::registered_policy(&snapshot,rejected,"elsewhere/").unwrap_err(),
+                    "worktree configuration is not explicitly registered in FILEMAP");
+                assert_eq!(policy::registered_policy(&snapshot,accepted,"reports-other/").unwrap_err(),
+                    "worktree report directory lacks a registered untracked artifact owner");
+                Ok(())
+            }).unwrap();
+        assert_eq!(report["status"], "observed", "{report}");
+        assert_eq!(
+            fs::read_to_string(root.join("git-trace"))
+                .unwrap()
+                .lines()
+                .count(),
+            plan.len()
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
