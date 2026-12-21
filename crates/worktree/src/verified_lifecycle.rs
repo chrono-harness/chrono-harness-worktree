@@ -480,10 +480,15 @@ mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_cleanup::{
-    Selection, allocation_queue, bare_directories, bare_fields, check_retained, cleanup_modes,
-    cleanup_policy, cleanup_request, complete_round, event_candidate, event_identity, event_name,
-    event_pass, finish_events, host_argument, name_batch, name_outcome, open_queue,
-    physical_directory, prepare_retained, request_id, round_items, saved_ancestry, submit_request,
+    Selection, age_retention, allocation_queue, bare_directories, bare_fields, blob_count,
+    check_retained, cleanup_modes, cleanup_policy, cleanup_request, complete_round,
+    confirm_removal, custody_identity, event_candidate, event_identity, event_name, event_pass,
+    finish_events, host_argument, ignored_mode, intent_matches, lane_action, lane_dispatch,
+    lane_request, legacy_request, metadata_copy, move_residue, name_batch, name_outcome,
+    observation_limit, open_queue, physical_directory, prepare_retained, preserve_residue,
+    preview_admin, preview_item, preview_or_store, receipt_error, recorded_removal, recovery_path,
+    request_id, round_items, saved_ancestry, source_status, stored_tree, submit_request,
+    tree_insert, unchanged_source, unfinished, unregister_checkout, verify_ignored_ref,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]

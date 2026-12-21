@@ -737,6 +737,627 @@ pub fn check_retained<F>(symbolic:i32,expected:&str,resolve:F) -> (out:Result<()
     Ok(())
 }
 
+/// A retained tree accepts only unique leaves. The native map supplies
+/// the component split and the previous entry, if any.
+pub fn tree_insert<S,T,D,L>(state:S, split:Option<T>, descend:D, leaf:L)
+    -> (out:Result<(),String>)
+    where D:FnOnce(S,T)->Result<(),String>, L:FnOnce(S)->bool,
+    requires match split { Some(t)=>descend.requires((state,t)), None=>leaf.requires((state,)) },
+    ensures match split {
+        Some(t)=>descend.ensures((state,t),out),
+        None=>match out {
+            Ok(())=>leaf.ensures((state,),false),
+            Err(e)=>leaf.ensures((state,),true) && e@=="duplicate retained file"@,
+        },
+    },
+{
+    if let Some(parts)=split { return descend(state,parts); }
+    if leaf(state) { return Err("duplicate retained file".to_string()); }
+    Ok(())
+}
+
+pub fn stored_tree<T:Copy,F>(exit:i32,stderr:&str,oid:T,validate:F) -> (out:Result<T,String>)
+    where F:FnOnce(T)->Result<(),String>,
+    requires exit==0 ==> validate.requires((oid,)),
+    ensures if exit!=0 { out.is_err() && out->Err_0@=="could not store retained file tree: "@+stderr@ }
+        else { match out {
+            Ok(id)=>id==oid && validate.ensures((oid,),Ok(())),
+            Err(e)=>validate.ensures((oid,),Err(e)),
+        }},
+{
+    if exit!=0 {
+        let mut message="could not store retained file tree: ".to_string();
+        message.push_str(stderr);
+        return Err(message);
+    }
+    validate(oid)?;
+    Ok(oid)
+}
+
+pub fn ignored_mode<F>(name:&str,declared:bool,stat:F) -> (out:Result<&'static str,String>)
+    where F:FnOnce()->Result<(bool,u32),String>,
+    requires declared ==> stat.requires(()),
+    ensures if !declared {
+        out.is_err() && out->Err_0@=="ignored file requires preservation in the checkout: "@+name@
+    } else {
+        (out.is_err() && stat.ensures((),Err(out->Err_0))) ||
+        exists|regular:bool,mode:u32| #[trigger] stat.ensures((),Ok((regular,mode))) &&
+            if !regular { out.is_err() && out->Err_0@=="ignored path needs its original checkout: "@+name@ }
+            else { out.is_ok() && out->Ok_0@==if mode & 0o111u32 != 0 { "100755"@ } else { "100644"@ } }
+    },
+{
+    if !declared {
+        let mut message="ignored file requires preservation in the checkout: ".to_string();
+        message.push_str(name);
+        return Err(message);
+    }
+    let (regular,mode)=stat()?;
+    if !regular {
+        let mut message="ignored path needs its original checkout: ".to_string();
+        message.push_str(name);
+        return Err(message);
+    }
+    if mode & 0o111u32 != 0 { Ok("100755") } else { Ok("100644") }
+}
+
+pub fn custody_ready<S,F>(state:S,exists:bool,init:F) -> (out:Result<S,String>)
+    where F:FnOnce(S)->Result<S,String>,
+    requires !exists ==> init.requires((state,)),
+    ensures if exists { out==Ok(state) } else { init.ensures((state,),out) },
+{
+    if !exists { init(state) } else { Ok(state) }
+}
+
+pub fn custody_identity<F>(own:bool,bare:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires own ==> bare.requires(()),
+    ensures match out {
+        Ok(())=>own && bare.ensures((),Ok(true)),
+        Err(e)=>(own && bare.ensures((),Err(e))) ||
+            (e@=="ignored custody must be its own bare local repository"@ && (!own || bare.ensures((),Ok(false)))),
+    },
+{
+    if !own || !bare()? { return Err("ignored custody must be its own bare local repository".to_string()); }
+    Ok(())
+}
+
+pub fn blob_count(paths:usize,ids:usize) -> (out:Result<(),String>)
+    ensures if paths==ids { out==Ok(()) } else { out.is_err() && out->Err_0@=="ignored blob count mismatch"@ },
+{
+    if paths!=ids { return Err("ignored blob count mismatch".to_string()); }
+    Ok(())
+}
+
+pub fn metadata_copy<F,D>(directory:bool,regular:bool,copy:F,descend:D) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,D:FnOnce()->Result<(),String>,
+    requires directory ==> descend.requires(()), !directory && regular ==> copy.requires(()),
+    ensures if directory { descend.ensures((),out) } else if regular { copy.ensures((),out) }
+        else { out.is_err() && out->Err_0@=="checkout metadata contains a non-regular path"@ },
+{
+    if directory { return descend(); }
+    if regular { return copy(); }
+    Err("checkout metadata contains a non-regular path".to_string())
+}
+
+pub fn unique_backlink<T>(mut matches:Vec<T>) -> (out:Option<T>)
+    ensures out==if matches.len()==1 {Some(matches@[0])} else {None},
+{
+    if matches.len()==1 { matches.pop() } else { None }
+}
+
+/// Distinguish absence from lookup failure and a non-directory replacement.
+pub fn recovery_path(observed:Result<bool,(bool,String)>)
+    -> (out:Result<Option<bool>,String>)
+    ensures out==match observed {
+        Ok(true)=>Ok(Some(true)), Ok(false)=>Ok(None),
+        Err((true,_))=>Ok(Some(false)), Err((false,e))=>Err(e),
+    },
+{
+    match observed {
+        Ok(true)=>Ok(Some(true)), Ok(false)=>Ok(None),
+        Err((true,_))=>Ok(Some(false)), Err((false,e))=>Err(e),
+    }
+}
+
+pub fn intent_matches<R,C>(same:bool,residue:bool,registration:R,checkout:C)
+    -> (out:Result<bool,String>)
+    where R:FnOnce()->Result<bool,String>,C:FnOnce()->Result<bool,String>,
+    requires same ==> registration.requires(()), same && residue ==> checkout.requires(()),
+    ensures if !same { out==Ok(false) } else {
+        (out.is_err() && registration.ensures((),Err(out->Err_0))) ||
+        (out==Ok(false) && registration.ensures((),Ok(false))) ||
+        (registration.ensures((),Ok(true)) && if residue { checkout.ensures((),out) } else { out==Ok(true) })
+    },
+{
+    if !same || !registration()? { return Ok(false); }
+    if residue { checkout() } else { Ok(true) }
+}
+
+pub fn recovery_branch(branch:Option<&str>,local:bool,exit:i32,observed:&str,detached:bool)
+    -> (out:Option<bool>)
+    ensures out==match branch {
+        Some(b)=>if exit==0 && local && observed@==b@ { Some(false) } else { None },
+        None=>if exit==1 && detached { Some(true) } else { None },
+    },
+{
+    match branch {
+        Some(b) if exit==0 && local && observed==b=>Some(false),
+        None if exit==1 && detached=>Some(true),
+        _=>None,
+    }
+}
+
+pub fn verify_ignored_ref(actual:&str,expected:&str) -> (out:Result<(),String>)
+    ensures if actual@==expected@ { out==Ok(()) }
+        else { out.is_err() && out->Err_0@=="ignored tree retention changed"@ },
+{
+    if actual!=expected { return Err("ignored tree retention changed".to_string()); }
+    Ok(())
+}
+
+/// A successful copy alone never authorizes moving the original checkout.
+pub fn preserve_residue<C,R,L,H,M>(residue:bool,copy:C,current:R,coordinator:L,holder:H,relocate:M)
+    -> (out:Result<(),String>)
+    where C:FnOnce()->Result<(),String>, R:FnOnce()->Result<bool,String>,
+        L:FnOnce()->Result<(),String>, H:FnOnce()->Result<(),String>, M:FnOnce()->Result<(),String>,
+    requires copy.requires(()),current.requires(()),coordinator.requires(()),holder.requires(()),
+        residue ==> relocate.requires(()),
+    ensures
+        (out.is_err() && copy.ensures((),out)) ||
+        (copy.ensures((),Ok(())) && (
+            (out.is_err() && (current.ensures((),Err(out->Err_0)) ||
+                (current.ensures((),Ok(false)) && out->Err_0@=="registration changed during metadata preservation"@))) ||
+            (current.ensures((),Ok(true)) && (
+                (out.is_err() && coordinator.ensures((),out)) ||
+                (coordinator.ensures((),Ok(())) && (
+                    (out.is_err() && holder.ensures((),out)) ||
+                    (holder.ensures((),Ok(())) && if residue { relocate.ensures((),out) } else { out==Ok(()) })
+                ))
+            ))
+        )),
+{
+    copy()?;
+    if !current()? { return Err("registration changed during metadata preservation".to_string()); }
+    coordinator()?;
+    holder()?;
+    if residue { relocate()?; }
+    Ok(())
+}
+
+pub fn move_residue<I,M>(missing:bool,identity:I,rename:M) -> (out:Result<(),String>)
+    where I:FnOnce()->Result<bool,String>, M:FnOnce()->Result<(),String>,
+    requires missing ==> identity.requires(()) && rename.requires(()),
+    ensures (!missing && out.is_err() && out->Err_0@=="checkout changed before preservation"@) ||
+        (missing && ((out.is_err() && identity.ensures((),Err(out->Err_0))) ||
+            (identity.ensures((),Ok(false)) && out.is_err() && out->Err_0@=="checkout changed before preservation"@) ||
+            (identity.ensures((),Ok(true)) && rename.ensures((),out)))),
+{
+    if !missing || !identity()? { return Err("checkout changed before preservation".to_string()); }
+    rename()
+}
+
+pub fn removal_gate(recovery:bool,eligible:bool,leased:bool,attached:bool,pending:bool)
+    -> (out:Result<(),String>)
+    ensures if eligible && leased && attached && !pending { out==Ok(()) }
+        else { out.is_err() && out->Err_0@==if recovery {
+            "checkout or registration changed before unregistering"@
+        } else { "pending source, changed lease or changed attachment"@ } },
+{
+    if host_removal_allowed(eligible,leased,attached,pending) { return Ok(()); }
+    if recovery { Err("checkout or registration changed before unregistering".to_string()) }
+    else { Err("pending source, changed lease or changed attachment".to_string()) }
+}
+
+pub fn confirm_removal<S,I,R>(state:S,recovery:bool,present_path:bool,registered:I,retained:R)
+    -> (out:Result<(),String>)
+    where I:FnOnce(S)->Result<(S,bool),String>,R:FnOnce(S)->Result<bool,String>,
+    requires !present_path ==> registered.requires((state,)), forall|s:S| retained.requires((s,)),
+    ensures
+        match out {
+            Ok(())=>!present_path && exists|s:S| #[trigger] registered.ensures((state,),Ok((s,false))) && retained.ensures((s,),Ok(true)),
+            Err(e)=>(!present_path && (registered.ensures((state,),Err(e)) ||
+                exists|s:S| #[trigger] registered.ensures((state,),Ok((s,false))) && retained.ensures((s,),Err(e)))) ||
+                (e@==(if recovery { "registration recovery could not be confirmed"@ }
+                    else { "removal or retained branch could not be confirmed"@ }) &&
+                (present_path || (exists|s:S| #[trigger] registered.ensures((state,),Ok((s,true)))) ||
+                    (exists|s:S| #[trigger] registered.ensures((state,),Ok((s,false))) && retained.ensures((s,),Ok(false))))),
+        },
+{
+    if !present_path {
+        let (next,present)=registered(state)?;
+        if !present && retained(next)? { return Ok(()); }
+    }
+    if recovery { Err("registration recovery could not be confirmed".to_string()) }
+    else { Err("removal or retained branch could not be confirmed".to_string()) }
+}
+
+pub enum RemovalRoute { Live, Recover, Keep(&'static str) }
+
+pub fn removal_route(registered:bool,nested:bool,locked:bool,prunable:bool,named:bool)
+    -> (out:Result<RemovalRoute,String>)
+    ensures if !registered || nested { out.is_err() && out->Err_0@=="registration changed or contains a nested checkout"@ }
+        else if locked { out==Ok(RemovalRoute::Keep("locked registration")) }
+        else if prunable && named { out==Ok(RemovalRoute::Recover) }
+        else if prunable { out==Ok(RemovalRoute::Keep("prunable registration requires named recovery")) }
+        else { out==Ok(RemovalRoute::Live) },
+{
+    if !registered || nested { return Err("registration changed or contains a nested checkout".to_string()); }
+    if locked { return Ok(RemovalRoute::Keep("locked registration")); }
+    if !prunable { return Ok(RemovalRoute::Live); }
+    if named { Ok(RemovalRoute::Recover) }
+    else { Ok(RemovalRoute::Keep("prunable registration requires named recovery")) }
+}
+
+#[verifier::prophetic]
+pub open spec fn first_marker<F:Fn(&str)->Result<bool,String>>(names:Seq<&str>,observe:F,result:Result<bool,String>,name:Option<&str>) -> bool {
+    exists|k:usize| k<names.len() && (name.is_some() ==> name==Some(names[k as int])) &&
+        #[trigger] observe.ensures((names[k as int],),result) &&
+        forall|j:usize| j<k ==> observe.ensures((names[j as int],),Ok(false))
+}
+
+pub fn unfinished<'a,F:Fn(&str)->Result<bool,String>>(names:&[&'a str],observe:F)
+    -> (out:Result<Option<&'a str>,String>)
+    requires forall|s:&str| observe.requires((s,)),
+    ensures match out {
+        Ok(None)=>forall|i:usize| i<names.len() ==> observe.ensures((names@[i as int],),Ok(false)),
+        Ok(Some(name))=>first_marker(names@,observe,Ok(true),Some(name)),
+        Err(e)=>first_marker(names@,observe,Err(e),None),
+    },
+{
+    let mut i=0usize;
+    while i<names.len()
+        invariant i<=names.len(),forall|s:&str| observe.requires((s,)),
+            forall|j:usize| j<i ==> observe.ensures((names@[j as int],),Ok(false)),
+        decreases names.len()-i,
+    {
+        let observation=observe(names[i]);
+        assert(observe.ensures((names@[i as int],),observation));
+        match observation {
+            Err(e)=>{
+                assert(first_marker(names@,observe,Err(e),None));
+                return Err(e);
+            },
+            Ok(true)=>{
+                assert(first_marker(names@,observe,Ok(true),Some(names@[i as int])));
+                return Ok(Some(names[i]));
+            },
+            Ok(false)=>(),
+        }
+        i+=1;
+    }
+    Ok(None)
+}
+
+pub fn age_retention(now:u64,stamp:u64,floor:u64,maximum:u64) -> (reason:Option<&'static str>)
+    ensures if floor!=0 && now>stamp+floor && now<=stamp+maximum {
+        reason==Some("HEAD age below configured host removal threshold")
+    } else if now<=stamp+floor || now<=stamp+maximum { reason==Some("HEAD age below removal threshold") }
+    else { reason.is_none() },
+{
+    let old=clean_lanes_expired(now,stamp,floor);
+    let expired=clean_lanes_expired(now,stamp,maximum);
+    if floor!=0 && old && !expired { return Some("HEAD age below configured host removal threshold"); }
+    if !old || !expired { return Some("HEAD age below removal threshold"); }
+    None
+}
+
+pub fn observation_limit(limit:usize) -> (out:Result<usize,String>)
+    ensures if 0<limit<=67108864 { out==Ok(limit) }
+        else { out.is_err() && out->Err_0@=="invalid Git index observation limit"@ },
+{
+    if limit==0 || limit>67108864 { return Err("invalid Git index observation limit".to_string()); }
+    Ok(limit)
+}
+
+pub open spec fn visible_tag(bytes:Seq<u8>,i:int) -> bool {
+    i>0 && bytes[i-1]!=0 || bytes[i]==0 || bytes[i]==72
+}
+
+/// Empty records are ignored. Only the first byte of each nonempty
+/// NUL-delimited index record may classify the entry.
+pub fn visible_index(bytes:&[u8]) -> (ok:bool)
+    ensures ok==(forall|i:int| 0<=i<bytes.len() ==> visible_tag(bytes@,i)),
+{
+    let mut i=0usize;
+    while i<bytes.len()
+        invariant i<=bytes.len(), forall|j:int| 0<=j<i ==> visible_tag(bytes@,j),
+        decreases bytes.len()-i,
+    {
+        if (i==0 || bytes[i-1]==0) && bytes[i]!=0 && bytes[i]!=72 {
+            assert(!visible_tag(bytes@,i as int));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
+pub fn preserve_tip<S,F>(state:S,relation:i32,retain:F) -> (out:Result<S,String>)
+    where F:FnOnce(S)->Result<S,String>,
+    requires relation==1 ==> retain.requires((state,)),
+    ensures if relation==0 { out==Ok(state) }
+        else if relation==1 { retain.ensures((state,),out) }
+        else { out.is_err() && out->Err_0@=="could not verify reflog retention"@ },
+{
+    match relation {
+        0=>Ok(state), 1=>retain(state),
+        _=>Err("could not verify reflog retention".to_string()),
+    }
+}
+
+/// Do not even attempt native removal unless persistence returned success.
+pub fn recorded_removal<W,D>(write:W,remove:D) -> (out:Result<(),String>)
+    where W:FnOnce()->Result<(),String>,D:FnOnce()->Result<(),String>,
+    requires write.requires(()),remove.requires(()),
+    ensures (out.is_err() && write.ensures((),out)) ||
+        (write.ensures((),Ok(())) && remove.ensures((),out)),
+{
+    write()?;
+    remove()
+}
+
+pub fn source_status<F>(flags:&[u8],observe:F) -> (out:Result<Option<&'static str>,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires observe.requires(()),
+    ensures if forall|i:int| 0<=i<flags.len() ==> visible_tag(flags@,i) {
+        match out {
+            Err(e)=>observe.ensures((),Err(e)),
+            Ok(None)=>observe.ensures((),Ok(false)),
+            Ok(Some(reason))=>reason@=="pending tracked or untracked source"@ && observe.ensures((),Ok(true)),
+        }
+    } else { out==Ok(Some("index contains hidden, unmerged, or sparse paths")) },
+{
+    if !visible_index(flags) { return Ok(Some("index contains hidden, unmerged, or sparse paths")); }
+    if observe()? { return Ok(Some("pending tracked or untracked source")); }
+    Ok(None)
+}
+
+pub fn preview_or_store<T,C,H,F>(preview:bool,coordinator:C,holder:H,store:F)
+    -> (out:Result<Option<T>,String>)
+    where C:FnOnce()->Result<(),String>,H:FnOnce()->Result<(),String>,F:FnOnce()->Result<T,String>,
+    requires if preview { coordinator.requires(()) && holder.requires(()) } else { store.requires(()) },
+    ensures if preview { match out {
+        Ok(t)=>t.is_none() && coordinator.ensures((),Ok(())) && holder.ensures((),Ok(())),
+        Err(e)=>coordinator.ensures((),Err(e)) || (coordinator.ensures((),Ok(())) && holder.ensures((),Err(e))),
+    }} else { match out {
+        Ok(Some(t))=>store.ensures((),Ok(t)),Ok(None)=>false,Err(e)=>store.ensures((),Err(e)),
+    }},
+{
+    if preview { coordinator()?; holder()?; return Ok(None); }
+    Ok(Some(store()?))
+}
+
+pub fn retained_checkout<F>(detached:bool,branch:&str,pin:F) -> (out:Result<String,String>)
+    where F:FnOnce()->Result<String,String>,
+    requires detached ==> pin.requires(()),
+    ensures if detached { pin.ensures((),out) } else { out.is_ok() && out->Ok_0@==branch@ },
+{
+    if detached { pin() } else { Ok(branch.to_string()) }
+}
+
+pub fn unchanged_source(head:&str,next_head:&str,branch:&str,next_branch:&str,metadata:bool,
+    before:Option<&str>,after:Option<&str>) -> (out:(bool,bool))
+    ensures out.0==(head@==next_head@ && branch@==next_branch@ && metadata),
+        out.1==match (before,after) { (None,None)=>false,(Some(a),Some(b))=>a@!=b@,_=>true },
+{
+    let attached=head==next_head && branch==next_branch && metadata;
+    let changed=match (before,after) { (None,None)=>false,(Some(a),Some(b))=>a!=b,_=>true };
+    (attached,changed)
+}
+
+pub fn backlink<F>(directory:bool,read:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires directory ==> read.requires(()),
+    ensures if directory { read.ensures((),out) } else { out==Ok(false) },
+{
+    if !directory { return Ok(false); }
+    read()
+}
+
+pub fn preview_directory<F>(directory:bool,same_device:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires directory ==> same_device.requires(()),
+    ensures match out {
+        Ok(())=>directory && same_device.ensures((),Ok(true)),
+        Err(e)=>(directory && same_device.ensures((),Err(e))) ||
+            (e@=="repository_identity"@ && (!directory || same_device.ensures((),Ok(false)))),
+    },
+{
+    if !directory || !same_device()? { return Err("repository_identity".to_string()); }
+    Ok(())
+}
+
+pub fn preview_registration<F>(same:bool,head:&str,read:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<String,String>,
+    requires same ==> read.requires(()),
+    ensures if !same { out.is_err() && out->Err_0@=="repository_identity"@ }
+        else { (out.is_err() && read.ensures((),Err(out->Err_0))) ||
+            exists|observed:String| #[trigger] read.ensures((),Ok(observed)) &&
+                if observed@==head@ { out==Ok(()) }
+                else { out.is_err() && out->Err_0@=="registration_changed"@ } },
+{
+    if !same { return Err("repository_identity".to_string()); }
+    if read()?.as_str()!=head { return Err("registration_changed".to_string()); }
+    Ok(())
+}
+
+pub fn preview_admin<T,F>(foreign:bool,locate:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<Option<T>,String>,
+    requires !foreign ==> locate.requires(()),
+    ensures if foreign { out.is_err() && out->Err_0@=="foreign_repository"@ }
+        else { match out {
+            Ok(t)=>locate.ensures((),Ok(Some(t))),
+            Err(e)=>locate.ensures((),Err(e)) || (locate.ensures((),Ok(None)) && e@=="git_backlink"@),
+        }},
+{
+    if foreign { return Err("foreign_repository".to_string()); }
+    match locate()? { Some(t)=>Ok(t),None=>Err("git_backlink".to_string()) }
+}
+
+pub fn preview_item<F>(nested:bool,now:u64,fraction:bool,cutoff:u64,observe:F)
+    -> (out:Result<(&'static str,&'static str),String>)
+    where F:FnOnce()->Result<u64,String>,
+    requires !nested ==> observe.requires(()),
+    ensures if nested { out.is_err() && out->Err_0@=="nested_worktree"@ }
+        else { (out.is_err() && observe.ensures((),Err(out->Err_0))) ||
+            exists|t:u64| #[trigger] observe.ensures((),Ok(t)) &&
+                if now>t+cutoff || (fraction && now==t+cutoff) {
+                    out==Ok(("would_remove","head_older_than_6h"))
+                } else { out==Ok(("retained","HEAD age below removal threshold")) } },
+{
+    if nested { return Err("nested_worktree".to_string()); }
+    if preview_lanes_expired(now,fraction,observe()?,cutoff) { Ok(("would_remove","head_older_than_6h")) }
+    else { Ok(("retained","HEAD age below removal threshold")) }
+}
+
+pub open spec fn lane_form(args:Seq<String>,start:int,end:int) -> bool {
+    0<=start && end<=args.len() && (end==start+4 || end==start+6) &&
+    args[start]@=="--host-root"@ && args[start+2]@=="--base"@ && args[start+3]@!=""@ &&
+    (end==start+4 || (args[start+4]@=="--report-base"@ && args[start+5]@!=""@))
+}
+
+pub fn lane_request(args:&[String]) -> (out:Option<(&str,&str,&str,bool,bool)>)
+    ensures ({
+        let force=args.len()>0 && args@[args.len()-1]@=="--force"@;
+        let legacy=force && args@[0]@=="--legacy"@;
+        let start=if legacy {1int} else {0int};
+        let end=if force {args@.len()-1} else {args@.len() as int};
+        out.is_some()==lane_form(args@,start,end) &&
+        match out {
+            Some((root,base,label,f,l))=>f==force && l==legacy &&
+                root@==args@[start+1]@ && base@==args@[start+3]@ && label@==args@[end-1]@,
+            None=>true,
+        }
+    }),
+{
+    if args.len()<4 { return None; }
+    let force=args[args.len()-1].as_str()=="--force";
+    let legacy=force && args[0].as_str()=="--legacy";
+    let start=if legacy {1usize} else {0usize};
+    let end=if force {args.len()-1} else {args.len()};
+    if (end!=start+4 && end!=start+6) || args[start].as_str()!="--host-root" ||
+        args[start+2].as_str()!="--base" || args[start+3].as_str()=="" ||
+        (end==start+6 && (args[start+4].as_str()!="--report-base" || args[start+5].as_str()=="")) {
+        return None;
+    }
+    Some((args[start+1].as_str(),args[start+3].as_str(),args[end-1].as_str(),force,legacy))
+}
+
+pub fn legacy_request(args:&[String]) -> (out:Result<(&str,Option<&str>,Option<&str>,bool),String>)
+    ensures out.is_ok()==(args.len()>=6 && args@[1]@=="--legacy"@ && args@[2]@=="--host-root"@ &&
+            ((args@[0]@=="remove-named"@ && args@[4]@=="--names"@ &&
+                (args.len()==6 || (args.len()==7 && args@[6]@=="--force"@))) ||
+            (args@[0]@=="sweep-expired"@ && args@[4]@=="--base"@ && args@[5]@!=""@ &&
+                (args.len()==6 || (args.len()==8 && args@[6]@=="--report-base"@ && args@[7]@!=""@))))),
+        match out {
+            Err(e)=>e@=="invalid explicit cleanup arguments"@,
+            Ok((root,names,base,force))=>root@==args@[3]@ && force==(args.len()==7) &&
+                if args@[0]@=="remove-named"@ { names.is_some() && names.unwrap()@==args@[5]@ && base.is_none() }
+                else { base.is_some() && base.unwrap()@==args@[5]@ && names.is_none() },
+        },
+{
+    if args.len()>=6 && args[1].as_str()=="--legacy" && args[2].as_str()=="--host-root" {
+        if args[0].as_str()=="remove-named" && args[4].as_str()=="--names" &&
+            (args.len()==6 || (args.len()==7 && args[6].as_str()=="--force")) {
+            return Ok((args[3].as_str(),Some(args[5].as_str()),None,args.len()==7));
+        }
+        if args[0].as_str()=="sweep-expired" && args[4].as_str()=="--base" && args[5].as_str()!="" &&
+            (args.len()==6 || (args.len()==8 && args[6].as_str()=="--report-base" && args[7].as_str()!="")) {
+            return Ok((args[3].as_str(),None,Some(args[5].as_str()),false));
+        }
+    }
+    Err("invalid explicit cleanup arguments".to_string())
+}
+
+pub fn lane_action<'a>(outcome:Option<&'a str>,reason:Option<&'a str>) -> (out:(&'a str,Option<&'a str>))
+    ensures match outcome {
+        Some(o) if o@=="removed"@ || o@=="would_remove"@ => out==(o,Some("head_older_than_6h")),
+        Some(o) if o@=="retained"@ && reason.is_some() && reason.unwrap()@=="HEAD age below removal threshold"@ =>
+            out==("skipped",Some("head_not_older_than_6h")),
+        Some(o) if o@=="retained"@ || o@=="skipped"@ => out==("skipped",reason),
+        _=>out==("failed",reason),
+    },
+{
+    match outcome {
+        Some(o) if o=="removed" || o=="would_remove" => (o,Some("head_older_than_6h")),
+        Some(o) if o=="retained" && matches!(reason,Some(r) if r=="HEAD age below removal threshold") =>
+            ("skipped",Some("head_not_older_than_6h")),
+        Some(o) if o=="retained" || o=="skipped" => ("skipped",reason),
+        _=>("failed",reason),
+    }
+}
+
+pub fn receipt_code(classified:Option<u64>,success:bool,full:bool) -> (code:u64)
+    ensures code==match classified { Some(c)=>c,None=>if success {0u64} else if full {74u64} else {69u64} },
+{
+    match classified {Some(c)=>c,None=>if success {0} else if full {74} else {69}}
+}
+
+pub fn receipt_bucket(outcome:&str) -> (bucket:usize)
+    ensures bucket==if outcome@=="removed"@ {0usize} else if outcome@=="failed"@ {1usize} else {2usize},
+{
+    if outcome=="removed" {0} else if outcome=="failed" {1} else {2}
+}
+
+pub fn unregister_checkout<F>(leased:bool,attached:bool,pending:bool,unregister:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires leased && attached && !pending ==> unregister.requires(()),
+    ensures if leased && attached && !pending { unregister.ensures((),out) }
+        else { out.is_err() && out->Err_0@=="checkout or registration changed before unregistering"@ },
+{
+    removal_gate(true,true,leased,attached,pending)?;
+    unregister()
+}
+
+pub fn recovery_ref<F>(same:bool,head:&str,resolve:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<String,String>,
+    requires same ==> resolve.requires(()),
+    ensures if !same { out==Ok(false) } else {
+        (out.is_err() && resolve.ensures((),Err(out->Err_0))) ||
+        exists|oid:String| #[trigger] resolve.ensures((),Ok(oid)) && out==Ok(oid@==head@)
+    },
+{
+    if !same { return Ok(false); }
+    Ok(resolve()?.as_str()==head)
+}
+
+pub fn lane_dispatch<T,L,C,P>(legacy:bool,force:bool,old:L,clean:C,preview:P)
+    -> (out:Result<T,String>)
+    where L:FnOnce()->Result<T,String>,C:FnOnce()->Result<T,String>,P:FnOnce()->Result<T,String>,
+    requires legacy && force ==> old.requires(()), !legacy && force ==> clean.requires(()),
+        !force ==> preview.requires(()),
+    ensures if !force { preview.ensures((),out) } else if legacy { old.ensures((),out) }
+        else { clean.ensures((),out) },
+{
+    if !force { preview() } else if legacy { old() } else { clean() }
+}
+
+pub fn receipt_mode(args:&[String]) -> (out:(bool,bool,bool))
+    ensures out.0==(args.len()>0 && args@[0]@=="remove-named"@),
+        out.1==(args.len()>1 && args@[1]@=="--legacy"@),
+        out.2==(args.len()>0 && args@[0]@=="preview-expired"@),
+{
+    (args.len()>0 && args[0].as_str()=="remove-named",args.len()>1 && args[1].as_str()=="--legacy",
+        args.len()>0 && args[0].as_str()=="preview-expired")
+}
+
+pub fn receipt_error<T,F>(result:Result<T,String>,legacy:bool,named:bool,report:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce(String)->T,
+    requires result.is_err() && (!legacy || named) ==> report.requires((result->Err_0,)),
+    ensures match result {
+        Ok(t)=>out==Ok(t),
+        Err(e)=>if legacy && !named { out==Err(e) } else { out.is_ok() && report.ensures((e,),out->Ok_0) },
+    },
+{
+    match result {
+        Ok(t)=>Ok(t),
+        Err(e) if legacy && !named=>Err(e),
+        Err(e)=>Ok(report(e)),
+    }
+}
+
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
     ensures expired == (now as int - head as int > cutoff as int),
@@ -837,8 +1458,6 @@ mod native {
     type Row = BTreeMap<String, String>;
     const CONFIG: &str = ".chrono-harness/worktree.json";
     const SIX_HOURS: u64 = 6 * 60 * 60;
-    const AGE_RETAINED: &str = "HEAD age below removal threshold";
-    const HOST_AGE_RETAINED: &str = "HEAD age below configured host removal threshold";
 
     enum Outcome {
         Retained(String),
@@ -1151,29 +1770,28 @@ mod native {
     }
 
     // Resolve a missing checkout pointer from the independent Git backlink.
+    // verus-boundary 16c6b0aaffb697f3663fa1eb8a34e67640824ae5ae9854f3a2dff243d94ed2e8 Use backlink and unique_backlink on native directory entries and Git pointer text.
     fn linked_admin(common: &Path, pointer: &Path) -> Result<Option<PathBuf>, String> {
         let registrations = crate::document::no_symlink_parents(common, "worktrees")?;
         let mut matches = Vec::new();
         for entry in std::fs::read_dir(&registrations).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
             let metadata = entry.path();
-            let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
-            if std::fs::read_to_string(backlink)
-                .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer)
-            {
+            if super::backlink(
+                entry.file_type().map_err(|e| e.to_string())?.is_dir(),
+                || {
+                    let backlink = crate::document::no_symlink_parents(&metadata, "gitdir")?;
+                    Ok(std::fs::read_to_string(backlink)
+                        .is_ok_and(|s| Path::new(s.trim_end_matches('\n')) == pointer))
+                },
+            )? {
                 matches.push(metadata);
             }
         }
-        Ok(if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
-        })
+        Ok(super::unique_backlink(matches))
     }
 
+    // verus-boundary 2eed391d91dc8cfe00410fcd2af9a14dafd5c1985c382d6777ad5befa73f3261 Bind lstat, physical paths and Git reads to attached_identity, preview_directory, preview_admin and preview_registration.
     fn preview_head<'a>(common: &Path, path: &Path, row: &'a Row) -> Result<&'a str, String> {
         let head = row.get("HEAD").ok_or("registration_changed")?;
         crate::facts::full_oid(head)?;
@@ -1188,19 +1806,14 @@ mod native {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Ok(metadata) = path.symlink_metadata() {
                     let parent = path.parent().ok_or("repository_identity")?;
-                    if !metadata.is_dir()
-                        || metadata.dev() != parent.metadata().map_err(|e| e.to_string())?.dev()
-                    {
-                        return Err("repository_identity".into());
-                    }
+                    super::preview_directory(metadata.is_dir(), || {
+                        Ok(metadata.dev() == parent.metadata().map_err(|e| e.to_string())?.dev())
+                    })?;
                 }
-                if ["HEAD", "objects", "refs"]
+                let foreign = ["HEAD", "objects", "refs"]
                     .iter()
-                    .all(|name| path.join(name).symlink_metadata().is_ok())
-                {
-                    return Err("foreign_repository".into());
-                }
-                let metadata = linked_admin(common, &pointer)?.ok_or("git_backlink")?;
+                    .all(|name| path.join(name).symlink_metadata().is_ok());
+                let metadata = super::preview_admin(foreign, || linked_admin(common, &pointer))?;
                 for name in ["HEAD", "commondir"] {
                     let file = crate::document::no_symlink_parents(&metadata, name)?;
                     if !file.is_file() {
@@ -1211,18 +1824,18 @@ mod native {
                     &metadata,
                     &["rev-parse", "--path-format=absolute", "--git-common-dir"],
                 )?;
-                if Path::new(observed.trim_end()) != common {
-                    return Err("repository_identity".into());
-                }
-                if read_git(
-                    &metadata,
-                    &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
-                )?
-                .trim_end()
-                    != head
-                {
-                    return Err("registration_changed".into());
-                }
+                super::preview_registration(
+                    Path::new(observed.trim_end()) == common,
+                    head,
+                    || {
+                        Ok(read_git(
+                            &metadata,
+                            &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+                        )?
+                        .trim_end()
+                        .to_owned())
+                    },
+                )?;
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -1240,6 +1853,7 @@ mod native {
     pub(crate) use manifest::clean_manifest;
     pub use manifest::manifest_eligible;
 
+    // verus-boundary fea083a86c41fd6d8c8addec723189874d71e2a88524ed958a019b85a15110d6 Use physical_primary, preview_item and round_items with the native inventory, clock, Git timestamp and JSON fields.
     fn preview_lanes(root: &Path, base: &str) -> Result<Value, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;
         let caller = crate::start::checkout_identity(&root, |args| read_git(&root, args))?;
@@ -1256,7 +1870,7 @@ mod native {
             .canonicalize()
             .map_err(|error| error.to_string())?;
         let rows = read_inventory(&root)?;
-        let main = Path::new(&rows.first().ok_or("empty worktree inventory")?["worktree"]);
+        let main = Path::new(&super::physical_primary(rows.first())?["worktree"]);
         crate::facts::full_oid(
             read_git(
                 main,
@@ -1272,81 +1886,59 @@ mod native {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?;
-        let mut items = Vec::new();
-        let mut failed = false;
-        for row in rows.iter().skip(1) {
+        let (items, code) = super::round_items((), rows.len() - 1, false, |(), i| {
+            let row = &rows[i + 1];
             let path = Path::new(&row["worktree"]);
-            let observation = (|| -> Result<(&str, &str), String> {
-                if nested_checkout(&rows, path) {
-                    return Err("nested_worktree".into());
-                }
-                let registered = preview_head(&common, path, row)?;
-                let head = read_git(main, &["show", "-s", "--format=%ct", registered])?;
-                let timestamp = head
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|error| error.to_string())?;
-                Ok(
-                    if super::preview_lanes_expired(
-                        now.as_secs(),
-                        now.subsec_nanos() != 0,
-                        timestamp,
-                        SIX_HOURS,
-                    ) {
-                        ("would_remove", "head_older_than_6h")
-                    } else {
-                        ("retained", AGE_RETAINED)
-                    },
-                )
-            })();
+            let observation = super::preview_item(
+                nested_checkout(&rows, path),
+                now.as_secs(),
+                now.subsec_nanos() != 0,
+                SIX_HOURS,
+                || {
+                    let registered = preview_head(&common, path, row)?;
+                    let head = read_git(main, &["show", "-s", "--format=%ct", registered])?;
+                    head.trim()
+                        .parse::<u64>()
+                        .map_err(|error| error.to_string())
+                },
+            );
+            let failed = observation.is_err();
             let item = match observation {
                 Ok((outcome, reason)) => json!({"path":path,"outcome":outcome,"reason":reason}),
-                Err(reason) => {
-                    failed = true;
-                    json!({"path":path,"outcome":"failed","reason":reason})
-                }
+                Err(reason) => json!({"path":path,"outcome":"failed","reason":reason}),
             };
-            items.push(item);
-        }
-        Ok(if failed {
+            ((), item, false, failed)
+        });
+        Ok(if code != 0 {
             json!({"status":"failed","items":items,"classified_exit":74})
         } else {
             json!({"status":"cleaned","items":items})
         })
     }
 
+    // verus-boundary 53e1927b0dfb186176f0caef3f9dcb57fb59bd23b39c6f603113232fbc7faa43 Bind CLI arguments and host outputs to lane_request, lane_dispatch, lane_action and receipt_code.
     pub(crate) fn clean_lanes(args: &[String]) -> crate::CliOutput {
-        let (force, args) = match args.split_last() {
-            Some((last, rest)) if last == "--force" => (true, rest),
-            _ => (false, args),
-        };
-        let (legacy, args) = match args.split_first() {
-            Some((first, rest)) if force && first == "--legacy" => (true, rest),
-            _ => (false, args),
-        };
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let (root, base, label) = match args.as_slice() {
-            ["--host-root", root, "--base", base] if !base.is_empty() => (*root, *base, *base),
-            ["--host-root", root, "--base", base, "--report-base", label]
-                if !base.is_empty() && !label.is_empty() => (*root, *base, *label),
-            _ => return crate::CliOutput {
+        let Some((root, base, label, force, legacy)) = super::lane_request(args) else {
+            return crate::CliOutput {
                 exit_code: 64,
                 stdout: String::new(),
                 stderr: "usage: chrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\n       chrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\n".into(),
+            };
+        };
+        let result = super::lane_dispatch(
+            legacy,
+            force,
+            || legacy_explicit(Path::new(root), None, Some(base), true),
+            || {
+                run_cleanup(
+                    "clean-lanes",
+                    Path::new(root),
+                    Selection::Expired,
+                    Some(base),
+                )
             },
-        };
-        let result = if legacy {
-            legacy_explicit(Path::new(root), None, Some(base), true)
-        } else if force {
-            run_cleanup(
-                "clean-lanes",
-                Path::new(root),
-                Selection::Expired,
-                Some(base),
-            )
-        } else {
-            preview_lanes(Path::new(root), base)
-        };
+            || preview_lanes(Path::new(root), base),
+        );
         let report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -1358,24 +1950,13 @@ mod native {
             }
         };
         let success = report["status"] == "cleaned";
-        let exit_code = report["classified_exit"]
-            .as_u64()
-            .unwrap_or(if success { 0 } else { 74 }) as u8;
+        let exit_code =
+            super::receipt_code(report["classified_exit"].as_u64(), success, true) as u8;
         let mut stdout = String::new();
         let mut count = 0;
         for item in report["items"].as_array().into_iter().flatten() {
-            let (action, reason) = match (item["outcome"].as_str(), item["reason"].as_str()) {
-                (Some("removed" | "would_remove"), _) => (
-                    item["outcome"].as_str().unwrap(),
-                    Some("head_older_than_6h"),
-                ),
-                (Some("retained"), Some(AGE_RETAINED)) => {
-                    ("skipped", Some("head_not_older_than_6h"))
-                }
-                (Some("retained"), reason) => ("skipped", reason),
-                (Some("skipped"), reason) => ("skipped", reason),
-                (_, reason) => ("failed", reason),
-            };
+            let (action, reason) =
+                super::lane_action(item["outcome"].as_str(), item["reason"].as_str());
             let line = json!({"event":"clean_lanes_item","kind":"stale_worktree","path":item["path"],
                 "branch":null,"head":null,"action":action,"reason":reason});
             stdout.push_str(&format!("{line}\n"));
@@ -1432,69 +2013,33 @@ mod native {
         }
     }
 
+    // verus-boundary 3b4975c21dafd2a81dc70b807db175eb0fe13ac2a665438962853eb3685958f1 Map receipt_mode, legacy_request, receipt_error, receipt_code and receipt_bucket to native commands and JSON streams.
     pub(crate) fn receipt(args: &[String]) -> crate::CliOutput {
-        let named = args.first().is_some_and(|op| op == "remove-named");
-        let legacy = args.get(1).is_some_and(|arg| arg == "--legacy");
+        let (named, legacy, preview) = super::receipt_mode(args);
         let result = if legacy {
-            let words: Vec<_> = args.iter().map(String::as_str).collect();
-            match words.as_slice() {
-                [
-                    "remove-named",
-                    "--legacy",
-                    "--host-root",
-                    root,
-                    "--names",
-                    names,
-                ] => legacy_explicit(Path::new(root), Some(names), None, false),
-                [
-                    "remove-named",
-                    "--legacy",
-                    "--host-root",
-                    root,
-                    "--names",
-                    names,
-                    "--force",
-                ] => legacy_explicit(Path::new(root), Some(names), None, true),
-                [
-                    "sweep-expired",
-                    "--legacy",
-                    "--host-root",
-                    root,
-                    "--base",
-                    base,
-                ] if !base.is_empty() => legacy_explicit(Path::new(root), None, Some(base), false),
-                [
-                    "sweep-expired",
-                    "--legacy",
-                    "--host-root",
-                    root,
-                    "--base",
-                    base,
-                    "--report-base",
-                    report_base,
-                ] if !base.is_empty() && !report_base.is_empty() => {
-                    legacy_explicit(Path::new(root), None, Some(base), false)
-                }
-                _ => Err("invalid explicit cleanup arguments".into()),
-            }
+            super::legacy_request(args).and_then(|(root, names, base, force)| {
+                legacy_explicit(Path::new(root), names, base, force)
+            })
         } else {
             run(super::host_sweep_summary_command(args))
         };
-        let report = match result {
+        let report = match super::receipt_error(
+            result,
+            legacy,
+            named,
+            |error| json!({"status":"failed","error":error,"classified_exit":69}),
+        ) {
             Ok(report) => report,
-            Err(error) if legacy && !named => {
+            Err(error) => {
                 return crate::CliOutput {
                     exit_code: 74,
                     stdout: String::new(),
                     stderr: format!("CLEAN_LANES_FAILED {}\n", error.trim_end()),
                 };
             }
-            Err(error) => json!({"status":"failed","error":error,"classified_exit":69}),
         };
         let success = report["status"] == "cleaned";
-        let code = report["classified_exit"]
-            .as_u64()
-            .unwrap_or(if success { 0 } else { 69 }) as u8;
+        let code = super::receipt_code(report["classified_exit"].as_u64(), success, false) as u8;
         let mut lines = String::new();
         let mut counts = [0u64; 3];
         for item in report["items"].as_array().into_iter().flatten() {
@@ -1529,11 +2074,7 @@ mod native {
                     entry["head"] = Value::Null;
                 }
             }
-            counts[match outcome {
-                "removed" => 0,
-                "failed" => 1,
-                _ => 2,
-            }] += 1;
+            counts[super::receipt_bucket(outcome)] += 1;
             lines.push_str(&format!("{entry}\n"));
         }
         if named {
@@ -1542,11 +2083,7 @@ mod native {
                 counts[0], counts[1], counts[2]
             ));
         } else {
-            let mode = if args.first().is_some_and(|cmd| cmd == "preview-expired") {
-                "dry_run"
-            } else {
-                "force"
-            };
+            let mode = if preview { "dry_run" } else { "force" };
             let mut summary = json!({"event":"clean_lanes_summary","status":if success{"succeeded"}else{"failed"},"mode":mode,"scope":"lanes_only","item_count":counts.iter().sum::<u64>(),"base_revision":args.last()});
             if !legacy {
                 summary["report_path"] = report["report_path"].clone();
@@ -1838,6 +2375,7 @@ mod native {
         )
     }
 
+    // verus-boundary ffb7400db6b5b0edaa86ff2360fd6895d2a721969164cdf4bcd80aae28684e1d Bind Git, leases and journal I/O to removal_route, unfinished, age_retention, source_status, preview_or_store, preserve_tip, unchanged_source, removal_gate, recorded_removal and confirm_removal.
     fn remove(
         r: &mut Runner,
         root: &Path,
@@ -1855,14 +2393,18 @@ mod native {
             return Ok(Outcome::Retained("checkout initialization is busy".into()));
         };
         let inventory = r.inventory(root)?;
-        if !inventory.contains(row) || nested_checkout(&inventory, path) {
-            return Err("registration changed or contains a nested checkout".into());
-        }
-        if row.contains_key("locked") {
-            return Ok(Outcome::Retained("locked registration".into()));
-        }
-        if row.contains_key("prunable") {
-            if named {
+        use super::RemovalRoute;
+        let registered = inventory.contains(row);
+        match super::removal_route(
+            registered,
+            registered && nested_checkout(&inventory, path),
+            row.contains_key("locked"),
+            row.contains_key("prunable"),
+            named,
+        )? {
+            RemovalRoute::Live => (),
+            RemovalRoute::Keep(reason) => return Ok(Outcome::Retained(reason.into())),
+            RemovalRoute::Recover => {
                 return recover_registration(
                     r,
                     root,
@@ -1875,31 +2417,29 @@ mod native {
                     item,
                 );
             }
-            return Ok(Outcome::Retained(
-                "prunable registration requires named recovery".into(),
-            ));
         }
         let (id, detached) =
             attached_identity(common, path, row, |path| r.checkout_identity(path))?;
         let pointer = path.join(".git");
-        for marker in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "BISECT_START",
-            "sequencer",
-            "index.lock",
-        ] {
-            if id
-                .metadata
-                .join(marker)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(Outcome::Retained(format!("unfinished operation: {marker}")));
-            }
+        if let Some(marker) = super::unfinished(
+            &[
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "BISECT_START",
+                "sequencer",
+                "index.lock",
+            ],
+            |name| {
+                id.metadata
+                    .join(name)
+                    .try_exists()
+                    .map_err(|e| e.to_string())
+            },
+        )? {
+            return Ok(Outcome::Retained(format!("unfinished operation: {marker}")));
         }
         if !allocation_released(
             r,
@@ -1914,8 +2454,8 @@ mod native {
                 "unfinished operation: {ALLOCATION_PENDING}"
             )));
         }
-        let eligible = if named {
-            true
+        let age_reason = if named {
+            None
         } else {
             let now = now_seconds()?;
             let timestamp = r
@@ -1923,49 +2463,33 @@ mod native {
                 .trim()
                 .parse::<u64>()
                 .map_err(|e| e.to_string())?;
-            if age_floor != 0
-                && super::clean_lanes_expired(now, timestamp, age_floor)
-                && !super::clean_lanes_expired(now, timestamp, policy.maximum_age_seconds)
-            {
-                return Ok(Outcome::Retained(HOST_AGE_RETAINED.into()));
-            }
-            super::clean_lanes_expired(now, timestamp, policy.maximum_age_seconds.max(age_floor))
+            super::age_retention(now, timestamp, age_floor, policy.maximum_age_seconds)
         };
-        if !eligible {
-            return Ok(Outcome::Retained(AGE_RETAINED.into()));
+        if let Some(reason) = age_reason {
+            return Ok(Outcome::Retained(reason.into()));
         }
         // Git can suppress modified files marked assume-unchanged or skip-worktree.
         let limit = policy
             .index_observation_limit_bytes
             .unwrap_or(r.config.output_limit_bytes);
-        if limit == 0 || limit > 64 * 1024 * 1024 {
-            return Err("invalid Git index observation limit".into());
-        }
+        let limit = super::observation_limit(limit)?;
         let flags = r.index_observation(path, &["ls-files", "-v", "-z"], limit)?;
-        if flags
-            .split(|b| *b == 0)
-            .any(|record| record.first().is_some_and(|c| *c != b'H'))
-        {
-            return Ok(Outcome::Retained(
-                "index contains hidden, unmerged, or sparse paths".into(),
-            ));
-        }
-        let other = r.git(
-            path,
-            &[
-                "-c",
-                "core.fsmonitor=false",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )?;
-        if !other.is_empty() {
-            return Ok(Outcome::Retained(
-                "pending tracked or untracked source".into(),
-            ));
+        if let Some(reason) = super::source_status(&flags, || {
+            let other = r.git(
+                path,
+                &[
+                    "-c",
+                    "core.fsmonitor=false",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?;
+            Ok(!other.is_empty())
+        })? {
+            return Ok(Outcome::Retained(reason.into()));
         }
         let custody =
             crate::document::no_symlink_parents(common, "chrono-worktree-retained-files.git")?;
@@ -1981,25 +2505,26 @@ mod native {
         };
         // Preview checks the same declared ignored paths without creating a custody
         // repository, retaining refs, journaling intent or calling Git removal.
-        if preview {
-            coordinator.stable()?;
-            checkout.stable()?;
+        let Some(original) = super::preview_or_store(
+            preview,
+            || coordinator.stable(),
+            || checkout.stable(),
+            || store_ignored(r, path, &custody, files),
+        )?
+        else {
             return Ok(Outcome::WouldRemove);
-        }
-        let original = store_ignored(r, path, &custody, files)?;
+        };
         if let Some(tree) = &original {
             let reference = format!("refs/chrono-worktree/retained-ignored/{tree}");
             retain_ref(r, &custody, &reference, tree)?;
             item["retained_ignored_repository"] = json!(custody);
             item["retained_ignored_ref"] = json!(reference);
         }
-        let retained_head = if detached {
+        let retained_head = super::retained_checkout(detached, &id.branch, || {
             let name = format!("refs/chrono-worktree/retained-head/{}", id.head);
             retain_ref(r, root, &name, &id.head)?;
-            name
-        } else {
-            id.branch.clone()
-        };
+            Ok(name)
+        })?;
         // A checkout-private HEAD reflog vanishes with the registration. Keep
         // locally unique past tips when the current retained head cannot reach them.
         let reflog = r.text(path, &["reflog", "show", "--format=%H", "HEAD"])?;
@@ -2010,28 +2535,30 @@ mod native {
                 continue;
             }
             let relation = r.command(root, &["merge-base", "--is-ancestor", oid, &id.head])?;
-            match relation.exit_code {
-                0 => (),
-                1 => retain_ref(
+            super::preserve_tip(&mut *r, relation.exit_code, |r| {
+                retain_ref(
                     r,
                     root,
                     &format!("refs/chrono-worktree/retained-head/{oid}"),
                     oid,
-                )?,
-                _ => return Err("could not verify reflog retention".into()),
-            }
+                )?;
+                Ok(r)
+            })?;
         }
         let stable = r.checkout_identity(path)?;
-        let attached =
-            id.head == stable.head && id.branch == stable.branch && id.metadata == stable.metadata;
-        let pending = {
-            let files = ignored_files(r, path, &policy.retained_ignored_directories, limit)?;
-            original != store_ignored(r, path, &custody, files)?
-        };
+        let files = ignored_files(r, path, &policy.retained_ignored_directories, limit)?;
+        let current = store_ignored(r, path, &custody, files)?;
+        let (attached, pending) = super::unchanged_source(
+            &id.head,
+            &stable.head,
+            &id.branch,
+            &stable.branch,
+            id.metadata == stable.metadata,
+            original.as_deref(),
+            current.as_deref(),
+        );
         let leased = coordinator.stable().is_ok() && checkout.stable().is_ok();
-        if !super::host_removal_allowed(eligible, leased, attached, pending) {
-            return Err("pending source, changed lease or changed attachment".into());
-        }
+        super::removal_gate(false, age_reason.is_none(), leased, attached, pending)?;
         if !allocation_released(
             r,
             root,
@@ -2053,29 +2580,38 @@ mod native {
             &retained_head,
             item["retained_ignored_ref"].as_str(),
         )?;
-        stamp.save(&id.metadata)?;
         let timeout = policy
             .removal_timeout_seconds
             .unwrap_or(r.config.timeout_seconds);
-        if let Err(error) = r.remove_host_checkout(root, relative, timeout) {
-            item["git_directory"] = json!(id.metadata);
-            item["git_pointer_exists"] = json!(pointer.try_exists().ok());
-            item["retained_head_ref"] = json!(retained_head);
-            item["registration"] = json!(r.inventory(root).ok().and_then(|rows| {
-                rows.into_iter()
-                    .find(|entry| entry.get("worktree") == row.get("worktree"))
-            }));
-            return Err(error);
-        }
-        if path.try_exists().map_err(|e| e.to_string())?
-            || r.inventory(root)?.iter().any(|row| {
-                row.get("worktree")
-                    .is_some_and(|p| PathBuf::from(p) == path)
-            })
-            || r.oid(root, &retained_head)? != id.head
-        {
-            return Err("removal or retained branch could not be confirmed".into());
-        }
+        super::recorded_removal(
+            || stamp.save(&id.metadata),
+            || {
+                if let Err(error) = r.remove_host_checkout(root, relative, timeout) {
+                    item["git_directory"] = json!(id.metadata);
+                    item["git_pointer_exists"] = json!(pointer.try_exists().ok());
+                    item["retained_head_ref"] = json!(retained_head);
+                    item["registration"] = json!(r.inventory(root).ok().and_then(|rows| {
+                        rows.into_iter()
+                            .find(|entry| entry.get("worktree") == row.get("worktree"))
+                    }));
+                    return Err(error);
+                }
+                Ok(())
+            },
+        )?;
+        super::confirm_removal(
+            r,
+            false,
+            path.try_exists().map_err(|e| e.to_string())?,
+            |r| {
+                let present = r.inventory(root)?.iter().any(|row| {
+                    row.get("worktree")
+                        .is_some_and(|p| PathBuf::from(p) == path)
+                });
+                Ok((r, present))
+            },
+            |r| Ok(r.oid(root, &retained_head)? == id.head),
+        )?;
         Ok(Outcome::Removed)
     }
 
@@ -2131,6 +2667,7 @@ mod native {
     /// A failed native removal can unlink .git before it finishes deleting the
     /// payload. Preserve every remaining byte and let Git remove only the now
     /// absent worktree registration. A prunable row alone never authorizes this.
+    // verus-boundary 4adf7ea52f5045d30e7aaa8e41108783776677a1bcd9e760551fb34ef1d5b3a5 Bind Git and filesystem evidence to recovery_path, pending_marker, intent_matches, recovery_branch, recovery_ref, preserve_residue, move_residue, unregister_checkout and confirm_removal.
     fn recover_registration(
         r: &mut Runner,
         root: &Path,
@@ -2147,35 +2684,43 @@ mod native {
         if parent.canonicalize().map_err(|e| e.to_string())? != parent {
             return refused("checkout parent changed");
         }
-        let residue = match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => true,
-            Ok(_) => return refused("checkout is not a physical directory"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.to_string()),
+        let Some(residue) = super::recovery_path(
+            path.symlink_metadata()
+                .map(|m| m.is_dir())
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        else {
+            return refused("checkout is not a physical directory");
         };
         let pointer = path.join(".git");
-        match pointer.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Ok(_) => return refused("checkout contains a Git pointer or replacement repository"),
-            Err(e) => return Err(e.to_string()),
+        if super::pending_marker(
+            pointer
+                .symlink_metadata()
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        .is_some()
+        {
+            return refused("checkout contains a Git pointer or replacement repository");
         }
         let Some(metadata) = linked_admin(common, &pointer)? else {
             return refused("registration backlink must uniquely identify this checkout");
         };
         let metadata = metadata.as_path();
         let intent_path = crate::document::no_symlink_parents(metadata, INTENT)?;
-        let bytes = match std::fs::read(&intent_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return refused("registration has no interrupted host removal");
-            }
-            Err(e) => return Err(e.to_string()),
+        let Some(bytes) = super::pending_marker(
+            std::fs::read(&intent_path)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        else {
+            return refused("registration has no interrupted host removal");
         };
         let intent: RemovalIntent = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if intent.path != path
-            || intent.registration_identity != directory_identity(metadata)?
-            || (residue && intent.checkout_identity != directory_identity(path)?)
-        {
+        if !super::intent_matches(
+            intent.path == path,
+            residue,
+            || Ok(intent.registration_identity == directory_identity(metadata)?),
+            || Ok(intent.checkout_identity == directory_identity(path)?),
+        )? {
             return refused("interrupted removal identifies a different checkout");
         }
         let native_common = r.text(
@@ -2184,25 +2729,28 @@ mod native {
         )?;
         let head = row.get("HEAD").ok_or("registration has no HEAD")?;
         let branch = row.get("branch");
-        if Path::new(native_common.trim_end()) != common || r.oid(metadata, "HEAD")? != *head {
+        if !super::recovery_ref(Path::new(native_common.trim_end()) == common, head, || {
+            r.oid(metadata, "HEAD")
+        })? {
             return refused("registered source identity changed");
         }
         let observed = r.command(metadata, &["symbolic-ref", "--quiet", "HEAD"])?;
-        let retained = match (branch, observed.exit_code) {
-            (Some(branch), 0)
-                if branch.starts_with("refs/heads/") && observed.stdout.trim_end() == branch =>
-            {
-                branch.clone()
-            }
-            (None, 1) if row.contains_key("detached") => {
-                format!("refs/chrono-worktree/retained-head/{head}")
-            }
-            _ => return refused("registered branch differs from its metadata"),
+        let retained = match super::recovery_branch(
+            branch.map(String::as_str),
+            branch.is_some_and(|b| b.starts_with("refs/heads/")),
+            observed.exit_code,
+            observed.stdout.trim_end(),
+            row.contains_key("detached"),
+        ) {
+            Some(false) => branch.ok_or("registration has no branch")?.clone(),
+            Some(true) => format!("refs/chrono-worktree/retained-head/{head}"),
+            None => return refused("registered branch differs from its metadata"),
         };
-        if intent.head != *head
-            || intent.retained_head != retained
-            || r.oid(root, &retained)? != *head
-        {
+        if !super::recovery_ref(
+            intent.head == *head && intent.retained_head == retained,
+            head,
+            || r.oid(root, &retained),
+        )? {
             return refused("registered HEAD needs its retained reference");
         }
         if let Some(reference) = &intent.ignored_ref {
@@ -2212,31 +2760,28 @@ mod native {
             crate::facts::full_oid(tree)?;
             let custody =
                 crate::document::no_symlink_parents(common, "chrono-worktree-retained-files.git")?;
-            if r.oid(&custody, reference)? != tree {
-                return Err("ignored tree retention changed".into());
-            }
+            super::verify_ignored_ref(&r.oid(&custody, reference)?, tree)?;
             item["retained_ignored_repository"] = json!(custody);
             item["retained_ignored_ref"] = json!(reference);
         }
         // Even an interrupted index transaction is retained in the original
         // registration until its owner has completed it.
-        for name in [
-            "index.lock",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "BISECT_START",
-            "sequencer",
-        ] {
-            if metadata
-                .join(name)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            {
-                return refused("checkout metadata contains an unfinished operation");
-            }
+        if super::unfinished(
+            &[
+                "index.lock",
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "BISECT_START",
+                "sequencer",
+            ],
+            |name| metadata.join(name).try_exists().map_err(|e| e.to_string()),
+        )?
+        .is_some()
+        {
+            return refused("checkout metadata contains an unfinished operation");
         }
         if !allocation_released(
             r,
@@ -2257,54 +2802,64 @@ mod native {
             .map_err(|e| e.to_string())?
             .keep();
         item["recovery_directory"] = json!(keeper);
-        copy_metadata(metadata, &keeper.join("git-metadata"))?;
-        if !r.inventory(root)?.contains(row) || r.oid(metadata, "HEAD")? != *head {
-            return Err("registration changed during metadata preservation".into());
-        }
-        coordinator.stable()?;
-        checkout.stable()?;
-        if residue {
-            if !matches!(pointer.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-                || directory_identity(path)? != intent.checkout_identity
-            {
-                return Err("checkout changed before preservation".into());
-            }
-            std::fs::rename(path, keeper.join("checkout")).map_err(|e| e.to_string())?;
-        }
+        super::preserve_residue(
+            residue,
+            || copy_metadata(metadata, &keeper.join("git-metadata")),
+            || Ok(r.inventory(root)?.contains(row) && r.oid(metadata, "HEAD")? == *head),
+            || coordinator.stable(),
+            || checkout.stable(),
+            || {
+                super::move_residue(
+                    matches!(pointer.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                    || Ok(directory_identity(path)? == intent.checkout_identity),
+                    || std::fs::rename(path, keeper.join("checkout")).map_err(|e| e.to_string()),
+                )
+            },
+        )?;
         let pending_source =
             !matches!(path.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
         let leased = coordinator.stable().is_ok() && checkout.stable().is_ok();
         let attached = r.inventory(root)?.contains(row)
             && r.oid(metadata, "HEAD")? == *head
             && directory_identity(metadata)? == intent.registration_identity;
-        if !super::host_removal_allowed(true, leased, attached, pending_source) {
-            return Err("checkout or registration changed before unregistering".into());
-        }
-        let relative = path.to_str().ok_or("non-UTF8 checkout")?;
-        r.git(root, &["worktree", "remove", "--", relative])?;
-        if r.inventory(root)?
-            .iter()
-            .any(|entry| entry.get("worktree") == row.get("worktree"))
-            || r.oid(root, &retained)? != *head
-        {
-            return Err("registration recovery could not be confirmed".into());
-        }
+        super::unregister_checkout(leased, attached, pending_source, || {
+            let relative = path.to_str().ok_or("non-UTF8 checkout")?;
+            r.git(root, &["worktree", "remove", "--", relative])
+                .map(|_| ())
+        })?;
+        super::confirm_removal(
+            r,
+            true,
+            false,
+            |r| {
+                let present = r
+                    .inventory(root)?
+                    .iter()
+                    .any(|entry| entry.get("worktree") == row.get("worktree"));
+                Ok((r, present))
+            },
+            |r| Ok(r.oid(root, &retained)? == *head),
+        )?;
         Ok(Outcome::Removed)
     }
 
+    // verus-boundary e50d210eeb1e741ae247a153e9ffe2713f4e7867253ca858cca53bb004894499 Apply metadata_copy to native directory enumeration, recursive descent and regular file copying.
     fn copy_metadata(source: &Path, destination: &Path) -> Result<(), String> {
         std::fs::create_dir(destination).map_err(|e| e.to_string())?;
         for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let target = destination.join(entry.file_name());
             let file_type = entry.file_type().map_err(|e| e.to_string())?;
-            if file_type.is_dir() {
-                copy_metadata(&entry.path(), &target)?;
-            } else if file_type.is_file() {
-                std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
-            } else {
-                return Err("checkout metadata contains a non-regular path".into());
-            }
+            super::metadata_copy(
+                file_type.is_dir(),
+                file_type.is_file(),
+                || {
+                    std::fs::copy(entry.path(), &target)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+                || copy_metadata(&entry.path(), &target),
+            )?;
         }
         Ok(())
     }
@@ -2336,24 +2891,26 @@ mod native {
     }
 
     impl Directory {
+        // verus-boundary 35f7e629803ec655685dccaa1340467b29fc3ff6c1e9ce696396851609e62b06 Use tree_insert to dispatch native path components to child maps or unique file entries.
         pub(crate) fn insert(&mut self, path: &str, mode: &str, oid: &str) -> Result<(), String> {
-            if let Some((first, rest)) = path.split_once('/') {
-                return self
-                    .directories
-                    .entry(first.to_owned())
-                    .or_default()
-                    .insert(rest, mode, oid);
-            }
-            if self
-                .entries
-                .insert(path.to_owned(), (mode.to_owned(), oid.to_owned()))
-                .is_some()
-            {
-                return Err("duplicate retained file".into());
-            }
-            Ok(())
+            super::tree_insert(
+                self,
+                path.split_once('/'),
+                |dir, (first, rest)| {
+                    dir.directories
+                        .entry(first.to_owned())
+                        .or_default()
+                        .insert(rest, mode, oid)
+                },
+                |dir| {
+                    dir.entries
+                        .insert(path.to_owned(), (mode.to_owned(), oid.to_owned()))
+                        .is_some()
+                },
+            )
         }
 
+        // verus-boundary 39651a6c8582566b82c93eb29e80247e045fe93a3989221892d880e1f19d5aea Serialize ordered native Git tree entries and apply stored_tree to the mktree exit, error and OID.
         pub(crate) fn store(self, r: &mut Runner, path: &Path) -> Result<String, String> {
             let mut input = Vec::new();
             for (name, (mode, oid)) in self.entries {
@@ -2364,18 +2921,17 @@ mod native {
                 input.extend_from_slice(format!("040000 tree {oid}\t{name}\0").as_bytes());
             }
             let result = r.input(path, &["mktree", "-z"], &input)?;
-            if result.exit_code != 0 {
-                return Err(format!(
-                    "could not store retained file tree: {}",
-                    result.stderr
-                ));
-            }
-            let oid = result.stdout.trim();
-            crate::facts::full_oid(oid)?;
-            Ok(oid.to_owned())
+            super::stored_tree(
+                result.exit_code,
+                &result.stderr,
+                result.stdout.trim(),
+                |oid| crate::facts::full_oid(oid).map(|_| ()),
+            )
+            .map(str::to_owned)
         }
     }
 
+    // verus-boundary b8e3214252097eb55f287351fdb06047fa26d5efef35857e709720c7817dd020 Check configured roots with event_pass and dispatch native NUL records and Unix metadata through ignored_mode.
     fn ignored_files(
         r: &mut Runner,
         path: &Path,
@@ -2383,9 +2939,9 @@ mod native {
         limit: usize,
     ) -> Result<Vec<(String, &'static str)>, String> {
         use std::os::unix::fs::PermissionsExt;
-        for root in roots {
-            crate::document::relative_path(root)?;
-        }
+        super::event_pass(roots, |root| {
+            crate::document::relative_path(root).map(|_| ())
+        })?;
         let data = r.index_observation(
             path,
             &[
@@ -2399,33 +2955,22 @@ mod native {
         )?;
         let text = std::str::from_utf8(&data)
             .map_err(|_| "ignored path is not UTF-8; checkout retained")?;
-        let mut files = Vec::new();
-        for name in text.split_terminator('\0') {
-            if !roots
-                .iter()
-                .any(|prefix| Path::new(name).starts_with(prefix))
-            {
-                return Err(format!(
-                    "ignored file requires preservation in the checkout: {name}"
-                ));
-            }
-            let file = crate::document::no_symlink_parents(path, name)?;
-            let metadata = file.symlink_metadata().map_err(|e| e.to_string())?;
-            if !metadata.is_file() {
-                return Err(format!("ignored path needs its original checkout: {name}"));
-            }
-            files.push((
-                name.to_owned(),
-                if metadata.permissions().mode() & 0o111 != 0 {
-                    "100755"
-                } else {
-                    "100644"
-                },
-            ));
-        }
-        Ok(files)
+        text.split_terminator('\0')
+            .map(|name| {
+                let declared = roots
+                    .iter()
+                    .any(|prefix| Path::new(name).starts_with(prefix));
+                let mode = super::ignored_mode(name, declared, || {
+                    let file = crate::document::no_symlink_parents(path, name)?;
+                    let meta = file.symlink_metadata().map_err(|e| e.to_string())?;
+                    Ok((meta.is_file(), meta.permissions().mode()))
+                })?;
+                Ok((name.to_owned(), mode))
+            })
+            .collect()
     }
 
+    // verus-boundary d40c9e3a1dc9312acaf297305b6a9f55ffb123b869655ce9fdc564192f6a6c33 Bind the private Git database to custody_ready and custody_identity and feed hash-object batches to replay_entries, blob_count and tree_insert.
     fn store_ignored(
         r: &mut Runner,
         path: &Path,
@@ -2437,7 +2982,7 @@ mod native {
         }
         // Ignored bytes belong to this clone. The host repository's refs and
         // transport never have access to this independent object database.
-        if !custody.try_exists().map_err(|e| e.to_string())? {
+        let r = super::custody_ready(r, custody.try_exists().map_err(|e| e.to_string())?, |r| {
             let format = r.text(path, &["rev-parse", "--show-object-format"])?;
             let custody_path = custody.to_str().ok_or("non-UTF8 local custody path")?;
             r.git(
@@ -2454,35 +2999,41 @@ mod native {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(custody, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
-        }
+            Ok(r)
+        })?;
         let actual = r.text(custody, &["rev-parse", "--absolute-git-dir"])?;
-        if Path::new(actual.trim_end()) != custody
-            || r.text(custody, &["rev-parse", "--is-bare-repository"])?
+        super::custody_identity(Path::new(actual.trim_end()) == custody, || {
+            Ok(r.text(custody, &["rev-parse", "--is-bare-repository"])?
                 .trim()
-                != "true"
-        {
-            return Err("ignored custody must be its own bare local repository".into());
-        }
-        let mut tree = Directory::default();
-        for batch in files.chunks(64) {
-            let mut argv = vec!["hash-object", "-w", "--no-filters", "--"];
-            let paths = batch
-                .iter()
-                .map(|(name, _)| path.join(name))
-                .collect::<Vec<_>>();
-            for file in &paths {
-                argv.push(file.to_str().ok_or("non-UTF8 ignored file")?);
-            }
-            let result = r.text(custody, &argv)?;
-            let ids: Vec<_> = result.lines().collect();
-            if ids.len() != batch.len() {
-                return Err("ignored blob count mismatch".into());
-            }
-            for ((name, mode), oid) in batch.iter().zip(ids) {
-                crate::facts::full_oid(oid)?;
-                tree.insert(name, mode, oid)?;
-            }
-        }
+                == "true")
+        })?;
+        let (tree, r) = crate::verified_lifecycle::replay_entries(
+            (Directory::default(), r),
+            files.len().div_ceil(64),
+            |(tree, r), i| {
+                let start = i * 64;
+                let batch = &files[start..files.len().min(start + 64)];
+                let mut argv = vec!["hash-object", "-w", "--no-filters", "--"];
+                let paths = batch
+                    .iter()
+                    .map(|(name, _)| path.join(name))
+                    .collect::<Vec<_>>();
+                for file in &paths {
+                    argv.push(file.to_str().ok_or("non-UTF8 ignored file")?);
+                }
+                let result = r.text(custody, &argv)?;
+                let ids: Vec<_> = result.lines().collect();
+                super::blob_count(batch.len(), ids.len())?;
+                let tree =
+                    crate::verified_lifecycle::replay_entries(tree, batch.len(), |mut tree, i| {
+                        let (name, mode) = &batch[i];
+                        crate::facts::full_oid(ids[i])?;
+                        tree.insert(name, mode, ids[i])?;
+                        Ok::<_, String>(tree)
+                    })?;
+                Ok::<_, String>((tree, r))
+            },
+        )?;
         Ok(Some(tree.store(r, custody)?))
     }
 }
