@@ -26,6 +26,200 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn host_service_arguments_and_trigger_sets_follow_the_committed_owner() {
+    use policy::{service_arguments, service_platform, service_state, systemd_units, trigger_args};
+    let valid = |prefix: &[u8]| service_arguments("--host-root", "--label-prefix", prefix);
+    assert!(valid(b"9a.A_-") && valid(&[b'x'; 120]));
+    for bad in [
+        b"".as_slice(),
+        b".a",
+        b"-a",
+        b"_a",
+        b"x/",
+        b"x\xff",
+        &[b'a'; 121],
+    ] {
+        assert!(!valid(bad));
+    }
+    assert!(!service_arguments("--other", "--label-prefix", b"x"));
+    assert!(!service_arguments("--host-root", "--other", b"x"));
+    assert_eq!(
+        service_platform(false, true, false),
+        Err("user home is missing".into())
+    );
+    assert!(service_platform(true, false, false).is_err());
+    assert_eq!(service_platform(true, true, false), Ok("launchd"));
+    assert_eq!(service_platform(true, false, true), Ok("systemd"));
+    assert_eq!(
+        service_state(true, || Ok("timer"), || panic!()),
+        Ok("timer")
+    );
+    assert_eq!(
+        service_state(false, || panic!(), || Ok("queue")),
+        Ok("queue")
+    );
+    assert_eq!(systemd_units(true), ["service", "timer"]);
+    assert_eq!(systemd_units(false), ["service", "path", "timer"]);
+    for op in ["enable", "disable"] {
+        assert_eq!(
+            trigger_args(true, op, "x.path", "x.timer"),
+            ["--user", op, "--now", "x.timer"]
+        );
+        assert_eq!(
+            trigger_args(false, op, "x.path", "x.timer"),
+            ["--user", op, "--now", "x.path", "x.timer"]
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn manager_retry_requires_a_failed_lookup_for_the_same_absent_label() {
+    use policy::{bootout_result, manage_service, service_process};
+    assert_eq!(
+        bootout_result(0, String::new(), || panic!(), |_, _| panic!()),
+        Ok(())
+    );
+    for (printed, missing) in [(0, true), (0, false), (1, false), (1, true)] {
+        let result = bootout_result(
+            5,
+            "cause".into(),
+            || Ok((printed, missing)),
+            |code, reason| format!("{code} {reason}"),
+        );
+        assert_eq!(
+            result,
+            if printed == 1 && missing {
+                Ok(())
+            } else {
+                Err("5 cause".into())
+            }
+        );
+    }
+    assert_eq!(
+        bootout_result(5, "cause".into(), || Err("lookup".into()), |_, _| panic!()),
+        Err("lookup".into())
+    );
+    assert_eq!(service_process(0, 17, |_| panic!()), Ok(17));
+    assert_eq!(
+        service_process(1, 17, |code| code.to_string()),
+        Err("1".into())
+    );
+    assert_eq!(
+        manage_service("launchd", || Ok(()), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        manage_service(
+            "systemd",
+            || panic!(),
+            || Err("disable".into()),
+            || panic!()
+        ),
+        Err("disable".into())
+    );
+    let ready = std::cell::Cell::new(false);
+    assert_eq!(
+        manage_service(
+            "systemd",
+            || panic!(),
+            || {
+                ready.set(true);
+                Ok(())
+            },
+            || {
+                assert!(ready.get());
+                Err("stop".into())
+            }
+        ),
+        Err("stop".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn uninstall_rechecks_the_locked_registration_before_the_first_delete() {
+    use policy::retire_service;
+    let original = b"original";
+    assert!(
+        retire_service(
+            false,
+            original,
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || panic!()
+        )
+        .is_err()
+    );
+    for fail in 0..=5 {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let step = |i| {
+            calls.borrow_mut().push(i);
+            if fail == i {
+                Err(format!("failed {i}"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = retire_service(
+            true,
+            original,
+            || step(0),
+            || step(1),
+            || {
+                step(2)?;
+                Ok(if fail == 4 {
+                    vec![1]
+                } else {
+                    original.to_vec()
+                })
+            },
+            || step(3),
+        );
+        let last = if fail == 4 { 2 } else { fail.min(3) };
+        assert_eq!(*calls.borrow(), (0..=last).collect::<Vec<_>>());
+        match fail {
+            4 => assert_eq!(
+                result,
+                Err("service registration changed during removal".into())
+            ),
+            5 => assert_eq!(result, Ok(())),
+            _ => assert_eq!(result, Err(format!("failed {fail}"))),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn removal_preserves_the_record_until_every_unit_succeeds() {
+    use policy::{remove_units, unlink_result};
+    for fail in 0..=4 {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = remove_units(&[0, 1, 2], &3, |unit| {
+            calls.borrow_mut().push(*unit);
+            unlink_result(if *unit == fail {
+                Err((false, "denied".into()))
+            } else if *unit == 1 {
+                Err((true, "not found".into()))
+            } else {
+                Ok(())
+            })
+        });
+        assert_eq!(*calls.borrow(), (0..=fail.min(3)).collect::<Vec<_>>());
+        assert_eq!(
+            result,
+            if fail < 4 {
+                Err("denied".into())
+            } else {
+                Ok(())
+            }
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn wake_context_validates_both_shapes_before_physical_lookups() {
     use policy::context_owner;
     let shape = (true, false);
@@ -10454,7 +10648,20 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let refused = remove();
     assert_eq!(refused.exit_code, 1, "{}", refused.stdout);
     assert!(service_file.exists() && files.iter().all(|file| file.is_file()));
+    assert!(refused.stderr.contains("fixture manager refused"));
     fs::remove_file(root.join("reject-service-control")).unwrap();
+    fs::write(root.join("replace-service-record"), b"").unwrap();
+    let changed = remove();
+    assert_eq!(changed.exit_code, 1);
+    assert!(
+        changed
+            .stderr
+            .contains("service registration changed during removal")
+    );
+    assert_eq!(fs::read(&service_file).unwrap(), b"replacement");
+    assert!(files.iter().all(|file| file.is_file()));
+    fs::remove_file(root.join("replace-service-record")).unwrap();
+    fs::write(&service_file, record.to_string()).unwrap();
     let removed = remove();
     assert_eq!(removed.exit_code, 0, "{}", removed.stderr);
     assert_eq!(

@@ -477,6 +477,13 @@ pub use publication::{
 #[cfg(verus_keep_ghost)]
 #[path = "host_service.rs"]
 mod host_service;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::host_service::{
+    bootout_result, manage_service, queue_trigger, remove_units, retire_service, service_arguments,
+    service_output, service_platform, service_process, service_state, systemd_units, trigger_args,
+    unlink_result,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::host_service::{service_record_matches, service_update_allowed};
 #[cfg(verus_keep_ghost)]
