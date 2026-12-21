@@ -7022,4 +7022,4 @@ fn canonical_command(
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod operation_scopes;
 #[cfg(not(verus_keep_ghost))]
-mod standalone_expiry;
+pub(crate) mod standalone_expiry;

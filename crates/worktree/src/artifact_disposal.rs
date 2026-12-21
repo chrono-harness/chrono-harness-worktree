@@ -92,12 +92,185 @@ pub fn remove_bound<B:FnOnce()->Result<(),String>,I:FnOnce()->Result<bool,String
     if !identity()? { return Err("artifact identity changed before effect".to_string()); }
     remove(dir)
 }
+pub fn artifact_registered<F:Fn(usize)->bool>(count:usize,matches:F) -> (found:bool)
+    requires forall|i:usize| i<count ==> matches.requires((i,)),
+    ensures if found { exists|i:usize| i<count && #[trigger] matches.ensures((i,),true) }
+        else { forall|i:usize| i<count ==> #[trigger] matches.ensures((i,),false) },
+{
+    let mut i=0usize;
+    while i<count
+        invariant i<=count,forall|j:usize| j<count ==> matches.requires((j,)),
+            forall|j:usize| j<i ==> matches.ensures((j,),false),
+        decreases count-i,
+    {
+        if matches(i) { return true; }
+        i+=1;
+    }
+    false
 }
 
+pub fn physical_directory<F:FnOnce()->String>(kind:Result<Option<bool>,String>,invalid:F) -> (out:Result<bool,String>)
+    requires invalid.requires(()),
+    ensures match kind {
+        Err(e)=>out==Err(e), Ok(None)=>out==Ok(false), Ok(Some(true))=>out==Ok(true),
+        Ok(Some(false))=>out.is_err() && invalid.ensures((),out->Err_0),
+    },
+{
+    match kind? { None=>Ok(false), Some(true)=>Ok(true), Some(false)=>Err(invalid()) }
+}
+
+pub fn add_measure(total:u64,amount:u64,error:&'static str) -> (out:Result<u64,&'static str>)
+    ensures if total as int + amount as int > u64::MAX as int { out == Err(error) }
+        else { out.is_ok() && out->Ok_0 as int == total as int + amount as int },
+{
+    if amount > u64::MAX-total { return Err(error); }
+    Ok(total+amount)
+}
+
+pub fn allocation_bytes(blocks:u64) -> (out:Result<u64,&'static str>)
+    ensures if blocks as int * 512 > u64::MAX as int { out == Err("artifact allocation overflow") }
+        else { out.is_ok() && out->Ok_0 as int == blocks as int * 512 },
+{
+    if blocks > u64::MAX/512 { return Err("artifact allocation overflow"); }
+    Ok(blocks*512)
+}
+
+pub fn measure_leaf(allow_sockets:bool,socket:bool,file:bool,link:bool,
+    sockets:u64,entries:u64,bytes:u64,length:u64) -> (out:Result<(u64,u64,u64),&'static str>)
+    ensures if allow_sockets && socket && sockets==u64::MAX { out==Err("artifact socket count overflow") }
+        else if !(allow_sockets && socket) && !file && !link {out==Err("artifact contains a special file; preserve it")}
+        else if entries==u64::MAX {out==Err("artifact count overflow")}
+        else if bytes as int + length as int > u64::MAX as int {out==Err("artifact byte count overflow")}
+        else {out.is_ok() && out->Ok_0.0 as int == sockets as int + if allow_sockets && socket {1int} else {0int}
+            && out->Ok_0.1 as int == entries as int + 1 && out->Ok_0.2 as int == bytes as int + length as int},
+{
+    let count=if allow_sockets && socket {
+        add_measure(sockets,1,"artifact socket count overflow")?
+    } else {
+        if !file && !link { return Err("artifact contains a special file; preserve it"); }
+        sockets
+    };
+    Ok((count,add_measure(entries,1,"artifact count overflow")?,
+        add_measure(bytes,length,"artifact byte count overflow")?))
+}
+
+pub fn generation_member(same_device:bool,directory:bool,file:bool,git:bool) -> (valid:bool)
+    ensures valid == (same_device && (directory || file) && !git),
+{
+    same_device && (directory || file) && !git
+}
+
+pub fn recheck_effect<B:FnOnce()->Result<(),String>,R:FnOnce()->Result<bool,String>>(
+    observed:Result<bool,String>,before:B,read:R) -> (out:Result<bool,String>)
+    requires before.requires(()), read.requires(()),
+    ensures if observed==Ok(true) {
+        (out.is_err() && before.ensures((),Err(out->Err_0))) ||
+        (before.ensures((),Ok(())) && read.ensures((),out))
+    } else { out==observed },
+{
+    if !observed? { return Ok(false); }
+    before()?;
+    read()
+}
+
+/// None means no handoff was requested. Some(None) means the handed inventory
+/// did not contain this path and must not authorize removal.
+pub fn remove_generation<F: FnOnce() -> Result<String, String>, R: FnOnce() -> Result<(), String>>(
+    handed: Option<Option<&str>>, read: F, remove: R,
+) -> (out: Result<Option<String>, String>)
+    requires read.requires(()), remove.requires(()),
+    ensures
+        match out {
+            Ok(Some(reason)) =>
+                (reason@ == "artifact absent at handoff or generation changed"@ &&
+                    (handed == Some(None) || (handed.is_some() && handed->Some_0.is_some() &&
+                        exists|actual: String| #[trigger] read.ensures((), Ok(actual))
+                            && actual@ != (handed->Some_0->Some_0)@))) ||
+                (handed.is_some() && handed->Some_0.is_some() && read.ensures((), Err(reason))),
+            _ => (handed.is_none() || (handed.is_some() && handed->Some_0.is_some() &&
+                exists|actual: String| #[trigger] read.ensures((), Ok(actual))
+                    && actual@ == (handed->Some_0->Some_0)@)) &&
+                remove.ensures((), match out { Err(e) => Err(e), _ => Ok(()) }),
+        },
+{
+    if let Some(binding) = handed {
+        let changed = "artifact absent at handoff or generation changed";
+        let Some(expected) = binding else { return Ok(Some(changed.to_string())); };
+        let actual = match read() {
+            Ok(value) => value,
+            Err(e) => return Ok(Some(e)),
+        };
+        if actual.as_str() != expected { return Ok(Some(changed.to_string())); }
+    }
+    remove()?;
+    Ok(None)
+}
+
+pub fn verified_removal<E,F:FnOnce()->Result<bool,E>,R:FnOnce()->E>(effect:Result<(),E>,present:F,remaining:R)
+    -> (out:Result<(),E>)
+    requires present.requires(()), remaining.requires(()),
+    ensures match effect {
+        Err(e)=>out==Err(e),
+        Ok(())=>match out {
+            Ok(())=>present.ensures((),Ok(false)),
+            Err(e)=>present.ensures((),Err(e)) || (remaining.ensures((),e) && present.ensures((),Ok(true))),
+        },
+    },
+{
+    effect?;
+    if present()? { return Err(remaining()); }
+    Ok(())
+}
+pub trait SourcePaths<'a> {
+    spec fn pending(&self) -> Seq<&'a [u8]>;
+    fn next_path(&mut self) -> (out:Option<&'a [u8]>)
+        ensures match out {
+            None=>old(self).pending().len()==0,
+            Some(s)=>old(self).pending().len()>0 && s==old(self).pending()[0] &&
+                final(self).pending()==old(self).pending().drop_first(),
+        };
+}
+
+pub open spec fn member_path(directory:&[u8],path:&[u8]) -> bool {
+    prefix(path@,directory@) && (path.len()==directory.len() || path@[directory.len() as int]==47u8)
+}
+
+pub fn contains_any<'a,I:SourcePaths<'a>>(directory:&[u8],paths:I) -> (found:bool)
+    ensures found == exists|i:int| 0<=i<paths.pending().len() &&
+        #[trigger] member_path(directory,paths.pending()[i]),
+{
+    let mut it=paths;
+    let ghost fields=paths.pending();
+    let ghost mut i=0int;
+    assert(fields.skip(0) =~= fields);
+    loop
+        invariant 0<=i<=fields.len(), fields==paths.pending(),it.pending()==fields.skip(i),
+            forall|j:int|0<=j<i ==> !#[trigger] member_path(directory,fields[j]),
+        decreases it.pending().len(),
+    {
+        let Some(path)=it.next_path() else {return false;};
+        assert(fields[i]==path);
+        if contains_source(directory,path){
+            assert(member_path(directory,fields[i]));
+            return true;
+        }
+        assert(!member_path(directory,fields[i]));
+        proof {
+            assert(it.pending() =~= fields.skip(i+1));
+            i=i+1;
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+use crate::automatic::producer::rolling::{DirectoryStack, scan_tree};
 #[cfg(not(verus_keep_ghost))]
 use crate::document::{no_symlink_parents, relative_path};
 #[cfg(not(verus_keep_ghost))]
 use crate::start::Runner;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::replay_entries;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -109,25 +282,37 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn registered(names: &[String], endpoints: &[&Value]) -> Result<(), String> {
-    for name in names {
-        for host in endpoints {
-            if !host["artifacts"]
+// verus-boundary 385ee107602c30a0afe475c5007ef6b44a03a0d115d01864358a3919f875033b Apply replay_entries and artifact_registered to each name and each native endpoint declaration.
+pub fn registered(names: &[String], endpoints: &[&Value]) -> Result<(), String> {
+    replay_entries((), names.len(), |(), i| {
+        replay_entries((), endpoints.len(), |(), j| {
+            let artifacts = endpoints[j]["artifacts"]
                 .as_array()
-                .ok_or("missing artifact registrations")?
-                .iter()
-                .any(|a| a["path"] == *name && a["tracked"] == false)
-            {
+                .ok_or("missing artifact registrations")?;
+            if !artifact_registered(artifacts.len(), |k| {
+                artifacts[k]["path"] == names[i] && artifacts[k]["tracked"] == false
+            }) {
                 return Err(
-                    "disposal directory is not an artifact in both endpoint registries".into(),
+                    "disposal directory is not an artifact in both endpoint registries".to_string(),
                 );
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        })
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct Sources<I>(I);
+#[cfg(not(verus_keep_ghost))]
+impl<'a, I: Iterator<Item = &'a String>> SourcePaths<'a> for Sources<I> {
+    // verus-boundary 68aa09bb8e385af4d57985b46d22a66fc16485800abf200bd5a32782e0d95c06 Read one tree or index path as native UTF-8 bytes for contains_any.
+    fn next_path(&mut self) -> Option<&'a [u8]> {
+        self.0.next().map(String::as_bytes)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a88ebecc9eec0e2576c1b6a20059641cf32dc863a1f277592f7d515612d7ba6e Apply replay_entries, disposal_directory, contains_any and physical_directory to tree, index and symlink-safe path observations.
 pub(crate) fn paths(
     r: &mut Runner,
     target: &Path,
@@ -140,27 +325,67 @@ pub(crate) fn paths(
     let tree = r.tree(target, head)?;
     // Staged files are also source, including additions within an artifact prefix.
     let index = crate::start::paths(r.git(target, &["ls-files", "-z"])?)?;
-    names
-        .iter()
-        .map(|name| {
+    replay_entries(
+        Vec::with_capacity(names.len()),
+        names.len(),
+        |mut paths, i| {
+            let name = &names[i];
             let directory = disposal_directory(name.as_bytes());
-            if tree
-                .keys()
-                .map(String::as_str)
-                .chain(index.iter().map(String::as_str))
-                .any(|p| contains_source(directory, p.as_bytes()))
-            {
+            if contains_any(directory, Sources(tree.keys().chain(index.iter()))) {
                 return Err(format!("disposal directory contains tracked paths: {name}"));
             }
             let path = no_symlink_parents(target, &name[..directory.len()])?;
-            match fs::symlink_metadata(&path) {
-                Ok(m) if m.is_dir() => Ok(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
-                Err(e) => Err(e.to_string()),
-                Ok(_) => Err(format!("disposal requires a physical directory: {name}")),
-            }
-        })
-        .collect()
+            physical_directory(directory_state(&path), || {
+                format!("disposal requires a physical directory: {name}")
+            })?;
+            paths.push(path);
+            Ok(paths)
+        },
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 3ce80f01f0928046b37ead007048d55961170a6b79b27ddeee5987a81522e6f1 Supply physical directory kind, NotFound or the original metadata error to physical_directory.
+fn directory_state(path: &Path) -> Result<Option<bool>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m.is_dir())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Each level consumes siblings from the end, including sorted generation batches.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct Batches<T>(pub(crate) Vec<Vec<T>>);
+
+#[cfg(not(verus_keep_ghost))]
+impl<T> DirectoryStack<T, Vec<T>> for Batches<T> {
+    // verus-boundary 97dfeb0a79ec8f422df3d5806a520b9f84d44f8227dcdcbdd4733c332bc7e91d Report whether a native sibling batch is still open for scan_tree.
+    fn open(&self) -> bool {
+        !self.0.is_empty()
+    }
+    // verus-boundary 2262a43cbb060a96d7a924535ec2d69a32eb707b8f5a3a58b78835e3f3ac459f Pop one sibling from the end of the current batch in scan_tree.
+    fn read(&mut self) -> Option<T> {
+        self.0.last_mut().unwrap().pop()
+    }
+    // verus-boundary 619d35f498035d39d5231f095878cb03d33409632df2ee4137f2247339ee2c9e Push the child batch selected by scan_tree.
+    fn descend(&mut self, children: Vec<T>) {
+        self.0.push(children);
+    }
+    // verus-boundary b7201c1defc02b68a0446ca453fb9fc03990b2416224f914548f4c752e72307d Release only the exhausted sibling batch in scan_tree.
+    fn ascend(&mut self) {
+        self.0.pop();
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 6922d820625d6c2a46ccbac65339c48f982ed8691a750e12d0bd6938ec4cc4af Collect native ReadDir entries in observation order, propagating the first directory or entry error.
+fn children(path: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -172,58 +397,54 @@ pub struct ArtifactFootprint {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 25158ad5b482fb11b9aaea369bd644cc6e5b994212af000b7d337b87f544c096 Drive scan_tree with lstat observations, add_measure, measure_leaf and allocation_bytes.
 fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64), String> {
-    let mut pending = vec![root.to_owned()];
-    let mut footprint = ArtifactFootprint::default();
-    let mut blocks = 0u64;
-    let mut sockets = 0u64;
-    while let Some(path) = pending.pop() {
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        blocks = blocks
-            .checked_add(metadata.blocks())
-            .ok_or("artifact allocation overflow")?;
-        let kind = metadata.file_type();
-        if kind.is_dir() {
-            for entry in fs::read_dir(&path).map_err(|error| error.to_string())? {
-                pending.push(entry.map_err(|error| error.to_string())?.path());
+    let initial = (ArtifactFootprint::default(), 0u64, 0u64);
+    let (mut footprint, blocks, sockets) = scan_tree(
+        Batches(vec![vec![root.to_owned()]]),
+        initial,
+        |(mut footprint, blocks, sockets), path| {
+            let m = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(((footprint, blocks, sockets), None)));
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            let blocks = add_measure(blocks, m.blocks(), "artifact allocation overflow")?;
+            let kind = m.file_type();
+            if kind.is_dir() {
+                return Ok(Some(((footprint, blocks, sockets), Some(children(&path)?))));
             }
-            continue;
-        }
-        if allow_sockets && kind.is_socket() {
-            sockets = sockets
-                .checked_add(1)
-                .ok_or("artifact socket count overflow")?;
-        } else if !kind.is_file() && !kind.is_symlink() {
-            return Err("artifact contains a special file; preserve it".into());
-        }
-        footprint.file_entries = footprint
-            .file_entries
-            .checked_add(1)
-            .ok_or("artifact count overflow")?;
-        footprint.logical_bytes = footprint
-            .logical_bytes
-            .checked_add(metadata.len())
-            .ok_or("artifact byte count overflow")?;
-    }
-    footprint.allocated_bytes = Some(
-        blocks
-            .checked_mul(512)
-            .ok_or("artifact allocation overflow")?,
-    );
+            let (sockets, count, bytes) = measure_leaf(
+                allow_sockets,
+                kind.is_socket(),
+                kind.is_file(),
+                kind.is_symlink(),
+                sockets,
+                footprint.file_entries,
+                footprint.logical_bytes,
+                m.len(),
+            )?;
+            footprint.file_entries = count;
+            footprint.logical_bytes = bytes;
+            Ok(Some(((footprint, blocks, sockets), None)))
+        },
+    )?
+    .ok_or("artifact measurement interrupted")?;
+    footprint.allocated_bytes = Some(allocation_bytes(blocks)?);
     Ok((footprint, sockets))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2f0020bc5d260ffc3ee30c5460442d73d544dfb2895bf9a887c32a2a5ee6789b Project the strict measure result without socket admission.
 pub fn artifact_footprint(path: &Path) -> Result<ArtifactFootprint, String> {
     measure(path, false).map(|(footprint, _)| footprint)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn observed_artifact_footprint(path: &Path) -> Result<(ArtifactFootprint, u64), String> {
+// verus-boundary 6ccda7c480151bda70eb4dafbfc4a268d603dab75406145c14d7b420fb3c23a6 Return the observation-only measure result including sockets.
+pub fn observed_artifact_footprint(path: &Path) -> Result<(ArtifactFootprint, u64), String> {
     measure(path, true)
 }
 
@@ -327,6 +548,7 @@ pub(crate) fn source_safe(r: &mut Runner, root: &Path, relative: &str) -> Result
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c21fd46160fad5911bf6a3c55e8377cedfc0190682814119ea4ab5b8bda30b6d Bind scan_tree and generation_member to native sorted paths, inventory_pass over metadata fields and the SHA-256 stream.
 pub fn artifact_generation(root: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
@@ -334,42 +556,56 @@ pub fn artifact_generation(root: &Path) -> Result<String, String> {
     if !top.is_dir() {
         return Err("artifact root must be a physical directory".into());
     }
-    let mut pending = vec![root.to_owned()];
-    let mut digest = Sha256::new();
-    while let Some(path) = pending.pop() {
-        let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if m.dev() != top.dev() || (!m.is_dir() && !m.is_file()) || path.ends_with(".git") {
-            return Err(format!("unverified artifact member {}", path.display()));
-        }
-        let name = path.as_os_str().as_bytes();
-        digest.update((name.len() as u64).to_le_bytes());
-        digest.update(name);
-        for n in [
-            m.dev(),
-            m.ino(),
-            m.mode() as u64,
-            m.len(),
-            m.mtime() as u64,
-            m.mtime_nsec() as u64,
-            m.ctime() as u64,
-            m.ctime_nsec() as u64,
-        ] {
-            digest.update(n.to_le_bytes());
-        }
-        if m.is_dir() {
-            let mut entries = fs::read_dir(&path)
-                .map_err(|e| e.to_string())?
-                .map(|e| e.map(|v| v.path()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            entries.sort_unstable();
-            pending.extend(entries);
-        }
-    }
+    let digest = scan_tree(
+        Batches(vec![vec![root.to_owned()]]),
+        Sha256::new(),
+        |mut digest, path| {
+            let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !generation_member(
+                m.dev() == top.dev(),
+                m.is_dir(),
+                m.is_file(),
+                path.ends_with(".git"),
+            ) {
+                return Err(format!("unverified artifact member {}", path.display()));
+            }
+            let name = path.as_os_str().as_bytes();
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name);
+            let fields = [
+                m.dev(),
+                m.ino(),
+                m.mode() as u64,
+                m.len(),
+                m.mtime() as u64,
+                m.mtime_nsec() as u64,
+                m.ctime() as u64,
+                m.ctime_nsec() as u64,
+            ];
+            let digest = crate::automatic::inventory::inventory_pass(
+                digest,
+                fields.len(),
+                |mut digest, i| {
+                    digest.update(fields[i].to_le_bytes());
+                    digest
+                },
+            );
+            let batch = if m.is_dir() {
+                let mut entries = children(&path)?;
+                entries.sort_unstable();
+                Some(entries)
+            } else {
+                None
+            };
+            Ok::<_, String>(Some((digest, batch)))
+        },
+    )?
+    .ok_or("artifact generation interrupted")?;
     Ok(hex::encode(digest.finalize()))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a24da4436aad49810d13d8310140bb1179c275ef74a460ceb927687e79e05482 Forward the native disposal request without a handed generation.
 pub(crate) fn dispose(
     target: &Path,
     names: &[String],
@@ -381,6 +617,7 @@ pub(crate) fn dispose(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fc8d12414c3552d7c3d9f9dbdd35573d3a0f43ceadc1778d2930a3aff39e95cd Bind replay_entries, recheck_effect, remove_generation, verified_removal and drain_result to callbacks, held guards, physical removal and measured reports.
 pub fn dispose_generations(
     target: &Path,
     names: &[String],
@@ -389,122 +626,117 @@ pub fn dispose_generations(
     handed: Option<&std::collections::BTreeMap<String, String>>,
     mut before_effect: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    let state = |path: &Path, name: &str| match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("already-absent"),
-        Err(e) => Err(e.to_string()),
-        Ok(m) if m.is_dir() => Ok("attempted-unverified"),
-        Ok(_) => Err(format!("disposal requires a physical directory: {name}")),
-    };
-    let mut retained = Vec::new();
-    for (name, path) in names.iter().zip(paths) {
-        no_symlink_parents(target, name.trim_end_matches('/'))?;
-        let mut observed = state(path, name)?;
-        // An absent output has no removal effect. Recheck both ownership and
-        // the physical path before every actual removal.
-        if observed != "already-absent" {
-            before_effect()?;
-            no_symlink_parents(target, name.trim_end_matches('/'))?;
-            observed = state(path, name)?;
-        }
-        let measured = report["automatic_cleanup"] == true;
-        let mut effect = json!({"path":name,"status":observed});
-        if measured {
-            effect["byte_measure"] = json!("literal-entry-lengths");
-            let footprint = artifact_footprint(path)?;
-            effect["bytes_before"] = json!(footprint.logical_bytes);
-            effect["footprint_before"] = json!(footprint);
-            effect["allocated_measure"] = json!("lstat-blocks-times-512-including-directories");
-            effect["physical_release_bytes"] = Value::Null;
-            effect["bytes_after"] = json!(if observed == "already-absent" {
-                Some(0)
-            } else {
-                None::<u64>
-            });
-        }
-        report["artifact_disposals"]
-            .as_array_mut()
-            .ok_or("missing artifact disposal report")?
-            .push(effect);
-        if observed == "already-absent" {
-            continue;
-        }
-        let _retention = match crate::removal::Guard::one(target, name.trim_end_matches('/')) {
-            Ok(guard) => guard,
-            Err(error) => {
-                let effect = report["artifact_disposals"]
-                    .as_array_mut()
-                    .unwrap()
-                    .last_mut()
-                    .unwrap();
-                effect["status"] = json!("preserved");
-                effect["error"] = json!(error);
-                retained.push(format!("{name}: {error}"));
-                continue;
-            }
-        };
-        if let Some(retention) = &_retention {
-            retention.stable()?;
-        }
-        if let Some(expected) = handed {
-            no_symlink_parents(target, name.trim_end_matches('/'))?;
-            let unchanged = match expected.get(name) {
-                Some(bound) => artifact_generation(path).map(|actual| &actual == bound),
-                None => Ok(false),
+    let (retained, _, _) = replay_entries(
+        (Vec::new(), report, &mut before_effect),
+        names.len().min(paths.len()),
+        |(mut retained, report, before_effect), i| {
+            let name = &names[i];
+            let path = &paths[i];
+            let state = || {
+                no_symlink_parents(target, name.trim_end_matches('/'))?;
+                physical_directory(directory_state(path), || {
+                    format!("disposal requires a physical directory: {name}")
+                })
             };
-            if unchanged != Ok(true) {
+            let present = recheck_effect(state(), &mut *before_effect, state)?;
+            let observed = if present {
+                "attempted-unverified"
+            } else {
+                "already-absent"
+            };
+            let measured = report["automatic_cleanup"] == true;
+            let mut effect = json!({"path":name,"status":observed});
+            if measured {
+                effect["byte_measure"] = json!("literal-entry-lengths");
+                let footprint = artifact_footprint(path)?;
+                effect["bytes_before"] = json!(footprint.logical_bytes);
+                effect["footprint_before"] = json!(footprint);
+                effect["allocated_measure"] = json!("lstat-blocks-times-512-including-directories");
+                effect["physical_release_bytes"] = Value::Null;
+                effect["bytes_after"] = json!(if !present { Some(0) } else { None::<u64> });
+            }
+            report["artifact_disposals"]
+                .as_array_mut()
+                .ok_or("missing artifact disposal report")?
+                .push(effect);
+            if observed == "already-absent" {
+                return Ok::<_, String>((retained, report, before_effect));
+            }
+            let _retention = match crate::removal::Guard::one(target, name.trim_end_matches('/')) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let effect = report["artifact_disposals"]
+                        .as_array_mut()
+                        .unwrap()
+                        .last_mut()
+                        .unwrap();
+                    effect["status"] = json!("preserved");
+                    effect["error"] = json!(error);
+                    retained.push(format!("{name}: {error}"));
+                    return Ok::<_, String>((retained, report, before_effect));
+                }
+            };
+            if let Some(retention) = &_retention {
+                retention.stable()?;
+            }
+            if handed.is_some() {
+                no_symlink_parents(target, name.trim_end_matches('/'))?;
+            }
+            let reason = remove_generation(
+                handed.map(|inventory| inventory.get(name).map(String::as_str)),
+                || artifact_generation(path),
+                || {
+                    // Internal links are unlinked; their external targets are never traversed.
+                    let effect_result = fs::remove_dir_all(path).map_err(|error| {
+                        let effect = report["artifact_disposals"]
+                            .as_array_mut()
+                            .unwrap()
+                            .last_mut()
+                            .unwrap();
+                        effect["status"] = json!("failed-partial-effects-possible");
+                        effect["error"] = json!(error.to_string());
+                        if measured {
+                            match artifact_footprint(path) {
+                                Ok(remaining) => {
+                                    effect["bytes_after"] = json!(remaining.logical_bytes);
+                                    effect["footprint_after"] = json!(remaining);
+                                }
+                                Err(observation_error) => {
+                                    effect["remaining_measure_error"] = json!(observation_error)
+                                }
+                            }
+                        }
+                        format!("artifact disposal {name}: {error}")
+                    });
+                    verified_removal(
+                        effect_result,
+                        || directory_state(path).map(|state| state.is_some()),
+                        || format!("disposed artifact still exists: {name}"),
+                    )
+                },
+            )?;
+            if let Some(reason) = reason {
                 let effect = report["artifact_disposals"]
                     .as_array_mut()
                     .unwrap()
                     .last_mut()
                     .unwrap();
                 effect["status"] = json!("preserved");
-                effect["reason"] = json!(unchanged.err().unwrap_or_else(|| {
-                    "artifact absent at handoff or generation changed".into()
-                }));
-                continue;
+                effect["reason"] = json!(reason);
+                return Ok::<_, String>((retained, report, before_effect));
             }
-        }
-        // Internal links are unlinked; their external targets are never traversed.
-        if let Err(error) = fs::remove_dir_all(path) {
             let effect = report["artifact_disposals"]
                 .as_array_mut()
                 .unwrap()
                 .last_mut()
                 .unwrap();
-            effect["status"] = json!("failed-partial-effects-possible");
-            effect["error"] = json!(error.to_string());
+            effect["status"] = json!("verified-absent");
             if measured {
-                match artifact_footprint(path) {
-                    Ok(remaining) => {
-                        effect["bytes_after"] = json!(remaining.logical_bytes);
-                        effect["footprint_after"] = json!(remaining);
-                    }
-                    Err(observation_error) => {
-                        effect["remaining_measure_error"] = json!(observation_error)
-                    }
-                }
+                effect["bytes_after"] = json!(0);
+                effect["footprint_after"] = json!(artifact_footprint(path)?);
             }
-            return Err(format!("artifact disposal {name}: {error}"));
-        }
-        match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.to_string()),
-            Ok(_) => return Err(format!("disposed artifact still exists: {name}")),
-        }
-        let effect = report["artifact_disposals"]
-            .as_array_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap();
-        effect["status"] = json!("verified-absent");
-        if measured {
-            effect["bytes_after"] = json!(0);
-            effect["footprint_after"] = json!(artifact_footprint(path)?);
-        }
-    }
-    if retained.is_empty() {
-        Ok(())
-    } else {
-        Err(retained.join("; "))
-    }
+            Ok((retained, report, before_effect))
+        },
+    )?;
+    crate::automatic::producer::drain_result(retained.len(), || retained.join("; "))
 }

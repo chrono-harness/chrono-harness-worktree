@@ -266,7 +266,11 @@ pub use automatic_verification::service::{
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::artifact_disposal::{dispose_entry, identity as disposal_identity};
+pub use crate::artifact_disposal::{
+    add_measure, allocation_bytes, dispose_entry, identity as disposal_identity, measure_leaf,
+    observed_artifact_footprint, recheck_effect, registered as registered_artifacts,
+    remove_generation, verified_removal,
+};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::producer::rolling::{
@@ -297,6 +301,11 @@ pub use crate::automatic::producer::{
     ProducerDeclarations, ProducerLookupError, ProducerNamespaceMember, find_producer_declaration,
     producer_namespace_member, producer_namespace_retired, take_resolved_store,
     visit_producer_stores,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::standalone_expiry::{
+    directory_effect, name_token, protect_dependencies, related_file, report_member, restore_shared,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::producer::rolling::{

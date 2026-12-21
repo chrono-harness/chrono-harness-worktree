@@ -16,6 +16,119 @@ pub fn report_owner_matches(schema: &str, root_matches: bool,
         && expected_token == recorded_token
         && named == recorded
 }
+pub fn decimal_field(bytes:&[u8]) -> (valid:bool)
+    ensures valid == (bytes.len()>0 && forall|i:int| 0<=i<bytes.len() ==> 48 <= #[trigger] bytes@[i] <= 57),
+{
+    if bytes.is_empty() {return false;}
+    let mut i=0usize;
+    while i<bytes.len()
+        invariant 0<=i<=bytes.len(), forall|j:int| 0<=j<i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len()-i,
+    {
+        if bytes[i]<48 || bytes[i]>57 { return false; }
+        i+=1;
+    }
+    true
+}
+
+pub fn report_fields(operation:&str,pid:&[u8],clock:&[u8],sequence:&[u8]) -> (ok:bool)
+    ensures ok == (operation@ != ""@ && pid.len()>0 && clock.len()>0 && sequence.len()>0 &&
+        (forall|i:int| 0<=i<pid.len() ==> 48 <= #[trigger] pid@[i] <= 57) &&
+        (forall|i:int| 0<=i<clock.len() ==> 48 <= #[trigger] clock@[i] <= 57) &&
+        (forall|i:int| 0<=i<sequence.len() ==> 48 <= #[trigger] sequence@[i] <= 57)),
+{
+    operation!="" && decimal_field(sequence) && decimal_field(clock) && decimal_field(pid)
+}
+
+pub fn report_bytes<F:FnOnce()->Result<u64,String>>(file:bool,len:u64,measure:F)
+    -> (out:Result<u64,String>)
+    requires measure.requires(()),
+    ensures if file { out==Ok(len) } else { measure.ensures((),out) },
+{
+    if file { Ok(len) } else { measure() }
+}
+
+pub fn report_member(suffix:&str,current:bool) -> (ok:bool)
+    ensures ok == (!current && (suffix@ == ".json"@ || suffix@ == ".json.intent.json"@ ||
+        suffix@ == ".json.fetch-intent.json"@ || suffix@ == ".json.inventory.jsonl"@ ||
+        suffix@ == ".json.process"@)),
+{
+    !current && (suffix==".json" || suffix==".json.intent.json" || suffix==".json.fetch-intent.json"
+        || suffix==".json.inventory.jsonl" || suffix==".json.process")
+}
+
+pub fn recognized_attachment(path:bool,root:bool,schema:bool) -> (valid:bool)
+    ensures valid == (path && root && schema),
+{
+    path && root && schema
+}
+
+pub fn inventory_binding<F:FnOnce()->Result<(bool,bool),String>>(path:bool,read:F) -> (out:Result<bool,String>)
+    requires read.requires(()),
+    ensures if !path {out==Ok(false)} else {match out {
+        Err(e)=>read.ensures((),Err(e)),
+        Ok(ok)=>exists|digest:bool,length:bool| #[trigger] read.ensures((),Ok((digest,length))) && ok==(digest && length),
+    }},
+{
+    if !path {return Ok(false);}
+    let (digest,length)=read()?;
+    Ok(digest && length)
+}
+
+pub fn attachment_address(report:bool,state_leaf:bool) -> (eligible:bool)
+    ensures eligible == (report || state_leaf),
+{
+    report || state_leaf
+}
+
+pub fn managed_result(address:bool,joined:bool) -> (ok:bool)
+    ensures ok == (address && joined),
+{
+    address && joined
+}
+
+pub fn result_bytes<T,E>(read:Result<T,(bool,E)>) -> (out:Result<Option<T>,E>)
+    ensures out == match read {
+        Ok(bytes)=>Ok(Some(bytes)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
+    },
+{
+    match read { Ok(bytes)=>Ok(Some(bytes)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e) }
+}
+
+pub fn restore_shared<T,L,E>(outcome:Result<T,E>,guard:&mut Option<L>,shared:Result<L,E>)
+    -> (out:Result<T,E>)
+    ensures match shared {
+        Ok(lease)=>*final(guard)==Some(lease) && out==outcome,
+        Err(e)=>*final(guard)==*old(guard) && out==Err(e),
+    },
+{
+    *guard=Some(shared?);
+    outcome
+}
+
+pub fn add_dependency(missing_intent:bool,receipt:bool) -> (needed:bool)
+    ensures needed == (missing_intent && receipt),
+{
+    missing_intent && receipt
+}
+
+pub fn directory_effect<F:FnOnce()->Result<bool,String>>(lease:Result<(),String>,same:F)
+    -> (out:Result<(),String>)
+    requires same.requires(()),
+    ensures match lease {
+        Err(e)=>out==Err(e),
+        Ok(())=>match out {
+            Ok(())=>same.ensures((),Ok(true)),
+            Err(e)=>same.ensures((),Err(e)) || (same.ensures((),Ok(false)) &&
+                e@=="managed original directory identity changed"@),
+        },
+    },
+{
+    lease?;
+    if !same()? {return Err("managed original directory identity changed".to_string());}
+    Ok(())
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -35,24 +148,27 @@ struct Original {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn name_token(name: &str) -> Option<(&str, &str)> {
+// verus-boundary 3cefee18c54d67a8cdf81347cc40f31b0fe019ef0ba456969f738760cd7812c4 Pass native filename slices to report_fields and decimal_field.
+pub fn name_token(name: &str) -> Option<(&str, &str)> {
     let (token, _) = name.split_once(".json")?;
     let mut fields = token.rsplitn(4, '-');
     let sequence = fields.next()?;
     let clock = fields.next()?;
     let pid = fields.next()?;
     let operation = fields.next()?;
-    if operation.is_empty()
-        || [sequence, clock, pid]
-            .iter()
-            .any(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !report_fields(
+        operation,
+        pid.as_bytes(),
+        clock.as_bytes(),
+        sequence.as_bytes(),
+    ) {
         return None;
     }
     Some((token, operation))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a9d4e5a958e37ce9ac57548016fb58c741636eb4c48d82475da2efdec387e30b Read lstat identity and write time and use report_bytes for file and directory measurement.
 fn capture(root: &Path, relative: &str, dependencies: Vec<String>) -> Result<Original, String> {
     let path = no_symlink_parents(root, relative)?;
     let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
@@ -69,17 +185,16 @@ fn capture(root: &Path, relative: &str, dependencies: Vec<String>) -> Result<Ori
         .as_secs();
     Ok(Original {
         identity: crate::artifact_disposal::identity(&path)?,
-        bytes: if metadata.is_file() {
-            metadata.len()
-        } else {
-            crate::artifact_disposal::artifact_footprint(&path)?.logical_bytes
-        },
+        bytes: report_bytes(metadata.is_file(), metadata.len(), || {
+            Ok(crate::artifact_disposal::artifact_footprint(&path)?.logical_bytes)
+        })?,
         written,
         dependencies,
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 25fdb4058cfb0137d4fcae223a6b1647bfafb3f7d182cdf2e5da0ab361c40e42 Decode the native report strings and call report_owner_matches with exact addresses and root.
 fn recognized_report(
     root: &Path,
     address: &str,
@@ -108,6 +223,7 @@ fn recognized_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary de42b8677ea98565bf4e4d9426cf4323bc55329f050fbf888f9dcb15e0caac2b Decode required managed-process fields for binds_use_intent.
 fn use_binding(value: &Value) -> Option<crate::verified_lifecycle::ManagedUseBinding<'_>> {
     let process = &value["managed_process_original"];
     Some(crate::verified_lifecycle::ManagedUseBinding {
@@ -123,7 +239,8 @@ fn use_binding(value: &Value) -> Option<crate::verified_lifecycle::ManagedUseBin
 /// A sidecar has the report's actual receipt, or its own identity-bound operation record.
 /// Undeclared foreign files in either business directory never enter the disposal set.
 #[cfg(not(verus_keep_ghost))]
-fn related_file(
+// verus-boundary 62cc407356bcacfe664665b6f80bc3d68afd434597290438ad1375cfc6ff91a6 Bind inventory_binding, recognized_attachment, loaded_index, managed_result, result_bytes and binds_use_intent to exact paths, original bytes and receipts.
+pub fn related_file(
     root: &Path,
     report_path: &str,
     report: &Value,
@@ -137,53 +254,62 @@ fn related_file(
         .ok_or("invalid report name")?;
     if path == format!("{report_path}.inventory.jsonl") {
         let binding = &report["complete_inventory"];
-        if binding["path"] != path {
-            return Ok(false);
-        }
-        let digest = binding["receipt"]["sha256"]
-            .as_str()
-            .ok_or("inventory receipt lacks digest")?;
-        let (actual, bytes) = crate::document::file_identity(&p)?;
-        return Ok(actual == digest && binding["byte_length"] == bytes);
+        return inventory_binding(binding["path"] == path, || {
+            let digest = binding["receipt"]["sha256"]
+                .as_str()
+                .ok_or("inventory receipt lacks digest")?;
+            let (actual, bytes) = crate::document::file_identity(&p)?;
+            Ok((actual == digest, binding["byte_length"] == bytes))
+        });
     }
     if path == format!("{state}birth-{name}") {
         let value = crate::document::json(&fs::read(&p).map_err(|e| e.to_string())?)?;
-        return Ok(value["schema"] == "chrono-worktree-report/v1"
-            && value["report_path"] == report_path
-            && value["source_root"] == value!(root));
+        return Ok(recognized_attachment(
+            value["report_path"] == report_path,
+            value["source_root"] == value!(root),
+            value["schema"] == "chrono-worktree-report/v1",
+        ));
     }
-    if !path.starts_with(&format!("{report_path}."))
-        && !path
-            .strip_prefix(state)
-            .is_some_and(|s| !s.contains('/') && s.ends_with(name))
-    {
+    if !attachment_address(
+        path.starts_with(&format!("{report_path}.")),
+        path.strip_prefix(state)
+            .is_some_and(|s| !s.contains('/') && s.ends_with(name)),
+    ) {
         return Ok(false);
     }
-    for binding in [
+    let bindings = [
         "managed_use_receipt",
         "managed_use_intent",
         "main_cache_release",
         "cache_intent",
         "terminal_receipt",
-    ] {
-        if report[binding]["path"] == path {
-            return Ok(report[binding]["sha256"].as_str().is_some_and(|digest| {
+    ];
+    if let Some(i) =
+        super::producer::loaded_index(bindings.len(), |i| report[bindings[i]]["path"] == path)
+    {
+        return Ok(report[bindings[i]]["sha256"]
+            .as_str()
+            .is_some_and(|digest| {
                 crate::document::file_identity(&p).is_ok_and(|(hash, _)| hash == digest)
             }));
-        }
     }
     let value = crate::document::json(&fs::read(&p).map_err(|e| e.to_string())?)?;
     if path == format!("{state}use-intent-{name}") {
         let result = &report["managed_use_receipt"];
         let result_path = format!("{state}use-{name}");
-        if result["path"] != result_path || report["managed_process_original"]["joined"] != true {
+        if !managed_result(
+            result["path"] == result_path,
+            report["managed_process_original"]["joined"] == true,
+        ) {
             return Ok(false);
         }
         let result_file = no_symlink_parents(root, &result_path)?;
-        let bytes = match fs::read(&result_file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.to_string()),
+        let Some(bytes) = result_bytes(
+            fs::read(&result_file)
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        else {
+            return Ok(false);
         };
         if result["sha256"] != crate::document::sha256(&bytes) {
             return Ok(false);
@@ -202,17 +328,16 @@ fn related_file(
                 ),
         );
     }
-    if value["report_path"] == report_path
-        && value["source_root"] == value!(root)
-        && value["schema"]
+    Ok(recognized_attachment(
+        value["report_path"] == report_path,
+        value["source_root"] == value!(root),
+        value["schema"]
             .as_str()
-            .is_some_and(|s| s.starts_with("chrono-worktree-"))
-    {
-        return Ok(true);
-    }
-    Ok(false)
+            .is_some_and(|s| s.starts_with("chrono-worktree-")),
+    ))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 66944d119333fa78255975d42cdffcf5d4c322ec9c0bebade8f9ece7bb4e6b5f Observe shared ownership, exclusive admission and the locked result, then apply restore_shared with the actual reacquisition outcome.
 pub(super) fn expire(
     r: &mut Runner,
     token: &str,
@@ -240,29 +365,34 @@ pub(super) fn expire(
     // the exclusive attempt fails and the next scheduled round handles expiry.
     drop(r.report_guard.take());
     let exclusive = crate::ownership::DirectoryLease::acquire(&directory, true, None)?;
-    let Some(lease) = exclusive else {
-        r.report_guard = Some(crate::ownership::DirectoryLease::shared(&directory)?);
-        return Ok(Some(
+    let result = if let Some(lease) = exclusive {
+        let result = expire_locked(
+            r,
+            token,
+            inputs,
+            observation,
+            current,
+            keep,
+            &prefix,
+            state,
+            &directory,
+            &lease,
+        );
+        drop(lease);
+        result
+    } else {
+        Ok(Some(
             value!({"status":"active-publishers","removed_files":0}),
-        ));
+        ))
     };
-    let result = expire_locked(
-        r,
-        token,
-        inputs,
-        observation,
-        current,
-        keep,
-        &prefix,
-        state,
-        &directory,
-        &lease,
-    );
-    drop(lease);
-    r.report_guard = Some(crate::ownership::DirectoryLease::shared(&directory)?);
-    result
+    restore_shared(
+        result,
+        &mut r.report_guard,
+        crate::ownership::DirectoryLease::shared(&directory),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8beb3d445241e163fb70a91754b0ec7ed0c3929d5410d9dcac48a7ce20426047 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
 fn expire_locked(
     r: &mut Runner,
     token: &str,
@@ -288,141 +418,154 @@ fn expire_locked(
     if incomplete {
         return Err("incomplete enrollment inventory; preserve reports".into());
     }
-    for path in paths {
-        let owner = Manager::open_metadata(
-            r,
-            root,
-            &inputs.config_path,
-            &inputs.anchor_config_bytes,
-            token,
-            &path,
-            false,
-            false,
-            false,
-        )?
-        .ok_or("enrollment unavailable")?;
-        protected.extend(owner.original_paths(&owner.ledger)?);
-    }
-    let mut originals = BTreeMap::new();
-    let mut report_members = Vec::new();
-    for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some((report_token, operation)) = name_token(&name) else {
-            continue;
-        };
-        let path = format!("{prefix}{name}");
-        let address = format!("{prefix}{report_token}.json");
-        // These suffixes are allocated by the worktree publisher. The report directory
-        // is its explicit business directory. A crash may leave any prefix of a report.
-        let suffix = &name[report_token.len()..];
-        if matches!(
-            suffix,
-            ".json"
-                | ".json.intent.json"
-                | ".json.fetch-intent.json"
-                | ".json.inventory.jsonl"
-                | ".json.process"
-        ) && address != current["report_path"]
-            && (entry.file_type().map_err(|e| e.to_string())?.is_file()
-                || (suffix == ".json.process"
-                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()))
-        {
-            report_members.push((path.clone(), address));
-        }
-        if name != format!("{report_token}.json")
-            || path == current["report_path"]
-            || !entry.file_type().map_err(|e| e.to_string())?.is_file()
-        {
-            continue;
-        }
-        let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
-        // An interrupted publication has no terminal owner evidence. It never authorizes a sidecar.
-        let Ok(report) = crate::document::json(&bytes) else {
-            continue;
-        };
-        if !recognized_report(root, &path, report_token, operation, &report) {
-            continue;
-        }
-        let mut dependencies = crate::recovery::original_paths(root, &report)?;
-        if report["managed_use_intent"].is_null()
-            && report["managed_use_receipt"]["path"].is_string()
-        {
-            dependencies.push(format!("{state}use-intent-{name}"));
-        }
-        let birth = format!("{state}birth-{name}");
-        if root.join(&birth).try_exists().map_err(|e| e.to_string())? {
-            dependencies.push(birth);
-        }
-        for dep in &dependencies {
-            if originals.contains_key(dep) {
-                continue;
-            }
-            let source = no_symlink_parents(root, dep)?;
-            if !source.try_exists().map_err(|e| e.to_string())?
-                || !fs::symlink_metadata(&source)
-                    .map_err(|e| e.to_string())?
-                    .is_file()
+    use super::inventory::inventory_pass;
+    use super::retirement::{Entries, walk_directory};
+    use crate::verified_lifecycle::replay_entries;
+    let (protected, _) = replay_entries(
+        (protected, &mut *r),
+        paths.len(),
+        |(mut protected, r), i| {
+            let path = &paths[i];
+            let owner = Manager::open_metadata(
+                r,
+                root,
+                &inputs.config_path,
+                &inputs.anchor_config_bytes,
+                token,
+                &path,
+                false,
+                false,
+                false,
+            )?
+            .ok_or("enrollment unavailable")?;
+            protected.extend(owner.original_paths(&owner.ledger)?);
+            Ok::<_, String>((protected, r))
+        },
+    )?;
+    let entries = fs::read_dir(directory).map_err(|e| e.to_string())?;
+    let (originals, report_members) = walk_directory(
+        Entries(entries),
+        (BTreeMap::new(), Vec::new()),
+        |(originals, mut report_members), entry| {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Ok((originals, report_members));
+            };
+            let Some((report_token, operation)) = name_token(&name) else {
+                return Ok((originals, report_members));
+            };
+            let path = format!("{prefix}{name}");
+            let address = format!("{prefix}{report_token}.json");
+            // These suffixes are allocated by the worktree publisher. The report directory
+            // is its explicit business directory. A crash may leave any prefix of a report.
+            let suffix = &name[report_token.len()..];
+            if report_member(suffix, address == current["report_path"])
+                && (entry.file_type().map_err(|e| e.to_string())?.is_file()
+                    || (suffix == ".json.process"
+                        && entry.file_type().map_err(|e| e.to_string())?.is_dir()))
             {
-                continue;
+                report_members.push((path.clone(), address));
             }
-            if related_file(root, &path, &report, state, dep)? {
-                originals.insert(dep.clone(), capture(root, dep, vec![])?);
+            if name != format!("{report_token}.json")
+                || path == current["report_path"]
+                || !entry.file_type().map_err(|e| e.to_string())?.is_file()
+            {
+                return Ok((originals, report_members));
             }
-        }
-        originals.insert(path.clone(), capture(root, &path, dependencies)?);
-    }
-    for (path, parent) in report_members {
+            let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
+            // An interrupted publication has no terminal owner evidence. It never authorizes a sidecar.
+            let Ok(report) = crate::document::json(&bytes) else {
+                return Ok((originals, report_members));
+            };
+            if !recognized_report(root, &path, report_token, operation, &report) {
+                return Ok((originals, report_members));
+            }
+            let mut dependencies = crate::recovery::original_paths(root, &report)?;
+            if add_dependency(
+                report["managed_use_intent"].is_null(),
+                report["managed_use_receipt"]["path"].is_string(),
+            ) {
+                dependencies.push(format!("{state}use-intent-{name}"));
+            }
+            let birth = format!("{state}birth-{name}");
+            if root.join(&birth).try_exists().map_err(|e| e.to_string())? {
+                dependencies.push(birth);
+            }
+            let mut originals =
+                replay_entries(originals, dependencies.len(), |mut originals, i| {
+                    let dep = &dependencies[i];
+                    if originals.contains_key(dep) {
+                        return Ok::<_, String>(originals);
+                    }
+                    let source = no_symlink_parents(root, dep)?;
+                    if source.try_exists().map_err(|e| e.to_string())?
+                        && fs::symlink_metadata(&source)
+                            .map_err(|e| e.to_string())?
+                            .is_file()
+                        && related_file(root, &path, &report, state, dep)?
+                    {
+                        originals.insert(dep.clone(), capture(root, dep, vec![])?);
+                    }
+                    Ok(originals)
+                })?;
+            originals.insert(path.clone(), capture(root, &path, dependencies)?);
+            Ok((originals, report_members))
+        },
+    )?;
+    let originals = replay_entries(originals, report_members.len(), |mut originals, i| {
+        let (path, parent) = &report_members[i];
         if path != parent {
-            if let Some(record) = originals.get_mut(&parent) {
+            if let Some(record) = originals.get_mut(parent) {
                 record.dependencies.push(path.clone());
             }
         }
-        if !originals.contains_key(&path) {
-            originals.insert(path.clone(), capture(root, &path, vec![])?);
+        if !originals.contains_key(path) {
+            originals.insert(path.clone(), capture(root, path, vec![])?);
         }
-    }
+        Ok::<_, String>(originals)
+    })?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
-    for (path, item) in &originals {
-        if !crate::verified_lifecycle::expired_original(item.written, now, keep, false) {
-            protected.insert(path.clone());
-        }
-    }
-    let mut pending: Vec<_> = protected.iter().cloned().collect();
-    while let Some(path) = pending.pop() {
-        if let Some(record) = originals.get(&path) {
-            for dependency in &record.dependencies {
-                if protected.insert(dependency.clone()) {
-                    pending.push(dependency.clone());
-                }
+    let (protected, _) = inventory_pass(
+        (protected, originals.iter()),
+        originals.len(),
+        |(mut protected, mut entries), _| {
+            let (path, item) = entries.next().unwrap();
+            if !crate::verified_lifecycle::expired_original(item.written, now, keep, false) {
+                protected.insert(path.clone());
             }
-        }
-    }
-    let mut removed = 0;
-    let mut bytes = 0u64;
+            (protected, entries)
+        },
+    );
+    let protected = protect_dependencies(protected, |path| {
+        originals.get(path).map(|o| o.dependencies.as_slice())
+    })?;
     // Sidecars first. A failed subset remains attributable to its original report on retry.
-    let mut expired = originals
-        .iter()
-        .filter(|(path, item)| {
-            crate::verified_lifecycle::expired_original(
+    let (mut expired, _) = inventory_pass(
+        (Vec::new(), originals.iter()),
+        originals.len(),
+        |(mut expired, mut entries), _| {
+            let (path, item) = entries.next().unwrap();
+            if crate::verified_lifecycle::expired_original(
                 item.written,
                 now,
                 keep,
-                protected.contains(*path),
-            )
-        })
-        .collect::<Vec<_>>();
+                protected.contains(path),
+            ) {
+                expired.push((path, item));
+            }
+            (expired, entries)
+        },
+    );
     expired.sort_by_key(|(_, record)| !record.dependencies.is_empty());
     if !expired.is_empty() {
         crate::artifact_disposal::source_safe(r, root, prefix.trim_end_matches('/'))?;
         crate::artifact_disposal::source_safe(r, root, state.trim_end_matches('/'))?;
     }
-    for (path, record) in expired {
+    let (removed, bytes) = replay_entries((0usize, 0u64), expired.len(), |(removed, bytes), i| {
+        let (path, record) = expired[i];
         if record.identity.ends_with(":directory") {
             let physical = no_symlink_parents(root, path)?;
             crate::artifact_disposal::dispose(
@@ -431,11 +574,9 @@ fn expire_locked(
                 std::slice::from_ref(&physical),
                 &mut value!({"artifact_disposals":[]}),
                 || {
-                    lease.stable()?;
-                    if crate::artifact_disposal::identity(&physical)? != record.identity {
-                        return Err("managed original directory identity changed".into());
-                    }
-                    Ok(())
+                    directory_effect(lease.stable(), || {
+                        Ok(crate::artifact_disposal::identity(&physical)? == record.identity)
+                    })
                 },
             )?;
         } else {
@@ -443,12 +584,43 @@ fn expire_locked(
                 lease.stable()
             })?;
         }
-        removed += 1;
-        bytes = bytes
-            .checked_add(record.bytes)
-            .ok_or("expired report byte count overflow")?;
-    }
+        Ok::<_, String>((
+            removed + 1,
+            crate::artifact_disposal::add_measure(
+                bytes,
+                record.bytes,
+                "expired report byte count overflow",
+            )?,
+        ))
+    })?;
     Ok(Some(
         value!({"status":"rotated","keep_seconds":keep,"removed_files":removed,"removed_bytes":bytes}),
     ))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d39a15f4bbd11e8c60d13e0fdbceb6c9b2bb077f7eef7c2354f374185adf7490 Use scan_tree and inventory_pass to follow only newly inserted native set members through the original dependency graph.
+pub fn protect_dependencies<'a>(
+    protected: BTreeSet<String>,
+    dependencies: impl Fn(&str) -> Option<&'a [String]>,
+) -> Result<BTreeSet<String>, String> {
+    use crate::artifact_disposal::Batches;
+    let stack = Batches(vec![protected.iter().cloned().collect::<Vec<_>>()]);
+    let result = super::producer::rolling::scan_tree(stack, protected, |protected, path| {
+        let children = dependencies(&path).unwrap_or_default();
+        let (protected, batch) = super::inventory::inventory_pass(
+            (protected, Vec::new()),
+            children.len(),
+            |(mut protected, mut batch), i| {
+                if protected.insert(children[i].clone()) {
+                    batch.push(children[i].clone());
+                }
+                (protected, batch)
+            },
+        );
+        Ok::<_, std::convert::Infallible>(Some((protected, (!batch.is_empty()).then_some(batch))))
+    });
+    result
+        .unwrap()
+        .ok_or_else(|| "report dependency scan interrupted".to_string())
 }
