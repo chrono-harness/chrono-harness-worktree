@@ -7,6 +7,266 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+
+#[verifier::prophetic]
+pub open spec fn scanned<S,E,F:Fn(S,usize)->Result<S,E>>(initial:S,visit:F,states:Seq<S>,end:usize) -> bool {
+    states.len()==end && states[0]==initial &&
+    forall|j:usize| 1<=j<end ==> #[trigger] visit.ensures((states[j-1],j),Ok(states[j as int]))
+}
+
+/// Inventory slot zero is the main checkout. A budget error ends the scan,
+/// while a row-level problem is recorded in the state passed to the next row.
+pub fn scan_linked<S,E,F:Fn(S,usize)->Result<S,E>>(initial:S,count:usize,visit:F) -> (out:Result<(),E>)
+    requires forall|s:S,j:usize| 1<=j<count ==> visit.requires((s,j)),
+    ensures match out {
+        Ok(())=>count==0 || exists|states:Seq<S>| #[trigger] scanned(initial,visit,states,count),
+        Err(e)=>exists|states:Seq<S>,j:usize| 1<=j<count &&
+            #[trigger] scanned(initial,visit,states,j) && visit.ensures((states[j-1],j),Err(e)),
+    },
+{
+    if count==0 {return Ok(());}
+    let mut i=1usize;
+    let mut state=initial;
+    let ghost mut states=seq![initial];
+    while i<count
+        invariant 1<=i<=count,scanned(initial,visit,states,i),state==states[i-1],
+            forall|s:S,j:usize| 1<=j<count ==> visit.requires((s,j)),
+        decreases count-i,
+    {
+        let next=visit(state,i)?;
+        proof {
+            let prev=states;
+            states=states.push(next);
+            assert forall|j:usize| 1<=j<=i implies #[trigger] visit.ensures((states[j-1],j),Ok(states[j as int])) by {
+                if j<i {assert(visit.ensures((prev[j-1],j),Ok(prev[j as int])));}
+            }
+        }
+        state=next;
+        i+=1;
+    }
+    Ok(())
+}
+
+fn stable_head<E,F>(expected:Option<&str>,actual:&str,branch:F) -> (ok:Result<bool,E>)
+    where F:FnOnce()->Result<bool,E>,
+    requires branch.requires(()),
+    ensures if expected.is_some() && expected->Some_0@==actual@ {branch.ensures((),ok)}
+        else {ok==Ok::<bool,E>(false)},
+{ if matches!(expected,Some(head) if head==actual) {branch()} else {Ok(false)} }
+
+fn observation_reason(released:bool,attached:bool,marker:bool) -> (reason:&'static str)
+    ensures reason==if released {"matching_stale_head"} else if !attached {"detached_head"}
+        else if !marker {"no_stale_marker"} else {"stale_head_mismatch"},
+{
+    if released {"matching_stale_head"} else if !attached {"detached_head"}
+    else if !marker {"no_stale_marker"} else {"stale_head_mismatch"}
+}
+
+fn row_problem(known:bool,unavailable:Option<String>) -> (reason:Option<String>)
+    ensures if known {reason==unavailable} else {reason.is_some() && reason->Some_0@=="creator_unknown"@},
+{ if known {unavailable} else {Some("creator_unknown".to_string())} }
+
+pub open spec fn plain_byte(c:u8) -> bool {
+    48<=c<=57 || 65<=c<=90 || 97<=c<=122 || c==95 || c==64 || c==37 || c==43 ||
+        c==61 || c==58 || c==44 || c==46 || c==47 || c==45
+}
+
+pub fn plain_word(bytes:&[u8]) -> (plain:bool)
+    ensures plain==(bytes@.len()>0 && forall|i:int| 0<=i<bytes@.len() ==> plain_byte(bytes@[i])),
+{
+    if bytes.len()==0 {return false;}
+    let mut i=0usize;
+    while i<bytes.len()
+        invariant 0<bytes.len(),i<=bytes.len(),forall|j:int| 0<=j<i ==> plain_byte(bytes@[j]),
+        decreases bytes.len()-i,
+    {
+        let b=bytes[i];
+        if !((b'0'<=b && b<=b'9') || (b'A'<=b && b<=b'Z') || (b'a'<=b && b<=b'z') ||
+            b==b'_' || b==b'@' || b==b'%' || b==b'+' || b==b'=' || b==b':' ||
+            b==b',' || b==b'.' || b==b'/' || b==b'-') {
+            assert(!plain_byte(bytes@[i as int]));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
+fn hint_token<'a>(path:Option<&'a str>,name:Option<&'a str>) -> (out:Option<(bool,&'a str)>)
+    ensures out==match path {Some(rest)=>Some((true,rest)),None=>match name {
+        Some(rest)=>Some((false,rest)),None=>None}},
+{ match path {Some(rest)=>Some((true,rest)),None=>match name {Some(rest)=>Some((false,rest)),None=>None}} }
+
+fn identified_scan<T,E,F>(identity:Option<T>,scan:F) -> (out:Result<(),E>)
+    where F:FnOnce(T)->Result<(),E>,
+    requires identity.is_some() ==> scan.requires((identity->Some_0,)),
+    ensures match identity {Some(id)=>scan.ensures((id,),out),None=>out.is_ok()},
+{ match identity {Some(id)=>scan(id),None=>Ok(())} }
+
+
+fn open_registration<T,E,F>(directory:bool,resolve:F,missing:E,foreign:E) -> (out:Result<T,E>)
+    where F:FnOnce()->Result<(T,bool),E>,
+    requires directory ==> resolve.requires(()),
+    ensures if !directory {out==Err::<T,E>(missing)} else {
+        (out.is_err() && resolve.ensures((),Err(out->Err_0))) ||
+        (out.is_ok() && resolve.ensures((),Ok((out->Ok_0,true)))) ||
+        (out==Err::<T,E>(foreign) && exists|t:T| #[trigger] resolve.ensures((),Ok((t,false))))
+    },
+{
+    if !directory {return Err(missing);}
+    let (target,local)=resolve()?;
+    if !local {
+        assert(resolve.ensures((),Ok((target,false))));
+        return Err(foreign);
+    }
+    Ok(target)
+}
+
+fn pointer_target<T,P,A,E,F>(target:Option<T>,parent:Option<P>,resolve:F,invalid:E,missing:E) -> (out:Result<A,E>)
+    where F:FnOnce(P,T)->Result<A,E>,
+    requires forall|a:P,b:T| resolve.requires((a,b)),
+    ensures match target {
+        None=>out==Err::<A,E>(invalid),
+        Some(path)=>match parent {None=>out==Err::<A,E>(missing),Some(root)=>resolve.ensures((root,path),out)},
+    },
+{
+    match target {
+        None=>Err(invalid),
+        Some(path)=>match parent {None=>Err(missing),Some(root)=>resolve(root,path)},
+    }
+}
+
+pub fn registration_stable<E,T,B>(stamp:bool,target:T,backlink:B) -> (out:Result<bool,E>)
+    where T:FnOnce()->Result<bool,E>,B:FnOnce()->Result<bool,E>,
+    requires stamp ==> target.requires(()),backlink.requires(()),
+    ensures if !stamp {out==Ok::<bool,E>(false)} else {
+        (out.is_err() && target.ensures((),Err(out->Err_0))) ||
+        (out==Ok::<bool,E>(false) && target.ensures((),Ok(false))) ||
+        (target.ensures((),Ok(true)) && backlink.ensures((),out))},
+{ Ok(stamp && target()? && backlink()?) }
+
+#[verifier::prophetic]
+pub open spec fn step_passed<E,F:FnOnce()->Result<(),E>>(step:F) -> bool {
+    exists|r:Result<(),E>| #[trigger] step.ensures((),r) && r.is_ok()
+}
+
+pub fn publish_state<E,W,V,B,R,C>(write:W,verify:V,branch:B,rename:R,cleanup:C) -> (out:Result<(),E>)
+    where W:FnOnce()->Result<(),E>,V:FnOnce()->Result<(),E>,B:FnOnce()->Result<(),E>,
+        R:FnOnce()->Result<(),E>,C:FnOnce(),
+    requires write.requires(()),verify.requires(()),branch.requires(()),rename.requires(()),cleanup.requires(()),
+    ensures match out {
+        Ok(())=>step_passed(write) && step_passed(verify) &&
+            step_passed(branch) && step_passed(rename),
+        Err(e)=>cleanup.ensures((),()) && (write.ensures((),Err(e)) ||
+            (step_passed(write) && (verify.ensures((),Err(e)) ||
+             (step_passed(verify) && (branch.ensures((),Err(e)) ||
+              (step_passed(branch) && rename.ensures((),Err(e)))))))),
+    },
+{
+    let r=write();
+    assert(write.ensures((),r));
+    if let Err(e)=r {cleanup();return Err(e);}
+    assert(step_passed(write));
+    let r=verify();
+    assert(verify.ensures((),r));
+    if let Err(e)=r {cleanup();return Err(e);}
+    assert(step_passed(verify));
+    let r=branch();
+    assert(branch.ensures((),r));
+    if let Err(e)=r {cleanup();return Err(e);}
+    assert(step_passed(branch));
+    let r=rename();
+    assert(rename.ensures((),r));
+    if let Err(e)=r {cleanup();return Err(e);}
+    assert(step_passed(rename));
+    Ok(())
+}
+
+fn nullable_agent(null:bool,text:Option<&str>) -> (valid:bool)
+    ensures valid==(null || (text.is_some() && exists|i:int| separated_fields(
+        text->Some_0.spec_bytes(),i,58,IdentityField::Scope,IdentityField::Token))),
+{ null || match text {Some(id)=>valid_id(id.as_bytes()),None=>false} }
+
+fn agent_state(fields:usize,creator:bool,version:Option<u64>,registration:bool) -> (ok:bool)
+    ensures ok==(fields==4 && creator && version==Some(1u64) && registration),
+{ fields==4 && creator && version==Some(1) && registration }
+
+fn allocation_record(null:bool,fields:Option<usize>,agent:bool,branch:bool) -> (ok:bool)
+    ensures ok==(null || (fields==Some(2usize) && agent && branch)),
+{ null || (fields==Some(2) && agent && branch) }
+
+fn branch_matches(actual:&str,expected:&str) -> (same:bool)
+    ensures same==(actual@==expected@),
+{ actual==expected }
+
+
+/// An invalid first identity still owns the result. A fallback cannot erase it.
+fn first_identity<T,F>(selected:Option<T>,candidate:F) -> (out:Option<T>)
+    where F:FnOnce()->Option<T>,
+    requires selected.is_none() ==> candidate.requires(()),
+    ensures if selected.is_some() {out==selected} else {candidate.ensures((),out)},
+{ match selected {Some(t)=>Some(t),None=>candidate()} }
+
+pub enum PendingOption { Root, Key, TreeHint, Incomplete, Hint, Identity, Invalid }
+
+pub fn pending_option(flag:&str,root:bool,key:bool,valid:bool,tree:bool,incomplete:bool,hint:bool)
+    -> (out:PendingOption)
+    ensures (out is Root)==(flag@=="--host-root"@ && !root),
+        (out is Key)==(flag@=="--stale-key"@ && !key && valid),
+        (out is TreeHint)==(flag@=="--tree-hint"@ && !tree),
+        (out is Incomplete)==(flag@=="--incomplete-hint"@ && !incomplete),
+        (out is Hint)==(flag@=="--hint"@ && !hint),
+        (out is Identity)==(flag@=="--identity-env"@),
+{
+    if flag=="--host-root" && !root {PendingOption::Root}
+    else if flag=="--stale-key" && !key && valid {PendingOption::Key}
+    else if flag=="--tree-hint" && !tree {PendingOption::TreeHint}
+    else if flag=="--incomplete-hint" && !incomplete {PendingOption::Incomplete}
+    else if flag=="--hint" && !hint {PendingOption::Hint}
+    else if flag=="--identity-env" {PendingOption::Identity}
+    else {PendingOption::Invalid}
+}
+
+fn scan_budget<T>(remaining:Option<T>) -> (out:Result<T,&'static str>)
+    ensures match remaining {Some(d)=>out==Ok::<T,&str>(d),None=>out==Err::<T,&str>("agent_state_budget_exhausted")},
+{ match remaining {Some(d)=>Ok(d),None=>Err("agent_state_budget_exhausted")} }
+
+pub enum Observation { Failed, Missing, Stderr, Incomplete, Decode }
+
+pub fn git_observation(failed:bool,allow_missing:bool,code:Option<i32>,joined:bool,stdout:bool,stderr:bool)
+    -> (out:Observation)
+    ensures out==if failed {Observation::Failed}
+        else if allow_missing && code==Some(1i32) {Observation::Missing}
+        else if code!=Some(0i32) {Observation::Stderr}
+        else if !joined || !stdout || !stderr {Observation::Incomplete}
+        else {Observation::Decode},
+{
+    if failed {Observation::Failed}
+    else if allow_missing && code==Some(1) {Observation::Missing}
+    else if code!=Some(0) {Observation::Stderr}
+    else if !joined || !stdout || !stderr {Observation::Incomplete}
+    else {Observation::Decode}
+}
+
+fn bounded_text<T,E,F>(regular:bool,limit:u64,read:F,wrong:E,large:E) -> (out:Result<T,E>)
+    where F:FnOnce()->Result<(T,u64),E>,
+    requires regular ==> read.requires(()),
+    ensures if !regular {out==Err::<T,E>(wrong)} else {
+        (out.is_err() && read.ensures((),Err(out->Err_0))) ||
+        exists|value:T,size:u64| #[trigger] read.ensures((),Ok((value,size))) &&
+            out==if size<=limit {Ok(value)} else {Err(large)}
+    },
+{
+    if !regular {return Err(wrong);}
+    let (value,size)=read()?;
+    assert(read.ensures((),Ok((value,size))));
+    if size>limit {Err(large)} else {Ok(value)}
+}
+
+fn optional_record<T,E>(opened:Result<T,(bool,E)>) -> (out:Result<Option<T>,E>)
+    ensures out==match opened {Ok(file)=>Ok(Some(file)),Err((true,_))=>Ok(None),Err((false,e))=>Err(e)},
+{ match opened {Ok(file)=>Ok(Some(file)),Err((true,_))=>Ok(None),Err((false,e))=>Err(e)} }
+
 pub enum AgentInput<'a> { Unconfigured, InvalidName, Read(&'a str) }
 pub fn agent_input(name: Option<&str>) -> (action: AgentInput<'_>)
     ensures match name {
@@ -298,6 +558,7 @@ mod native {
         incomplete_hint: Option<&'a str>,
     }
 
+    // verus-boundary a4e3b361359bf65d1b650ba3869c368b779e8b18004edeccc0d63789bb4356cf Apply identity_field and first_identity to ordered native environment lookups. Keep the first malformed value and validate it with valid_id.
     fn caller<'a>(
         variables: impl IntoIterator<Item = &'a str>,
     ) -> Result<Result<String, String>, Error> {
@@ -309,21 +570,23 @@ mod native {
             if !super::identity_field(super::IdentityField::Environment, name.as_bytes()) {
                 return Err("invalid identity environment name".into());
             }
-            if let Some(raw) = std::env::var_os(name).filter(|_| selected.is_none()) {
-                let id = raw.into_string().ok().map(|value| match scope {
-                    Some(n) => format!("{n}:{value}"),
-                    None => value,
-                });
-                selected = Some(
+            let candidate = || {
+                std::env::var_os(name).map(|raw| {
+                    let id = raw.into_string().ok().map(|value| match scope {
+                        Some(n) => format!("{n}:{value}"),
+                        None => value,
+                    });
                     id.filter(|id| super::valid_id(id.as_bytes()))
-                        .ok_or_else(|| format!("malformed:{name}")),
-                );
-            }
+                        .ok_or_else(|| format!("malformed:{name}"))
+                })
+            };
+            selected = super::first_identity(selected, candidate);
         }
         Ok(selected.unwrap_or_else(|| Err("identity_absent".into())))
     }
 
     impl<'a> Request<'a> {
+        // verus-boundary 5b3709cc3ef29cda20e3068878aa72de9a5de3ea53d306143ee13dfd2030d474 Apply pending_option to each argument pair and duplicate state before selecting the caller and required native paths.
         fn parse(args: &'a [String]) -> Result<Self, Error> {
             let mut root = None;
             let mut key = None;
@@ -335,24 +598,30 @@ mod native {
                 let [flag, value] = pair else {
                     return Err("missing agent-pending option value".into());
                 };
-                match flag.as_str() {
-                    "--host-root" if root.is_none() => root = Some(Path::new(value)),
-                    "--stale-key"
-                        if key.is_none()
-                            && !value.is_empty()
-                            && value
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'-') =>
-                    {
-                        key = Some(value.as_str())
+                use super::PendingOption;
+                let valid = flag == "--stale-key"
+                    && !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-');
+                match super::pending_option(
+                    flag,
+                    root.is_some(),
+                    key.is_some(),
+                    valid,
+                    tree_hint.is_some(),
+                    incomplete_hint.is_some(),
+                    hint.is_some(),
+                ) {
+                    PendingOption::Root => root = Some(Path::new(value)),
+                    PendingOption::Key => key = Some(value.as_str()),
+                    PendingOption::TreeHint => tree_hint = Some(value.as_str()),
+                    PendingOption::Incomplete => incomplete_hint = Some(value.as_str()),
+                    PendingOption::Hint => hint = Some(value.as_str()),
+                    PendingOption::Identity => identity_vars.push(value.as_str()),
+                    PendingOption::Invalid => {
+                        return Err(format!("invalid agent-pending option {flag}").into());
                     }
-                    "--tree-hint" if tree_hint.is_none() => tree_hint = Some(value.as_str()),
-                    "--incomplete-hint" if incomplete_hint.is_none() => {
-                        incomplete_hint = Some(value.as_str())
-                    }
-                    "--hint" if hint.is_none() => hint = Some(value.as_str()),
-                    "--identity-env" => identity_vars.push(value.as_str()),
-                    _ => return Err(format!("invalid agent-pending option {flag}").into()),
                 }
             }
             Ok(Self {
@@ -371,12 +640,14 @@ mod native {
     }
 
     impl Scan {
+        // verus-boundary ca8b6575373a21aafeeedd568050dfefdaf8effd3b2c9f8024797ed2a672b0a8 Use scan_budget on the monotonic deadline observation.
         fn remaining(&self) -> Result<Duration, Error> {
-            self.deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| "agent_state_budget_exhausted".into())
+            Ok(super::scan_budget(
+                self.deadline.checked_duration_since(Instant::now()),
+            )?)
         }
 
+        // verus-boundary e3d2d2754d71ad59ba2020af906b64d315414c86a6c87239ee56c63af2fd71ea Apply git_observation to the bounded child_io capture and decode native bytes only on a complete successful Git read.
         fn git(&self, root: &Path, args: &[&str], allow_missing: bool) -> Result<String, Error> {
             let remaining = self.remaining()?;
             let (lineage, carrier) = UnixStream::pair()?;
@@ -406,24 +677,27 @@ mod native {
                 [None, None],
             )?;
             self.remaining()?;
-            if let Some(message) = out.failure {
-                return Err(message.into());
-            }
-            if allow_missing && out.status.code() == Some(1) {
-                return Ok(String::new());
-            }
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr.bytes)
+            use super::Observation;
+            match super::git_observation(
+                out.failure.is_some(),
+                allow_missing,
+                out.status.code(),
+                out.joined,
+                out.stdout.complete,
+                out.stderr.complete,
+            ) {
+                Observation::Failed => Err(out.failure.unwrap().into()),
+                Observation::Missing => Ok(String::new()),
+                Observation::Stderr => Err(String::from_utf8_lossy(&out.stderr.bytes)
                     .trim()
                     .to_owned()
-                    .into());
+                    .into()),
+                Observation::Incomplete => Err("incomplete_git_observation".into()),
+                Observation::Decode => Ok(String::from_utf8(out.stdout.bytes)?),
             }
-            if !out.joined || !out.stdout.complete || !out.stderr.complete {
-                return Err("incomplete_git_observation".into());
-            }
-            Ok(String::from_utf8(out.stdout.bytes)?)
         }
 
+        // verus-boundary baadb0ea86cb2206c8cac2b25ad201739eab3ef7069b1879b0cdb73f66f714d9 Pass the NUL-delimited worktree list from the checked Git capture to the native inventory parser.
         fn inventory(&self, root: &Path) -> Result<Vec<Row>, Error> {
             Ok(crate::start::parse_inventory(&self.git(
                 root,
@@ -433,25 +707,30 @@ mod native {
         }
     }
 
+    // verus-boundary 5832d16c80d640b448092eaa8bef8b78b455293f2336f24bff77e765c6dd2c80 Apply bounded_text to native file type and byte count, reading at most one byte beyond the size limit.
     fn regular(file: File) -> Result<String, Error> {
-        if !file.metadata()?.is_file() {
-            return Err("expected_regular_file".into());
-        }
-        let mut buf = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut buf)?;
-        if buf.len() as u64 > LIMIT {
-            return Err("agent_state_too_large".into());
-        }
-        Ok(buf)
+        super::bounded_text(
+            file.metadata()?.is_file(),
+            LIMIT,
+            || {
+                let mut buf = String::new();
+                file.take(LIMIT + 1).read_to_string(&mut buf)?;
+                let size = buf.len() as u64;
+                Ok((buf, size))
+            },
+            "expected_regular_file".into(),
+            "agent_state_too_large".into(),
+        )
     }
 
+    // verus-boundary ecf36e3b642cee09ac4d848806a2f25803af4d1b0c5c5c45bc30b0a1a3093a32 Use optional_record to distinguish missing entries from open errors on a no-follow directory descriptor.
     fn read_at(dir: &File, name: &str) -> Result<Option<String>, Error> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match openat(dir, name, flags, Mode::empty()) {
-            Ok(fd) => Ok(Some(regular(File::from(fd))?)),
-            Err(rustix::io::Errno::NOENT) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let opened =
+            openat(dir, name, flags, Mode::empty()).map_err(|e| (e == rustix::io::Errno::NOENT, e));
+        super::optional_record(opened)?
+            .map(|fd| regular(File::from(fd)))
+            .transpose()
     }
 
     struct Registration {
@@ -461,20 +740,25 @@ mod native {
         stamp: [u64; 2],
     }
 
+    // verus-boundary ffdeb1abf24abb426281895f70130175cdf232f111189ba77913b76dafd5c308 Project the device and inode of the native metadata into the registration identity.
     fn stamp(meta: &fs::Metadata) -> [u64; 2] {
         [meta.dev(), meta.ino()]
     }
 
     impl Registration {
+        // verus-boundary 3f7b2d4a4aee1610830c693260e2c1743c923e0e1a05722bb1160d9a5517bec1 Use open_registration to bind the native checkout and admin path to its common directory before locking and verifying.
         fn open(path: &Path, common: &Path) -> Result<Self, Error> {
-            if !fs::symlink_metadata(path)?.is_dir() {
-                return Err("missing_or_linked_tree".into());
-            }
             let pointer = path.join(".git");
-            let admin = Self::target(&pointer)?;
-            if admin.parent() != Some(common.join("worktrees").as_path()) {
-                return Err("repository_identity".into());
-            }
+            let admin = super::open_registration(
+                fs::symlink_metadata(path)?.is_dir(),
+                || -> Result<_, Error> {
+                    let admin = Self::target(&pointer)?;
+                    let local = admin.parent() == Some(common.join("worktrees").as_path());
+                    Ok((admin, local))
+                },
+                "missing_or_linked_tree".into(),
+                "repository_identity".into(),
+            )?;
             let dir = File::open(&admin)?;
             dir.try_lock()?;
             let stamp = stamp(&dir.metadata()?);
@@ -488,6 +772,7 @@ mod native {
             Ok(r)
         }
 
+        // verus-boundary f31f187c44351f482f7239248415ce652b71bd6e22e1f22dd7d4fd904db89ffb Pass the no-follow Git pointer prefix and native parent to pointer_target before canonicalization.
         fn target(pointer: &Path) -> Result<PathBuf, Error> {
             use std::os::unix::fs::OpenOptionsExt;
             let file = File::options()
@@ -495,32 +780,35 @@ mod native {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(pointer)?;
             let text = regular(file)?;
-            let target = text
-                .trim_end_matches('\n')
-                .strip_prefix("gitdir: ")
-                .ok_or("git_pointer_identity")?;
-            Ok(pointer
-                .parent()
-                .ok_or("invalid git pointer")?
-                .join(target)
-                .canonicalize()?)
+            super::pointer_target(
+                text.trim_end_matches('\n').strip_prefix("gitdir: "),
+                pointer.parent(),
+                |parent, target| Ok(parent.join(target).canonicalize()?),
+                "git_pointer_identity".into(),
+                "invalid git pointer".into(),
+            )
         }
 
+        // verus-boundary cfd027bfed43bfc715333faa4571509d9ead3e2fd637cd205b95ea3d07cd0c2e Use registration_stable to order stamp, forward pointer and backlink verification on the locked directory.
         fn verify(&self) -> Result<(), Error> {
             let backlink = read_at(&self.dir, "gitdir")?.ok_or("git_backlink")?;
-            if stamp(&fs::metadata(&self.admin)?) != self.stamp
-                || Self::target(&self.pointer)? != self.admin
-                || self
-                    .admin
-                    .join(backlink.trim_end_matches('\n'))
-                    .canonicalize()?
-                    != self.pointer
-            {
+            if !super::registration_stable(
+                stamp(&fs::metadata(&self.admin)?) == self.stamp,
+                || Ok::<_, Error>(Self::target(&self.pointer)? == self.admin),
+                || {
+                    Ok(self
+                        .admin
+                        .join(backlink.trim_end_matches('\n'))
+                        .canonicalize()?
+                        == self.pointer)
+                },
+            )? {
                 return Err("registration_changed".into());
             }
             Ok(())
         }
 
+        // verus-boundary df51639138132320da125a2fa5503d0aa650e27ca437c8104674b12fbebc2380 Bind native write and sync, registration recheck, branch recheck, atomic rename and temporary cleanup to publish_state.
         fn publish(
             &self,
             state: &Value,
@@ -538,52 +826,58 @@ mod native {
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
             )?);
-            let result = (|| -> Result<(), Error> {
-                serde_json::to_writer(&mut file, state)?;
-                file.write_all(b"\n")?;
-                file.sync_all()?;
-                self.verify()?;
-                verify_branch()?;
-                renameat(&self.dir, name.as_str(), &self.dir, RECORD)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
-            }
-            result
+            super::publish_state(
+                || {
+                    serde_json::to_writer(&mut file, state)?;
+                    file.write_all(b"\n")?;
+                    file.sync_all()?;
+                    Ok(())
+                },
+                || self.verify(),
+                verify_branch,
+                || {
+                    renameat(&self.dir, name.as_str(), &self.dir, RECORD)?;
+                    Ok(())
+                },
+                || {
+                    let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+                },
+            )
         }
     }
 
+    // verus-boundary 86276b436aadcad344c1fb964a6d695811db56c6df2ff304d4d5845506a2c61d Apply nullable_agent to the native JSON type and optional string before accepting the identity.
     fn valid_nullable_id(value: &Value) -> bool {
-        value.is_null()
-            || value
-                .as_str()
-                .is_some_and(|id| super::valid_id(id.as_bytes()))
+        super::nullable_agent(value.is_null(), value.as_str())
     }
 
+    // verus-boundary 7ff29e5b9327db097607313966eea20a388e116083d3bbc477f1c5d0911cf116 Use agent_state and allocation_record on decoded JSON, owner stamp, nullable IDs and branch prefix.
     fn record(raw: &str, stamp: [u64; 2]) -> Result<Value, Error> {
         let state: Value = serde_json::from_str(raw)?;
         let fields = state.as_object().ok_or("malformed_agent_state")?;
-        if fields.len() != 4
-            || fields.get("creator").is_none_or(|v| !valid_nullable_id(v))
-            || state["version"].as_u64() != Some(1)
-            || state["registration"] != json!(stamp)
-        {
+        if !super::agent_state(
+            fields.len(),
+            fields.get("creator").is_some_and(valid_nullable_id),
+            state["version"].as_u64(),
+            state["registration"] == json!(stamp),
+        ) {
             return Err("malformed_agent_state".into());
         }
         let allocation = fields.get("allocation").ok_or("malformed_agent_state")?;
-        if !allocation.is_null()
-            && (allocation.as_object().is_none_or(|o| {
-                o.len() != 2 || o.get("agent").is_none_or(|v| !valid_nullable_id(v))
-            }) || !allocation["branch"]
+        if !super::allocation_record(
+            allocation.is_null(),
+            allocation.as_object().map(|o| o.len()),
+            allocation.get("agent").is_some_and(valid_nullable_id),
+            allocation["branch"]
                 .as_str()
-                .is_some_and(|b| b.starts_with("refs/heads/")))
-        {
+                .is_some_and(|b| b.starts_with("refs/heads/")),
+        ) {
             return Err("malformed_agent_allocation".into());
         }
         Ok(state)
     }
 
+    // verus-boundary 4d70d3fc1be4a0686cf720f1a71bd5c2ddb54d14a6d78dd93aa594c0fdf5d9d1 Apply branch_matches before and during publish_state and use assign_creator and replace_allocation on prior attribution and caller.
     pub(crate) fn record_allocation(
         path: &Path,
         common: &Path,
@@ -596,11 +890,11 @@ mod native {
         };
         let registration = Registration::open(path, common)?;
         let check = || -> Result<(), Error> {
-            if scan
-                .git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
-                .trim_end()
-                != branch
-            {
+            if !super::branch_matches(
+                scan.git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
+                    .trim_end(),
+                branch,
+            ) {
                 return Err("allocation_branch_changed".into());
             }
             Ok(())
@@ -626,6 +920,7 @@ mod native {
         Ok(json!({"recorded":true,"identity_reason":identity.err()}))
     }
 
+    // verus-boundary ca12c5695d993345e8d2283db7996748cb8431065f4d3f9d8c92e06829c911b1 Use scan_linked on native inventory, stable_head and host_released on Git observations, and include_pending and row_problem on known and unavailable records.
     fn scan(
         req: &Request<'_>,
         agent: &str,
@@ -672,7 +967,8 @@ mod native {
                 .ok_or("invalid_stale_marker")?;
             markers.insert(format!("refs/heads/{branch}"), value.trim().to_owned());
         }
-        for row in rows.iter().skip(1) {
+        super::scan_linked((pending, unknown), rows.len(), |(pending, unknown), i| {
+            let row = &rows[i];
             scan.remaining()?;
             let path = Path::new(&row["worktree"]);
             let branch = row.get("branch").map(String::as_str);
@@ -682,7 +978,7 @@ mod native {
                 let mut state = record(&raw, registration.stamp)?;
                 let verify_branch = || -> Result<(), Error> {
                     let actual = scan.git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?;
-                    if actual.trim_end() != branch.unwrap_or("") {
+                    if !super::branch_matches(actual.trim_end(), branch.unwrap_or("")) {
                         return Err("native_state_changed".into());
                     }
                     Ok(())
@@ -716,12 +1012,13 @@ mod native {
                     let head =
                         scan.git(path, &["rev-parse", "--verify", "HEAD^{commit}"], false)?;
                     let head = head.trim_end();
-                    if Some(head) != row.get("HEAD").map(String::as_str)
-                        || scan
-                            .git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
-                            .trim_end()
-                            != branch.unwrap_or("")
-                    {
+                    if !super::stable_head(row.get("HEAD").map(String::as_str), head, || {
+                        Ok::<_, Error>(super::branch_matches(
+                            scan.git(path, &["symbolic-ref", "--quiet", "HEAD"], true)?
+                                .trim_end(),
+                            branch.unwrap_or(""),
+                        ))
+                    })? {
                         return Err("native_state_changed".into());
                     }
                     registration.verify()?;
@@ -732,15 +1029,11 @@ mod native {
                     let released = super::host_released(true, branch.unwrap_or(""), head, marker);
                     view["head"] = json!(head);
                     view["status"] = json!(if released { "released" } else { "pending" });
-                    view["reason"] = json!(if released {
-                        "matching_stale_head"
-                    } else if branch.is_none() {
-                        "detached_head"
-                    } else if marker.is_empty() {
-                        "no_stale_marker"
-                    } else {
-                        "stale_head_mismatch"
-                    });
+                    view["reason"] = json!(super::observation_reason(
+                        released,
+                        branch.is_some(),
+                        !marker.is_empty()
+                    ));
                     Ok(released)
                 })();
                 let unavailable = observed.as_ref().err().map(ToString::to_string);
@@ -755,10 +1048,7 @@ mod native {
                 ) {
                     pending.push(view);
                 }
-                if creator.is_empty() {
-                    return Err("creator_unknown".into());
-                }
-                if let Some(reason) = unavailable {
+                if let Some(reason) = super::row_problem(!creator.is_empty(), unavailable) {
                     return Err(reason.into());
                 }
                 Ok(())
@@ -766,21 +1056,19 @@ mod native {
             if let Err(e) = result {
                 unknown.push(json!({"path":path,"branch":branch,"reason":e.to_string()}));
             }
-        }
-        Ok(())
+            Ok::<_, Error>((pending, unknown))
+        })
     }
 
+    // verus-boundary c8d9f18b3887a9392a5e67bfe794d37e8050013151a4a72dc2fd88eb1c84c546 Use plain_word on UTF-8 bytes before applying native POSIX single-quote escaping.
     fn shell_word(value: &str) -> String {
-        if !value.is_empty()
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
-        {
+        if super::plain_word(value.as_bytes()) {
             return value.to_owned();
         }
         format!("'{}'", value.replace('\'', "'\"'\"'"))
     }
 
+    // verus-boundary 91c2fe8539ee2fceaec994dcd3843dcc6f6b6dfb22af0cbcd2dc1626b5c57c67 Use hint_token on both native placeholder prefixes and quote substituted values once.
     fn tree_hint(template: &str, path: &str) -> String {
         let name = Path::new(path)
             .file_name()
@@ -790,11 +1078,10 @@ mod native {
         let mut output = String::new();
         while let Some((prefix, token)) = text.split_once('{') {
             output.push_str(prefix);
-            if let Some(rest) = token.strip_prefix("path}") {
-                output.push_str(&shell_word(path));
-                text = rest;
-            } else if let Some(rest) = token.strip_prefix("name}") {
-                output.push_str(&shell_word(name));
+            if let Some((use_path, rest)) =
+                super::hint_token(token.strip_prefix("path}"), token.strip_prefix("name}"))
+            {
+                output.push_str(&shell_word(if use_path { path } else { name }));
                 text = rest;
             } else {
                 output.push('{');
@@ -805,6 +1092,7 @@ mod native {
         output
     }
 
+    // verus-boundary c9022f6b7c9a4475b907590c1055d49c0c9cfcbb97aa3add29cbd28d1fbe5098 Apply identified_scan, complete_pending_view and summary_hints to the request and observed records before native rendering.
     pub(crate) fn run(args: &[String]) -> CliOutput {
         let req = match Request::parse(args) {
             Ok(req) => req,
@@ -818,10 +1106,10 @@ mod native {
         };
         let mut pending = Vec::new();
         let mut unknown = Vec::new();
-        if let Ok(id) = &req.identity {
-            if let Err(e) = scan(&req, id, &mut pending, &mut unknown) {
-                unknown.push(json!({"reason":e.to_string()}));
-            }
+        if let Err(e) = super::identified_scan(req.identity.as_ref().ok(), |id| {
+            scan(&req, id, &mut pending, &mut unknown)
+        }) {
+            unknown.push(json!({"reason":e.to_string()}));
         }
         let complete = super::complete_pending_view(req.identity.is_ok(), unknown.len());
         let (show_hint, show_incomplete) = super::summary_hints(complete, pending.len());
