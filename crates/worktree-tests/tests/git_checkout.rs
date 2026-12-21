@@ -5476,12 +5476,8 @@ fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs() {
-    use serde_json::{Value, json};
+fn retention_child(child: &str) -> Option<std::path::PathBuf> {
     use std::{env, path::Path, process::Command};
-    const CHILD: &str =
-        "retention_session_binds_publication_and_stops_before_unacknowledged_handoffs";
     let Some(home) = env::var_os("CHRONO_RETENTION_TEST_HOME") else {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
@@ -5493,7 +5489,7 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
         )
         .unwrap();
         let out = Command::new(env::current_exe().unwrap())
-            .args(["--exact", CHILD, "--nocapture"])
+            .args(["--exact", child, "--nocapture"])
             .env_clear()
             .env("PATH", &bin)
             .env("HOME", &home)
@@ -5511,7 +5507,7 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
             fs::read(home.join("exchanges-complete")).unwrap(),
             b"joined"
         );
-        return;
+        return None;
     };
     let root = Path::new(&home);
     assert_eq!(Path::new(&env::var_os("PATH").unwrap()), root.join("bin"));
@@ -5519,6 +5515,260 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
         fs::read_link(root.join("bin/chrono-harness")).unwrap(),
         Path::new(env!("CARGO_BIN_EXE_mock-worktree-child"))
     );
+    Some(root.to_owned())
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_session_preserves_frames_and_checks_transferred_files() {
+    use serde_json::{Value, json};
+    use std::io::Read;
+    let Some(root) =
+        retention_child("retained_session_preserves_frames_and_checks_transferred_files")
+    else {
+        return;
+    };
+    let request = json!({"operation":"maintenance"});
+    let query = json!({"operation":"scoped-descriptors","offset":0});
+    let rights =
+        |count, marker| json!({"response":{"Ok":count},"marker":marker,"rights":["b","a"]});
+    let exchanges = vec![
+        (
+            request.clone(),
+            json!({"frames":[{"observation":1},{"observation":2},{"Err":"first"}]}),
+        ),
+        (
+            request.clone(),
+            json!({"frames":[{"observation":3},{"Ok":{"total":3}}]}),
+        ),
+        (request.clone(), json!({"frames":[{"invalid":4}]})),
+        (query.clone(), json!({"Ok":33})),
+        (query.clone(), rights(2, 0)),
+        (query.clone(), rights(1, 1)),
+        (query.clone(), rights(2, 1)),
+    ];
+    fs::write(root.join("a"), b"first").unwrap();
+    fs::write(root.join("b"), b"second").unwrap();
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    let mut session = policy::RetentionSession::open(&root).unwrap();
+    let mut seen = Vec::new();
+    assert_eq!(
+        session
+            .observe_maintenance(request.clone(), |row| seen.push(row))
+            .unwrap_err(),
+        "first"
+    );
+    assert_eq!(seen, [json!(1), json!(2)]);
+    assert_eq!(
+        session
+            .observe_maintenance(request.clone(), |row| seen.push(row))
+            .unwrap(),
+        json!({"total":3})
+    );
+    assert!(
+        session
+            .observe_maintenance(request, |_| panic!("invalid observation"))
+            .is_err()
+    );
+    assert_eq!(seen, [json!(1), json!(2), json!(3)]);
+    for expected in [
+        "invalid removal descriptor count",
+        "invalid removal descriptor transfer",
+        "incomplete removal descriptor transfer",
+    ] {
+        assert_eq!(session.descriptors().unwrap_err(), expected);
+    }
+    let fds = session.descriptors().unwrap();
+    drop(session);
+    assert_eq!(
+        fs::read(root.join("exchanges-complete")).unwrap(),
+        b"joined"
+    );
+    assert_eq!(fds.len(), 2);
+    for (fd, expected) in fds.into_iter().zip(["second", "first"]) {
+        assert!(
+            rustix::io::fcntl_getfd(&fd)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        let mut contents = String::new();
+        fs::File::from(fd).read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, expected);
+    }
+
+    let path = "original";
+    assert!(policy::RemovalGuard::one(&root, path).unwrap().is_none());
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    assert!(policy::RemovalGuard::one(&root, "../escape").is_err());
+    let open = json!({"operation":"open-removal","paths":[path]});
+    let check = json!({"operation":"check-removal"});
+    let removal = |script: Vec<(Value, Value)>| {
+        fs::remove_file(root.join("exchanges-complete")).unwrap();
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&script).unwrap(),
+        )
+        .unwrap();
+        policy::RemovalGuard::one(&root, path)
+    };
+    assert!(
+        removal(vec![(open.clone(), json!({"Ok":false}))])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        removal(vec![
+            (open.clone(), json!({"Ok":true})),
+            (query.clone(), json!({"Ok":0}))
+        ])
+        .err()
+        .unwrap(),
+        "missing removal descriptors"
+    );
+    let guard = removal(vec![
+        (open, json!({"Ok":true})),
+        (query, rights(2, 1)),
+        (check.clone(), json!({"Ok":null})),
+        (check, json!({"Err":"guard lost"})),
+    ])
+    .unwrap()
+    .unwrap();
+    guard.stable().unwrap();
+    assert_eq!(guard.stable().unwrap_err(), "guard lost");
+    drop(guard);
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"first");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_members_require_the_right_directory_and_write_only_after_admission() {
+    use serde_json::{Value, json};
+    let Some(root) = retention_child(
+        "retained_members_require_the_right_directory_and_write_only_after_admission",
+    ) else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let directory = "bundle-λ";
+    let dir = root.join(directory);
+    let sibling = root.join("bundle-λ-more");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    symlink(&sibling, dir.join("escape")).unwrap();
+    let source = root.join("source");
+    fs::write(&source, b"original").unwrap();
+    let dest = dir.join("item");
+    let target = root.join("report");
+    fs::write(&target, b"before").unwrap();
+    let ok = json!({"Ok":null});
+    let publication = |action: Value| json!({"operation":"publication","action":action});
+    let create = |path: &str| {
+        publication(
+            json!({"kind":"create-referenced","path":path,"producer":"p","reference":"r","outcome":null}),
+        )
+    };
+    let close = |path: &str| publication(json!({"kind":"close","path":path}));
+    let link =
+        publication(json!({"kind":"hard-link","path":directory,"source":source,"name":"previous"}));
+    let reserve =
+        publication(json!({"kind":"reserve-write","path":directory,"name":"item","length":3}));
+    let replace = publication(json!({"kind":"reserve-content","path":"report","length":3}));
+    let accept = json!({"operation":"accepts","producer":"p","path":"stream"});
+    let bytes = b"a\n\0";
+    let stream = json!({"operation":"publish-stream","producer":"p","path":"stream",
+        "sha256":hex::encode(Sha256::digest(bytes)),"length":3,"outcome":null});
+    let exchanges = vec![
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (create(directory), ok.clone()),
+        (link.clone(), json!({"Err":"link refused"})),
+        (link, ok.clone()),
+        (reserve.clone(), json!({"Err":"quota"})),
+        (reserve.clone(), json!({"Ok":dest})),
+        (reserve, json!({"Ok":dest})),
+        (close(directory), ok.clone()),
+        (create("report"), ok.clone()),
+        (replace.clone(), json!({"Err":"deny replace"})),
+        (replace, json!({"Ok":target})),
+        (close("report"), ok),
+        (accept.clone(), json!({"Ok":false})),
+        (accept.clone(), json!({"Ok":true})),
+        (stream.clone(), json!({"receive":2})),
+        (accept, json!({"Ok":true})),
+        (stream, json!({"content":bytes,"result":{"Ok":true}})),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    let owner = policy::RetentionInventory::adopted(&root).unwrap().unwrap();
+    let bundle = owner
+        .create_referenced("p", directory, "r", Value::Null)
+        .unwrap();
+    for other in [&dir, &sibling.join("item"), &dir.join("escape/item")] {
+        assert_eq!(
+            bundle.reserve_file(other, 3).unwrap_err(),
+            "member outside publication"
+        );
+        assert_eq!(
+            bundle.hard_link_file(&source, other).unwrap_err(),
+            "member outside publication"
+        );
+    }
+    let previous = dir.join("previous");
+    assert_eq!(
+        bundle.hard_link_file(&source, &previous).unwrap_err(),
+        "link refused"
+    );
+    bundle.hard_link_file(&source, &previous).unwrap();
+    assert_eq!(bundle.write_file(&dest, bytes).unwrap_err(), "quota");
+    assert!(!dest.exists());
+    bundle.write_file(&dest, bytes).unwrap();
+    assert!(bundle.write_file(&dest, b"new").is_err());
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    drop(bundle);
+    let report = owner
+        .create_referenced("p", "report", "r", Value::Null)
+        .unwrap();
+    assert_eq!(
+        report.replace_file(&dest, bytes).unwrap_err(),
+        "replacement outside publication"
+    );
+    assert_eq!(
+        report.replace_file(&target, bytes).unwrap_err(),
+        "deny replace"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"before");
+    report.replace_file(&target, bytes).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    drop(report);
+    let publish = || policy::publish_owned_original(&root, "p", "stream", bytes, Value::Null);
+    assert!(!publish().unwrap());
+    assert!(
+        publish()
+            .unwrap_err()
+            .contains("did not accept the content stream")
+    );
+    assert!(publish().unwrap());
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs() {
+    use serde_json::{Value, json};
+    let Some(home) = retention_child(
+        "retention_session_binds_publication_and_stops_before_unacknowledged_handoffs",
+    ) else {
+        return;
+    };
+    let root = home.as_path();
     let producer = "lifecycle-original";
     let path = ".chrono-harness/state/report";
     let role = "recovery:report";

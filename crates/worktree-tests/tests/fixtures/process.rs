@@ -29,17 +29,64 @@ fn main() {
             assert!(args.next().is_none());
             let script: Vec<(serde_json::Value, serde_json::Value)> =
                 serde_json::from_slice(&std::fs::read("exchanges.json").unwrap()).unwrap();
-            let mut lines = std::io::stdin().lock().lines();
+            let mut input = std::io::stdin().lock();
             for (expected, reply) in script {
-                let line = lines.next().expect("missing retention request").unwrap();
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                assert!(line.ends_with('\n'), "missing request terminator");
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&line).unwrap(),
                     expected
                 );
-                println!("{reply}");
-                std::io::stdout().flush().unwrap();
+                if let Some(frames) = reply["frames"].as_array() {
+                    for frame in frames {
+                        println!("{frame}");
+                        std::io::stdout().flush().unwrap();
+                    }
+                } else if let Some(bytes) = reply.get("content") {
+                    let bytes: Vec<u8> = serde_json::from_value(bytes.clone()).unwrap();
+                    println!("{}", serde_json::json!({"receive":bytes.len()}));
+                    std::io::stdout().flush().unwrap();
+                    let mut actual = vec![0; bytes.len()];
+                    input.read_exact(&mut actual).unwrap();
+                    assert_eq!(actual, bytes);
+                    println!("{}", reply["result"]);
+                    std::io::stdout().flush().unwrap();
+                } else {
+                    println!("{}", reply.get("response").unwrap_or(&reply));
+                    std::io::stdout().flush().unwrap();
+                }
+                if let Some(paths) = reply["rights"].as_array() {
+                    use rustix::net::{
+                        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg,
+                    };
+                    use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+                    let files: Vec<_> = paths
+                        .iter()
+                        .map(|p| std::fs::File::open(p.as_str().unwrap()).unwrap())
+                        .collect();
+                    let fds: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+                    let mut buf = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(32))];
+                    let mut control = SendAncillaryBuffer::new(&mut buf);
+                    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+                    let marker = [reply["marker"].as_u64().unwrap() as u8];
+                    assert_eq!(
+                        sendmsg(
+                            std::io::stdin(),
+                            &[IoSlice::new(&marker)],
+                            &mut control,
+                            SendFlags::empty()
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }
             }
-            assert!(lines.next().is_none(), "unexpected extra retention request");
+            assert_eq!(
+                input.read(&mut [0]).unwrap(),
+                0,
+                "unexpected extra retention request"
+            );
             std::fs::write("exchanges-complete", b"joined").unwrap();
         }
         Some("--version") => {

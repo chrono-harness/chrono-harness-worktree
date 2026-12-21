@@ -57,6 +57,8 @@ pub(crate) mod child_io;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 #[cfg(not(verus_keep_ghost))]
+use crate::rebind;
+#[cfg(not(verus_keep_ghost))]
 use crate::{ownership, prepared, process_fds, registration, removal, retention_session};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
@@ -184,8 +186,8 @@ pub use crate::recovery::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::retention::{
-    Inventory as RetentionInventory, publication_read_scope, published_output_scope,
-    reference_report,
+    Inventory as RetentionInventory, publication_read_scope, publish_owned_original,
+    published_output_scope, reference_report,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -202,6 +204,9 @@ pub use crate::start::{
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::{removal::Guard as RemovalGuard, retention_session::Session as RetentionSession};
 #[cfg(verus_keep_ghost)]
 pub use start_verification::{detached_checkout_matches, select_report_input_scope};
 
@@ -1784,6 +1789,21 @@ pub fn publication_prefix(directory: &str) -> (prefix: String)
     prefix
 }
 
+/// A component prefix includes its final slash. Only a complete prefix
+/// can yield a byte offset at which to borrow the member name.
+pub fn publication_offset(path: &[u8], prefix: &[u8]) -> (start: Option<usize>)
+    ensures start == if prefix.len() > 0 && prefix@[prefix.len()-1] == 47u8
+        && rebind::path_within_spec(path@,prefix@) { Some(prefix.len()) } else { None },
+        start.is_some() ==> start.unwrap() <= path.len() &&
+            path@.take(start.unwrap() as int) == prefix@,
+{
+    if prefix.len() == 0 || prefix[prefix.len()-1] != 47u8 || !rebind::path_within(path,prefix) {
+        return None;
+    }
+    assert(path@.take(prefix.len() as int) =~= prefix@);
+    Some(prefix.len())
+}
+
 pub fn publication_member(suffix: Option<&str>) -> (out: Result<String,String>)
     ensures match suffix {
         Some(name) => out.is_ok() && out->Ok_0@ == name@,
@@ -2404,6 +2424,7 @@ pub fn finish_lease<T,H,B>(end: LeaseStop, hold: H, busy: B)
 }
 
 pub enum MaintenanceEvent<T> { Observation(T), Complete(Result<T,String>) }
+
 
 /// Emit each row before reading the next frame. A read or decoding error
 /// terminates the run just like an explicit error reply from the owner.

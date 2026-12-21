@@ -342,10 +342,12 @@ impl Publication {
             open: true,
         }
     }
-    // verus-boundary d518d5de688745084c66055f1b32272deea36852be74a8e30ec7cd8c7958330c Strip the exact publication_prefix from the native relative path and pass the suffix to publication_member.
+    // verus-boundary f19be8e7664fad0e7b6c26275f2233781735c5960baf557bf73d8af8a2b21ec8 Borrow the native UTF-8 suffix at the byte offset checked by publication_offset.
     fn member(&self, path: &Path) -> Result<String, String> {
         let relative = self.owner.relative(path)?;
-        policy::publication_member(relative.strip_prefix(&policy::publication_prefix(&self.path)))
+        let prefix = policy::publication_prefix(&self.path);
+        let offset = policy::publication_offset(relative.as_bytes(), prefix.as_bytes());
+        policy::publication_member(offset.and_then(|start| relative.get(start..)))
     }
     // verus-boundary 1bb6acef5d020a07f6d41c9cd29ee46adf7b6a92de93dfc6048fa843468c7d54 Submit the native publication path and length to the host admission check.
     pub fn check_length(&self, length: u64) -> Result<(), String> {
@@ -357,19 +359,19 @@ impl Publication {
         self.owner
             .publication(json!({"kind":"protect-consumer","path":self.path,"consumer":consumer}))
     }
-    // verus-boundary b54eec5f9cacfb499eae288605dc54d310a3717288916b978ae39962a548eb9d Encode the source path and validated member name for the host hard-link operation.
-    pub(crate) fn hard_link_file(&self, source: &Path, dest: &Path) -> Result<(), String> {
+    // verus-boundary 5b3fa86b2860a50a0d8eb7a390fd8f38633b64d29e5304821056047b6c2ae130 Encode the source path and validated member name for the host hard-link operation.
+    pub fn hard_link_file(&self, source: &Path, dest: &Path) -> Result<(), String> {
         self.owner.publication(
             json!({"kind":"hard-link","path":self.path,"source":source,"name":self.member(dest)?}),
         )
     }
 
-    // verus-boundary ac72af1c3705ecf7f116c5c194c9af7765de70bacefa3b59d68b2c0734a122c0 Supply checked member, path and length to reserve-write and decode the admitted OS path.
-    pub(crate) fn reserve_file(&self, dest: &Path, length: u64) -> Result<PathBuf, String> {
+    // verus-boundary e9935f24117381b447746fef78816352a94b78b9627966838022d14da9d81d33 Supply checked member, path and length to reserve-write and decode the admitted OS path.
+    pub fn reserve_file(&self, dest: &Path, length: u64) -> Result<PathBuf, String> {
         self.owner.publication(json!({"kind":"reserve-write","path":self.path,"name":self.member(dest)?,"length":length}))
     }
-    // verus-boundary bfb5f9813492a45a8a55baa1e2606255dc7bd3ec41f449ff8b64957bb9b2156a Pass the owner reservation, exclusive no-follow open, write_all and sync_all to write_admitted.
-    pub(crate) fn write_file(&self, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    // verus-boundary 8997c0f26b71e2e4e069683997fbe8529f3394d05e1aee1576507f4eb0e03350 Pass the owner reservation, exclusive no-follow open, write_all and sync_all to write_admitted.
+    pub fn write_file(&self, dest: &Path, bytes: &[u8]) -> Result<(), String> {
         let admitted = self.reserve_file(dest, bytes.len() as u64);
         policy::write_admitted(
             admitted,
@@ -389,8 +391,8 @@ impl Publication {
             |file| file.sync_all().map_err(|e| e.to_string()),
         )
     }
-    // verus-boundary f1a76b335a8f1a522bf759b06f755ff9e4599c6165d721acc360eb8422ba4e43 Supply relative target and reservation to replacement_address, then no-follow truncation, write_all and sync_all to write_admitted.
-    pub(crate) fn replace_file(&self, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    // verus-boundary 41bea373b6af0bceb46ba716bf1783dab3e8985da9ad18d041f30696726039bc Supply relative target and reservation to replacement_address, then no-follow truncation, write_all and sync_all to write_admitted.
+    pub fn replace_file(&self, target: &Path, bytes: &[u8]) -> Result<(), String> {
         let admitted = policy::replacement_address(self.owner.relative(target), &self.path, || {
             self.owner.publication::<PathBuf>(
                 json!({"kind":"reserve-content","path":self.path,"length":bytes.len()}),
@@ -498,8 +500,8 @@ pub(crate) fn copy_adopted(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fceb60e56a31134b4a73f97db15c815b034752a1c3e989139b10e3930e30ff6a Supply native inventory, acceptance reply and the exact hashed byte stream to publish_accepted.
-pub(crate) fn publish_owned_original(
+// verus-boundary e8b3fbff08e792d0b54ae84b65139cc9be0f73ccbf87a1a657bb97697e251439 Supply native inventory, acceptance reply and the exact hashed byte stream to publish_accepted.
+pub fn publish_owned_original(
     root: &Path,
     producer: &str,
     path: &str,
