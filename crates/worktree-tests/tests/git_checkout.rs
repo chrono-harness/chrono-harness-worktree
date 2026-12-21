@@ -2884,6 +2884,11 @@ fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn producer_gate_binds_real_contention_to_retry_and_rechecks_the_directory() {
+    if run_lease_test_in_child(
+        "producer_gate_binds_real_contention_to_retry_and_rechecks_the_directory",
+    ) {
+        return;
+    }
     use policy::{DirectoryAttempts, DirectoryGate, WaitSource};
     use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
@@ -14414,6 +14419,11 @@ fn owner_stage_replays_registration_and_binds_the_first_diagnostic() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn managed_claim_uses_exact_bytes_rejects_overlap_and_preserves_corruption() {
+    if run_lease_test_in_child(
+        "managed_claim_uses_exact_bytes_rejects_overlap_and_preserves_corruption",
+    ) {
+        return;
+    }
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
