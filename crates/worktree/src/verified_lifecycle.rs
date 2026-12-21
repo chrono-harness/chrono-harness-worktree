@@ -169,6 +169,13 @@ pub use automatic_verification::{
     retain_cleanup_attempt, unfinished_cleanup_publication,
 };
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::age::{
+    activity, activity_timestamp, blob_output, branch_lookup, checkout_change_nanos,
+    clear_observation, confirm_settled, direct_commit, git_activity, idle_policy, no_age_effect,
+    recheck_idle, retained_identity, same_open_file, store_snapshot, verify_snapshot,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{
     admits_age_policy, age_preservation_required, age_window_passed, idle_due, reusable_release,

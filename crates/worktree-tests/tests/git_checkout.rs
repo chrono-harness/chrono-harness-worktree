@@ -5976,6 +5976,183 @@ fn handed_artifacts_only_release_the_exact_recorded_generation() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn age_activity_excludes_only_the_removed_parent_and_still_measures_children() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let parents = std::collections::BTreeSet::from([root.to_path_buf()]);
+    assert_eq!(policy::activity(root, &parents).unwrap(), 0);
+    let file = fs::File::create(root.join("new")).unwrap();
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    file.set_modified(future).unwrap();
+    let expected = file
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    assert_eq!(policy::activity(root, &parents).unwrap(), expected);
+    assert_eq!(
+        policy::checkout_change_nanos(-1, 0),
+        Err("invalid checkout change time")
+    );
+    assert!(policy::checkout_change_nanos(i64::MAX, 0).is_err());
+    assert_eq!(policy::activity_timestamp(u64::MAX as u128), Ok(u64::MAX));
+    assert!(policy::activity_timestamp(u64::MAX as u128 + 1).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_idle_requires_head_and_both_observation_windows() {
+    use policy::{git_activity, idle_policy, recheck_idle};
+    assert!(idle_policy(true, 1, b"saved/"));
+    assert!(!idle_policy(false, 1, b"saved/"));
+    assert!(!idle_policy(true, 0, b"saved/"));
+    assert!(!idle_policy(true, 1, b"saved"));
+    let now = 2_000_000_000;
+    assert_eq!(recheck_idle(now, None, 1, || panic!()), Ok(false));
+    assert_eq!(recheck_idle(now, Some(1), 2, || panic!()), Ok(false));
+    assert_eq!(recheck_idle(now, Some(0), 2, || Ok(0)), Ok(true));
+    assert_eq!(recheck_idle(now, Some(0), 2, || Ok(1)), Ok(false));
+    assert_eq!(
+        recheck_idle(now, Some(0), 2, || Err("scan".into())),
+        Err("scan".into())
+    );
+    for name in ["index", "logs/HEAD"] {
+        assert_eq!(
+            git_activity(7, name, false, true, || panic!(), || panic!()),
+            Ok(7)
+        );
+    }
+    assert_eq!(
+        git_activity(7, "HEAD", false, true, || panic!(), || "absent".into()),
+        Err("absent".into())
+    );
+    assert_eq!(
+        git_activity(7, "index", false, false, || panic!(), || "io".into()),
+        Err("io".into())
+    );
+    assert_eq!(
+        git_activity(7, "HEAD", true, false, || Ok(8), || panic!()),
+        Ok(8)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_effect_stops_at_disposal_or_error_and_rechecks_settled_ownership() {
+    use policy::{clear_observation, confirm_settled, no_age_effect};
+    assert_eq!(no_age_effect(true, 1, |_| panic!()), Ok(false));
+    assert_eq!(no_age_effect(false, 0, |_| panic!()), Ok(false));
+    assert_eq!(no_age_effect(false, 2, |i| Ok(Some(i == 1))), Ok(true));
+    for result in [Ok(None), Err("no metadata".to_string())] {
+        let out = no_age_effect(false, 3, |i| match i {
+            0 => Ok(Some(true)),
+            1 => result.clone(),
+            _ => panic!("visited later root"),
+        });
+        assert_eq!(out, result.map(|_| false));
+    }
+    assert_eq!(clear_observation(true, || panic!()), Ok(()));
+    assert_eq!(
+        clear_observation(false, || Err("save".into())),
+        Err("save".into())
+    );
+    assert_eq!(
+        confirm_settled(false, 0, |_| panic!(), |_| panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        confirm_settled(true, 1, |s| Ok((s, false)), |_| panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        confirm_settled(
+            true,
+            1,
+            |s| Ok((s + 1, true)),
+            |s| {
+                assert_eq!(s, 2);
+                Err("lease".into())
+            }
+        ),
+        Err("lease".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_data() {
+    use chrono_worktree::{read_index, snapshot};
+    let root = tempfile::tempdir().unwrap();
+    let oid = "a".repeat(40);
+    let row = format!("100644 {oid} 0\tfile\0");
+    assert!(read_index(row.repeat(2).as_bytes()).is_err());
+    assert!(read_index(format!("160000 {oid} 0\tfile\0").as_bytes()).is_err());
+    let staged = read_index(row.as_bytes()).unwrap();
+    let config = serde_json::json!({"artifacts":[]});
+    let inventory = |args: &[&str], input: Option<&[u8]>| {
+        assert!(input.is_none());
+        assert_eq!(args[0], "ls-files");
+        Ok(Vec::new())
+    };
+    let saved = snapshot(root.path(), &config, &staged, None, inventory).unwrap();
+    assert!(saved.is_empty());
+    fs::write(root.path().join("file"), b"changed").unwrap();
+    assert_eq!(
+        snapshot(root.path(), &config, &staged, Some(&saved), inventory).unwrap_err(),
+        "working file changed after preservation at \"file\""
+    );
+    assert!(policy::same_open_file(true, 1, 2, 1, 2));
+    assert!(!policy::same_open_file(true, 1, 2, 1, 3));
+    assert!(!policy::same_open_file(true, 1, 2, 3, 2));
+    assert_eq!(
+        policy::blob_output(1, vec![7], || "write".into()),
+        Err("write".into())
+    );
+    assert_eq!(
+        policy::verify_snapshot(false, || panic!()),
+        Err("original index changed after preservation".into())
+    );
+    assert_eq!(
+        policy::verify_snapshot(true, || Ok(false)),
+        Err("working source changed after preservation".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn age_retained_ref_creation_requires_direct_absence() {
+    use policy::{branch_lookup, direct_commit, retained_identity, store_snapshot};
+    assert!(branch_lookup(0, || panic!(), |_| panic!()).is_err());
+    assert_eq!(branch_lookup(1, || Ok(0), |_| panic!()), Ok(false));
+    assert_eq!(branch_lookup(1, || Ok(1), |_| panic!()), Ok(true));
+    assert_eq!(
+        branch_lookup(1, || Ok(128), |n| n.to_string()),
+        Err("128".into())
+    );
+    assert_eq!(
+        branch_lookup(1, || Err("lookup".into()), |_| panic!()),
+        Err("lookup".into())
+    );
+    assert_eq!(direct_commit(0, || panic!()), Ok(false));
+    assert_eq!(direct_commit(1, || Err("oid".into())), Err("oid".into()));
+    assert!(!retained_identity("abc", "abd"));
+    assert!(retained_identity("abc", "abc"));
+    assert_eq!(
+        store_snapshot("head", true, |s| Ok(s.into()), |_| panic!()),
+        Ok("head".into())
+    );
+    assert_eq!(
+        store_snapshot("index", false, |_| panic!(), |s| Err(s.into())),
+        Err("index".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
     use chrono_worktree::{read_index, snapshot};
     let dir = tempfile::tempdir().unwrap();
