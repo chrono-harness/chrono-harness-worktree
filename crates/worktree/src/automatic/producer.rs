@@ -776,6 +776,347 @@ pub fn loaded_index<F:Fn(usize)->bool>(count:usize, matches:F) -> (out:Option<us
     }
     None
 }
+
+/// MapAccess supplies a finite stream. Reading a key does not decode its value.
+pub trait Members<E> {
+    spec fn remaining(&self) -> nat;
+    spec fn keys(&self) -> Set<String>;
+    spec fn consumed(&self) -> nat;
+    spec fn error(&self) -> Option<E>;
+    spec fn current(&self) -> Option<String>;
+    fn key(&mut self) -> (out:Result<Option<String>,E>)
+        ensures final(self).keys() == old(self).keys(), final(self).consumed() == old(self).consumed(),
+            out.is_ok() && out->Ok_0.is_some() ==> final(self).remaining() + 1 == old(self).remaining(),
+            out == Ok(None) ==> old(self).remaining() == 0 && final(self).remaining() == 0,
+            out.is_ok() ==> final(self).current() == out->Ok_0,
+            out.is_err() ==> final(self).error() == Some(out->Err_0);
+    fn known(&self, key:&String) -> (present:bool)
+        ensures present == self.keys().contains(*key);
+    fn read_value(&mut self, key:String) -> (out:Result<(),E>)
+        requires !old(self).keys().contains(key), old(self).current() == Some(key),
+        ensures final(self).remaining() == old(self).remaining(),
+            final(self).consumed() == old(self).consumed() + if out.is_ok() { 1int } else { 0int },
+            out.is_err() ==> final(self).error() == Some(out->Err_0),
+            final(self).keys() == if out.is_ok() { old(self).keys().insert(key) } else { old(self).keys() };
+}
+
+pub fn decode_members<E,M:Members<E>>(map:&mut M) -> (out:Result<Option<String>,E>)
+    ensures old(map).keys().subset_of(final(map).keys()),
+        match out {
+            Ok(Some(key)) => final(map).keys().contains(key) && final(map).current() == Some(key),
+            Ok(None) => final(map).remaining() == 0 && final(map).current().is_none()
+                && final(map).consumed() == old(map).consumed() + old(map).remaining(),
+            Err(e) => final(map).error() == Some(e),
+        },
+{
+    loop
+        invariant old(map).keys().subset_of(map.keys()),
+            map.consumed() + map.remaining() == old(map).consumed() + old(map).remaining(),
+        decreases map.remaining(),
+    {
+        let Some(key) = map.key()? else { return Ok(None); };
+        if map.known(&key) { return Ok(Some(key)); }
+        map.read_value(key)?;
+    }
+}
+
+pub fn allocation_prefix(invalid:bool) -> (out:Result<(),&'static str>)
+    ensures out == if invalid { Err("temporary allocation prefix must be one literal name") } else { Ok(()) },
+{
+    if invalid { Err("temporary allocation prefix must be one literal name") } else { Ok(()) }
+}
+
+pub fn allocation_binding<S,T,R,B>(store:S, window:Option<(u64,u64)>, rolling:R, bind:B)
+    -> (out:Result<Option<T>,String>)
+    where R:FnOnce(S,u64,u64)->Result<T,String>, B:FnOnce(S)->Result<(),String>,
+    requires forall|a:u64,b:u64| rolling.requires((store,a,b)), bind.requires((store,)),
+    ensures match window {
+        Some((a,b)) => match out {
+            Ok(Some(t)) => rolling.ensures((store,a,b),Ok(t)), Err(e) => rolling.ensures((store,a,b),Err(e)), _ => false,
+        },
+        None => match out {
+            Ok(None) => bind.ensures((store,),Ok(())), Err(e) => bind.ensures((store,),Err(e)), _ => false,
+        },
+    },
+{
+    match window {
+        Some((a,b)) => Ok(Some(rolling(store,a,b)?)),
+        None => { bind(store)?; Ok(None) },
+    }
+}
+
+pub fn stable_allocation<'a,L,F:FnOnce(&'a L)->Result<(),String>>(lease:Option<&'a L>, check:F)
+    -> (out:Result<&'a L,String>)
+    requires forall|l:&'a L| check.requires((l,)),
+    ensures match lease {
+        None => out.is_err() && out->Err_0@ == "temporary allocation was handed off"@,
+        Some(l) => (out == Ok(l) && check.ensures((l,),Ok(()))) ||
+            (out.is_err() && check.ensures((l,),Err(out->Err_0))),
+    },
+{
+    let Some(l) = lease else { return Err("temporary allocation was handed off".to_string()); };
+    check(l)?;
+    Ok(l)
+}
+
+pub fn capture_stdin<T,E,F:FnOnce(&[u8])->Result<T,E>,N:FnOnce()->T>(
+    bytes:Option<&[u8]>, write:F, null:N) -> (out:Result<T,E>)
+    requires forall|b:&[u8]| write.requires((b,)), null.requires(()),
+    ensures match bytes {
+        Some(b) => write.ensures((b,),out),
+        None => out.is_ok() && null.ensures((),out->Ok_0),
+    },
+{
+    match bytes { Some(b) => write(b), None => Ok(null()) }
+}
+
+/// Even if recording the PID failed, wait first. A wait failure takes precedence.
+pub fn join_capture<S,T,E,W:FnOnce()->Result<T,E>>(started:Result<S,E>, wait:W)
+    -> (out:Result<T,E>)
+    requires wait.requires(()),
+    ensures (out.is_err() && wait.ensures((),out)) ||
+        (exists|status:T| #[trigger] wait.ensures((),Ok(status)) &&
+            out == match started { Ok(_) => Ok(status), Err(e) => Err(e) }),
+{
+    let status = wait()?;
+    started?;
+    Ok(status)
+}
+
+pub fn producer_ownership(rolling:bool, temporary:bool, operations:bool)
+    -> (out:Result<(),&'static str>)
+    ensures out == if rolling && !temporary { Err("rolling directory requires prospective temporary ownership") }
+        else if operations && !rolling { Err("operation artifact directories require rolling ownership") }
+        else { Ok(()) },
+{
+    if rolling && !temporary { return Err("rolling directory requires prospective temporary ownership"); }
+    if operations && !rolling { return Err("operation artifact directories require rolling ownership"); }
+    Ok(())
+}
+
+/// The current operation must have exactly one declaring producer.
+pub fn unique_operation<F:Fn(usize)->bool>(named:bool, fresh:bool, count:usize, owns:F) -> (ok:bool)
+    requires forall|i:usize| i < count ==> owns.requires((i,)),
+    ensures ok ==> named && fresh && exists|i:usize| i < count && #[trigger] owns.ensures((i,),true)
+        && forall|j:usize| j < count && i != j ==> #[trigger] owns.ensures((j,),false),
+        !ok && named && fresh ==> (forall|i:usize| i < count ==> #[trigger] owns.ensures((i,),false))
+            || (exists|i:usize,j:usize| i < j < count && #[trigger] owns.ensures((i,),true) && #[trigger] owns.ensures((j,),true)),
+{
+    if !named || !fresh { return false; }
+    let mut seen:Option<usize> = None;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count, forall|j:usize| j < count ==> owns.requires((j,)),
+            match seen { Some(k) => k < i && owns.ensures((k,),true), None => true },
+            forall|j:usize| j < i && seen != Some(j) ==> #[trigger] owns.ensures((j,),false),
+        decreases count-i,
+    {
+        if owns(i) {
+            if let Some(_k) = seen {
+                assert(owns.ensures((_k,),true) && owns.ensures((i,),true));
+                return false;
+            }
+            seen = Some(i);
+        }
+        i += 1;
+    }
+    seen.is_some()
+}
+
+pub fn retained_directory(named:bool, literal:bool, state:bool, base:bool,
+    inside:bool, contains_state:bool, evidence:bool) -> (ok:bool)
+    ensures ok == (named && literal && state && !base && !inside && !contains_state && evidence),
+{
+    named && literal && state && !base && !inside && !contains_state && evidence
+}
+
+pub fn source_declaration<F:FnOnce()->Result<(),String>>(top:bool, literal:bool, relative:F, fresh:bool)
+    -> (out:Result<(),String>)
+    requires relative.requires(()),
+    ensures (!top && out.is_err() && relative.ensures((),out)) ||
+        ((top || relative.ensures((),Ok(()))) &&
+            if !top && !literal { out.is_err() && out->Err_0@ == "producer source root requires a literal directory"@ }
+            else if !fresh { out.is_err() && out->Err_0@ == "duplicate producer source root"@ }
+            else { out == Ok(()) }),
+{
+    if !top {
+        relative()?;
+        if !literal { return Err("producer source root requires a literal directory".to_string()); }
+    }
+    if !fresh { return Err("duplicate producer source root".to_string()); }
+    Ok(())
+}
+
+pub fn source_identity<E,F:FnOnce()->Result<bool,E>>(present:bool, observe:F, missing:E, changed:E)
+    -> (out:Result<(),E>)
+    requires observe.requires(()),
+    ensures if !present { out == Err(missing) } else { match out {
+        Ok(()) => observe.ensures((),Ok(true)),
+        Err(e) => observe.ensures((),Err(e)) || (e == changed && observe.ensures((),Ok(false))),
+    } },
+{
+    if !present { return Err(missing); }
+    if !observe()? { return Err(changed); }
+    Ok(())
+}
+
+pub fn registered_namespace<F:FnOnce()->Result<bool,String>>(exists:bool, objects:F)
+    -> (out:Result<bool,String>)
+    requires objects.requires(()),
+    ensures if exists { objects.ensures((),out) } else { out == Ok(false) },
+{
+    if exists { objects() } else { Ok(false) }
+}
+
+pub fn recover_before_open<F:FnOnce()->Result<(),String>>(selected:Option<&str>,recover:F)
+    -> (out:Result<(),String>)
+    requires recover.requires(()),
+    ensures if selected.is_some() { out == Ok(()) } else { recover.ensures((),out) },
+{
+    if selected.is_some() { Ok(()) } else { recover() }
+}
+
+pub fn drain_reads_current(disposed:bool, bound:bool, held:bool) -> (read:bool)
+    ensures read == (!disposed && (!bound || held)),
+{
+    !disposed && (!bound || held)
+}
+
+pub enum SnapshotAdmission { Busy, Loaded, Failed(String) }
+pub fn admit_snapshot(loaded:Result<bool,String>) -> (out:SnapshotAdmission)
+    ensures out == match loaded {
+        Ok(false) => SnapshotAdmission::Busy, Ok(true) => SnapshotAdmission::Loaded, Err(e) => SnapshotAdmission::Failed(e),
+    },
+{
+    match loaded { Ok(false) => SnapshotAdmission::Busy, Ok(true) => SnapshotAdmission::Loaded, Err(e) => SnapshotAdmission::Failed(e) }
+}
+
+pub fn snapshot_matches(identity:bool,intent:bool,lease:bool) -> (out:Result<(),&'static str>)
+    ensures out == if identity && intent && lease { Ok(()) }
+        else { Err("producer allocation binding changed; preserve originals") },
+{
+    if identity && intent && lease { Ok(()) }
+    else { Err("producer allocation binding changed; preserve originals") }
+}
+
+pub enum DrainRoute { Rolling, Protected, Disposed, Cleanup }
+pub fn drain_route(rolling:bool,sealed:bool,bound:bool,held:bool,released:bool,disposed:bool)
+    -> (route:DrainRoute)
+    ensures route == if rolling { DrainRoute::Rolling }
+        else if (!sealed && !bound) || !released || (bound && !held) { DrainRoute::Protected }
+        else if disposed { DrainRoute::Disposed } else { DrainRoute::Cleanup },
+{
+    if rolling { return DrainRoute::Rolling; }
+    if (!sealed && !bound) || !released || (bound && !held) { return DrainRoute::Protected; }
+    if disposed { DrainRoute::Disposed } else { DrainRoute::Cleanup }
+}
+
+pub fn body_exclusion<'a,L>(lease:Option<&'a L>, released:bool) -> (out:Option<&'a L>)
+    ensures out == if released { lease } else { None },
+{
+    if released { lease } else { None }
+}
+
+pub fn temporary_outputs<T,F:FnOnce()->Result<T,String>>(adopted:bool,read:F) -> (out:Result<T,String>)
+    requires read.requires(()),
+    ensures if adopted { read.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "temporary producer is no longer adopted; preserve outputs"@ },
+{
+    if !adopted { return Err("temporary producer is no longer adopted; preserve outputs".to_string()); }
+    read()
+}
+
+/// Observe every path even after finding an existing one. A later IO error matters.
+pub fn outputs_absent<E,F:Fn(usize)->Result<bool,E>>(count:usize,present:F) -> (out:Result<bool,E>)
+    requires forall|i:usize| i < count ==> present.requires((i,)),
+    ensures match out {
+        Err(e) => exists|i:usize| i < count && #[trigger] present.ensures((i,),Err(e))
+            && forall|j:usize| j < i ==> (#[trigger] present.ensures((j,),Ok(false)) || #[trigger] present.ensures((j,),Ok(true))),
+        Ok(absent) => (forall|j:usize| j < count ==> (#[trigger] present.ensures((j,),Ok(false)) || #[trigger] present.ensures((j,),Ok(true)))) &&
+            if absent { forall|j:usize| j < count ==> #[trigger] present.ensures((j,),Ok(false)) }
+            else { exists|j:usize| j < count && #[trigger] present.ensures((j,),Ok(true)) },
+    },
+{
+    let mut i=0usize;
+    let mut absent=true;
+    while i<count
+        invariant i <= count, forall|j:usize| j < count ==> present.requires((j,)),
+            forall|j:usize| j < i ==> (#[trigger] present.ensures((j,),Ok(false)) || #[trigger] present.ensures((j,),Ok(true))),
+            absent ==> forall|j:usize| j < i ==> #[trigger] present.ensures((j,),Ok(false)),
+            !absent ==> exists|j:usize| j < i && #[trigger] present.ensures((j,),Ok(true)),
+        decreases count-i,
+    {
+        let seen=present(i)?;
+        assert(present.ensures((i,),Ok(seen)));
+        if seen { absent=false; }
+        i+=1;
+    }
+    Ok(absent)
+}
+
+pub fn generated_identity<F:FnOnce()->Result<bool,String>>(present:Result<bool,String>, same:F)
+    -> (out:Result<(),String>)
+    requires same.requires(()),
+    ensures match present {
+        Err(e) => out == Err(e), Ok(false) => out == Ok(()),
+        Ok(true) => (out.is_err() && same.ensures((),Err(out->Err_0))) ||
+            (out == Ok(()) && same.ensures((),Ok(true))) ||
+            (out.is_err() && out->Err_0@ == "generated producer artifact identity changed"@ && same.ensures((),Ok(false))),
+    },
+{
+    if present? && !same()? { return Err("generated producer artifact identity changed".to_string()); }
+    Ok(())
+}
+
+pub fn accept_attempt(same_registration:bool, cleaned:bool) -> (out:Result<bool,&'static str>)
+    ensures out == if same_registration { Ok(cleaned) }
+        else { Err("producer registration changed during recovery; preserve originals") },
+{
+    if !same_registration { return Err("producer registration changed during recovery; preserve originals"); }
+    Ok(cleaned)
+}
+
+pub fn drain_result<F:FnOnce()->String>(failures:usize, join:F) -> (out:Result<(),String>)
+    requires join.requires(()),
+    ensures if failures == 0 { out == Ok(()) } else { out.is_err() && join.ensures((),out->Err_0) },
+{
+    if failures == 0 { Ok(()) } else { Err(join()) }
+}
+
+pub trait Releases {
+    spec fn remaining(&self) -> Seq<bool>;
+    fn next_release(&mut self) -> (out:Option<bool>)
+        ensures match out {
+            None => old(self).remaining().len() == 0,
+            Some(b) => old(self).remaining().len() > 0 && b == old(self).remaining()[0]
+                && final(self).remaining() == old(self).remaining().drop_first(),
+        };
+}
+
+pub fn all_released<I:Releases>(values:I) -> (released:bool)
+    ensures released == !values.remaining().contains(false),
+{
+    let mut iter=values;
+    loop
+        invariant values.remaining().contains(false) == iter.remaining().contains(false),
+        decreases iter.remaining().len(),
+    {
+        let ghost before=iter.remaining();
+        let Some(b)=iter.next_release() else { return true; };
+        assert(before =~= seq![b] + iter.remaining());
+        if !b { return false; }
+        assert(before.contains(false) == iter.remaining().contains(false)) by {
+            if before.contains(false) {
+                let i=before.index_of(false);
+                assert(iter.remaining()[i-1] == false);
+            }
+            if iter.remaining().contains(false) {
+                let i=iter.remaining().index_of(false);
+                assert(before[i+1] == false);
+            }
+        }
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -884,8 +1225,17 @@ struct LegacyRegistry {
     objects: Vec<Object>,
 }
 
+#[cfg(not(verus_keep_ghost))]
+impl<'a> Releases for std::collections::btree_map::Values<'a, String, Reference> {
+    // verus-boundary 312b5d2d1ca209f83a168dfa2f516a04e65a86b1435cd1f5f7693ee09a039c78 Read one native BTreeMap reference flag for all_released.
+    fn next_release(&mut self) -> Option<bool> {
+        self.next().map(|c| c.released)
+    }
+}
+
 // Decode typed members directly while rejecting duplicate declarations.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c478547b74089a506f060d8e332578f7de47b7f278fb0df7d9fd598473036b40 Dispatch the typed Serde visitor using decode_members.
 fn strict_map<'de, D, T>(d: D) -> Result<BTreeMap<String, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -894,23 +1244,37 @@ where
     struct Entries<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Entries<T> {
         type Value = BTreeMap<String, T>;
+        // verus-boundary a0ee94e479736ec168f0001675710567e04d8b2f2aa6ba1e135329fdc7a03d0b Write the Serde map expectation to the native formatter.
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a map without duplicate members")
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut out = BTreeMap::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if out.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate JSON member {key}"
-                    )));
+        // verus-boundary 5667c6ced71b7beb2422b5f26fb8d7b068c48155cb728b31b694cbc7d6f19fd8 Pass native MapAccess to decode_members and render the offending duplicate key.
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            struct Input<'de, A, T>(A, BTreeMap<String, T>, std::marker::PhantomData<&'de ()>);
+            impl<'de, A: serde::de::MapAccess<'de>, T: Deserialize<'de>> Members<A::Error>
+                for Input<'de, A, T>
+            {
+                // verus-boundary ef28c9be988421b0f4563151abbb0ed6004a1c1721372b15b1aa0d107f26a8eb Read only the next Serde key and propagate its decoder error.
+                fn key(&mut self) -> Result<Option<String>, A::Error> {
+                    self.0.next_key()
                 }
-                out.insert(key, map.next_value::<T>()?);
+                // verus-boundary a5fca154a3b74bad94223d15ecc18cc607b62b6972cf75cddbfe03e17a1091dc Observe membership of the exact key in the decoded BTreeMap.
+                fn known(&self, key: &String) -> bool {
+                    self.1.contains_key(key)
+                }
+                // verus-boundary 2da3bc23f4bc7c15fc5d316079a4291ca9bb85565daf2fd64b1fc0c0fbea569e Decode one typed value and insert it into the native map on success.
+                fn read_value(&mut self, key: String) -> Result<(), A::Error> {
+                    self.1.insert(key, self.0.next_value::<T>()?);
+                    Ok(())
+                }
             }
-            Ok(out)
+            let mut input = Input(map, BTreeMap::new(), std::marker::PhantomData);
+            if let Some(key) = decode_members(&mut input)? {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON member {key}"
+                )));
+            }
+            Ok(input.1)
         }
     }
     d.deserialize_map(Entries(std::marker::PhantomData))
@@ -918,6 +1282,7 @@ where
 
 // Opaque evidence still needs recursive duplicate detection inside its values.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2e1d6d2d572354a4f04dc7cf27c41cedc2f150f8688157a76a9d1ff3615dafd2 Use the recursive strict JSON decoder and convert its native typed map error.
 fn strict_evidence<'de, D>(d: D) -> Result<BTreeMap<String, Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2072,6 +2437,7 @@ pub struct TemporaryHost {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemporaryHost {
+    // verus-boundary fa1482d2c42f8b19ac8e518a0cde9ea30f02178546365e7d9f88e83888cc4ec0 Project directory and outputs from the temporary resolve_store call.
     pub fn registered_store(
         host_root: &Path,
         config_path: &str,
@@ -2081,6 +2447,7 @@ impl TemporaryHost {
             .map(|(path, outputs, _)| (path, outputs))
     }
 
+    // verus-boundary 9e0c82474e7b52f365e5cb2e54098ed3fd9829ec2d70fa5beafe513cefd22c7a Forward literal native parameters without a rolling owner to allocate_owned.
     pub fn allocate(
         directory: &Path,
         producer: &str,
@@ -2090,6 +2457,7 @@ impl TemporaryHost {
         Self::allocate_owned(directory, producer, generated_outputs, prefix, None)
     }
 
+    // verus-boundary ef5bc05c540d27e43bddbb60bcf441d2341ab7ffebfca4ef89c47843e1348cf3 Bind allocation_prefix, allocation_binding and rolling_deadline to kept directories, identities, gate, lease and publication IO.
     fn allocate_owned(
         directory: &Path,
         producer: &str,
@@ -2098,9 +2466,7 @@ impl TemporaryHost {
         owner: Option<(rolling::Owner, &rolling::Policy)>,
     ) -> Result<Self, String> {
         generated_paths(generated_outputs)?;
-        if prefix.contains(['/', '\\', '\0']) {
-            return Err("temporary allocation prefix must be one literal name".into());
-        }
+        allocation_prefix(prefix.contains(['/', '\\', '\0']))?;
         let birth_window = owner
             .as_ref()
             .map(|(_, policy)| policy.birth_window())
@@ -2120,32 +2486,34 @@ impl TemporaryHost {
             .ok_or("allocation UTF-8")?
             .to_owned();
         let identity = directory_id(&path)?;
-        let rolling = if let Some((born_at, deadline)) = birth_window {
-            let metadata = format!("rolling-metadata/{}", sha256(object.as_bytes()));
-            let physical = no_symlink_parents(directory, &metadata)?;
-            fs::create_dir_all(physical.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::create_dir(&physical).map_err(|e| e.to_string())?;
-            store.object_guard = Some(DirectoryGate::acquire(
-                &physical,
-                store.began,
-                std::time::Duration::from_secs(30),
-                &mut |_| {},
-            )?);
-            Some(rolling::Directory {
-                metadata,
-                metadata_identity: directory_id(&physical)?,
-                born_at,
-                deadline: Some(deadline),
-                diagnostics: false,
-                terminal: None,
-                disposal_intent: None,
-                disposed: false,
-                disposed_at: None,
-            })
-        } else {
-            store.bind(&object)?;
-            None
-        };
+        let rolling = allocation_binding(
+            &mut store,
+            birth_window,
+            |store, born_at, deadline| {
+                let metadata = format!("rolling-metadata/{}", sha256(object.as_bytes()));
+                let physical = no_symlink_parents(directory, &metadata)?;
+                fs::create_dir_all(physical.parent().unwrap()).map_err(|e| e.to_string())?;
+                fs::create_dir(&physical).map_err(|e| e.to_string())?;
+                store.object_guard = Some(DirectoryGate::acquire(
+                    &physical,
+                    store.began,
+                    std::time::Duration::from_secs(30),
+                    &mut |_| {},
+                )?);
+                Ok(rolling::Directory {
+                    metadata,
+                    metadata_identity: directory_id(&physical)?,
+                    born_at,
+                    deadline: Some(deadline),
+                    diagnostics: false,
+                    terminal: None,
+                    disposal_intent: None,
+                    disposed: false,
+                    disposed_at: None,
+                })
+            },
+            |store| store.bind(&object),
+        )?;
         let lease_path = rolling
             .as_ref()
             .map(|r| format!("{}/allocation.lease", r.metadata))
@@ -2200,26 +2568,21 @@ impl TemporaryHost {
         })
     }
 
+    // verus-boundary c2442b047ecf365df37e16de3fa76bfdae843f7ce6e9c9719af0eacc9a3ee48c Borrow the retained allocation Path without changing ownership.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// A declared cross-thread engine consumer enters its own process_fds Scope
     /// with this owned copy. It shares the existing kernel open description.
+    // verus-boundary 9f72c74d2f8ab3ebb7832dbae4cd5f756ab5e555ecc29470450e59936d367162 Duplicate the native file only after stable_allocation.
     pub fn capability(&self) -> Result<fs::File, String> {
-        let lease = self
-            .lease
-            .as_ref()
-            .ok_or("temporary allocation was handed off")?;
-        lease.stable()?;
-        lease.capability()
+        stable_allocation(self.lease.as_ref(), Lease::stable)?.capability()
     }
 
+    // verus-boundary 3a04085d1bd0c40bfce6dcfc468d46712dfc4c9f6cb469c012141f20de1031d2 Use stable_allocation before setting TMPDIR and forwarding the existing native scope once.
     pub fn bind_command(&self, command: &mut std::process::Command) -> Result<(), String> {
-        self.lease
-            .as_ref()
-            .ok_or("temporary allocation was handed off")?
-            .stable()?;
+        stable_allocation(self.lease.as_ref(), Lease::stable)?;
         // The same exact allocation also holds nested default tempfile outputs.
         // It is retained source/evidence, never a disposable mixed TMPDIR root.
         command.env("TMPDIR", &self.path);
@@ -2231,6 +2594,7 @@ impl TemporaryHost {
 
     /// Native fixture output is written before join, independently of Drop.
     /// Captures remain evidence; a missing result never establishes completion.
+    // verus-boundary abdaf8891c77a85695a37c15e13fe36ca14d9ea40e9f8f93ed1cfe586904c97c Bind the command before forwarding to the retained capture path.
     pub fn capture_output(
         &self,
         command: &mut std::process::Command,
@@ -2242,6 +2606,7 @@ impl TemporaryHost {
     /// Capture an already bound native route in its explicit retained host.
     /// The caller supplies that host's held capabilities and environment; this
     /// adapter records IO and actual join, and establishes no lifecycle custody.
+    // verus-boundary db5f150ea50d8d23b15bb5bfca2a3ce1d5b7c388905d59cd36be5b6624317f64 Request capture_native with no input stream.
     pub fn capture_bound_output(
         root: &Path,
         command: &mut std::process::Command,
@@ -2251,6 +2616,7 @@ impl TemporaryHost {
 
     /// Preserve an actual native protocol request before spawn as well as its
     /// original streams. A regular input file provides the same bytes and EOF.
+    // verus-boundary 665fa4d4ede761eced995f22f72108851384a6a240bffe6c102f99a2cc9b50ad Forward the exact request bytes to capture_native.
     pub fn capture_bound_input(
         root: &Path,
         command: &mut std::process::Command,
@@ -2259,6 +2625,7 @@ impl TemporaryHost {
         Self::capture_native(root, command, Some(input))
     }
 
+    // verus-boundary 66f954a093f41127b3a6fa28d19b96227bf137544312f969a3f08c026bf95295 Bind capture_stdin and join_capture to synced request files, intent, spawn, PID record, actual wait and original streams.
     fn capture_native(
         root: &Path,
         command: &mut std::process::Command,
@@ -2275,16 +2642,20 @@ impl TemporaryHost {
         let stderr = capture.join("stderr.bytes");
         let out = fs::File::create_new(&stdout).map_err(|e| e.to_string())?;
         let err = fs::File::create_new(&stderr).map_err(|e| e.to_string())?;
-        let stdin = if let Some(bytes) = input {
-            let path = capture.join("stdin.bytes");
-            let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
-            use std::io::Write;
-            file.write_all(bytes).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            std::process::Stdio::from(fs::File::open(path).map_err(|e| e.to_string())?)
-        } else {
-            std::process::Stdio::null()
-        };
+        let stdin = capture_stdin(
+            input,
+            |bytes| {
+                let path = capture.join("stdin.bytes");
+                let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+                use std::io::Write;
+                file.write_all(bytes).map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())?;
+                Ok::<_, String>(std::process::Stdio::from(
+                    fs::File::open(path).map_err(|e| e.to_string())?,
+                ))
+            },
+            std::process::Stdio::null,
+        )?;
         let environment: BTreeMap<_, _> = command
             .get_envs()
             .map(|(k, v)| {
@@ -2327,9 +2698,11 @@ impl TemporaryHost {
             event_id = "fixture.native_wait",
             "joining actual native child"
         );
-        let status = child.wait().map_err(|e| e.to_string())?;
-        tracing::info!(event_id = "fixture.native_joined", status = %status, "native child joined");
-        started?;
+        let status = join_capture(started, || {
+            let status = child.wait().map_err(|e| e.to_string())?;
+            tracing::info!(event_id = "fixture.native_joined", status = %status, "native child joined");
+            Ok(status)
+        })?;
         write_json(
             &capture.join("result.json"),
             &value!({"child_pid":child.id(),
@@ -2352,85 +2725,91 @@ impl TemporaryHost {
 
 #[cfg(not(verus_keep_ghost))]
 impl ProducerPolicy {
+    // verus-boundary e3342339639fe88b60257c45a32b65eb6b6e914a72ff6921b4c528fb20374de9 Resolve the declared directory with the native parent symlink check.
     pub(super) fn directory(&self, coordinator_root: &Path) -> Result<PathBuf, String> {
         no_symlink_parents(coordinator_root, self.directory.trim_end_matches('/'))
     }
 
+    // verus-boundary 3a92a6f8c6176ddf5f9b00bb9935740cccf9008a55c88559fd52b69e2bc0f7ef Feed registered policy strings and native path relations to producer_ownership, replay_entries, unique_operation, retained_directory and source_declaration.
     pub(super) fn validate(&self, policy: &Policy) -> Result<(), String> {
-        if self.rolling_directory.is_some() && !self.temporary {
-            return Err("rolling directory requires prospective temporary ownership".into());
-        }
-        if !self.operations.is_empty() && self.rolling_directory.is_none() {
-            return Err("operation artifact directories require rolling ownership".into());
-        }
-        let mut operations = BTreeSet::new();
-        for operation in &self.operations {
-            if operation.trim().is_empty()
-                || !operations.insert(operation)
-                || policy
-                    .retained_producers
-                    .iter()
-                    .filter(|producer| producer.operations.contains(operation))
-                    .count()
-                    != 1
-            {
-                return Err("artifact operation requires one exact producer".into());
-            }
-        }
+        use crate::verified_lifecycle::replay_entries;
+        producer_ownership(
+            self.rolling_directory.is_some(),
+            self.temporary,
+            !self.operations.is_empty(),
+        )?;
+        replay_entries(
+            BTreeSet::new(),
+            self.operations.len(),
+            |mut operations, i| {
+                let operation = &self.operations[i];
+                if !unique_operation(
+                    !operation.trim().is_empty(),
+                    operations.insert(operation),
+                    policy.retained_producers.len(),
+                    |j| policy.retained_producers[j].operations.contains(operation),
+                ) {
+                    return Err("artifact operation requires one exact producer".to_string());
+                }
+                Ok(operations)
+            },
+        )?;
         relative_path(self.directory.trim_end_matches('/'))?;
-        if self.id.is_empty()
-            || !self.directory.ends_with('/')
-            || !self.directory.starts_with(".chrono-harness/state/")
-            || self.directory == ".chrono-harness/state/"
-            || Path::new(&self.directory).starts_with(&policy.state_directory)
-            || Path::new(&policy.state_directory).starts_with(&self.directory)
-            || !policy.artifacts.iter().any(|a| {
+        if !retained_directory(
+            !self.id.is_empty(),
+            self.directory.ends_with('/'),
+            self.directory.starts_with(".chrono-harness/state/"),
+            self.directory == ".chrono-harness/state/",
+            Path::new(&self.directory).starts_with(&policy.state_directory),
+            Path::new(&policy.state_directory).starts_with(&self.directory),
+            loaded_index(policy.artifacts.len(), |i| {
+                let a = &policy.artifacts[i];
                 a.disposition == Disposition::EvidenceRetain && self.directory.starts_with(&a.path)
             })
-        {
+            .is_some(),
+        ) {
             return Err("producer requires a distinct explicit retained evidence directory".into());
         }
         generated_paths(&self.generated_outputs)?;
-        let mut roots = BTreeSet::new();
-        for root in &self.source_roots {
-            if root != "." {
-                relative_path(root.trim_end_matches('/'))?;
-                if !root.ends_with('/') {
-                    return Err("producer source root requires a literal directory".into());
-                }
-            }
-            if !roots.insert(root) {
-                return Err("duplicate producer source root".into());
-            }
-        }
+        replay_entries(BTreeSet::new(), self.source_roots.len(), |mut roots, i| {
+            let root = &self.source_roots[i];
+            source_declaration(
+                root == ".",
+                root.ends_with('/'),
+                || relative_path(root.trim_end_matches('/')),
+                roots.insert(root),
+            )?;
+            Ok::<_, String>(roots)
+        })?;
         Ok(())
     }
 
+    // verus-boundary e615299429913bb1494bddf56ea5086fd7e2a1304ad2c837a589834a00bf4605 Bind replay_entries, inventory_pass and source_identity to native prefix, existence, Git and physical root observations.
     fn protect_sources(
         &self,
         r: &mut Runner,
         allocation: &Path,
         outputs: &[String],
     ) -> Result<(), String> {
-        for declared in &self.source_roots {
-            let names: Vec<_> = outputs
-                .iter()
-                .filter_map(|p| {
-                    if declared == "." {
-                        Some(p.clone())
+        crate::verified_lifecycle::replay_entries(r, self.source_roots.len(), |r, i| {
+            let declared = &self.source_roots[i];
+            let names =
+                super::inventory::inventory_pass(Vec::new(), outputs.len(), |mut names, j| {
+                    let p = &outputs[j];
+                    let (dir, relative) = if declared == "." {
+                        ("", Some(p.as_str()))
                     } else {
-                        p.strip_prefix(declared).map(str::to_owned)
+                        (declared.as_str(), p.strip_prefix(declared))
+                    };
+                    if let Some(name) = relative {
+                        if allocation.join(dir).join(name).exists() {
+                            names.push(name.to_owned());
+                        }
                     }
-                })
-                .filter(|p| {
-                    allocation
-                        .join(if declared == "." { "" } else { declared })
-                        .join(p)
-                        .exists()
-                })
-                .collect();
+                    names
+                });
             if names.is_empty() {
-                continue;
+                return Ok::<_, String>(r);
             }
             let root = if declared == "." {
                 allocation.to_owned()
@@ -2439,29 +2818,30 @@ impl ProducerPolicy {
             };
             // A missing nested repository must not fall through to a parent Git
             // root. Only the explicit native consumer's root supplies source facts.
-            if !root.join(".git").exists() {
-                return Err(format!(
-                    "declared producer source root is unavailable: {declared}"
-                ));
-            }
-            let observed = PathBuf::from(
-                String::from_utf8(r.git(&root, &["rev-parse", "--show-toplevel"])?)
-                    .map_err(|e| e.to_string())?
-                    .trim(),
-            );
-            if fs::canonicalize(&observed).map_err(|e| e.to_string())?
-                != fs::canonicalize(&root).map_err(|e| e.to_string())?
-            {
-                return Err("producer source root identity differs".into());
-            }
+            source_identity(
+                root.join(".git").exists(),
+                || {
+                    let observed = PathBuf::from(
+                        String::from_utf8(r.git(&root, &["rev-parse", "--show-toplevel"])?)
+                            .map_err(|e| e.to_string())?
+                            .trim(),
+                    );
+                    Ok(fs::canonicalize(&observed).map_err(|e| e.to_string())?
+                        == fs::canonicalize(&root).map_err(|e| e.to_string())?)
+                },
+                format!("declared producer source root is unavailable: {declared}"),
+                "producer source root identity differs".to_string(),
+            )?;
             let head = r.oid(&root, "HEAD")?;
             artifact_disposal::paths(r, &root, &head, &names)?;
-        }
+            Ok(r)
+        })?;
         Ok(())
     }
 
     /// Read the producer's own declarations for the explicit maintenance report.
     /// This does not import directories, acquire deletion rights or change state.
+    // verus-boundary b3d4a908b9db87cb2554129c4d2a04a318afd17dbcba96954f38a665f694df53 Use registered_namespace and inventory_pass with measured allocations, sorted member union and native report writes.
     pub(super) fn observe_inventory(
         &self,
         inputs: &PolicyInputs,
@@ -2474,21 +2854,26 @@ impl ProducerPolicy {
             "temporary":self.temporary,"fixture_bodies":self.fixture_bodies}));
         let observed = (|| {
             let directory = self.directory(&inputs.policy.coordinator_root)?;
-            if !directory.exists() || !directory.join("objects.json").exists() {
+            if !registered_namespace(directory.exists(), || {
+                Ok(directory.join("objects.json").exists())
+            })? {
                 inventory.unknown(&self.id, "no explicit producer registry");
                 inventory.record(value!({"kind":"producer-namespace","producer":self.id,
                     "path":directory,"members":"unknown","action":"not-executed",
                     "reason":"no explicit producer registry; historical objects remain untouched"}));
                 return Ok::<(), String>(());
             }
-            let mut store = Store::open(&directory, &self.id, false)?;
+            let store = Store::open(&directory, &self.id, false)?;
             let (objects, errors) = store.records()?;
-            for error in errors {
-                inventory.error(&self.id, &error);
-            }
+            use super::inventory::inventory_pass;
+            let _ = inventory_pass(&mut *inventory, errors.len(), |inv, i| {
+                inv.error(&self.id, &errors[i]);
+                inv
+            });
             // Release the namespace handle before potentially long footprint IO.
             drop(store);
-            for object in objects {
+            let _ = inventory_pass(&mut *inventory, objects.len(), |inventory, i| {
+                let object = &objects[i];
                 let path = directory.join(&object.path);
                 let measurement = inventory.measure(&path);
                 inventory.record(value!({"kind":"producer-allocation","producer":self.id,
@@ -2503,14 +2888,23 @@ impl ProducerPolicy {
                     .keys()
                     .chain(object.bodies.keys())
                     .collect();
-                for member in members {
-                    let physical = path.join(member.trim_end_matches('/'));
-                    let measurement = inventory.measure(&physical);
-                    inventory.record(value!({"kind":"producer-artifact","producer":self.id,
+                let members = members.into_iter();
+                let count = members.len();
+                inventory_pass(
+                    (inventory, members),
+                    count,
+                    |(inventory, mut members), _| {
+                        let member = members.next().unwrap();
+                        let physical = path.join(member.trim_end_matches('/'));
+                        let measurement = inventory.measure(&physical);
+                        inventory.record(value!({"kind":"producer-artifact","producer":self.id,
                         "allocation":path,"member":member,"path":physical,
                         "measurement":measurement,"action":"see producer-result original"}));
-                }
-            }
+                        (inventory, members)
+                    },
+                )
+                .0
+            });
             Ok(())
         })();
         if let Err(error) = observed {
@@ -2518,6 +2912,7 @@ impl ProducerPolicy {
         }
     }
 
+    // verus-boundary e1a5c1b5d20b11db9bfc8b0cb0c9f262c552c6dd8afd8f5d7baae4838fe91101 Forward broad maintenance to drain_selected with no selected address.
     pub(super) fn drain(
         &self,
         inputs: &PolicyInputs,
@@ -2527,6 +2922,7 @@ impl ProducerPolicy {
         self.drain_selected(inputs, r, report, None)
     }
 
+    // verus-boundary a225b5a24a4056cffae451a5228f02f3d2dbac89f35cf46bb317160db91fe1ab Bind replay_entries, admit_snapshot, snapshot_matches, all_released, drain_route, outputs_absent, generated_identity and accept_attempt to leases, native IO, disposal and report publication.
     fn drain_selected(
         &self,
         inputs: &PolicyInputs,
@@ -2536,14 +2932,16 @@ impl ProducerPolicy {
     ) -> Result<(), String> {
         let root = &inputs.policy.coordinator_root;
         let directory = self.directory(root)?;
-        if !directory.exists() || !no_symlink_parents(&directory, "objects.json")?.exists() {
+        if !registered_namespace(directory.exists(), || {
+            Ok(no_symlink_parents(&directory, "objects.json")?.exists())
+        })? {
             report["producer_objects"].as_array_mut().unwrap().push(value!({"producer":self.id,
                 "status":"protected-unknown","reason":"no explicit producer registry; historical objects remain untouched"}));
             return Ok(());
         }
-        if selected.is_none() {
-            rolling::recover(self, inputs, r, &directory, report)?;
-        }
+        recover_before_open(selected, || {
+            rolling::recover(self, inputs, r, &directory, report)
+        })?;
         let mut opened = Store::open(&directory, &self.id, false)?;
         let (objects, registration_errors) = if let Some(selected) = selected {
             // finish joins its exact allocation's existing bounded admission.
@@ -2554,365 +2952,389 @@ impl ProducerPolicy {
             opened.records()?
         };
         let registry_id = opened.state.directory_id.clone();
-        let mut store = Some(opened);
-        let mut failures = vec![];
-        for error in registration_errors {
-            failures.push(error["error"].to_string());
-            report["producer_objects"]
-                .as_array_mut()
-                .unwrap()
-                .push(error);
-        }
-        let mut originals = BTreeMap::new();
-        for snapshot in &objects {
-            let excluded = (|| -> Result<Option<Lease>, String> {
-                if let Some(binding) = &snapshot.cache_lease {
-                    let path = no_symlink_parents(&directory, &binding.path)?;
-                    Lease::acquire(&path, Some(&binding.id), false, true, None)
-                } else {
-                    Ok(None)
-                }
-            })();
-            let cache_guard = match excluded {
-                Ok(guard) => guard,
-                Err(error) => {
-                    let path = format!("{}{}", self.directory, snapshot.path);
-                    failures.push(format!("{path}: {error}"));
-                    report["producer_objects"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(value!({
-                            "producer":self.id,"path":path,"status":"failed","error":error,
-                            "evidence":"retained","consumers":snapshot.consumers
-                        }));
-                    drop(store.take());
-                    continue;
-                }
-            };
-            let owned = if !snapshot.disposed
-                && (snapshot.cache_lease.is_none() || cache_guard.is_some())
-            {
-                if store.is_none() {
-                    store = Some(Store::open(&directory, &self.id, false)?);
-                }
-                let current = store.as_mut().unwrap();
-                let loaded = current.load_available(&snapshot.path);
-                if matches!(loaded, Ok(false)) {
-                    report["producer_objects"]
+        use crate::verified_lifecycle::{all_recovery_rows, replay_entries};
+        let mut errors = registration_errors.into_iter();
+        let count = errors.len();
+        let (failures, _, report) = super::inventory::inventory_pass(
+            (Vec::new(), &mut errors, report),
+            count,
+            |(mut failures, errors, report), _| {
+                let error = errors.next().unwrap();
+                failures.push(error["error"].to_string());
+                report["producer_objects"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(error);
+                (failures, errors, report)
+            },
+        );
+        let (failures, _, _, _, _) = replay_entries(
+            (failures, Some(opened), BTreeMap::new(), r, report),
+            objects.len(),
+            |(mut failures, mut store, mut originals, r, report), index| {
+                let snapshot = &objects[index];
+                let excluded = (|| -> Result<Option<Lease>, String> {
+                    if let Some(binding) = &snapshot.cache_lease {
+                        let path = no_symlink_parents(&directory, &binding.path)?;
+                        Lease::acquire(&path, Some(&binding.id), false, true, None)
+                    } else {
+                        Ok(None)
+                    }
+                })();
+                let cache_guard = match excluded {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        let path = format!("{}{}", self.directory, snapshot.path);
+                        failures.push(format!("{path}: {error}"));
+                        report["producer_objects"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(value!({
+                                "producer":self.id,"path":path,"status":"failed","error":error,
+                                "evidence":"retained","consumers":snapshot.consumers
+                            }));
+                        drop(store.take());
+                        return Ok::<_, String>((failures, store, originals, r, report));
+                    }
+                };
+                let owned = if drain_reads_current(
+                    snapshot.disposed,
+                    snapshot.cache_lease.is_some(),
+                    cache_guard.is_some(),
+                ) {
+                    if store.is_none() {
+                        store = Some(Store::open(&directory, &self.id, false)?);
+                    }
+                    let current = store.as_mut().unwrap();
+                    match admit_snapshot(current.load_available(&snapshot.path)) {
+                        SnapshotAdmission::Busy => {
+                            report["producer_objects"]
                         .as_array_mut()
                         .unwrap()
                         .push(value!({
                             "producer":self.id,"path":format!("{}{}",self.directory,snapshot.path),
                             "status":"protected","reason":"live allocation metadata transaction"
                         }));
-                    drop(store.take());
-                    continue;
-                }
-                if let Err(error) = loaded {
-                    failures.push(format!("{}: {error}", snapshot.path));
-                    report["producer_objects"]
+                            drop(store.take());
+                            return Ok::<_, String>((failures, store, originals, r, report));
+                        }
+                        SnapshotAdmission::Failed(error) => {
+                            failures.push(format!("{}: {error}", snapshot.path));
+                            report["producer_objects"]
                         .as_array_mut()
                         .unwrap()
                         .push(value!({
                             "producer":self.id,"path":format!("{}{}",self.directory,snapshot.path),
                             "status":"failed","error":error,"evidence":"retained"
                         }));
-                    drop(store.take());
-                    continue;
-                }
-                let object = current
-                    .state
-                    .objects
-                    .iter()
-                    .find(|o| o.path == snapshot.path)
+                            drop(store.take());
+                            return Ok::<_, String>((failures, store, originals, r, report));
+                        }
+                        SnapshotAdmission::Loaded => {}
+                    }
+                    let index = loaded_index(current.state.objects.len(), |i| {
+                        current.state.objects[i].path == snapshot.path
+                    })
                     .ok_or("producer object missing during recovery")?;
-                if object.identity != snapshot.identity
-                    || value!(object.intent) != value!(snapshot.intent)
-                    || value!(object.cache_lease) != value!(snapshot.cache_lease)
-                {
-                    return Err("producer allocation binding changed; preserve originals".into());
-                }
-                if let Err(error) = current.stable(object) {
-                    // This unavailable allocation cannot establish exclusion or
-                    // disposal. Preserve its registration and original outcome,
-                    // but do not veto checked siblings in the same producer.
-                    let path = format!("{}{}", self.directory, object.path);
-                    failures.push(format!("{path}: {error}"));
-                    report["producer_objects"].as_array_mut().unwrap().push(value!({
+                    let object = &current.state.objects[index];
+                    snapshot_matches(
+                        object.identity == snapshot.identity,
+                        value!(object.intent) == value!(snapshot.intent),
+                        value!(object.cache_lease) == value!(snapshot.cache_lease),
+                    )?;
+                    if let Err(error) = current.stable(object) {
+                        // This unavailable allocation cannot establish exclusion or
+                        // disposal. Preserve its registration and original outcome,
+                        // but do not veto checked siblings in the same producer.
+                        let path = format!("{}{}", self.directory, object.path);
+                        failures.push(format!("{path}: {error}"));
+                        report["producer_objects"].as_array_mut().unwrap().push(value!({
                         "producer":self.id,"path":path,"status":"failed","error":error,
                         "retention_reason":object.retention_reason,"consumers":object.consumers,
                         "registered_generated_objects":object.generated.len(),"evidence":"retained"
                     }));
-                    if snapshot.cache_lease.is_some() {
-                        drop(store.take());
-                    }
-                    continue;
-                }
-                object.clone()
-            } else {
-                snapshot.clone()
-            };
-            let object = &owned;
-            let mut row = value!({"producer":self.id,"path":format!("{}{}",self.directory,object.path),
-                "retention_reason":object.retention_reason,"consumers":object.consumers,
-                "registered_generated_objects":object.generated.len(),"evidence":"retained"});
-            if object.rolling.is_some() {
-                drop(store.take());
-                match rolling::drain(self, inputs, r, &directory, object, cache_guard.as_ref()) {
-                    Ok(result) => {
-                        if result["status"] == "failed" {
-                            failures.push(format!("{}: {}", object.path, result["error"]));
-                        }
-                        row["rolling_directory"] = result;
-                    }
-                    Err(error) => {
-                        failures.push(format!("{}: {error}", object.path));
-                        row["rolling_directory"] = value!({"status":"failed","error":error});
-                    }
-                }
-                row["status"] = row["rolling_directory"]["status"].clone();
-                report["producer_objects"].as_array_mut().unwrap().push(row);
-                continue;
-            }
-            // Body recovery has its own membership and receipts. A historical
-            // Cargo disposal bit cannot settle a subsequently adopted body.
-            if !object.bodies.is_empty() {
-                if let Some(lease) = cache_guard
-                    .as_ref()
-                    .filter(|_| object.consumers.values().all(|consumer| consumer.released))
-                {
-                    drop(store.take());
-                    let bodies = body::drain(
-                        self,
-                        inputs,
-                        r,
-                        &directory,
-                        object,
-                        &registry_id,
-                        lease,
-                        &mut originals,
-                    )?;
-                    if bodies["status"] == "failed" {
-                        failures.push(format!("{}: {}", object.path, bodies["failures"]));
-                    }
-                    row["fixture_bodies"] = bodies;
-                } else {
-                    row["fixture_bodies"] = value!({"status":"protected",
-                        "reason":"live supported holder or unreleased actual consumer"});
-                }
-            }
-            if (!object.sealed && object.cache_lease.is_none())
-                || object.consumers.values().any(|c| !c.released)
-                || (object.cache_lease.is_some() && cache_guard.is_none())
-            {
-                row["status"] = value!("protected");
-                row["reason"] = value!(
-                    "live kernel holder, unreleased diagnostic consumer, or interrupted retained publication"
-                );
-            } else if object.disposed {
-                row["status"] = value!("already-disposed");
-            } else {
-                let mut run = || -> Result<Option<Value>, String> {
-                    Store::stable_in(&directory, &self.id, &registry_id, object)?;
-                    let prospective: Vec<String> = if object.cache_lease.is_some() {
-                        if !self.temporary {
-                            return Err(
-                                "temporary producer is no longer adopted; preserve outputs".into(),
-                            );
-                        }
-                        let intent = json(
-                            &fs::read(directory.join(&object.intent.path))
-                                .map_err(|e| e.to_string())?,
-                        )?;
-                        serde_json::from_value(intent["generated_outputs"].clone())
-                            .map_err(|e| e.to_string())?
-                    } else {
-                        object.generated.keys().cloned().collect()
-                    };
-                    generated_paths(&prospective)?;
-                    if prospective
-                        .iter()
-                        .any(|p| !self.generated_outputs.contains(p))
-                    {
-                        return Err("producer output is not in the current exact whitelist".into());
-                    }
-                    if object.cache_lease.is_some() {
-                        let mut absent = true;
-                        for output in &prospective {
-                            let path = no_symlink_parents(
-                                &directory.join(&object.path),
-                                output.trim_end_matches('/'),
-                            )?;
-                            match fs::symlink_metadata(path) {
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                                Err(error) => return Err(error.to_string()),
-                                Ok(_) => absent = false,
-                            }
-                        }
-                        if absent {
-                            // No producer state or success publication is needed for
-                            // a complete, excluded output set that is actually absent.
-                            // Keep the short registry read transaction for the next
-                            // observation instead of reloading it for each empty row.
-                            row["absent_outputs"] = value!(prospective);
-                            return Ok(None);
-                        }
-                        // The exact allocation EX lease excludes reference acquisition;
-                        // unrelated allocations may publish during source checks/removal.
-                        drop(store.take());
-                    }
-                    let names: Vec<_> = prospective
-                        .iter()
-                        .map(|p| format!("{}{}/{p}", self.directory, object.path))
-                        .collect();
-                    let allocation = directory.join(&object.path);
-                    let mut final_original_guards = Vec::new();
-                    for git_root in &self.source_roots {
-                        let host = if git_root == "." {
-                            allocation.clone()
-                        } else {
-                            no_symlink_parents(&allocation, git_root)?
-                        };
-                        if !host.exists() {
-                            continue;
-                        }
-                        let paths = prospective
-                            .iter()
-                            .filter_map(|output| {
-                                let destination = allocation.join(output.trim_end_matches('/'));
-                                destination
-                                    .strip_prefix(&host)
-                                    .ok()
-                                    .and_then(|relative| relative.to_str())
-                                    .filter(|relative| !relative.is_empty())
-                                    .map(str::to_owned)
-                            })
-                            .collect::<Vec<_>>();
-                        final_original_guards.push(crate::removal::Guard::open(&host, &paths)?);
-                    }
-                    self.protect_sources(r, &allocation, &prospective)?;
-                    let head = if names.iter().all(|p| !root.join(p).exists()) {
-                        None
-                    } else {
-                        Some(r.oid(root, "HEAD")?)
-                    };
-                    let paths = if let Some(head) = &head {
-                        artifact_disposal::paths(r, root, head, &names)?
-                    } else {
-                        names
-                            .iter()
-                            .map(|p| no_symlink_parents(root, p.trim_end_matches('/')))
-                            .collect::<Result<Vec<_>, _>>()?
-                    };
-                    let intent = Store::receipt_in(
-                        &directory,
-                        "producer-cleanup-intent",
-                        &value!({
-                            "schema":"chrono-retained-artifact-cleanup-intent/v1","path":object.path,
-                            "identity":object.identity,"producer_intent":object.intent,"generated":object.generated,
-                            "policy_sha256":sha256(&inputs.anchor_policy_bytes),"released_consumers":object.consumers,
-                            "cache_lease":object.cache_lease,"prospective_outputs":prospective,
-                            "producer_outcome":"not-established-by-cache-recovery"
-                        }),
-                    )?;
-                    let mut attempt = value!({"automatic_cleanup":true,"intent":intent,"artifact_disposals":[],"status":"failed"});
-                    let outcome =
-                        artifact_disposal::dispose(root, &names, &paths, &mut attempt, || {
-                            inputs.anchor_stable(r)?;
-                            Store::stable_in(&directory, &self.id, &registry_id, object)?;
-                            if let Some(lease) = &cache_guard {
-                                lease.stable()?;
-                            }
-                            if let Some(head) = &head {
-                                artifact_disposal::paths(r, root, head, &names)?;
-                            }
-                            self.protect_sources(r, &allocation, &prospective)?;
-                            for guard in final_original_guards.iter().flatten() {
-                                guard.stable()?;
-                            }
-                            for (path, expected) in &object.generated {
-                                let physical = no_symlink_parents(
-                                    &directory.join(&object.path),
-                                    path.trim_end_matches('/'),
-                                )?;
-                                match fs::symlink_metadata(&physical) {
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                                    Err(e) => return Err(e.to_string()),
-                                    Ok(_) if directory_id(&physical)? == *expected => (),
-                                    Ok(_) => {
-                                        return Err(
-                                            "generated producer artifact identity changed".into()
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(())
-                        });
-                    match outcome {
-                        Ok(()) => attempt["status"] = value!("cleaned"),
-                        Err(error) => attempt["error"] = value!(error),
-                    }
-                    let receipt =
-                        Store::receipt_in(&directory, "producer-cleanup-result", &attempt)?;
-                    attempt["receipt"] = value!(receipt);
-                    Ok(Some(attempt))
-                };
-                match run() {
-                    Ok(None) => row["status"] = value!("already-absent"),
-                    Ok(Some(attempt)) => {
-                        if store.is_none() {
-                            store = Some(Store::open(&directory, &self.id, false)?);
-                        }
-                        let current = store.as_mut().unwrap();
-                        current.load(&object.path)?;
-                        let i = current
-                            .state
-                            .objects
-                            .iter()
-                            .position(|o| o.path == object.path)
-                            .ok_or("producer object missing during recovery")?;
-                        if value!(current.state.objects[i]) != value!(object) {
-                            return Err(
-                                "producer registration changed during recovery; preserve originals"
-                                    .into(),
-                            );
-                        }
-                        let updated = Arc::make_mut(&mut current.state.objects[i]);
-                        updated.attempts.push(
-                            serde_json::from_value(attempt["receipt"].clone())
-                                .map_err(|e| e.to_string())?,
-                        );
-                        updated.disposed = attempt["status"] == "cleaned";
-                        if attempt["status"] != "cleaned" {
-                            failures.push(attempt["error"].to_string());
-                        }
-                        row["status"] = attempt["status"].clone();
-                        row["cleanup"] = attempt;
-                        current.save(i)?;
-                        if object.cache_lease.is_some() {
+                        if snapshot.cache_lease.is_some() {
                             drop(store.take());
                         }
+                        return Ok::<_, String>((failures, store, originals, r, report));
                     }
-                    Err(error) => {
-                        failures.push(error.clone());
-                        row["status"] = value!("failed");
-                        row["error"] = value!(error);
+                    object.clone()
+                } else {
+                    snapshot.clone()
+                };
+                let object = &owned;
+                let mut row = value!({"producer":self.id,"path":format!("{}{}",self.directory,object.path),
+                "retention_reason":object.retention_reason,"consumers":object.consumers,
+                "registered_generated_objects":object.generated.len(),"evidence":"retained"});
+                let released = object.rolling.is_none() && all_released(object.consumers.values());
+                let route = drain_route(
+                    object.rolling.is_some(),
+                    object.sealed,
+                    object.cache_lease.is_some(),
+                    cache_guard.is_some(),
+                    released,
+                    object.disposed,
+                );
+                if matches!(route, DrainRoute::Rolling) {
+                    drop(store.take());
+                    match rolling::drain(self, inputs, r, &directory, object, cache_guard.as_ref())
+                    {
+                        Ok(result) => {
+                            if result["status"] == "failed" {
+                                failures.push(format!("{}: {}", object.path, result["error"]));
+                            }
+                            row["rolling_directory"] = result;
+                        }
+                        Err(error) => {
+                            failures.push(format!("{}: {error}", object.path));
+                            row["rolling_directory"] = value!({"status":"failed","error":error});
+                        }
+                    }
+                    row["status"] = row["rolling_directory"]["status"].clone();
+                    report["producer_objects"].as_array_mut().unwrap().push(row);
+                    return Ok::<_, String>((failures, store, originals, r, report));
+                }
+                // Body recovery has its own membership and receipts. A historical
+                // Cargo disposal bit cannot settle a subsequently adopted body.
+                if !object.bodies.is_empty() {
+                    if let Some(lease) = body_exclusion(cache_guard.as_ref(), released) {
+                        drop(store.take());
+                        let bodies = body::drain(
+                            self,
+                            inputs,
+                            r,
+                            &directory,
+                            object,
+                            &registry_id,
+                            lease,
+                            &mut originals,
+                        )?;
+                        if bodies["status"] == "failed" {
+                            failures.push(format!("{}: {}", object.path, bodies["failures"]));
+                        }
+                        row["fixture_bodies"] = bodies;
+                    } else {
+                        row["fixture_bodies"] = value!({"status":"protected",
+                        "reason":"live supported holder or unreleased actual consumer"});
                     }
                 }
-            }
-            if object.cache_lease.is_some()
-                && row["status"] != "already-absent"
-                && row["status"] != "already-disposed"
-            {
+                if matches!(route, DrainRoute::Protected) {
+                    row["status"] = value!("protected");
+                    row["reason"] = value!(
+                        "live kernel holder, unreleased diagnostic consumer, or interrupted retained publication"
+                    );
+                } else if matches!(route, DrainRoute::Disposed) {
+                    row["status"] = value!("already-disposed");
+                } else {
+                    let mut run = || -> Result<Option<Value>, String> {
+                        Store::stable_in(&directory, &self.id, &registry_id, object)?;
+                        let prospective: Vec<String> = if object.cache_lease.is_some() {
+                            temporary_outputs(self.temporary, || {
+                                let intent = json(
+                                    &fs::read(directory.join(&object.intent.path))
+                                        .map_err(|e| e.to_string())?,
+                                )?;
+                                serde_json::from_value(intent["generated_outputs"].clone())
+                                    .map_err(|e| e.to_string())
+                            })?
+                        } else {
+                            object.generated.keys().cloned().collect()
+                        };
+                        generated_paths(&prospective)?;
+                        if !all_recovery_rows(prospective.len(), |i| {
+                            self.generated_outputs.contains(&prospective[i])
+                        }) {
+                            return Err(
+                                "producer output is not in the current exact whitelist".into()
+                            );
+                        }
+                        if object.cache_lease.is_some() {
+                            let absent = outputs_absent(prospective.len(), |i| {
+                                let path = no_symlink_parents(
+                                    &directory.join(&object.path),
+                                    prospective[i].trim_end_matches('/'),
+                                )?;
+                                match fs::symlink_metadata(path) {
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        Ok(false)
+                                    }
+                                    Err(error) => Err(error.to_string()),
+                                    Ok(_) => Ok(true),
+                                }
+                            })?;
+                            if absent {
+                                // No producer state or success publication is needed for
+                                // a complete, excluded output set that is actually absent.
+                                // Keep the short registry read transaction for the next
+                                // observation instead of reloading it for each empty row.
+                                row["absent_outputs"] = value!(prospective);
+                                return Ok(None);
+                            }
+                            // The exact allocation EX lease excludes reference acquisition;
+                            // unrelated allocations may publish during source checks/removal.
+                            drop(store.take());
+                        }
+                        let names: Vec<_> = prospective
+                            .iter()
+                            .map(|p| format!("{}{}/{p}", self.directory, object.path))
+                            .collect();
+                        let allocation = directory.join(&object.path);
+                        let final_original_guards = replay_entries(
+                            Vec::new(),
+                            self.source_roots.len(),
+                            |mut guards, i| {
+                                let git_root = &self.source_roots[i];
+                                let host = if git_root == "." {
+                                    allocation.clone()
+                                } else {
+                                    no_symlink_parents(&allocation, git_root)?
+                                };
+                                if !host.exists() {
+                                    return Ok::<_, String>(guards);
+                                }
+                                let paths = prospective
+                                    .iter()
+                                    .filter_map(|output| {
+                                        let destination =
+                                            allocation.join(output.trim_end_matches('/'));
+                                        destination
+                                            .strip_prefix(&host)
+                                            .ok()
+                                            .and_then(|relative| relative.to_str())
+                                            .filter(|relative| !relative.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .collect::<Vec<_>>();
+                                guards.push(crate::removal::Guard::open(&host, &paths)?);
+                                Ok(guards)
+                            },
+                        )?;
+                        self.protect_sources(r, &allocation, &prospective)?;
+                        let head =
+                            if all_recovery_rows(names.len(), |i| !root.join(&names[i]).exists()) {
+                                None
+                            } else {
+                                Some(r.oid(root, "HEAD")?)
+                            };
+                        let paths = if let Some(head) = &head {
+                            artifact_disposal::paths(r, root, head, &names)?
+                        } else {
+                            replay_entries(Vec::new(), names.len(), |mut paths, i| {
+                                paths.push(no_symlink_parents(
+                                    root,
+                                    names[i].trim_end_matches('/'),
+                                )?);
+                                Ok::<_, String>(paths)
+                            })?
+                        };
+                        let intent = Store::receipt_in(
+                            &directory,
+                            "producer-cleanup-intent",
+                            &value!({
+                                "schema":"chrono-retained-artifact-cleanup-intent/v1","path":object.path,
+                                "identity":object.identity,"producer_intent":object.intent,"generated":object.generated,
+                                "policy_sha256":sha256(&inputs.anchor_policy_bytes),"released_consumers":object.consumers,
+                                "cache_lease":object.cache_lease,"prospective_outputs":prospective,
+                                "producer_outcome":"not-established-by-cache-recovery"
+                            }),
+                        )?;
+                        let mut attempt = value!({"automatic_cleanup":true,"intent":intent,"artifact_disposals":[],"status":"failed"});
+                        let outcome =
+                            artifact_disposal::dispose(root, &names, &paths, &mut attempt, || {
+                                inputs.anchor_stable(r)?;
+                                Store::stable_in(&directory, &self.id, &registry_id, object)?;
+                                if let Some(lease) = &cache_guard {
+                                    lease.stable()?;
+                                }
+                                if let Some(head) = &head {
+                                    artifact_disposal::paths(r, root, head, &names)?;
+                                }
+                                self.protect_sources(r, &allocation, &prospective)?;
+                                replay_entries((), final_original_guards.len(), |(), i| {
+                                    if let Some(guard) = &final_original_guards[i] {
+                                        guard.stable()?;
+                                    }
+                                    Ok::<_, String>(())
+                                })?;
+                                replay_entries(
+                                    object.generated.iter(),
+                                    object.generated.len(),
+                                    |mut entries, _| {
+                                        let (path, expected) = entries.next().unwrap();
+                                        let physical = no_symlink_parents(
+                                            &directory.join(&object.path),
+                                            path.trim_end_matches('/'),
+                                        )?;
+                                        generated_identity(
+                                            match fs::symlink_metadata(&physical) {
+                                                Err(e)
+                                                    if e.kind() == std::io::ErrorKind::NotFound =>
+                                                {
+                                                    Ok(false)
+                                                }
+                                                Err(e) => Err(e.to_string()),
+                                                Ok(_) => Ok(true),
+                                            },
+                                            || Ok(directory_id(&physical)? == *expected),
+                                        )?;
+                                        Ok::<_, String>(entries)
+                                    },
+                                )?;
+                                Ok(())
+                            });
+                        match outcome {
+                            Ok(()) => attempt["status"] = value!("cleaned"),
+                            Err(error) => attempt["error"] = value!(error),
+                        }
+                        let receipt =
+                            Store::receipt_in(&directory, "producer-cleanup-result", &attempt)?;
+                        attempt["receipt"] = value!(receipt);
+                        Ok(Some(attempt))
+                    };
+                    match run() {
+                        Ok(None) => row["status"] = value!("already-absent"),
+                        Ok(Some(attempt)) => {
+                            if store.is_none() {
+                                store = Some(Store::open(&directory, &self.id, false)?);
+                            }
+                            let current = store.as_mut().unwrap();
+                            current.load(&object.path)?;
+                            let i = loaded_index(current.state.objects.len(), |i| {
+                                current.state.objects[i].path == object.path
+                            })
+                            .ok_or("producer object missing during recovery")?;
+                            let cleaned = accept_attempt(
+                                value!(current.state.objects[i]) == value!(object),
+                                attempt["status"] == "cleaned",
+                            )?;
+                            let updated = Arc::make_mut(&mut current.state.objects[i]);
+                            updated.attempts.push(
+                                serde_json::from_value(attempt["receipt"].clone())
+                                    .map_err(|e| e.to_string())?,
+                            );
+                            updated.disposed = cleaned;
+                            if !cleaned {
+                                failures.push(attempt["error"].to_string());
+                            }
+                            row["status"] = attempt["status"].clone();
+                            row["cleanup"] = attempt;
+                            current.save(i)?;
+                            if object.cache_lease.is_some() {
+                                drop(store.take());
+                            }
+                        }
+                        Err(error) => {
+                            failures.push(error.clone());
+                            row["status"] = value!("failed");
+                            row["error"] = value!(error);
+                        }
+                    }
+                }
                 drop(store.take());
-            }
-            drop(store.take());
-            report["producer_objects"].as_array_mut().unwrap().push(row);
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("; "))
-        }
+                report["producer_objects"].as_array_mut().unwrap().push(row);
+                Ok((failures, store, originals, r, report))
+            },
+        )?;
+        drain_result(failures.len(), || failures.join("; "))
     }
 }

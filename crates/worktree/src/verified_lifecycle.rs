@@ -264,6 +264,12 @@ pub use automatic_verification::service::{
     validate_activation_sequence,
 };
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::producer::rolling::{
+    allocation_report, publish_terminal, rolling_deadline, staged_binding, staged_rights,
+    terminal_once,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
     clamp_rolling_deadline, rolling_disposal, rolling_keep, temporary_idle,
@@ -271,12 +277,16 @@ pub use crate::automatic::producer::rolling::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::producer::{
-    GateEvent, accept_owned, acquire_directory, activate_partition, admit_birth, bind_coordinator,
-    consumer_publication, drop_binding, exact_registration, generated_directory, legacy_member,
-    load_if_held, metadata_gate, namespace_birth, object_address, object_exclusion, open_identity,
-    owner_unchanged, partition_entry, partition_source, partition_write, physical_record,
-    producer_intent, published_bytes, reference_signal, reference_state, retain_receipt,
-    save_object, sealed_publication, store_resolution,
+    DrainRoute, GateEvent, SnapshotAdmission, accept_attempt, accept_owned, acquire_directory,
+    activate_partition, admit_birth, admit_snapshot, bind_coordinator, body_exclusion,
+    capture_stdin, consumer_publication, drain_reads_current, drain_result, drain_route,
+    drop_binding, exact_registration, generated_directory, generated_identity, join_capture,
+    legacy_member, load_if_held, metadata_gate, namespace_birth, object_address, object_exclusion,
+    open_identity, outputs_absent, owner_unchanged, partition_entry, partition_source,
+    partition_write, physical_record, producer_intent, producer_ownership, published_bytes,
+    recover_before_open, reference_signal, reference_state, registered_namespace, retain_receipt,
+    retained_directory, save_object, sealed_publication, snapshot_matches, source_identity,
+    stable_allocation, store_resolution, temporary_outputs, unique_operation,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::{
