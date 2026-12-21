@@ -5305,8 +5305,8 @@ fn checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error() {
     let other = common.join(OsStr::from_bytes(b"checkout-\xfe"));
     let coordinator = common.join("host/lock");
     let init = common.join("host/init");
-    let digest = Sha256::digest(target.as_os_str().as_bytes());
-    let lock = init.join(format!("{digest:x}.lock"));
+    let digest = hex::encode(Sha256::digest(target.as_os_str().as_bytes()));
+    let lock = init.join(format!("{digest}.lock"));
     let acquire = |wait| allocation.checkout_leases(common, &target, wait);
 
     fs::create_dir(common.join("host")).unwrap();
