@@ -112,6 +112,12 @@ pub use remote::{Advertised, already_absent, record_ref, retained_branch, single
 #[cfg(verus_keep_ghost)]
 #[path = "maintenance_signal.rs"]
 pub(crate) mod maintenance_signal;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::maintenance_signal::{
+    adoption, context_owner, deliver_hint, in_round, round_depth, signal_policy, wake_notice,
+    wake_socket,
+};
 
 #[cfg(verus_keep_ghost)]
 #[path = "maintenance.rs"]

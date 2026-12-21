@@ -215,6 +215,98 @@ fn host_pending_requires_a_current_claim_and_a_matching_release_marker() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn maintenance_notices_follow_only_a_checked_matching_source() {
+    use serde_json::{Value, json};
+    use std::{env, fs, os::unix::net::UnixDatagram, path::Path, process::Command};
+
+    const CHILD_ROOT: &str = "CHRONO_TEST_WAKE_SOURCE";
+    const CONTEXT: &str = "CHRONO_MAINTENANCE_CONTEXT";
+    if let Some(root) = env::var_os(CHILD_ROOT) {
+        chrono_worktree::announce_maintenance(Path::new(&root), "producer-release");
+        return;
+    }
+    // Both kernels bound the length of the Unix socket address.
+    let host = tempfile::tempdir_in("/tmp").unwrap();
+    let root = host.path().canonicalize().unwrap();
+    let source = root.join("src");
+    fs::create_dir(&source).unwrap();
+    let notice = |context: Value| {
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "maintenance_notices_follow_only_a_checked_matching_source",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &source)
+            .env(CONTEXT, context.to_string())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        stderr
+            .strip_prefix("W_MAINTENANCE_ACTIVATION: ")
+            .map(|body| serde_json::from_str::<Value>(body).unwrap())
+            .or_else(|| {
+                assert!(stderr.is_empty(), "{stderr}");
+                None
+            })
+    };
+    let route = json!({"source_root":source,"owner_root":root});
+    assert_eq!(notice(route.clone()), None);
+    let config = root.join(".chrono-harness");
+    fs::create_dir_all(config.join("state")).unwrap();
+    let policy = config.join("maintenance.json");
+    let mut data = json!({"schema":"chrono-unified-maintenance/v2",
+        "state_directory":".chrono-harness/state/cleanup/","socket":".chrono-harness/state/s"});
+    fs::write(&policy, data.to_string()).unwrap();
+
+    // A nonmatching context still needs valid syntax, but no physical lookup.
+    let other = root.join("absent");
+    assert_eq!(notice(json!({"source_root":other,"owner_root":root})), None);
+    let invalid = notice(json!({"source_root":other,"owner_root":"relative"})).unwrap();
+    assert_eq!(
+        invalid["error"],
+        "maintenance context requires physical absolute roots"
+    );
+    assert!(invalid.get("activation_root").is_none());
+    let missing = notice(json!({"source_root":source,"owner_root":other})).unwrap();
+    assert_eq!(
+        missing["error"],
+        other.canonicalize().unwrap_err().to_string()
+    );
+    assert_eq!(missing["accepted"], false);
+    let socket = config.join("state/s");
+    let failed = notice(route.clone()).unwrap();
+    assert_eq!(failed["status"], "wake-failed");
+    assert_eq!(failed["socket"], json!(socket));
+    assert_eq!(failed["activation_root"], json!(root));
+    assert!(failed["error"].is_string());
+
+    let reader = UnixDatagram::bind(&socket).unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let delivered = notice(route.clone()).unwrap();
+    assert_eq!(delivered["status"], "requested");
+    assert_eq!(delivered["accepted"], true);
+    assert_eq!(delivered["round_completion"], "not-established");
+    assert_eq!(delivered["disposal"], "not-attempted");
+    assert_eq!(delivered["policy_sha256"], failed["policy_sha256"]);
+    let mut bytes = [0; 64];
+    let len = reader.recv(&mut bytes).unwrap();
+    assert_eq!(&bytes[..len], b"producer-release");
+
+    data["socket"] = json!(".chrono-harness/state/s/");
+    fs::write(&policy, data.to_string()).unwrap();
+    let rejected = notice(route).unwrap();
+    assert_eq!(rejected["error"], "invalid unified maintenance policy");
+    assert!(rejected.get("policy_sha256").is_none());
+    assert_eq!(
+        reader.recv(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn closing_the_maintenance_notice_reader_preserves_the_handoff() {
     use std::{env, fs, io, path::Path, process::Command};
 

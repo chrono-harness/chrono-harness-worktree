@@ -26,6 +26,209 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn wake_context_validates_both_shapes_before_physical_lookups() {
+    use policy::context_owner;
+    let shape = (true, false);
+    let invalid = Err("maintenance context requires physical absolute roots".to_string());
+    for bad in [(false, false), (true, true), (false, true)] {
+        for (a, b) in [(shape, bad), (bad, shape)] {
+            assert_eq!(
+                context_owner(1, 2, false, a, b, || panic!(), || panic!()),
+                invalid
+            );
+        }
+    }
+    assert_eq!(
+        context_owner(1, 2, false, shape, shape, || panic!(), || panic!()),
+        Ok(1)
+    );
+    for fail in [Ok(false), Err("source".to_string())] {
+        let expected = match &fail {
+            Ok(_) => invalid.clone(),
+            Err(e) => Err(e.clone()),
+        };
+        assert_eq!(
+            context_owner(1, 2, true, shape, shape, || fail, || panic!()),
+            expected
+        );
+    }
+    assert_eq!(
+        context_owner(1, 2, true, shape, shape, || Ok(true), || Ok(false)),
+        invalid
+    );
+    assert_eq!(
+        context_owner(1, 2, true, shape, shape, || Ok(true), || Ok(true)),
+        Ok(2)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn wake_policy_keeps_first_errors_and_the_exact_validated_bytes() {
+    use policy::{adoption, signal_policy};
+    let schema = "chrono-unified-maintenance/v2";
+    assert_eq!(
+        signal_policy(
+            Err("state".into()),
+            || panic!(),
+            "",
+            false,
+            false,
+            false,
+            true
+        ),
+        Err("state".into())
+    );
+    assert_eq!(
+        signal_policy(
+            Ok(()),
+            || Err("socket".into()),
+            "",
+            false,
+            false,
+            false,
+            true
+        ),
+        Err("socket".into())
+    );
+    for (s, a, b, c, d) in [
+        ("", true, true, true, false),
+        (schema, false, true, true, false),
+        (schema, true, false, true, false),
+        (schema, true, true, false, false),
+        (schema, true, true, true, true),
+    ] {
+        assert_eq!(
+            signal_policy(Ok(()), || Ok(()), s, a, b, c, d),
+            Err("invalid unified maintenance policy".into())
+        );
+    }
+    let read =
+        |absent| adoption::<u8, _, _>(Err((absent, "read".into())), |_| panic!(), |_| panic!());
+    assert_eq!(read(true), Ok(None));
+    assert_eq!(read(false), Err("read".into()));
+    let bytes = vec![0, 255, 2];
+    assert_eq!(
+        adoption::<u8, _, _>(Ok(bytes.clone()), |_| Err("decode".into()), |_| panic!()),
+        Err("decode".into())
+    );
+    assert_eq!(
+        adoption(
+            Ok(bytes.clone()),
+            |v| Ok(v[1]),
+            |p| {
+                assert_eq!(*p, 255);
+                Err("policy".into())
+            }
+        ),
+        Err("policy".into())
+    );
+    assert_eq!(
+        adoption(Ok(bytes.clone()), |v| Ok(v[2]), |_| Ok(())),
+        Ok(Some((2, bytes)))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn activation_must_set_nonblocking_before_sending_a_complete_bounded_hint() {
+    use policy::deliver_hint;
+    for length in [0, 65, usize::MAX] {
+        assert_eq!(
+            deliver_hint::<(), _, _, _>(length, || panic!(), |_, _| panic!(), |_| panic!()),
+            Err("invalid maintenance activation hint length".into())
+        );
+    }
+    assert_eq!(
+        deliver_hint::<(), _, _, _>(1, || Err("open".into()), |_, _| panic!(), |_| panic!()),
+        Err("open".into())
+    );
+    assert_eq!(
+        deliver_hint(
+            1,
+            || Ok(7),
+            |s, flag| {
+                assert_eq!((*s, flag), (7, true));
+                Err("mode".into())
+            },
+            |_| panic!()
+        ),
+        Err("mode".into())
+    );
+    for (len, written, expected) in [
+        (1, Ok(1), Ok(())),
+        (64, Ok(64), Ok(())),
+        (
+            64,
+            Ok(63),
+            Err("incomplete maintenance activation hint".into()),
+        ),
+        (1, Err("send".into()), Err("send".into())),
+    ] {
+        let ready = std::cell::Cell::new(false);
+        assert_eq!(
+            deliver_hint(
+                len,
+                || Ok(9),
+                |s, flag| {
+                    assert_eq!(*s, 9);
+                    ready.set(flag);
+                    Ok(())
+                },
+                |s| {
+                    assert_eq!(*s, 9);
+                    assert!(ready.get());
+                    written
+                }
+            ),
+            expected
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn internal_rounds_suppress_wakes_and_external_notices_keep_the_first_error() {
+    use policy::{in_round, round_depth, wake_notice, wake_socket};
+    let depth = round_depth(0, true).unwrap();
+    let nested = round_depth(depth, true).unwrap();
+    assert_eq!(nested, 2);
+    assert_eq!(round_depth(nested, false), Some(depth));
+    assert_eq!(round_depth(depth, false), Some(0));
+    assert_eq!(round_depth(0, false), None);
+    assert_eq!(round_depth(usize::MAX, true), None);
+    for d in [depth, nested] {
+        assert_eq!(wake_notice(in_round(d), || panic!()), None);
+    }
+    let run = |policy| {
+        wake_notice(in_round(0), || {
+            wake_socket(
+                policy,
+                |p| match p {
+                    1 => Err("path".into()),
+                    _ => Ok(p + 1),
+                },
+                |socket| match socket {
+                    3 => Err("send".into()),
+                    4 => Ok(()),
+                    _ => panic!(),
+                },
+            )
+        })
+    };
+    assert_eq!(run(Ok(None)), None);
+    for (p, e) in [
+        (Err("policy".into()), "policy"),
+        (Ok(Some(1)), "path"),
+        (Ok(Some(2)), "send"),
+    ] {
+        assert_eq!(run(p), Some(("wake-failed", false, Some(e.into()))));
+    }
+    assert_eq!(run(Ok(Some(3))), Some(("requested", true, None)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn retired_lease_removal_keeps_failures_in_place_and_saves_before_reporting() {
     use policy::{retired_pass, save_retirement};
     let (ledger, trace) = retired_pass(
