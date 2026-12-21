@@ -1032,7 +1032,7 @@ fn round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e7aae57938e8ef62378f40550ce0af55ee34fd3a8907b320d777faaece57c5c8 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
+// verus-boundary 085cad8122441d2362de3aa175e697c0bb2224b1ec51b14ba80c31ff849330d7 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
 fn linked_retention_status(
     r: &mut Runner,
     token: &str,
@@ -1083,7 +1083,7 @@ fn linked_retention_status(
         attempt,
         attempt.and_then(|a| a.receipt.as_ref()),
         |terminal, attempt, receipt| {
-            let original = crate::document::decode::<Value>(&owner.receipt(receipt)?)?;
+            let original = crate::document::decode::<Value>(&owner.originals().receipt(receipt)?)?;
             let handoff = original.get("terminal_handoff");
             let terminal_matches = terminal_binding(
                 handoff.is_some(),

@@ -249,12 +249,12 @@ struct Custody {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
-    // verus-boundary cadb108cc039d329d65499b604566b982cd5b0a243da6c3a83809dfb641e0a64 JSON and receipt IO supply cache_release and release_generation.
+    // verus-boundary f8efd405097ddd8ab28d719b797a35b2a149671964447a3658d469a9971d9d03 JSON and receipt IO supply cache_release and release_generation.
     pub(super) fn cache_release_generation(&self, e: &Entry) -> Result<Option<u64>, String> {
         cache_release(e.enrollment.get("cache_release"), |request| {
             let receipt: Receipt =
                 serde_json::from_value(request.clone()).map_err(|e| e.to_string())?;
-            let record = json(&self.receipt(&receipt)?)?;
+            let record = json(&self.originals().receipt(&receipt)?)?;
             crate::verified_lifecycle::release_generation(
                 record["schema"].as_str(),
                 record["path"] == value!(e.path),
@@ -265,7 +265,7 @@ impl Manager {
         })
     }
 
-    // verus-boundary 74d7be60ac69aefb1f1859fad769cff8c6bfa62ad3f3cb88b6be5155a62eaf58 Receipt decoding and ordered set observations for replay_entries, cache_receipt and extend_custody.
+    // verus-boundary c7d979cb17ad6c7ec1d8149bade1c09554d4b8ef9a7fb4d01559ec8b9855a8be Receipt decoding and ordered set observations for replay_entries, cache_receipt and extend_custody.
     pub(super) fn main_cache_owned(&self, e: &Entry) -> Result<BTreeSet<String>, String> {
         let initial: Vec<String> = serde_json::from_value(
             e.enrollment["main_cache_artifacts"].clone(),
@@ -280,7 +280,7 @@ impl Manager {
             e.main_cache_adoptions.len(),
             |owned, i| {
                 let receipt = &e.main_cache_adoptions[i];
-                let record = json(&self.receipt(receipt)?)?;
+                let record = json(&self.originals().receipt(receipt)?)?;
                 let plan: Custody = serde_json::from_value(record["custody"].clone())
                     .map_err(|e| format!("invalid current custody record: {e}"))?;
                 let selected: BTreeSet<_> = plan.artifacts.iter().cloned().collect();
@@ -330,7 +330,7 @@ impl Manager {
         Ok(value!(kept))
     }
 
-    // verus-boundary 9b5b8b835b74d83d4dbf9bc200f43beb4ebb02153ef404c36393e08c2131cc78 Git, custody bytes, lease and ledger IO for disposable_selection, recheck_custody and publish_adoption.
+    // verus-boundary 296dc47eded354f35f283a5f6ec6b465c5aa2b3a3c0593ccc29dbbbf50946178 Git, custody bytes, lease and ledger IO for disposable_selection, recheck_custody and publish_adoption.
     pub(super) fn adopt_main_cache(
         &mut self,
         r: &mut Runner,
@@ -410,7 +410,7 @@ impl Manager {
         next.extend(newly_owned.into_iter().cloned());
         let record = value!({"schema":"chrono-main-cache-adoption/v1",
             "binding":Self::birth_binding(&e), "previous":previous, "next":next,
-            "custody":custody, "declaration_input":self.retain_bytes(&bytes)?,
+            "custody":custody, "declaration_input":self.originals().retain_bytes(&bytes)?,
             "coordinator_commit":self.inputs.anchor_head, "policy_sha256":sha256(&self.inputs.policy_bytes),
             "registry_digest":self.inputs.registry_digest, "historical_producer_outcome":"unknown",
             "disposal":"not-performed", "terminal_handoff":"not-claimed"});
@@ -418,7 +418,7 @@ impl Manager {
             "main-cache-adoption-{}.json",
             crate::document::digest(&record)?
         );
-        let receipt = self.immutable_reconciled(&name, &record)?;
+        let receipt = self.originals().immutable_reconciled(&name, &record)?;
         recheck_custody(
             self.check_entry(r, &e, &head, None),
             || artifact_disposal::paths(r, target, &head, &plan.artifacts).map(|_| ()),

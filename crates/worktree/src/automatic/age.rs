@@ -1294,7 +1294,7 @@ impl Manager {
         Ok((head, original_ref))
     }
 
-    // verus-boundary 8ede16962a588ed0053572328793e58b13f33732e59ed281420d66baf9be1d1b Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
+    // verus-boundary 3fce39a5028d7d13082e5b07814cd80763af7cb67efc98dc73b0086a4f1cf2ba Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
@@ -1369,14 +1369,16 @@ impl Manager {
                     if let Some(handoff) = e.terminal_handoff()? {
                         record["prior_terminal_handoff"] = handoff;
                     } else {
-                        record["prior_terminal_input"] = self.retained_input(
+                        record["prior_terminal_input"] = self.originals().retained_input(
                             &t.receipt.path,
-                            &self.receipt(&t.receipt)?,
+                            &self.originals().receipt(&t.receipt)?,
                             "receipt",
                         );
                     }
                 }
-                let intent = self.immutable(&format!("age-retirement-{token}.json"), &record)?;
+                let intent = self
+                    .originals()
+                    .immutable(&format!("age-retirement-{token}.json"), &record)?;
                 return crate::verified_lifecycle::record_recovery(
                     self,
                     intent,
@@ -1419,7 +1421,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary 93a3005be7b3318fd1716e0ffdba0c078ba4c95fe18715f472a209e3c52df6ca Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary ea7fc2bf0b732bc834f1bff7df174069109dd662e2a53a2870d93c23869f3400 Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,
@@ -1430,7 +1432,7 @@ impl Manager {
         let e = self.ledger.entries[i].clone();
         let receipt: Receipt = serde_json::from_value(e.enrollment["age_retirement"].clone())
             .map_err(|e| e.to_string())?;
-        let bytes = self.receipt(&receipt)?;
+        let bytes = self.originals().receipt(&receipt)?;
         let intent = json(&bytes)?;
         let head = intent["head"].as_str().ok_or("age head missing")?;
         let reference = intent["retained_ref"]
@@ -1449,11 +1451,15 @@ impl Manager {
         }
         self.verify_age_refs(r, &intent["source_preservation"])?;
         report["terminal_receipt"] = value!(receipt);
-        report["age_retirement_input"] = self.retained_input(&receipt.path, &bytes, "receipt");
+        report["age_retirement_input"] =
+            self.originals()
+                .retained_input(&receipt.path, &bytes, "receipt");
         report["source_preservation"] = intent["source_preservation"].clone();
         report["age_policy"] = intent["age_policy"].clone();
         if let Some(prior) = e.attempts.last() {
-            report["prior_age_result"] = self.result_input(&prior.path, prior.receipt.as_ref())?;
+            report["prior_age_result"] = self
+                .originals()
+                .result_input(&prior.path, prior.receipt.as_ref())?;
             if e.path.exists() {
                 let rows = r.inventory(&self.inputs.policy.coordinator_root)?;
                 let lock = super::producer::loaded_index(rows.len(), |j| {
@@ -1477,7 +1483,7 @@ impl Manager {
                         &json(&raw)?,
                         head,
                         &tree,
-                        || self.receipt(&receipt).map(|_| ()),
+                        || self.originals().receipt(&receipt).map(|_| ()),
                     )?;
                 }
             }
@@ -1527,7 +1533,7 @@ impl Manager {
                 self.stable(r)?;
                 self.git_locks(&e, None)?;
                 crate::verified_lifecycle::ledger_snapshot(
-                    self.receipt(&receipt),
+                    self.originals().receipt(&receipt),
                     &bytes,
                     "age intent changed".to_string(),
                 )?;

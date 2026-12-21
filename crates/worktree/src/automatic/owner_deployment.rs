@@ -1111,7 +1111,7 @@ impl Manager {
         self.git_locks(entry, None)
     }
 
-    // verus-boundary de2ff2174c31c778e3d8ca76fdd9456b3ad8f9411f6b1943e4520ffc0b1f2a2c Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
+    // verus-boundary 48a5676ce1662fd7d0a0ffcfdadca5c02b3180650bd04291ef88c45d04bae818 Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
     pub(super) fn deploy_owner(
         &mut self,
         r: &mut Runner,
@@ -1366,7 +1366,7 @@ impl Manager {
             "original_protection":owner_identity,"publication":publication,
             "terminal_handoff":"not-claimed",
             "task_completion":"not-claimed"});
-        let receipt = self.immutable_reconciled(
+        let receipt = self.originals().immutable_reconciled(
             &format!(
                 "owner-adoption-{}.json",
                 crate::document::digest(&adoption)?
