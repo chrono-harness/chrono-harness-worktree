@@ -8,6 +8,23 @@ use std::collections::BTreeMap;
 use vstd::prelude::*;
 
 verus! {
+
+fn workflow_verdict<F>(exit: i32, stdout: &[u8], message: &str, stale_prefix: bool, invalid: F)
+    -> (out: Result<bool,String>)
+    where F: FnOnce() -> String,
+    requires invalid.requires(()),
+    ensures if stdout.len() == 0 && exit == 0 && message@ == ""@ {
+        out == Ok::<bool,String>(true)
+    } else if stdout.len() == 0 && exit == 1 && stale_prefix {
+        out == Ok::<bool,String>(false)
+    } else if stdout.len() == 0 && exit == 2 && message@ != ""@ {
+        out.is_err() && out->Err_0@ == message@
+    } else { out.is_err() && invalid.ensures((),out->Err_0) },
+{
+    let reply = observation_age_reply(exit, stdout.len() == 0, message == "", stale_prefix);
+    age_result(reply, message, invalid)
+}
+
 pub enum ObservationAgeReply { Fresh, Stale, Diagnostic, Invalid }
 
 pub fn observation_age_reply(exit: i32, stdout_empty: bool, message_empty: bool,
@@ -49,6 +66,7 @@ pub(crate) fn age_result<F>(reply: ObservationAgeReply, message: &str, invalid: 
 
 /// Query the configured workflow command and distinguish stale observations from failed checks.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 405bad91f36187f337d4c82a239093531057fb5271ee37bcad44188c8061fd56 Serialize the observed workflow and context, invoke the configured command and supply decoded stderr, has_prefix, exit and stdout to workflow_verdict.
 pub fn check(
     context: &Value,
     workflow: &Value,
@@ -78,13 +96,11 @@ pub fn check(
     )?;
     let diagnostic = String::from_utf8(stderr).map_err(|e| e.to_string())?;
     let message = diagnostic.strip_suffix('\n').unwrap_or(&diagnostic);
-    let reply = observation_age_reply(
+    workflow_verdict(
         code,
-        stdout.is_empty(),
-        message.is_empty(),
-        message.starts_with("E_BRANCH_STALE:"),
-    );
-    age_result(reply, message, || {
-        format!("workflow age check returned {code}: {message}; stdout={stdout:?}")
-    })
+        &stdout,
+        message,
+        crate::verified_owner_publication::has_prefix(message.as_bytes(), b"E_BRANCH_STALE:"),
+        || format!("workflow age check returned {code}: {message}; stdout={stdout:?}"),
+    )
 }

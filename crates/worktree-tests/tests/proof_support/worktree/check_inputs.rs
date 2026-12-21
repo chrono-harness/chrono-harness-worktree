@@ -138,6 +138,35 @@ fn maintenance_checks_nested_writes_again_after_source_validation() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn changed_owner_after_source_check_blocks_only_its_own_removal() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::fs;
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let make = || InputWorkspace::allocate(root).unwrap().path().to_owned();
+    let changed = make();
+    let sibling = make();
+    let marker = changed.join("owner");
+    let mut bytes = fs::read(&marker).unwrap();
+    bytes[0] ^= 1;
+    age_workspace(&changed);
+    age_workspace(&sibling);
+    let removed = expire_input_workspaces(root, 0, |name| {
+        if root.join(name) == changed {
+            fs::write(&marker, &bytes).unwrap();
+            // Preserve age and length so only the binding can reject this directory.
+            age_workspace(&changed);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(fs::read(&marker).unwrap(), bytes);
+    assert!(!sibling.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn local_capture_requires_a_released_directory_and_protects_other_roots() {
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, os::unix::fs::symlink};

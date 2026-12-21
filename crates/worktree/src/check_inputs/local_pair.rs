@@ -2,6 +2,192 @@
 use vstd::prelude::*;
 
 verus! {
+
+fn prior_side<F: FnOnce() -> bool>(candidate: bool, base: F) -> (side: Option<&'static str>)
+    requires !candidate ==> base.requires(()),
+    ensures if candidate { side == Some("candidate") } else {
+        (base.ensures((),true) && side == Some("base")) || (base.ensures((),false) && side.is_none())
+    },
+{
+    if candidate { Some("candidate") } else if base() { Some("base") } else { None }
+}
+
+fn baseline_identity(config: bool, snapshot: bool, platform: bool,
+    selected: bool, effective: bool) -> (valid: bool)
+    ensures valid == (config && snapshot && platform && (selected ==> effective)),
+{ config && snapshot && platform && (!selected || effective) }
+
+fn capture_exit<E,F: FnOnce() -> E>(failure: Option<E>, code: i32, nonzero: F)
+    -> (out: Result<(),E>)
+    requires nonzero.requires(()),
+    ensures match failure {
+        Some(e) => out == Err::<(),E>(e),
+        None => if code == 0 { out.is_ok() } else { out.is_err() && nonzero.ensures((),out->Err_0) },
+    },
+{
+    if let Some(error) = failure { return Err(error); }
+    if code != 0 { return Err(nonzero()); }
+    Ok(())
+}
+
+fn capture_reply<T>(adopted: bool, reply: T, result: T) -> (retained: T)
+    ensures retained == if adopted { result } else { reply },
+{ if adopted { result } else { reply } }
+
+fn capture_matches<E,F: FnOnce() -> E>(equal: bool, error: F) -> (out: Result<(),E>)
+    requires !equal ==> error.requires(()),
+    ensures out.is_ok() == equal, out.is_err() ==> error.ensures((),out->Err_0),
+{ if equal { Ok(()) } else { Err(error()) } }
+
+/// DELTA captures always read their requested pair. Full captures may consult
+/// history only if an old tool-relative package is no longer present.
+fn reuse_candidate<T,E,F>(scoped: bool, changed: bool, read: F) -> (out: Result<Option<T>,E>)
+    where F: FnOnce() -> Result<Option<T>,E>,
+    requires read.requires(()),
+    ensures if !scoped && changed { read.ensures((),out) } else { out == Ok::<Option<T>,E>(None) },
+{
+    if !scoped && changed { read() } else { Ok(None) }
+}
+
+fn verified_prior<T,E,F>(prior: Option<T>, verify: F) -> (out: Result<Option<T>,E>)
+    where F: FnOnce(T) -> Result<bool,E>, T: Copy,
+    requires forall|p:T| verify.requires((p,)),
+    ensures match prior {
+        None => out == Ok::<Option<T>,E>(None),
+        Some(p) => (out.is_err() && verify.ensures((p,),Err(out->Err_0))) ||
+            (out == Ok::<Option<T>,E>(Some(p)) && verify.ensures((p,),Ok(true))) ||
+            (out == Ok::<Option<T>,E>(None) && verify.ensures((p,),Ok(false))),
+    },
+{
+    if let Some(original) = prior {
+        if verify(original)? { return Ok(Some(original)); }
+    }
+    Ok(None)
+}
+
+/// The ordered hashes (base, candidate) are the immutable pair key.
+fn endpoint_keys<K,E,F>(read: F) -> (keys: Result<[K;2],E>)
+    where F: Fn(bool) -> Result<K,E>,
+    requires read.requires((false,)), read.requires((true,)),
+    ensures match keys {
+        Ok(pair) => read.ensures((true,),Ok(pair@[0])) && read.ensures((false,),Ok(pair@[1])),
+        Err(e) => read.ensures((true,),Err(e)) ||
+            ((exists|k:K| #[trigger] read.ensures((true,),Ok(k))) && read.ensures((false,),Err(e))),
+    },
+{
+    let base = read(true)?;
+    assert(read.ensures((true,),Ok(base)));
+    let candidate = read(false)?;
+    Ok([base,candidate])
+}
+
+fn dispose_capture<T,E,D,F>(result: Result<T,E>, finish: F) -> (out: (Result<T,E>,D))
+    where F: FnOnce(bool) -> D,
+    requires finish.requires((result.is_ok(),)),
+    ensures out.0 == result && finish.ensures((result.is_ok(),),out.1),
+{
+    let disposal = finish(result.is_ok());
+    (result,disposal)
+}
+
+
+fn initialize_workspace<E,W,S>(write: W, stable: S) -> (out: Result<(),E>)
+    where W: FnOnce() -> Result<(),E>, S: FnOnce() -> Result<(),E>,
+    requires write.requires(()), stable.requires(()),
+    ensures (out.is_err() && write.ensures((),out)) ||
+        ((exists|r:Result<(),E>| #[trigger] write.ensures((),r) && r.is_ok()) && stable.ensures((),out)),
+{
+    let written = write();
+    assert(write.ensures((),written));
+    if written.is_err() { return written; }
+    stable()
+}
+
+pub fn finish_workspace<E,P,R>(success: bool, preserve: P, release: R) -> (out: Result<bool,E>)
+    where P: FnOnce() -> Result<(),E>, R: FnOnce() -> Result<bool,E>,
+    requires preserve.requires(()), release.requires(()),
+    ensures if success { release.ensures((),out) } else { match out {
+        Ok(removed) => !removed && exists|r:Result<(),E>| #[trigger] preserve.ensures((),r) && r.is_ok(),
+        Err(e) => preserve.ensures((),Err(e)),
+    }},
+{
+    if success { return release(); }
+    let kept = preserve();
+    assert(preserve.ensures((),kept));
+    kept?;
+    Ok(false)
+}
+
+fn owner_marker(regular: bool, length: u64, expected: u64) -> (valid: bool)
+    ensures valid == (regular && length == expected),
+{ regular && length == expected }
+
+fn idle_owner<E,F>(owned: bool, keep: Option<u64>, check: F) -> (out: Result<bool,E>)
+    where F: FnOnce(u64) -> Result<bool,E>,
+    requires forall|seconds:u64| check.requires((seconds,)),
+    ensures if owned && keep.is_some() { check.ensures((keep->Some_0,),out) }
+        else { out == Ok::<bool,E>(owned) },
+{
+    match keep {
+        Some(seconds) if owned => check(seconds),
+        _ => Ok(owned),
+    }
+}
+
+/// The second ownership and age check runs under the removal guard.
+pub fn remove_workspace<G,E,V,S,L,B,D>(eligible: V, source: S, lock: L, recheck: B, delete: D)
+    -> (out: Result<bool,E>)
+    where V: FnOnce() -> Result<bool,E>, B: FnOnce() -> Result<bool,E>, S: FnOnce() -> Result<(),E>,
+          L: FnOnce() -> Result<G,E>, D: FnOnce(G) -> Result<(),E>,
+    requires eligible.requires(()), recheck.requires(()), source.requires(()),
+        lock.requires(()), forall|g:G| delete.requires((g,)),
+    ensures (out != Ok::<bool,E>(true) && eligible.ensures((),out)) ||
+        (eligible.ensures((),Ok(true)) && (
+            (out.is_err() && source.ensures((),Err(out->Err_0))) ||
+            ((exists|r:Result<(),E>| #[trigger] source.ensures((),r) && r.is_ok()) && (
+                (out.is_err() && lock.ensures((),Err(out->Err_0))) ||
+                (exists|g:G| #[trigger] lock.ensures((),Ok(g)) && (
+                    (out != Ok::<bool,E>(true) && recheck.ensures((),out)) ||
+                    (recheck.ensures((),Ok(true)) && match out {
+                        Ok(done) => done && exists|r:Result<(),E>| #[trigger] delete.ensures((g,),r) && r.is_ok(),
+                        Err(e) => delete.ensures((g,),Err(e)),
+                    })
+                ))
+            ))
+        )),
+{
+    if !eligible()? { return Ok(false); }
+    let safe = source();
+    assert(source.ensures((),safe));
+    safe?;
+    let guard = lock()?;
+    assert(lock.ensures((),Ok(guard)));
+    if !recheck()? { return Ok(false); }
+    let deleted = delete(guard);
+    assert(delete.ensures((guard,),deleted));
+    deleted?;
+    Ok(true)
+}
+
+fn workspace_candidate(directory: bool, capture_name: bool) -> (inspect: bool)
+    ensures inspect == (directory && capture_name),
+{ directory && capture_name }
+
+fn expired_workspace<E,F>(result: Result<bool,E>, disappeared: F) -> (out: Result<bool,E>)
+    where F: FnOnce() -> bool,
+    requires disappeared.requires(()),
+    ensures match result {
+        Ok(removed) => out == Ok::<bool,E>(removed),
+        Err(e) => (disappeared.ensures((),true) && out == Ok::<bool,E>(false))
+            || (disappeared.ensures((),false) && out == Err::<bool,E>(e)),
+    },
+{
+    match result {
+        Err(_) if disappeared() => Ok(false),
+        other => other,
+    }
+}
+
 /// A named unit and collection share the same fixed DELTA projection.
 pub fn input_capture_scope<'a>(scoped: bool, unit: Option<&'a str>) -> (args: Option<(&'a str,&'a str)>)
     ensures args == if !scoped { None } else { match unit {
@@ -106,6 +292,7 @@ mod native {
         lease: DirectoryLease,
     }
 
+    // verus-boundary 1561df4bc2d256045256cb08cb053f3a0f93f5ec45a6f8d398fb7e73cb99cc79 Serialize the root and workspace directory identities and UTF-8 leaf with the workspace schema for the native digest.
     fn owner(root: &Path, path: &Path) -> Result<String, String> {
         digest(&json!([
             "chrono-input-workspace/v1",
@@ -118,6 +305,7 @@ mod native {
     }
 
     impl<'a> InputWorkspace<'a> {
+        // verus-boundary aeea2a501771c6bb6de286a91af68dd7de2e59e9ac0a4c49eb976a950cde4c87 Use initialize_workspace to write the exclusive marker and check the shared lease before keeping the native temporary directory.
         pub fn allocate(root: &'a Path) -> Result<Self, String> {
             let parent = no_symlink_parents(root, WORKSPACES)?;
             fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
@@ -128,10 +316,14 @@ mod native {
             let lease = DirectoryLease::shared(stage.path())?;
             let binding = owner(root, stage.path())?;
             use std::io::Write;
-            fs::File::create_new(stage.path().join("owner"))
-                .and_then(|mut file| file.write_all(binding.as_bytes()))
-                .map_err(|e| e.to_string())?;
-            lease.stable()?;
+            super::initialize_workspace(
+                || {
+                    fs::File::create_new(stage.path().join("owner"))
+                        .and_then(|mut file| file.write_all(binding.as_bytes()))
+                        .map_err(|e| e.to_string())
+                },
+                || lease.stable(),
+            )?;
             Ok(Self {
                 root,
                 path: stage.keep(),
@@ -139,24 +331,31 @@ mod native {
             })
         }
 
+        // verus-boundary 70823234fe6d7dc28eb61bcb014b16b9129ad9741ff504080a08f0496630bdfb Borrow the native path held by this workspace.
         pub fn path(&self) -> &Path {
             &self.path
         }
 
+        // verus-boundary a5f59964dcc772da05ebb76d2c78ce412c181f7cd98bc22c21cfce977de4063a Use finish_workspace after the native lease check to touch failed captures or release the shared lease before reclaim.
         pub fn finish(self, success: bool) -> Result<bool, String> {
             self.lease.stable()?;
-            if !success {
-                fs::File::open(&self.path)
-                    .and_then(|file| file.set_modified(SystemTime::now()))
-                    .map_err(|e| e.to_string())?;
-                return Ok(false);
-            }
-            // A child can outlive its launcher and retain the shared directory capability.
-            drop(self.lease);
-            reclaim(self.root, &self.path, None, |_| Ok(()))
+            super::finish_workspace(
+                success,
+                || {
+                    fs::File::open(&self.path)
+                        .and_then(|file| file.set_modified(SystemTime::now()))
+                        .map_err(|e| e.to_string())
+                },
+                || {
+                    // A child can outlive its launcher and retain the shared directory capability.
+                    drop(self.lease);
+                    reclaim(self.root, &self.path, None, |_| Ok(()))
+                },
+            )
         }
     }
 
+    // verus-boundary 56de631b6266e47368b736d08f53118018f2321c0dca75e30d9773f1fef88c58 Apply owner_marker and idle_owner to native lease, marker and age facts, then remove_workspace to bracket source validation and guarded removal with both eligibility checks.
     fn reclaim(
         root: &Path,
         path: &Path,
@@ -180,34 +379,36 @@ mod native {
             match fs::symlink_metadata(&marker) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e.to_string()),
-                Ok(m) if !m.is_file() || m.len() != binding.len() as u64 => return Ok(false),
+                Ok(m) if !super::owner_marker(m.is_file(), m.len(), binding.len() as u64) => {
+                    return Ok(false);
+                }
                 Ok(_) => (),
             }
             let owned = owner(root, path)? == binding
                 && fs::read(&marker).map_err(|e| e.to_string())? == binding.as_bytes();
-            if !owned || keep.is_none() {
-                return Ok(owned);
-            }
-            use crate::automatic::producer::rolling::{idle_seconds, temporary_idle};
-            let age = idle_seconds(path).map_err(|e| e.to_string())?;
-            lease.stable()?;
-            Ok(temporary_idle(age, keep.unwrap()))
+            super::idle_owner(owned, keep, |seconds| {
+                use crate::automatic::producer::rolling::{idle_seconds, temporary_idle};
+                let age = idle_seconds(path).map_err(|e| e.to_string())?;
+                lease.stable()?;
+                Ok(temporary_idle(age, seconds))
+            })
         };
-        if !eligible()? {
-            return Ok(false);
-        }
-        source_safe(relative)?;
-        let guard = crate::removal::Guard::one(root, relative)?;
-        if let Some(guard) = &guard {
-            guard.stable()?;
-        }
-        if !eligible()? {
-            return Ok(false);
-        }
-        fs::remove_dir_all(path).map_err(|e| e.to_string())?;
-        Ok(true)
+        super::remove_workspace(
+            eligible,
+            || source_safe(relative),
+            || {
+                let guard = crate::removal::Guard::one(root, relative)?;
+                if let Some(guard) = &guard {
+                    guard.stable()?;
+                }
+                Ok(guard)
+            },
+            eligible,
+            |_guard| fs::remove_dir_all(path).map_err(|e| e.to_string()),
+        )
     }
 
+    // verus-boundary 44fc31ce0ce525c623dbbe387509fc41ec5a7716b85f1971e5ede10bf1091874 Use workspace_candidate on native entry types and names and expired_workspace on each reclaim result and concurrent disappearance before counting removals and reporting failures.
     pub fn expire_input_workspaces(
         root: &Path,
         keep: u64,
@@ -223,23 +424,21 @@ mod native {
         let mut failures = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir()
-                && entry
+            if super::workspace_candidate(
+                entry.file_type().map_err(|e| e.to_string())?.is_dir(),
+                entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with("capture-"))
-            {
+                    .is_some_and(|name| name.starts_with("capture-")),
+            ) {
                 let path = entry.path();
-                match reclaim(root, &path, Some(keep), &mut source_safe) {
+                // Another capture may already have removed its own directory.
+                match super::expired_workspace(
+                    reclaim(root, &path, Some(keep), &mut source_safe),
+                    || matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound),
+                ) {
                     Ok(true) => count += 1,
                     Ok(false) => (),
-                    // A successful capture may already have removed its own directory.
-                    Err(_)
-                        if matches!(fs::symlink_metadata(&path),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound) =>
-                    {
-                        ()
-                    }
                     Err(error) => failures.push(format!("{}: {error}", path.display())),
                 }
             }
@@ -261,6 +460,7 @@ mod native {
         _pair_guard: Option<Guard>,
     }
 
+    // verus-boundary 6b7c7fce1ce2c48fbff647da38aa904417026c936474a8906a8d52c2d080e458 Use prior_side on the ordered endpoint_matches and native config digest comparisons under the retained pair read guard.
     fn prior_endpoint(
         root: &Path,
         context_path: &str,
@@ -283,28 +483,29 @@ mod native {
         let pair: Value =
             decode(&fs::read(no_symlink_parents(root, pair_path)?).map_err(|e| e.to_string())?)?;
         let configured = digest(config)?;
-        for side in ["candidate", "base"] {
+        let matches = |side: &str| {
             let end = &pair[side];
-            if super::endpoint_matches(
+            super::endpoint_matches(
                 end["commit"].as_str(),
                 end["config_path"].as_str(),
                 base,
                 profile,
             ) && end["config_digest"] == configured
-            {
-                return Ok(Some(RetainedEndpoint {
-                    snapshot: end.clone(),
-                    side,
-                    context_digest: digest(&context)?,
-                    _pair_guard: guard,
-                }));
-            }
-        }
-        Ok(None)
+        };
+        let Some(side) = super::prior_side(matches("candidate"), || matches("base")) else {
+            return Ok(None);
+        };
+        Ok(Some(RetainedEndpoint {
+            snapshot: pair[side].clone(),
+            side,
+            context_digest: digest(&context)?,
+            _pair_guard: guard,
+        }))
     }
 
     // Runner publishes the latest complete local report at this path. Its request
     // contains the exact pair read by the judges and the preparation's scope.
+    // verus-boundary 41d8248e1f5b8d97da55ee677feec005cf2b38218b22df8fd347e258d863ed04 Apply full_local_baseline and baseline_identity to decoded report, platform, selection and retained snapshot equality.
     fn full_baseline(
         root: &Path,
         retained: &RetainedEndpoint,
@@ -330,12 +531,13 @@ mod native {
         ) {
             return Ok(false);
         }
-        if report["request"]["config_path"] != prior["config_path"]
-            || report["request"]["observations"]["retained"][retained.side] != *prior
-            || prior["selection"]["platform"] != captured["selection"]["platform"]
-            || (prior.get("selection").is_some()
-                && prior["effective_config_path"] != selected_config)
-        {
+        if !super::baseline_identity(
+            report["request"]["config_path"] == prior["config_path"],
+            report["request"]["observations"]["retained"][retained.side] == *prior,
+            prior["selection"]["platform"] == captured["selection"]["platform"],
+            prior.get("selection").is_some(),
+            prior["effective_config_path"] == selected_config,
+        ) {
             return Err("E_INPUT_IDENTITY: retained baseline differs from the successful local report or current platform".into());
         }
         Ok(true)
@@ -347,6 +549,7 @@ mod native {
     }
 
     impl Inputs {
+        // verus-boundary b0edd291370b31e0959d10a53f45251ca462754427ecfae0e851142603a883ee Record native command observations and use capture_exit, capture_reply and capture_matches to check process failure, adoption and original JSON equality.
         fn produce(
             &self,
             cwd: &Path,
@@ -377,33 +580,31 @@ mod native {
                     "failure":result.failure, "stderr":result.stderr,
                     "stdout_sha256":result.stdout_sha256
                 }));
-            if let Some(error) = result.failure {
-                return Err(error);
-            }
-            if result.exit_code != 0 {
-                return Err(format!(
+            super::capture_exit(result.failure, result.exit_code, || {
+                format!(
                     "{} exited {}: {}",
                     args[0],
                     result.exit_code,
                     result.stderr.trim_end()
-                ));
-            }
+                )
+            })?;
             let guard = if adopted {
                 retention::consumer_read_guard(cwd, output, consumer)?
             } else {
                 None
             };
             let reply: Value = decode(&result.stdout_bytes)?;
-            let retained = if adopted { &reply["result"] } else { &reply };
+            let retained = super::capture_reply(adopted, &reply, &reply["result"]);
             let original: Value =
                 decode(&fs::read(no_symlink_parents(cwd, output)?).map_err(|e| e.to_string())?)?;
-            if *retained != original {
-                return Err(format!("{} reply differs from {output}", args[0]));
-            }
+            super::capture_matches(*retained == original, || {
+                format!("{} reply differs from {output}", args[0])
+            })?;
             Ok(guard)
         }
     }
 
+    // verus-boundary 94b3277eb558f9289520c5c9d5d8f54b1d8f9a96709675fa4dd4d93f2b0f1144 Bind native policy and environment data to capture_arguments, registered_address, reuse_candidate and verified_prior. Use endpoint_keys for ordered snapshot reads before pair publication and dispose_capture for independent result and disposal.
     pub(crate) fn capture(
         r: &mut Runner,
         root: &Path,
@@ -491,27 +692,17 @@ mod native {
             let old_inputs = baseline["environment"]["inputs"].as_array();
             let new_inputs = config["environment"]["inputs"].as_array();
             let package_changed = old_inputs.zip(new_inputs).is_some_and(|(old, new)| {
-                old.iter()
-                    .any(|input| input.get("relative_to_tool").is_some() && !new.contains(input))
+                crate::automatic::retirement::registered_address(old.len(), |index| {
+                    let input = &old[index];
+                    input.get("relative_to_tool").is_some() && !new.contains(input)
+                })
             });
-            let retained = if scope.is_none() && package_changed {
-                prior_endpoint(root, context_path, base, profile, baseline)?
-            } else {
-                None
-            };
-            let reusable = match retained.as_ref() {
-                Some(original)
-                    if full_baseline(
-                        root,
-                        original,
-                        &candidate_snapshot,
-                        &base_config.selected,
-                    )? =>
-                {
-                    Some(original)
-                }
-                _ => None,
-            };
+            let retained = super::reuse_candidate(scope.is_some(), package_changed, || {
+                prior_endpoint(root, context_path, base, profile, baseline)
+            })?;
+            let reusable = super::verified_prior(retained.as_ref(), |original| {
+                full_baseline(root, original, &candidate_snapshot, &base_config.selected)
+            })?;
             let base_file;
             let base_root;
             let _base_guard;
@@ -555,11 +746,12 @@ mod native {
                 base_root = checkout.as_path();
                 _base_guard = inputs.produce(base_root, &args(true), &base_file, token, report)?;
             }
-            let mut keys = Vec::new();
-            for (cwd, file, oid) in [
-                (base_root, base_file.as_str(), base),
-                (root, snapshot.as_str(), candidate),
-            ] {
+            let keys = super::endpoint_keys(|historical| {
+                let (cwd, file, oid) = if historical {
+                    (base_root, base_file.as_str(), base)
+                } else {
+                    (root, snapshot.as_str(), candidate)
+                };
                 let raw = fs::read(no_symlink_parents(cwd, file)?).map_err(|e| e.to_string())?;
                 let original: Value = decode(&raw)?;
                 if !super::endpoint_matches(
@@ -570,8 +762,8 @@ mod native {
                 ) {
                     return Err(format!("wrong endpoint or profile in {file}"));
                 }
-                keys.push(sha256(&raw));
-            }
+                Ok(sha256(&raw))
+            })?;
             let pair = format!(
                 ".chrono-harness/state/inputs/local/{}.json",
                 sha256(keys.concat().as_bytes())
@@ -602,7 +794,8 @@ mod native {
             )?;
             Ok((pair, guard))
         })();
-        report["input_workspace_disposal"] = match stage.finish(result.is_ok()) {
+        let (result, disposal) = super::dispose_capture(result, |success| stage.finish(success));
+        report["input_workspace_disposal"] = match disposal {
             Ok(removed) => json!({"removed":removed}),
             Err(error) => json!({"error":error}),
         };

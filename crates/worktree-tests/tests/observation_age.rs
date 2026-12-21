@@ -9,6 +9,20 @@ fn calls_the_selected_workflow_and_distinguishes_staleness_from_failure() {
     let workflow = json!({"staleness":{"max_age_hours":1.5}, "extra":42});
     for (code, out, err, expected) in [
         (0, "", "", Ok(true)),
+        (0, "", "\n", Ok(true)),
+        (
+            0,
+            "",
+            "\n\n",
+            Err("workflow age check returned 0: \n; stdout=[]".into()),
+        ),
+        (
+            1,
+            "",
+            "E_BRANCH_STALE",
+            Err("workflow age check returned 1: E_BRANCH_STALE; stdout=[]".into()),
+        ),
+        (2, "", "diagnostic\n\n", Err("diagnostic\n".into())),
         (1, "", "E_BRANCH_STALE: age_ns=123\n", Ok(false)),
         (
             2,
@@ -75,4 +89,15 @@ fn calls_the_selected_workflow_and_distinguishes_staleness_from_failure() {
         |_, _| Err("timeout".into()),
     );
     assert_eq!(result, Err("timeout".into()));
+    let err = check_observation_age(
+        &context,
+        &workflow,
+        "workflow",
+        9,
+        2048,
+        &environment,
+        |_, _| Ok((1, vec![], b"E_BRANCH_STALE:\xff".to_vec())),
+    )
+    .unwrap_err();
+    assert!(err.contains("utf-8"));
 }
