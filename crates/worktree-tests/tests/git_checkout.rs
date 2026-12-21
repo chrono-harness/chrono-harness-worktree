@@ -5715,8 +5715,36 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn run_lease_test_in_child(name: &str) -> bool {
+    use std::{env, process::Command};
+    // Another test can fork while a lock is held. Keep the last-close
+    // assertions in a process that never spawns a child while holding a lock.
+    if env::var("CHRONO_LEASE_TEST").as_deref() == Ok(name) {
+        return false;
+    }
+    let out = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("CHRONO_LEASE_TEST", name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+        "{}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error() {
+    if run_lease_test_in_child(
+        "checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error",
+    ) {
+        return;
+    }
     use policy::{AllocationPolicy, Lease};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
@@ -5798,6 +5826,9 @@ fn checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn file_leases_keep_the_open_inode_and_never_expire_a_live_reader() {
+    if run_lease_test_in_child("file_leases_keep_the_open_inode_and_never_expire_a_live_reader") {
+        return;
+    }
     use policy::Lease;
     use std::{os::unix::fs::MetadataExt, time::Duration};
     let tmp = tempfile::tempdir().unwrap();
@@ -5859,6 +5890,9 @@ fn file_leases_keep_the_open_inode_and_never_expire_a_live_reader() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn directory_leases_share_only_the_original_physical_directory() {
+    if run_lease_test_in_child("directory_leases_share_only_the_original_physical_directory") {
+        return;
+    }
     use policy::DirectoryLease;
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
