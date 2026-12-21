@@ -70,6 +70,673 @@ pub fn submit_request<F>(id:[u8;16], installed:bool, create:F) -> (out:Result<bo
     Ok(installed)
 }
 
+
+pub open spec fn event_digit(b:u8) -> bool {
+    48<=b<=57 || 65<=b<=70 || 97<=b<=102
+}
+
+pub fn event_name(name:&[u8]) -> (ok:bool)
+    ensures ok == (name.len()==32 &&
+        forall|i:int| 0<=i<32 ==> event_digit(#[trigger] name@[i])),
+{
+    if name.len()!=32 { return false; }
+    let mut i=0usize;
+    while i<32
+        invariant name.len()==32, i<=32, forall|j:int| 0<=j<i ==> event_digit(#[trigger] name@[j]),
+        decreases 32-i,
+    {
+        let b=name[i];
+        if !((b>=48 && b<=57) || (b>=65 && b<=70) || (b>=97 && b<=102)) {
+            assert(!event_digit(name@[i as int]));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
+pub fn event_candidate(file:bool, bytes:u64, links:u64) -> (ok:bool)
+    ensures ok == (file && bytes==0 && links==1),
+{
+    file && bytes==0 && links==1
+}
+
+pub fn event_identity(dev:u64, ino:u64, observed_dev:u64, observed_ino:u64, file:bool, bytes:u64)
+    -> (out:Result<(),String>)
+    ensures if dev==observed_dev && ino==observed_ino && file && bytes==0 {
+        out == Ok(())
+    } else { out.is_err() && out->Err_0@ == "queued event identity changed"@ },
+{
+    if dev!=observed_dev || ino!=observed_ino || !file || bytes!=0 {
+        return Err("queued event identity changed".to_string());
+    }
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub open spec fn visited_event<T,F:Fn(&T)->Result<(),String>>(visit:F, entry:&T) -> bool {
+    exists|r:Result<(),String>| #[trigger] visit.ensures((entry,),r) && r.is_ok()
+}
+
+pub fn event_pass<T,F:Fn(&T) -> Result<(),String>>(entries:&[T],visit:F)
+    -> (out:Result<(),String>)
+    requires forall|t:T| visit.requires((&t,)),
+    ensures if out.is_ok() {
+        forall|j:usize| j<entries.len() ==> visited_event(visit,&entries@[j as int])
+    } else {
+        exists|i:usize| i<entries.len() && #[trigger] visit.ensures((&entries@[i as int],),out) &&
+            forall|j:usize| j<i ==> visited_event(visit,&entries@[j as int])
+    },
+{
+    let mut i=0usize;
+    while i<entries.len()
+        invariant i<=entries.len(), forall|t:T| visit.requires((&t,)),
+            forall|j:usize| j<i ==> visited_event(visit,&entries@[j as int]),
+        decreases entries.len()-i,
+    {
+        let r=visit(&entries[i]);
+        assert(visit.ensures((&entries@[i as int],),r));
+        if r.is_err() { return r; }
+        assert(visited_event(visit,&entries@[i as int]));
+        i+=1;
+    }
+    Ok(())
+}
+
+/// Publish the zero acknowledgement first. Revalidate the entire snapshot
+/// before unlinking its first entry. Never acknowledge a partial pass.
+pub fn finish_events<P,V,D>(success:bool,count:usize,publish:P,verify:V,delete:D)
+    -> (out:Result<usize,String>)
+    where P:Fn(usize)->Result<(),String>, V:FnOnce()->Result<(),String>, D:FnOnce()->Result<(),String>,
+    requires publish.requires((0usize,)), publish.requires((count,)),
+        verify.requires(()),delete.requires(()),
+    ensures
+        (out.is_err() && publish.ensures((0usize,),Err(out->Err_0))) ||
+        (publish.ensures((0usize,),Ok(())) &&
+            if !success || count==0 { out==Ok(0usize) } else {
+                (out.is_err() && verify.ensures((),Err(out->Err_0))) ||
+                (verify.ensures((),Ok(())) && (
+                    (out.is_err() && delete.ensures((),Err(out->Err_0))) ||
+                    (delete.ensures((),Ok(())) && match out {
+                        Ok(n) => n==count && publish.ensures((count,),Ok(())),
+                        Err(e) => publish.ensures((count,),Err(e)),
+                    })
+                ))
+            }),
+{
+    publish(0)?;
+    if !success || count==0 { return Ok(0); }
+    verify()?;
+    delete()?;
+    publish(count)?;
+    Ok(count)
+}
+
+pub fn status_record<T,D>(read:Result<Vec<u8>,(bool,String)>, absent:T, decode:D) -> (out:Result<T,String>)
+    where D:FnOnce(&Vec<u8>)->Result<T,String>,
+    requires read.is_ok() ==> decode.requires((&read->Ok_0,)),
+    ensures match read {
+        Err((true,_)) => out==Ok(absent),
+        Err((false,e)) => out==Err(e),
+        Ok(bytes) => decode.ensures((&bytes,),out),
+    },
+{
+    match read {
+        Err((true,_)) => Ok(absent),
+        Err((false,e)) => Err(e),
+        Ok(bytes) => decode(&bytes),
+    }
+}
+
+pub fn pending_events<I,F>(read:Result<I,(bool,bool,String)>,count:F) -> (out:Result<usize,String>)
+    where F:FnOnce(I)->Result<usize,String>,
+    requires read.is_ok() ==> count.requires((read->Ok_0,)),
+    ensures match read {
+        Err((missing,not_directory,e)) => out == if missing || not_directory { Ok(0usize) } else { Err(e) },
+        Ok(entries) => count.ensures((entries,),out),
+    },
+{
+    match read {
+        Err((missing,not_directory,e)) => if missing || not_directory { Ok(0) } else { Err(e) },
+        Ok(entries) => count(entries),
+    }
+}
+
+
+pub fn nested_path(same:bool, below:bool) -> (nested:bool)
+    ensures nested == (below && !same),
+{ !same && below }
+
+pub fn linked_path(caller:bool, primary:bool) -> (linked:bool)
+    ensures linked == (!caller && !primary),
+{ !caller && !primary }
+
+pub fn exact_destination(absolute:bool,caller:bool,primary:bool) -> (out:Result<(),String>)
+    ensures if absolute && !caller && !primary { out==Ok(()) }
+        else { out.is_err() && out->Err_0@ == "expected an absolute path to a different linked checkout"@ },
+{
+    if !absolute || !linked_path(caller,primary) {
+        return Err("expected an absolute path to a different linked checkout".to_string());
+    }
+    Ok(())
+}
+
+pub fn exact_registration<T>(first:Option<T>,duplicate:bool,prunable:bool,locked:bool,
+    head:Option<&str>,expected:&str) -> (out:Result<T,String>)
+    ensures if first.is_none() { out.is_err() && out->Err_0@ == "requested path is not registered"@ }
+        else if duplicate || prunable || locked { out.is_err() && out->Err_0@ == "expected one live unlocked registration"@ }
+        else if head.is_none() || head.unwrap()@ != expected@ {
+            out.is_err() && out->Err_0@ == "checkout no longer matches the confirmed HEAD"@
+        } else { out==Ok(first.unwrap()) },
+{
+    let row=match first { Some(item)=>item, None=>return Err("requested path is not registered".to_string()) };
+    if duplicate || prunable || locked {
+        return Err("expected one live unlocked registration".to_string());
+    }
+    if !matches!(head,Some(id) if id==expected) {
+        return Err("checkout no longer matches the confirmed HEAD".to_string());
+    }
+    Ok(row)
+}
+
+/// Keep at most the first hit and stop on ambiguity.
+pub fn exact_hits<T,F:Fn(&T)->bool>(rows:&[T],matches:F) -> (out:(Option<&T>,bool))
+    requires forall|row:T| matches.requires((&row,)),
+    ensures match out {
+        (None,duplicate) => !duplicate &&
+            forall|i:usize| i<rows.len() ==> matches.ensures((&rows@[i as int],),false),
+        (Some(row),duplicate) => exists|i:usize| i<rows.len() && row==&rows@[i as int] &&
+            #[trigger] matches.ensures((&rows@[i as int],),true) &&
+            (forall|j:usize| j<i ==> matches.ensures((&rows@[j as int],),false)) &&
+            (if duplicate { exists|j:usize| i<j<rows.len() && matches.ensures((&rows@[j as int],),true) }
+             else { forall|j:usize| i<j<rows.len() ==> matches.ensures((&rows@[j as int],),false) }),
+    },
+{
+    let mut i=0usize;
+    let mut first=None;
+    while i<rows.len()
+        invariant i<=rows.len(), forall|row:T| matches.requires((&row,)),
+            match first {
+                None=>forall|j:usize| j<i ==> matches.ensures((&rows@[j as int],),false),
+                Some(k)=>k<i && matches.ensures((&rows@[k as int],),true) &&
+                    forall|j:usize| j<i && j!=k ==> matches.ensures((&rows@[j as int],),false),
+            },
+        decreases rows.len()-i,
+    {
+        if matches(&rows[i]) {
+            match first {
+                Some(k)=>return (Some(&rows[k]),true),
+                None=>first=Some(i),
+            }
+        }
+        i+=1;
+    }
+    match first { None=>(None,false), Some(k)=>(Some(&rows[k]),false) }
+}
+
+pub fn name_outcome(count:usize, primary:bool, caller:bool) -> (out:(u8,&'static str,&'static str))
+    ensures if count==0 {
+        out.0==65 && out.1@=="not_found"@ && out.2@=="no registered worktree has this directory name"@
+    } else if count>1 {
+        out.0==66 && out.1@=="ambiguous"@ && out.2@=="matches multiple registered paths: "@
+    } else if primary || caller {
+        out.0==67 && out.1@=="main_or_invoking_worktree"@ &&
+            out.2@==if primary { "the main checkout cannot be removed"@ } else { "the invoking checkout cannot be removed"@ }
+    } else { out.0==0 && out.1@=="batch_refused"@ && out.2@=="another name in the batch was refused"@ },
+{
+    if count==0 { return (65,"not_found","no registered worktree has this directory name"); }
+    if count!=1 { return (66,"ambiguous","matches multiple registered paths: "); }
+    if primary { return (67,"main_or_invoking_worktree","the main checkout cannot be removed"); }
+    if caller { return (67,"main_or_invoking_worktree","the invoking checkout cannot be removed"); }
+    (0,"batch_refused","another name in the batch was refused")
+}
+
+#[verifier::prophetic]
+pub open spec fn named_observation<T,U,F:Fn(usize)->(Result<T,u8>,U)>(resolve:F,j:usize,item:U) -> bool {
+    exists|r:Result<T,u8>| #[trigger] resolve.ensures((j,),(r,item))
+}
+
+#[verifier::prophetic]
+pub open spec fn named_target<T,U,F:Fn(usize)->(Result<T,u8>,U)>(resolve:F,j:usize,item:U) -> bool {
+    exists|t:T| #[trigger] resolve.ensures((j,),(Ok(t),item))
+}
+
+#[verifier::prophetic]
+pub open spec fn first_refusal<T,U,F:Fn(usize)->(Result<T,u8>,U)>(resolve:F,items:Seq<U>,code:u8) -> bool {
+    exists|k:usize| k<items.len() && #[trigger] resolve.ensures((k,),(Err(code),items[k as int])) &&
+        forall|j:usize| j<k ==> named_target(resolve,j,items[j as int])
+}
+
+/// Keep diagnostics for every name. A single rejection suppresses all targets.
+pub fn name_batch<T,U,F:Fn(usize)->(Result<T,u8>,U)>(count:usize,resolve:F)
+    -> (out:(Result<Vec<T>,u8>,Vec<U>))
+    requires forall|i:usize| i<count ==> resolve.requires((i,)),
+    ensures out.1.len()==count,
+        forall|j:usize| j<count ==> named_observation(resolve,j,out.1@[j as int]),
+        match out.0 {
+            Ok(rows)=>count>0 && rows.len()==count && forall|j:usize| j<count ==>
+                resolve.ensures((j,),(Ok(rows@[j as int]),out.1@[j as int])),
+            Err(code)=>if count==0 { code==64 } else { first_refusal(resolve,out.1@,code) },
+        },
+{
+    let mut i=0usize;
+    let mut rows=Vec::new();
+    let mut items=Vec::new();
+    let mut first=None;
+    while i<count
+        invariant i<=count, items.len()==i, forall|j:usize| j<count ==> resolve.requires((j,)),
+            forall|j:usize| j<i ==> named_observation(resolve,j,items@[j as int]),
+            rows.len()<=i,
+            forall|j:usize| j<rows.len() ==> resolve.ensures((j,),(Ok(rows@[j as int]),items@[j as int])),
+            match first {
+                None=>rows.len()==i,
+                Some(code)=>rows.len()<i && resolve.ensures((rows.len(),),(Err(code),items@[rows.len() as int])),
+            },
+        decreases count-i,
+    {
+        let (r,item)=resolve(i);
+        items.push(item);
+        assert(resolve.ensures((i,),(r,items@[i as int])));
+        assert(named_observation(resolve,i,items@[i as int]));
+        match (first,r) {
+            (None,Ok(row))=>rows.push(row),
+            (None,Err(code))=>first=Some(code),
+            (Some(prior),Err(code)) if prior!=0=>first=Some(host_name_batch_exit(prior,code)),
+            _=>(),
+        }
+        i+=1;
+    }
+    if count==0 { return (Err(64),items); }
+    match first {
+        None=>return (Ok(rows),items),
+        Some(code)=>{
+            assert forall|j:usize| j<rows.len() implies named_target(resolve,j,items@[j as int]) by {
+                assert(resolve.ensures((j,),(Ok(rows@[j as int]),items@[j as int])));
+            }
+            assert(rows.len()<count && resolve.ensures((rows.len(),),(Err(code),items@[rows.len() as int])));
+            assert(first_refusal(resolve,items@,code));
+            return (Err(code),items);
+        }
+    }
+}
+
+pub fn attached_branch(branch:&str, detached:bool, present:bool) -> (out:bool)
+    ensures out == (branch@=="HEAD"@ && detached && !present),
+{ branch=="HEAD" && detached && !present }
+
+pub fn registered_checkout<F>(top:bool,common:F,head:bool,detached:bool,local:bool,branch:bool)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires top ==> common.requires(()),
+    ensures match out {
+        Ok(()) => top && common.ensures((),Ok(true)) && head && (detached || (local && branch)),
+        Err(e) => (top && common.ensures((),Err(e))) ||
+            (e@=="worktree identity differs from registration"@ &&
+                (!top || common.ensures((),Ok(false)) ||
+                (common.ensures((),Ok(true)) && (!head || (!detached && (!local || !branch)))))),
+    },
+{
+    if !top || !common()? || !head || (!detached && (!local || !branch)) {
+        return Err("worktree identity differs from registration".to_string());
+    }
+    Ok(())
+}
+
+pub fn registration_pointer<F>(regular:bool,read:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires regular ==> read.requires(()),
+    ensures if !regular { out.is_err() && out->Err_0@ == "linked checkout needs its physical registration pointer"@ }
+        else { match out {
+            Ok(()) => read.ensures((),Ok(true)),
+            Err(e) => read.ensures((),Err(e)) ||
+                (read.ensures((),Ok(false)) && e@ == "checkout registration backlink changed"@),
+        }},
+{
+    if !regular { return Err("linked checkout needs its physical registration pointer".to_string()); }
+    if !read()? { return Err("checkout registration backlink changed".to_string()); }
+    Ok(())
+}
+
+pub fn pending_marker<T>(observation:Result<T,(bool,String)>) -> (out:Result<Option<T>,String>)
+    ensures match observation {
+        Ok(t)=>out==Ok(Some(t)), Err((true,_))=>out==Ok(None), Err((false,e))=>out==Err(e),
+    },
+{
+    match observation {
+        Ok(t)=>Ok(Some(t)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
+    }
+}
+
+pub fn release_marker<'a>(branch:Option<&'a str>,local:bool,named:bool,regular:bool,correct_length:bool)
+    -> (out:Option<&'a str>)
+    ensures out == if local && named && regular && correct_length { branch } else { None },
+{
+    if !local || !named || !regular || !correct_length { return None; }
+    branch
+}
+
+pub fn saved_base<'a>(base:Option<&'a str>, head:&str, valid:bool) -> (out:Option<&'a str>)
+    ensures out == match base { Some(b) if b@ != head@ && valid => Some(b), _ => None },
+{
+    match base { Some(b) if b != head && valid => Some(b), _ => None }
+}
+
+pub fn saved_ancestry<F>(saved:Option<&str>,head:&str,command:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<(i32,String),String>,
+    requires command.requires(()),
+    ensures if saved.is_none() || saved.unwrap()@ != head@ { out == Ok(false) }
+        else { (out.is_err() && command.ensures((),Err(out->Err_0))) ||
+            (exists|code:i32,message:String| #[trigger] command.ensures((),Ok((code,message))) &&
+                if code==0 { out==Ok(true) } else if code==1 { out==Ok(false) }
+                else { out.is_err() && out->Err_0@ == "cannot verify saved allocation ancestry: "@ + message@ }) },
+{
+    if !matches!(saved, Some(s) if s==head) { return Ok(false); }
+    let (code,message)=command()?;
+    if code==0 { return Ok(true); }
+    if code==1 { return Ok(false); }
+    let mut error="cannot verify saved allocation ancestry: ".to_string();
+    error.push_str(message.as_str());
+    Err(error)
+}
+
+pub fn physical_primary<T>(primary:Option<T>) -> (out:Result<T,String>)
+    ensures match primary {
+        None => out.is_err() && out->Err_0@=="empty worktree inventory"@,
+        Some(root) => out==Ok(root),
+    },
+{
+    match primary { Some(root)=>Ok(root), None=>Err("empty worktree inventory".to_string()) }
+}
+
+pub fn bare_directories<T,F>(common:bool,metadata:bool,resolve:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<(T,bool),String>,
+    requires common && metadata ==> resolve.requires(()),
+    ensures if !common || !metadata {
+        out.is_err() && out->Err_0@=="bare primary Git directories must be absolute"@
+    } else { match out {
+        Ok(path)=>resolve.ensures((),Ok((path,true))),
+        Err(e)=>resolve.ensures((),Err(e)) || (e@=="bare primary Git directory differs from its common directory"@ &&
+            exists|t:T| #[trigger] resolve.ensures((),Ok((t,false)))),
+    }},
+{
+    if !common || !metadata {
+        return Err("bare primary Git directories must be absolute".to_string());
+    }
+    let (path,matches)=resolve()?;
+    if !matches { return Err("bare primary Git directory differs from its common directory".to_string()); }
+    Ok(path)
+}
+
+
+#[derive(Clone,Copy)]
+pub enum Selection<'a> {
+    Expired,
+    Names(&'a str),
+    Exact(&'a str,&'a str),
+}
+
+pub fn cleanup_request(args:&[String]) -> (out:Result<(&str,&str,Selection,Option<&str>),String>)
+    ensures
+        out.is_ok() == (args.len()>=3 && args@[1]@=="--host-root"@ && (
+            (args.len()==3 && args@[0]@=="host-maintenance"@) ||
+            (args.len()==5 && ((args@[0]@=="remove-named"@ && args@[3]@=="--names"@) ||
+                ((args@[0]@=="sweep-expired"@ || args@[0]@=="preview-expired"@) && args@[3]@=="--base"@))) ||
+            (args.len()==7 && args@[0]@=="remove-exact"@ && args@[3]@=="--path"@ && args@[5]@=="--expected-head"@))),
+        match out {
+            Err(e)=>e@=="invalid host cleanup arguments"@,
+            Ok((op,root,choice,base)) => op@==args@[0]@ && root@==args@[2]@ &&
+                match choice {
+                    Selection::Names(n)=>op@=="remove-named"@ && n@==args@[4]@ && base.is_none(),
+                    Selection::Exact(p,h)=>op@=="remove-exact"@ && p@==args@[4]@ && h@==args@[6]@ && base.is_none(),
+                    Selection::Expired=>base.is_some() && (if op@=="host-maintenance"@ {
+                        base.unwrap()@=="HEAD"@
+                    } else { (op@=="sweep-expired"@ || op@=="preview-expired"@) && base.unwrap()@==args@[4]@ }),
+                },
+        },
+{
+    if args.len()>=3 && args[1].as_str()=="--host-root" {
+        let op=args[0].as_str();
+        let root=args[2].as_str();
+        if args.len()==3 && op=="host-maintenance" {
+            return Ok((op,root,Selection::Expired,Some("HEAD")));
+        }
+        if args.len()==5 {
+            if op=="remove-named" && args[3].as_str()=="--names" {
+                return Ok((op,root,Selection::Names(args[4].as_str()),None));
+            }
+            if (op=="sweep-expired" || op=="preview-expired") && args[3].as_str()=="--base" {
+                return Ok((op,root,Selection::Expired,Some(args[4].as_str())));
+            }
+        }
+        if args.len()==7 && op=="remove-exact" && args[3].as_str()=="--path" && args[5].as_str()=="--expected-head" {
+            return Ok((op,root,Selection::Exact(args[4].as_str(),args[6].as_str()),None));
+        }
+    }
+    Err("invalid host cleanup arguments".to_string())
+}
+
+pub fn round_arguments(args:&[String]) -> (out:Result<&str,String>)
+    ensures if args.len()==3 && args@[0]@=="host-maintenance"@ && args@[1]@=="--host-root"@ {
+        out.is_ok() && out->Ok_0@==args@[2]@
+    } else { out.is_err() && out->Err_0@=="expected --host-root ROOT"@ },
+{
+    if args.len()==3 && args[0].as_str()=="host-maintenance" && args[1].as_str()=="--host-root" {
+        Ok(args[2].as_str())
+    } else { Err("expected --host-root ROOT".to_string()) }
+}
+
+pub fn cleanup_busy(explicit:bool,full:bool) -> (reject:bool)
+    ensures reject == (explicit || full),
+{ explicit || full }
+
+pub fn cleanup_origin(worker:bool, top:bool, main:bool) -> (out:Result<(),String>)
+    ensures if !top { out.is_err() && out->Err_0@=="cleanup checkout or committed policy changed"@ }
+        else if worker && !main { out.is_err() && out->Err_0@=="maintenance worker must run from the main checkout"@ }
+        else { out==Ok(()) },
+{
+    if !top { return Err("cleanup checkout or committed policy changed".to_string()); }
+    if worker && !main { return Err("maintenance worker must run from the main checkout".to_string()); }
+    Ok(())
+}
+
+pub fn cleanup_authority<T>(enrolled:bool, allocation:Option<T>) -> (out:Result<T,String>)
+    ensures if enrolled { out.is_err() && out->Err_0@=="cleanup is assigned to the enrolled worktree owner"@ }
+        else { match allocation {
+            None=>out.is_err() && out->Err_0@=="host allocation policy is missing"@,
+            Some(policy)=>out==Ok(policy),
+        }},
+{
+    if enrolled { return Err("cleanup is assigned to the enrolled worktree owner".to_string()); }
+    match allocation {
+        None=>Err("host allocation policy is missing".to_string()),
+        Some(policy)=>Ok(policy),
+    }
+}
+
+pub fn cleanup_outcome(previous:u64, explicit:bool, retained:bool, failed:bool) -> (code:u64)
+    ensures code == if failed {74u64} else if explicit && retained && previous<73 {73u64} else {previous},
+{
+    if failed { 74 } else if explicit && retained && previous<73 { 73 } else { previous }
+}
+
+pub fn complete_round<T,L,F>(queue:Option<T>, code:u64, stable:L, finish:F)
+    -> (out:Result<Option<usize>,String>)
+    where L:FnOnce()->Result<(),String>, F:FnOnce(T,bool)->Result<usize,String>,
+    requires queue.is_some() ==> stable.requires(()) && finish.requires((queue.unwrap(),code==0)),
+    ensures match queue {
+        None=>out==Ok(None),
+        Some(q)=>match out {
+            Ok(None)=>false,
+            Ok(Some(n))=>stable.ensures((),Ok(())) && finish.ensures((q,code==0),Ok(n)),
+            Err(e)=>stable.ensures((),Err(e)) ||
+                (stable.ensures((),Ok(())) && finish.ensures((q,code==0),Err(e))),
+        },
+    },
+{
+    let q=match queue { Some(q)=>q, None=>return Ok(None) };
+    stable()?;
+    Ok(Some(finish(q,code==0)?))
+}
+
+
+#[verifier::prophetic]
+pub open spec fn round_step<S,T,F:Fn(S,usize)->(S,T,bool,bool)>(
+    visit:F, explicit:bool, i:usize, before:S, after:S, item:T, start:u64, end:u64) -> bool {
+    exists|retained:bool,failed:bool|
+        #[trigger] visit.ensures((before,i),(after,item,retained,failed)) &&
+        end == if failed { 74u64 } else if explicit && retained && start<73 { 73u64 } else { start }
+}
+
+#[verifier::prophetic]
+pub open spec fn round_prefix<S,T,F:Fn(S,usize)->(S,T,bool,bool)>(
+    visit:F, explicit:bool, initial:S, states:Seq<S>, codes:Seq<u64>, items:Seq<T>, i:usize) -> bool {
+    states.len()==i+1 && codes.len()==i+1 && items.len()==i && states[0]==initial && codes[0]==0 &&
+    forall|j:usize| j<i ==> #[trigger] round_step(visit,explicit,j,
+        states[j as int],states[j as int+1],items[j as int],codes[j as int],codes[j as int+1])
+}
+
+pub fn round_items<S,T,F:Fn(S,usize)->(S,T,bool,bool)>(
+    initial:S, count:usize, explicit:bool, visit:F) -> (out:(Vec<T>,u64))
+    requires forall|s:S,i:usize| i<count ==> visit.requires((s,i)),
+    ensures exists|states:Seq<S>, codes:Seq<u64>|
+        #[trigger] round_prefix(visit,explicit,initial,states,codes,out.0@,count) &&
+            codes[count as int]==out.1,
+{
+    let mut i=0usize;
+    let mut state=initial;
+    let mut items=Vec::new();
+    let mut code=0u64;
+    let ghost mut states=seq![initial];
+    let ghost mut codes=seq![0u64];
+    while i<count
+        invariant i<=count, forall|s:S,j:usize| j<count ==> visit.requires((s,j)),
+            round_prefix(visit,explicit,initial,states,codes,items@,i),
+            states[i as int]==state, codes[i as int]==code,
+        decreases count-i,
+    {
+        let ghost old_items=items@;
+        let (next,item,kept,failed)=visit(state,i);
+        let next_code=cleanup_outcome(code,explicit,kept,failed);
+        items.push(item);
+        proof {
+            assert(round_step(visit,explicit,i,state,next,item,code,next_code));
+            let prior=states;
+            let exits=codes;
+            states=states.push(next);
+            codes=codes.push(next_code);
+            assert forall|j:usize| j<=i implies #[trigger] round_step(visit,explicit,j,
+                states[j as int],states[j as int+1],items@[j as int],codes[j as int],codes[j as int+1]) by {
+                if j<i { assert(round_step(visit,explicit,j,prior[j as int],prior[j as int+1],
+                    old_items[j as int],exits[j as int],exits[j as int+1])); }
+            }
+        }
+        state=next;
+        code=next_code;
+        i+=1;
+    }
+    let out=(items,code);
+    assert(round_prefix(visit,explicit,initial,states,codes,out.0@,count));
+    assert(codes[count as int]==out.1);
+    assert(exists|ss:Seq<S>,cc:Seq<u64>| #[trigger] round_prefix(visit,explicit,initial,ss,cc,out.0@,count) &&
+        cc[count as int]==out.1);
+    out
+}
+
+pub fn checkout_path(same:bool,bare:bool) -> (out:Result<(),String>)
+    ensures if same { out==Ok(()) } else { out.is_err() && out->Err_0@ ==
+        if bare { "maintenance worker must run from the bare primary"@ } else { "checkout path changed"@ } },
+{
+    if same { return Ok(()); }
+    if bare { Err("maintenance worker must run from the bare primary".to_string()) }
+    else { Err("checkout path changed".to_string()) }
+}
+
+pub fn bare_fields<'a>(fields:&[&'a str]) -> (out:Result<(&'a str,&'a str),String>)
+    ensures if fields.len()==3 && fields@[0]@=="true"@ {
+        out==Ok((fields@[1],fields@[2]))
+    } else { out.is_err() && out->Err_0@=="invalid bare primary Git identity"@ },
+{
+    if fields.len()==3 && fields[0]=="true" { Ok((fields[1],fields[2])) }
+    else { Err("invalid bare primary Git identity".to_string()) }
+}
+
+pub fn cleanup_policy<F>(observed:&[u8], expected:&[u8], base:Option<&str>, confirm:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce(&str)->Result<(),String>,
+    requires base.is_some() ==> confirm.requires((base.unwrap(),)),
+    ensures if observed@!=expected@ {
+        out.is_err() && out->Err_0@=="cleanup checkout or committed policy changed"@
+    } else { match base { None => out==Ok(()), Some(b)=>confirm.ensures((b,),out) } },
+{
+    if !super::facts::equal_bytes(observed,expected) {
+        return Err("cleanup checkout or committed policy changed".to_string());
+    }
+    match base { None=>Ok(()), Some(b)=>confirm(b) }
+}
+
+pub fn open_queue<T,F>(worker:bool, open:F) -> (out:Result<Option<T>,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires worker ==> open.requires(()),
+    ensures if worker { match out {
+        Ok(Some(q))=>open.ensures((),Ok(q)), Ok(None)=>false, Err(e)=>open.ensures((),Err(e)),
+    }} else { out==Ok(None) },
+{
+    if worker { Ok(Some(open()?)) } else { Ok(None) }
+}
+
+pub fn round_result(code:u64) -> (out:Result<(),String>)
+    ensures if code==0 { out==Ok(()) }
+        else { out.is_err() && out->Err_0@=="one or more requested worktrees retained"@ },
+{
+    if code!=0 { return Err("one or more requested worktrees retained".to_string()); }
+    Ok(())
+}
+
+pub fn cleanup_modes(op:&str, selection:Selection, cutoff:u64) -> (out:(bool,bool,bool,u64))
+    ensures out.0==(op@=="host-maintenance"@), out.1==!(selection is Expired),
+        out.2==(op@=="preview-expired"@), out.3==if op@=="clean-lanes"@ {cutoff} else {0u64},
+{
+    (op=="host-maintenance", !matches!(selection,Selection::Expired),
+        op=="preview-expired", if op=="clean-lanes" {cutoff} else {0})
+}
+
+pub fn physical_directory(directory:bool,dev:u64,ino:u64) -> (out:Result<(u64,u64),String>)
+    ensures if directory { out==Ok((dev,ino)) }
+        else { out.is_err() && out->Err_0@=="expected physical checkout directory"@ },
+{
+    if !directory { return Err("expected physical checkout directory".to_string()); }
+    Ok((dev,ino))
+}
+
+pub fn prepare_retained<F>(exists:i32,create:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires exists==1 ==> create.requires(()),
+    ensures if exists==0 { out==Ok(()) }
+        else if exists==1 { create.ensures((),out) }
+        else { out.is_err() && out->Err_0@=="could not inspect retained ref"@ },
+{
+    match exists {
+        0=>Ok(()),
+        1=>create(),
+        _=>Err("could not inspect retained ref".to_string()),
+    }
+}
+
+pub fn check_retained<F>(symbolic:i32,expected:&str,resolve:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<String,String>,
+    requires symbolic==1 ==> resolve.requires(()),
+    ensures if symbolic!=1 { out.is_err() && out->Err_0@=="retention ref identity changed"@ }
+        else { (out.is_err() && resolve.ensures((),Err(out->Err_0))) ||
+            exists|oid:String| #[trigger] resolve.ensures((),Ok(oid)) &&
+                if oid@==expected@ { out==Ok(()) }
+                else { out.is_err() && out->Err_0@=="retention ref identity changed"@ } },
+{
+    if symbolic!=1 || resolve()?.as_str()!=expected {
+        return Err("retention ref identity changed".to_string());
+    }
+    Ok(())
+}
+
 /// Age is measured in elapsed whole seconds from the registered commit.
 pub fn clean_lanes_expired(now: u64, head: u64, cutoff: u64) -> (expired: bool)
     ensures expired == (now as int - head as int > cutoff as int),
@@ -235,36 +902,41 @@ mod native {
         })
     }
 
+    // verus-boundary ef7ffc1f61c5a2a4403e212042eb63ec525b4f9244473349a6ec8090cbc99f0a Pass native path, read errors and JSON decoding to status_record.
     fn optional_record(state: &Path, name: &str) -> Result<Value, String> {
         let path = crate::document::no_symlink_parents(state, name)?;
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        super::status_record(
+            std::fs::read(&path).map_err(|e| {
+                (
+                    e.kind() == std::io::ErrorKind::NotFound,
+                    format!("{}: {e}", path.display()),
+                )
+            }),
+            Value::Null,
+            |bytes| serde_json::from_slice(bytes).map_err(|e| format!("{}: {e}", path.display())),
+        )
     }
 
+    // verus-boundary f9430adb1287737209216022bdc5c3e34be0b6fa18290423ec2298a691bf8467 Bind service and status records plus the filesystem directory stream to pending_events and JSON.
     fn read_status(root: &Path) -> Result<Value, String> {
         let state = queue_for_checkout(root)?;
         let service = optional_record(&state, "service.json")?;
         let last_run = optional_record(&state, "status.json")?;
         let requests = crate::document::no_symlink_parents(&state, "requests")?;
-        let pending = match std::fs::read_dir(&requests) {
-            Ok(mut entries) => entries
-                .try_fold(0usize, |n, entry| entry.map(|_| n + 1))
-                .map_err(|e| e.to_string())?,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                0
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+        let pending = super::pending_events(
+            std::fs::read_dir(&requests).map_err(|e| {
+                (
+                    e.kind() == std::io::ErrorKind::NotFound,
+                    e.kind() == std::io::ErrorKind::NotADirectory,
+                    e.to_string(),
+                )
+            }),
+            |mut entries| {
+                entries
+                    .try_fold(0usize, |n, entry| entry.map(|_| n + 1))
+                    .map_err(|e| e.to_string())
+            },
+        )?;
         Ok(json!({"service":service,"last_run":last_run,"pending":pending}))
     }
 
@@ -285,51 +957,23 @@ mod native {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum Selection<'a> {
-        Expired,
-        Names(&'a str),
-        Exact(&'a str, &'a str),
-    }
-
+    use super::Selection;
+    // verus-boundary 3e48376633d075e96a65cdac6d9af7baaf2a0b6a9f7160a7d864319f7e3da37a Forward cleanup_request arguments to the host path and report adapter.
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let (operation, root, selection, base) = match args.as_slice() {
-            [cmd @ "remove-named", "--host-root", root, "--names", names] => {
-                (*cmd, *root, Selection::Names(names), None)
-            }
-            [
-                cmd @ "remove-exact",
-                "--host-root",
-                root,
-                "--path",
-                path,
-                "--expected-head",
-                head,
-            ] => (*cmd, *root, Selection::Exact(path, head), None),
-            [
-                cmd @ ("sweep-expired" | "preview-expired"),
-                "--host-root",
-                root,
-                "--base",
-                base,
-            ] => (*cmd, *root, Selection::Expired, Some(*base)),
-            [cmd @ "host-maintenance", "--host-root", root] => {
-                (*cmd, *root, Selection::Expired, Some("HEAD"))
-            }
-            _ => return Err("invalid host cleanup arguments".into()),
-        };
+        let (operation, root, selection, base) = super::cleanup_request(args)?;
         run_cleanup(operation, Path::new(root), selection, base)
     }
 
+    // verus-boundary 37b68e1f9eedc3b3c092f88556a4d9a27030b6b0ea3e7afe901424b78bd5cdfd Feed canonical paths and Git output to checkout_path, bare_fields and bare_directories.
     fn bare_primary_identity(
         r: &mut Runner,
         root: &Path,
         primary: &Path,
     ) -> Result<(PathBuf, String), String> {
-        if primary.canonicalize().map_err(|e| e.to_string())? != root {
-            return Err("maintenance worker must run from the bare primary".into());
-        }
+        super::checkout_path(
+            primary.canonicalize().map_err(|e| e.to_string())? == root,
+            true,
+        )?;
         let observed = r.text(
             root,
             &[
@@ -341,37 +985,31 @@ mod native {
             ],
         )?;
         let fields: Vec<_> = observed.lines().collect();
-        let ["true", common, metadata] = fields.as_slice() else {
-            return Err("invalid bare primary Git identity".into());
-        };
+        let (common, metadata) = super::bare_fields(&fields)?;
         let (common, metadata) = (Path::new(common), Path::new(metadata));
-        if !common.is_absolute() || !metadata.is_absolute() {
-            return Err("bare primary Git directories must be absolute".into());
-        }
-        let common = common.canonicalize().map_err(|e| e.to_string())?;
-        if metadata.canonicalize().map_err(|e| e.to_string())? != common {
-            return Err("bare primary Git directory differs from its common directory".into());
-        }
+        let common = super::bare_directories(common.is_absolute(), metadata.is_absolute(), || {
+            let common = common.canonicalize().map_err(|e| e.to_string())?;
+            let same = metadata.canonicalize().map_err(|e| e.to_string())? == common;
+            Ok((common, same))
+        })?;
         Ok((common, r.oid(root, "HEAD^{commit}")?))
     }
 
+    // verus-boundary dde86b847237156aa506070efc49e75f956baee4bbe7a946753395d0b3795b3c Bind Git inventory, native lease, removal and JSON to cleanup_modes, cleanup_authority, cleanup_origin, cleanup_policy, cleanup_busy, open_queue, round_items, complete_round and round_result.
     fn run_cleanup(
         operation: &str,
         root: &Path,
         selection: Selection<'_>,
         base: Option<&str>,
     ) -> Result<Value, String> {
-        let full = operation == "clean-lanes";
-        let explicit = !matches!(selection, Selection::Expired);
+        let (worker, explicit, preview, cutoff) =
+            super::cleanup_modes(operation, selection, SIX_HOURS);
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let (config, bytes) = committed_configuration(&root)?;
-        if config.automatic_cleanup.is_some() {
-            return Err("cleanup is assigned to the enrolled worktree owner".into());
-        }
-        let policy = config
-            .allocation
-            .clone()
-            .ok_or("host allocation policy is missing")?;
+        let policy = super::cleanup_authority(
+            config.automatic_cleanup.is_some(),
+            config.allocation.clone(),
+        )?;
         crate::start::with_report(
             &root,
             CONFIG,
@@ -381,34 +1019,29 @@ mod native {
             "cleaned",
             |r, _, report| {
                 let inventory = r.inventory(&root)?;
-                let primary = inventory.first().ok_or("empty worktree inventory")?;
+                let primary = super::physical_primary(inventory.first())?;
                 let main = Path::new(
                     primary
                         .get("worktree")
                         .ok_or("primary worktree path missing")?,
                 );
-                let worker = operation == "host-maintenance";
                 let (common, head) = if worker && primary.contains_key("bare") {
                     bare_primary_identity(r, &root, main)?
                 } else {
                     let source = r.checkout_identity(&root)?;
-                    if source.top.canonicalize().map_err(|e| e.to_string())? != root {
-                        return Err("cleanup checkout or committed policy changed".into());
-                    }
-                    if worker && root != main {
-                        return Err("maintenance worker must run from the main checkout".into());
-                    }
+                    super::cleanup_origin(
+                        worker,
+                        source.top.canonicalize().map_err(|e| e.to_string())? == root,
+                        root == main,
+                    )?;
                     (
                         source.common.canonicalize().map_err(|e| e.to_string())?,
                         source.head,
                     )
                 };
-                if r.blob(&root, &head, CONFIG)? != bytes {
-                    return Err("cleanup checkout or committed policy changed".into());
-                }
-                if let Some(base) = base {
-                    r.oid(&root, &format!("{base}^{{commit}}"))?;
-                }
+                super::cleanup_policy(&r.blob(&root, &head, CONFIG)?, &bytes, base, |base| {
+                    r.oid(&root, &format!("{base}^{{commit}}")).map(|_| ())
+                })?;
                 let selected = match selection {
                     Selection::Expired => linked_checkouts(&inventory, &root, main),
                     Selection::Names(names) => {
@@ -423,7 +1056,7 @@ mod native {
                 let Some(coordinator) = policy.coordinator_lease(&common)? else {
                     report["round_started"] = json!(false);
                     report["requests_consumed"] = json!(0);
-                    if explicit || full {
+                    if super::cleanup_busy(explicit, cutoff != 0) {
                         report["classified_exit"] = json!(73);
                         report["items"]=json!(selected.iter().map(|row|json!({"path":row.get("worktree"),"outcome":"retained","reason":"host maintenance is busy"})).collect::<Vec<_>>());
                         return Err("host maintenance is busy".into());
@@ -431,66 +1064,64 @@ mod native {
                     return Ok(());
                 };
                 report["round_started"] = json!(true);
-                let queue = if worker {
-                    Some(Requests::open(&policy.queue_directory(&common)?)?)
-                } else {
-                    None
-                };
-                let mut results = Vec::new();
-                let mut classified_exit = 0u64;
-                for row in selected {
-                    let path = Path::new(&row["worktree"]);
-                    let mut item =
-                        json!({"path":path,"head":row.get("HEAD"),"branch":row.get("branch")});
-                    match remove(
-                        r,
-                        &root,
-                        &common,
-                        path,
-                        row,
-                        &policy,
-                        explicit,
-                        operation == "preview-expired",
-                        if full { SIX_HOURS } else { 0 },
-                        &coordinator,
-                        &mut item,
-                    ) {
-                        Ok(Outcome::WouldRemove) => item["outcome"] = json!("would_remove"),
-                        Ok(Outcome::Removed) => item["outcome"] = json!("removed"),
-                        Ok(Outcome::Retained(reason)) => {
-                            if explicit {
-                                classified_exit = classified_exit.max(73);
+                let queue = super::open_queue(worker, || {
+                    Requests::open(&policy.queue_directory(&common)?)
+                })?;
+                let (results, classified_exit) =
+                    super::round_items(r, selected.len(), explicit, |r, i| {
+                        let row = selected[i];
+                        let path = Path::new(&row["worktree"]);
+                        let mut item =
+                            json!({"path":path,"head":row.get("HEAD"),"branch":row.get("branch")});
+                        let outcome = remove(
+                            r,
+                            &root,
+                            &common,
+                            path,
+                            row,
+                            &policy,
+                            explicit,
+                            preview,
+                            cutoff,
+                            &coordinator,
+                            &mut item,
+                        );
+                        let retained = matches!(outcome, Ok(Outcome::Retained(_)));
+                        let failed = outcome.is_err();
+                        match outcome {
+                            Ok(Outcome::WouldRemove) => item["outcome"] = json!("would_remove"),
+                            Ok(Outcome::Removed) => item["outcome"] = json!("removed"),
+                            Ok(Outcome::Retained(reason)) => {
+                                item["outcome"] = json!("retained");
+                                item["reason"] = json!(reason);
                             }
-                            item["outcome"] = json!("retained");
-                            item["reason"] = json!(reason);
+                            Err(reason) => {
+                                item["outcome"] = json!("failed");
+                                item["reason"] = json!(reason);
+                                item["root_exists"] = json!(path.try_exists().ok());
+                            }
                         }
-                        Err(reason) => {
-                            classified_exit = 74;
-                            item["outcome"] = json!("failed");
-                            item["reason"] = json!(reason);
-                            item["root_exists"] = json!(path.try_exists().ok());
-                        }
-                    }
-                    results.push(item);
-                }
+                        (r, item, retained, failed)
+                    });
                 report["retained_ignored_repository"] =
                     json!(common.join("chrono-worktree-retained-files.git"));
                 report["items"] = json!(results);
                 report["classified_exit"] = json!(classified_exit);
-                if let Some(queue) = queue {
-                    coordinator.stable()?;
-                    let consumed = queue.finish(report, classified_exit == 0)?;
+                if let Some(consumed) = super::complete_round(
+                    queue,
+                    classified_exit,
+                    || coordinator.stable(),
+                    |queue, success| queue.finish(report, success),
+                )? {
                     report["requests_consumed"] = json!(consumed);
                     report["event"] = json!("worktree_maintenance");
                 }
-                if classified_exit != 0 {
-                    return Err("one or more requested worktrees retained".into());
-                }
-                Ok(())
+                super::round_result(classified_exit)
             },
         )
     }
 
+    // verus-boundary f91fa0a3c009ace20d7d45fdddde5e0de3c02c564a9bde9a29f8673ec5863f10 Decode bootstrap Git porcelain bytes through the native inventory parser.
     fn read_inventory(root: &Path) -> Result<Vec<Row>, String> {
         let inventory = crate::publication::bootstrap_git(
             root,
@@ -505,15 +1136,13 @@ mod native {
         crate::start::parse_inventory(std::str::from_utf8(&inventory).map_err(|e| e.to_string())?)
     }
 
+    // verus-boundary c5ae71fd4c47aa8b307ea7723a94264b29412fef544d5ec52eb09dcab5d61812 Bind the first native worktree row to physical_primary.
     pub(crate) fn primary_checkout(root: &Path) -> Result<String, String> {
         let rows = read_inventory(root)?;
-        let primary = rows
-            .first()
-            .and_then(|row| row.get("worktree"))
-            .ok_or("empty worktree inventory")?;
-        Ok(primary.clone())
+        super::physical_primary(rows.first().and_then(|row| row.get("worktree")).cloned())
     }
 
+    // verus-boundary c970775080ea8a3212484825d12c2449a60ef81e6ed8d63b61c42206984f6d89 Read and UTF-8 decode bootstrap Git stdout with replacement objects disabled.
     fn read_git(root: &Path, args: &[&str]) -> Result<String, String> {
         let mut command = vec!["--no-replace-objects"];
         command.extend_from_slice(args);
@@ -768,16 +1397,12 @@ mod native {
         }
     }
 
+    // verus-boundary e454c0a1d19f011f0c8c58510a84b27f4adf76a61601cbabcabff18a1026e526 Map native report fields through round_arguments and host_round_outcome to JSON streams.
     pub(crate) fn round_receipt(args: &[String]) -> crate::CliOutput {
         let result = (|| -> Result<Value, String> {
-            let [operation, option, root] = args else {
-                return Err("expected --host-root ROOT".into());
-            };
-            if operation != "host-maintenance" || option != "--host-root" {
-                return Err("expected --host-root ROOT".into());
-            }
+            let root = super::round_arguments(args)?;
             let primary = primary_checkout(Path::new(root))?;
-            run(&[operation.clone(), option.clone(), primary])
+            run(&[args[0].clone(), args[1].clone(), primary])
         })();
         match result {
             Ok(report) => {
@@ -944,6 +1569,7 @@ mod native {
     }
 
     impl Requests {
+        // verus-boundary 536f130fa2597f34fdafc4b24de35215467f921e82d901c2d91217a1077ab9ab Filter native directory names and lstat observations through event_name and event_candidate.
         fn open(root: &Path) -> Result<Self, String> {
             use std::os::unix::fs::MetadataExt;
             let directory = crate::document::no_symlink_parents(root, "requests")?;
@@ -955,11 +1581,11 @@ mod native {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !super::event_name(name.as_bytes()) {
                     continue;
                 }
                 let meta = entry.path().symlink_metadata().map_err(|e| e.to_string())?;
-                if meta.is_file() && meta.len() == 0 && meta.nlink() == 1 {
+                if super::event_candidate(meta.is_file(), meta.len(), meta.nlink()) {
                     markers.push((entry.path(), meta.dev(), meta.ino()));
                 }
             }
@@ -968,6 +1594,7 @@ mod native {
                 markers,
             })
         }
+        // verus-boundary aa8f682be9d7cb3b6b44c1f2601d67a0081847bc8194cb26dda4b14a961b796b Bind finish_events and event_pass to status file persistence, event_identity and unlink.
         fn finish(self, report: &Value, success: bool) -> Result<usize, String> {
             use std::os::unix::fs::MetadataExt;
             let publish = |consumed: usize| -> Result<(), String> {
@@ -982,24 +1609,33 @@ mod native {
                     .map_err(|e| e.to_string())?;
                 Ok(())
             };
-            publish(0)?;
-            if !success || self.markers.is_empty() {
-                return Ok(0);
-            }
-            for (path, dev, ino) in &self.markers {
-                let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
-                if meta.dev() != *dev || meta.ino() != *ino || !meta.is_file() || meta.len() != 0 {
-                    return Err("queued event identity changed".into());
-                }
-            }
-            for (path, _, _) in &self.markers {
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
-            }
-            publish(self.markers.len())?;
-            Ok(self.markers.len())
+            super::finish_events(
+                success,
+                self.markers.len(),
+                publish,
+                || {
+                    super::event_pass(&self.markers, |(path, dev, ino)| {
+                        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+                        super::event_identity(
+                            *dev,
+                            *ino,
+                            meta.dev(),
+                            meta.ino(),
+                            meta.is_file(),
+                            meta.len(),
+                        )
+                    })
+                },
+                || {
+                    super::event_pass(&self.markers, |(path, _, _)| {
+                        std::fs::remove_file(path).map_err(|e| e.to_string())
+                    })
+                },
+            )
         }
     }
 
+    // verus-boundary b04453c7a38595afcdd360af6429c22fda25ebc37488187fdfc6ef9b6f9c0259 Read the system clock and convert elapsed Unix time to whole seconds.
     fn now_seconds() -> Result<u64, String> {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1007,22 +1643,25 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    // verus-boundary 5cb991799dfed56f185ede7f2949389858d2d3f290d8921d0dc7bb5acd519ce2 Apply nested_path to native component and equality observations over Git rows.
     fn nested_checkout(rows: &[Row], path: &Path) -> bool {
         rows.iter().any(|row| {
             let other = Path::new(&row["worktree"]);
-            other != path && other.starts_with(path)
+            super::nested_path(other == path, other.starts_with(path))
         })
     }
 
+    // verus-boundary 8d3fdf7780f3b2603de9881b84e6a429bf03f7ea00c8c249d51d4f8c68504f19 Filter Git rows with linked_path using native caller and primary path equality.
     fn linked_checkouts<'a>(rows: &'a [Row], root: &Path, main: &Path) -> Vec<&'a Row> {
         rows.iter()
             .filter(|row| {
                 let path = Path::new(&row["worktree"]);
-                path != root && path != main
+                super::linked_path(path == root, path == main)
             })
             .collect()
     }
 
+    // verus-boundary 2c47424bcabf208ad4a518982cd6c70e3ba074a5d9f4c67581aeeb42b484a03f Bind full_oid and native path and row observations to exact_destination, exact_hits and exact_registration.
     pub fn select_exact<'a>(
         rows: &'a [Row],
         root: &Path,
@@ -1032,22 +1671,20 @@ mod native {
     ) -> Result<&'a Row, String> {
         crate::facts::full_oid(head)?;
         let target = Path::new(path);
-        if !target.is_absolute() || target == root || target == main {
-            return Err("expected an absolute path to a different linked checkout".into());
-        }
-        let mut matches = rows
-            .iter()
-            .filter(|row| row.get("worktree").is_some_and(|p| p == path));
-        let row = matches.next().ok_or("requested path is not registered")?;
-        if matches.next().is_some() || row.contains_key("prunable") || row.contains_key("locked") {
-            return Err("expected one live unlocked registration".into());
-        }
-        if row.get("HEAD").map(String::as_str) != Some(head) {
-            return Err("checkout no longer matches the confirmed HEAD".into());
-        }
-        Ok(row)
+        super::exact_destination(target.is_absolute(), target == root, target == main)?;
+        let (row, duplicate) =
+            super::exact_hits(rows, |row| row.get("worktree").is_some_and(|p| p == path));
+        super::exact_registration(
+            row,
+            duplicate,
+            row.is_some_and(|r| r.contains_key("prunable")),
+            row.is_some_and(|r| r.contains_key("locked")),
+            row.and_then(|r| r.get("HEAD")).map(String::as_str),
+            head,
+        )
     }
 
+    // verus-boundary 5c765fd8120e056a5f39f4a6e8a6f9078106f51a2aaad3b69faf6561fa0c2eb0 Bind whitespace, deduplication, native basename matches and JSON to linked_checkouts, name_batch and name_outcome.
     fn select<'a>(
         rows: &'a [Row],
         root: &Path,
@@ -1059,10 +1696,12 @@ mod native {
             return Ok(linked_checkouts(rows, root, main));
         };
         let mut seen = BTreeSet::new();
-        let mut targets = Vec::new();
-        let mut outcomes = Vec::new();
-        let mut first_exit = 0;
-        for name in names.split_whitespace().filter(|name| seen.insert(*name)) {
+        let names: Vec<_> = names
+            .split_whitespace()
+            .filter(|name| seen.insert(*name))
+            .collect();
+        let (targets, outcomes) = super::name_batch(names.len(), |i| {
+            let name = names[i];
             let matches: Vec<_> = rows
                 .iter()
                 .filter(|row| {
@@ -1070,99 +1709,77 @@ mod native {
                         .is_some_and(|p| Path::new(p).file_name().is_some_and(|v| v == name))
                 })
                 .collect();
-            let (code, outcome, path, reason) = match matches.as_slice() {
-                [] => (
-                    65,
-                    "not_found",
-                    None,
-                    "no registered worktree has this directory name".into(),
-                ),
-                [row] => {
-                    let path = Path::new(&row["worktree"]);
-                    if path == main {
-                        (
-                            67,
-                            "main_or_invoking_worktree",
-                            Some(path),
-                            "the main checkout cannot be removed".into(),
-                        )
-                    } else if path == root {
-                        (
-                            67,
-                            "main_or_invoking_worktree",
-                            Some(path),
-                            "the invoking checkout cannot be removed".into(),
-                        )
-                    } else {
-                        targets.push(*row);
-                        (
-                            0,
-                            "batch_refused",
-                            Some(path),
-                            "another name in the batch was refused".into(),
-                        )
-                    }
-                }
-                _ => {
-                    let paths = matches
-                        .iter()
-                        .map(|row| row["worktree"].as_str())
-                        .collect::<Vec<_>>();
-                    (
-                        66,
-                        "ambiguous",
-                        None,
-                        format!("matches multiple registered paths: {}", paths.join(", ")),
-                    )
-                }
+            let row = match matches.as_slice() {
+                [row] => Some(*row),
+                _ => None,
             };
-            first_exit = super::host_name_batch_exit(first_exit, code);
-            outcomes.push(json!({"name":name,"path":path,"outcome":outcome,"reason":reason}));
-        }
-        if seen.is_empty() {
-            first_exit = 64;
-        }
-        if first_exit != 0 {
-            report["classified_exit"] = json!(first_exit);
+            let path = row.map(|r| Path::new(&r["worktree"]));
+            let (code, outcome, message) =
+                super::name_outcome(matches.len(), path == Some(main), path == Some(root));
+            let target = row.filter(|_| code == 0).ok_or(code);
+            let reason = if code == 66 {
+                let paths = matches
+                    .iter()
+                    .map(|r| r["worktree"].as_str())
+                    .collect::<Vec<_>>();
+                format!("{message}{}", paths.join(", "))
+            } else {
+                message.to_string()
+            };
+            (
+                target,
+                json!({"name":name,"path":path,"outcome":outcome,"reason":reason}),
+            )
+        });
+        targets.map_err(|code| {
+            report["classified_exit"] = json!(code);
             report["items"] = json!(outcomes);
-            return Err("requested checkout names could not all be resolved".into());
-        }
-        Ok(targets)
+            "requested checkout names could not all be resolved".to_string()
+        })
     }
 
+    // verus-boundary 0d75605d314e2495ca38cd219363d6b015a8a4d402913fc7d458ebf6476de55c Bind the Git and filesystem observations to checkout_path, registration_pointer, attached_branch and registered_checkout.
     fn attached_identity(
         common: &Path,
         path: &Path,
         row: &Row,
         observe: impl FnOnce(&Path) -> Result<CheckoutIdentity, String>,
     ) -> Result<(CheckoutIdentity, bool), String> {
-        if path.canonicalize().map_err(|e| e.to_string())? != path {
-            return Err("checkout path changed".into());
-        }
+        super::checkout_path(
+            path.canonicalize().map_err(|e| e.to_string())? == path,
+            false,
+        )?;
         let id = observe(path)?;
         let pointer = path.join(".git");
-        if !pointer
-            .symlink_metadata()
-            .map_err(|e| e.to_string())?
-            .is_file()
-        {
-            return Err("linked checkout needs its physical registration pointer".into());
-        }
-        let backlink =
-            std::fs::read_to_string(id.metadata.join("gitdir")).map_err(|e| e.to_string())?;
-        if Path::new(backlink.trim_end_matches('\n')) != pointer {
-            return Err("checkout registration backlink changed".into());
-        }
-        let detached =
-            id.branch == "HEAD" && row.contains_key("detached") && !row.contains_key("branch");
-        if id.top.canonicalize().map_err(|e| e.to_string())? != path
-            || id.common.canonicalize().map_err(|e| e.to_string())? != common
-            || row.get("HEAD") != Some(&id.head)
-            || (!detached
-                && (!id.branch.starts_with("refs/heads/") || row.get("branch") != Some(&id.branch)))
-        {
-            return Err("worktree identity differs from registration".into());
-        }
+        super::registration_pointer(
+            pointer
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?
+                .is_file(),
+            || {
+                let backlink = std::fs::read_to_string(id.metadata.join("gitdir"))
+                    .map_err(|e| e.to_string())?;
+                Ok(Path::new(backlink.trim_end_matches('\n')) == pointer)
+            },
+        )?;
+        let detached = super::attached_branch(
+            &id.branch,
+            row.contains_key("detached"),
+            row.contains_key("branch"),
+        );
+        super::registered_checkout(
+            id.top.canonicalize().map_err(|e| e.to_string())? == path,
+            || {
+                id.common
+                    .canonicalize()
+                    .map(|p| p == common)
+                    .map_err(|e| e.to_string())
+            },
+            row.get("HEAD") == Some(&id.head),
+            detached,
+            id.branch.starts_with("refs/heads/"),
+            row.get("branch") == Some(&id.branch),
+        )?;
         Ok((id, detached))
     }
 
@@ -1170,6 +1787,7 @@ mod native {
 
     // Ownership leases exclude a running initializer. A stale marker for this
     // exact saved commit is the owner's explicit release of the attached branch.
+    // verus-boundary acc5d4f5574d61a3ab6236de4ba3387961aa7448769fe4c17b560781fd6075d7 Pass marker metadata, parsed bytes, OID and Git observations through pending_marker, release_marker, saved_base and saved_ancestry.
     fn allocation_released(
         r: &mut Runner,
         root: &Path,
@@ -1180,40 +1798,44 @@ mod native {
         named: bool,
     ) -> Result<bool, String> {
         let path = metadata.join(ALLOCATION_PENDING);
-        let file = match path.symlink_metadata() {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(e) => return Err(e.to_string()),
+        let Some(file) = super::pending_marker(
+            path.symlink_metadata()
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        else {
+            return Ok(true);
         };
-        let Some(branch) = branch.filter(|name| name.starts_with("refs/heads/")) else {
+        let Some(branch) = super::release_marker(
+            branch,
+            branch.is_some_and(|b| b.starts_with("refs/heads/")),
+            named,
+            file.is_file(),
+            branch.is_some_and(|b| file.len() == (b.len() + head.len() + 2) as u64),
+        ) else {
             return Ok(false);
         };
-        if !named || !file.is_file() || file.len() != (branch.len() + head.len() + 2) as u64 {
-            return Ok(false);
-        }
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let base = std::str::from_utf8(&bytes).ok().and_then(|text| {
             text.strip_prefix(branch)?
                 .strip_prefix('\n')?
                 .strip_suffix('\n')
         });
-        let Some(base) = base.filter(|oid| *oid != head && crate::facts::full_oid(oid).is_ok())
-        else {
+        let Some(base) = super::saved_base(
+            base,
+            head,
+            base.is_some_and(|b| crate::facts::full_oid(b).is_ok()),
+        ) else {
             return Ok(false);
         };
         let key = policy.stale_key(branch.trim_start_matches("refs/heads/"))?;
-        if crate::allocation::config_value(r, root, &key)?.as_deref() != Some(head) {
-            return Ok(false);
-        }
-        let ancestry = r.command(root, &["merge-base", "--is-ancestor", base, head])?;
-        match ancestry.exit_code {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(format!(
-                "cannot verify saved allocation ancestry: {}",
-                ancestry.stderr
-            )),
-        }
+        super::saved_ancestry(
+            crate::allocation::config_value(r, root, &key)?.as_deref(),
+            head,
+            || {
+                let ancestry = r.command(root, &["merge-base", "--is-ancestor", base, head])?;
+                Ok((ancestry.exit_code, ancestry.stderr))
+            },
+        )
     }
 
     fn remove(
@@ -1470,15 +2092,14 @@ mod native {
         registration_identity: (u64, u64),
     }
 
+    // verus-boundary 5817b416a2c668d7bd3e942ff3927d566ca9925039849c6b3f36eeed25ededfb Apply physical_directory to native symlink metadata and Unix identity fields.
     fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
         let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
-        if !meta.is_dir() {
-            return Err("expected physical checkout directory".into());
-        }
-        Ok((meta.dev(), meta.ino()))
+        super::physical_directory(meta.is_dir(), meta.dev(), meta.ino())
     }
 
     impl RemovalIntent {
+        // verus-boundary c64a92688044a2cc0dc34775f6f50488676b1f1e392260394cfbf00723252001 Copy native removal intent fields with both directory_identity observations.
         fn new(
             path: &Path,
             metadata: &Path,
@@ -1496,6 +2117,7 @@ mod native {
             })
         }
 
+        // verus-boundary aa0239ef3d01e851401caa14ce9367272045cc5da49acc560da2b9df1e0e6981 Serialize, sync and persist the intent via a temporary file beside its target.
         fn save(&self, metadata: &Path) -> Result<(), String> {
             let path = crate::document::no_symlink_parents(metadata, INTENT)?;
             let mut file = tempfile::NamedTempFile::new_in(metadata).map_err(|e| e.to_string())?;
@@ -1687,32 +2309,24 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary f906ce84b17756b95914227b443efc24a9106c6c2f49ec6f1baa06bf82ffc836 Bind native show-ref, conditional update-ref and symbolic-ref observations to prepare_retained and check_retained.
     fn retain_ref(r: &mut Runner, root: &Path, reference: &str, oid: &str) -> Result<(), String> {
         let exists = r.command(root, &["show-ref", "--verify", "--quiet", reference])?;
-        match exists.exit_code {
-            0 => (),
-            1 => {
-                r.git(
-                    root,
-                    &[
-                        "update-ref",
-                        "--no-deref",
-                        reference,
-                        oid,
-                        &"0".repeat(oid.len()),
-                    ],
-                )?;
-            }
-            _ => return Err("could not inspect retained ref".into()),
-        }
-        if r.command(root, &["symbolic-ref", "--quiet", reference])?
-            .exit_code
-            != 1
-            || r.oid(root, reference)? != oid
-        {
-            return Err("retention ref identity changed".into());
-        }
-        Ok(())
+        super::prepare_retained(exists.exit_code, || {
+            r.git(
+                root,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    reference,
+                    oid,
+                    &"0".repeat(oid.len()),
+                ],
+            )
+            .map(|_| ())
+        })?;
+        let symbolic = r.command(root, &["symbolic-ref", "--quiet", reference])?;
+        super::check_retained(symbolic.exit_code, oid, || r.oid(root, reference))
     }
 
     #[derive(Default)]
