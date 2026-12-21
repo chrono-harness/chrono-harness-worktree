@@ -146,6 +146,325 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scope_input_limits_and_pins_reject_before_decode() {
+    assert_eq!(
+        policy::bounded_input(false, 8, |_| panic!("non-file")).unwrap_err(),
+        "expected physical file"
+    );
+    assert_eq!(
+        policy::bounded_input(true, 2, |n| {
+            assert_eq!(n, 3);
+            Ok(vec![1, 2])
+        }),
+        Ok(vec![1, 2])
+    );
+    assert_eq!(
+        policy::bounded_input(true, 2, |_| Ok(vec![1, 2, 3])).unwrap_err(),
+        "scope input exceeds limit"
+    );
+    assert!(policy::pinned_scope::<(), _>(Some("old"), "new", || panic!("decode")).is_err());
+    assert_eq!(policy::pinned_scope(Some("new"), "new", || Ok(7)), Ok(7));
+    for status in [None, Some(""), Some("not-established"), Some("failed")] {
+        assert!(!policy::slot_result(status));
+    }
+    assert!(policy::slot_result(Some("retained")));
+    assert!(policy::baseline_result(false, None, None, None));
+    assert!(!policy::baseline_result(true, Some(0), None, Some(0)));
+    assert!(!policy::baseline_result(true, Some(1), Some(0), Some(0)));
+    assert!(policy::baseline_result(true, Some(0), Some(0), Some(1)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_rounds_visit_every_owner_and_keep_discovery_or_first_failure() {
+    for clean in [true, false] {
+        for stop in 0..=3 {
+            let (state, actions, ok) = policy::owner_rounds(10, clean, 3, |s, i| {
+                assert_eq!(s, i + 10);
+                (s + 1, s, i != stop)
+            });
+            assert_eq!(
+                (state, actions, ok),
+                (13, vec![10, 11, 12], clean && stop == 3)
+            );
+        }
+    }
+    assert_eq!(
+        policy::final_scan::<(), _>(0, true, || panic!("nothing ran")),
+        (None, true)
+    );
+    assert_eq!(policy::final_scan(1, true, || (3, false)), (Some(3), false));
+    assert_eq!(policy::final_scan(1, false, || (3, true)), (Some(3), false));
+    assert!(!policy::audited_round(
+        true,
+        true,
+        "maintained",
+        false,
+        "observed"
+    ));
+    assert!(!policy::audited_round(
+        true,
+        false,
+        "maintained",
+        true,
+        "observed"
+    ));
+    assert!(policy::audited_round(
+        true,
+        true,
+        "maintained",
+        true,
+        "observed"
+    ));
+    assert!(policy::scope_status(None).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_admission_binds_identity_before_launch_and_checks_the_original() {
+    use std::cell::Cell;
+    assert_eq!(
+        policy::owner_observation(false, false, None),
+        Some("owner outside scope")
+    );
+    assert_eq!(
+        policy::owner_observation(false, true, None),
+        Some("owner was not observed")
+    );
+    assert_eq!(
+        policy::owner_observation(true, false, Some((true, true, false))),
+        Some("owner identity differs from registration")
+    );
+    assert_eq!(
+        policy::same_owner(Ok::<_, ()>(false), || panic!("git id")),
+        Ok(false)
+    );
+    let marked = Cell::new(false);
+    assert_eq!(
+        policy::run_admitted::<(), (), _, _, _>(
+            Err("outside"),
+            || panic!("mark"),
+            |_| panic!("launch")
+        ),
+        Err("outside")
+    );
+    assert_eq!(
+        policy::run_admitted(
+            Ok(4),
+            || marked.set(true),
+            |cfg| {
+                assert!(marked.get());
+                assert_eq!(cfg, 4);
+                Err::<(), _>("offline")
+            }
+        ),
+        Err("offline")
+    );
+    assert_eq!(
+        policy::report_original::<(), _>(None, |_| panic!("read")).unwrap_err(),
+        "missing owner report path"
+    );
+    assert_eq!(
+        policy::report_original(Some("out"), |p| Ok((3, p != "out"))).unwrap_err(),
+        "owner report changed"
+    );
+    assert_eq!(
+        policy::report_original(Some("out"), |_| Ok((3, true))),
+        Ok(("out", 3))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scope_links_and_directory_traversal_preserve_failed_boundaries() {
+    use policy::Admission;
+    assert!(matches!(
+        policy::address_admission(false, true, Some(true)),
+        Admission::Outside
+    ));
+    assert!(matches!(
+        policy::address_admission(true, false, Some(false)),
+        Admission::Unverified
+    ));
+    assert!(matches!(
+        policy::address_admission(true, false, None),
+        Admission::Absent
+    ));
+    assert_eq!(
+        policy::absent_address(Err::<(), _>("absolute"), || panic!("stat")),
+        Err("absolute")
+    );
+    assert!(policy::registered_link(true, true, None, Some(true)));
+    assert!(!policy::registered_link(true, true, Some(false), None));
+    assert!(!policy::registered_link(true, false, None, Some(true)));
+    assert_eq!(
+        policy::enter_directory(2, 1, 257, || panic!("insert")),
+        Err("cross-volume boundary")
+    );
+    assert_eq!(
+        policy::enter_directory(1, 1, 257, || panic!("insert")),
+        Err("directory depth exceeded")
+    );
+    assert_eq!(policy::enter_directory(1, 1, 256, || false), Ok(false));
+    assert_eq!(
+        policy::pointer_step(0, true, false, |_| None, |_| panic!("push")),
+        Err("invalid Git pointer parent")
+    );
+    assert!(policy::registration_target(false, || panic!("common")).is_err());
+    assert_eq!(
+        policy::checked_subtree(Err("read"), || panic!("stable")),
+        Err("read")
+    );
+    assert_eq!(
+        policy::checked_subtree(Ok(12), || Err("changed")),
+        Err("changed")
+    );
+    assert_eq!(policy::file_charge(0, false, true, 512), (Some("link"), 0));
+    assert_eq!(policy::file_charge(1, false, true, 512), (None, 512));
+    assert_eq!(
+        policy::account_entry(7, Err("unreadable"), |e| assert_eq!(e, "unreadable")),
+        Ok(7)
+    );
+    assert_eq!(
+        policy::account_entry(u64::MAX, Ok::<_, ()>(1), |_| panic!("read")),
+        Err("byte count overflow")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_resources_use_detached_head_and_reject_unsafe_paths() {
+    use policy::Resource;
+    assert_eq!(policy::implicit_claim(1, 2, 3), (vec![], vec![1, 2, 3]));
+    assert_eq!(
+        policy::decode_claim::<(), _, _, _>("old", "actual", || "identity", || panic!("decode")),
+        Err("identity")
+    );
+    assert!(matches!(
+        policy::resource_kind("git:branch", true, false, false, false),
+        Resource::Head
+    ));
+    assert!(matches!(
+        policy::resource_kind("git:branch", false, true, false, false),
+        Resource::Branch
+    ));
+    assert!(matches!(
+        policy::resource_kind("git:branch", false, false, false, false),
+        Resource::DetachedError
+    ));
+    for part in ["", ".", "..", ".GiT"] {
+        assert!(!policy::checkout_component(
+            part,
+            part.eq_ignore_ascii_case(".git")
+        ));
+    }
+    assert!(policy::checkout_component("git", false));
+    assert_eq!(
+        policy::resolve_claim::<u8, _, _>(Err("read"), || panic!("writes")),
+        Err("read")
+    );
+    assert_eq!(policy::scope_required(1, || panic!("exists")), Ok(true));
+    assert_eq!(
+        policy::scope_required(0, || Err("lookup".into())),
+        Err("lookup".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_reaches_only_the_first_failing_operation() {
+    use std::cell::Cell;
+    for stop in 0..=5 {
+        let calls = Cell::new(0);
+        let step = |i| {
+            assert_eq!(calls.replace(i + 1), i);
+            if i == stop { Err(i) } else { Ok(()) }
+        };
+        let result = policy::publish_claim(
+            step(0),
+            || step(1),
+            || step(2),
+            || step(3),
+            || {
+                step(4)?;
+                Ok(17)
+            },
+        );
+        if stop == 5 {
+            assert_eq!(result, Ok(17));
+        } else {
+            assert_eq!(result, Err(stop));
+        }
+        assert_eq!(calls.get(), (stop + 1).min(5));
+    }
+    assert_eq!(policy::recover_staging(None, || panic!("remove")), Ok(()));
+    assert!(policy::recover_staging(Some(false), || panic!("wrong identity")).is_err());
+    assert_eq!(
+        policy::recover_staging(Some(true), || Err("remove".into())),
+        Err("remove".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn live_claims_do_not_expire_and_unstable_leases_prevent_unlink() {
+    assert_eq!(
+        policy::sweep_claim(
+            Ok(None::<u8>),
+            |_| panic!("stable"),
+            || panic!("unlink"),
+            || Err("conflict")
+        ),
+        Err("conflict")
+    );
+    assert_eq!(
+        policy::sweep_claim(
+            Ok(Some(7)),
+            |l| Err(*l),
+            || panic!("unlink"),
+            || panic!("conflict")
+        ),
+        Err(7)
+    );
+    assert_eq!(
+        policy::sweep_claim(
+            Ok(Some(7)),
+            |_| Ok(()),
+            || Ok::<_, ()>(()),
+            || panic!("conflict")
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::cleanup_claims(Ok(false), || panic!("lease"), |_: &u8| Err("sweep")),
+        Ok(0)
+    );
+    assert_eq!(
+        policy::cleanup_claims(Ok(true), || Ok(None::<u8>), |_| Err("sweep")),
+        Ok(0)
+    );
+    assert!(!policy::release_claim(
+        Some(1),
+        |_| None::<u8>,
+        |_| panic!("stable"),
+        || panic!("child still holds file")
+    ));
+    assert!(!policy::release_claim(
+        Some(1),
+        |_| Some(2),
+        |_| false,
+        || panic!("unstable")
+    ));
+    assert!(policy::release_claim(
+        Some(1),
+        |g| Some(g + 1),
+        |lease| *lease == 2,
+        || true
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn custody_replay_preserves_invalid_history_and_stops_on_the_first_broken_link() {
     assert_eq!(
         policy::cache_release(None::<u8>, |_| panic!("no receipt")),
