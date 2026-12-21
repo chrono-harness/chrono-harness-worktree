@@ -138,19 +138,24 @@ fn git_bytes<T,E>(code: i32, stdout: T, stderr: E) -> (out: Result<T,E>)
     ensures out == if code == 0 { Ok(stdout) } else { Err(stderr) },
 { if code == 0 { Ok(stdout) } else { Err(stderr) } }
 
+pub open spec fn bootstrap_seconds(timeout:Option<u64>) -> u64 {
+    match timeout { Some(n)=>n, None=>30u64 }
+}
+
 pub fn bootstrap_capture<T,E,F>(timeout:Option<u64>, run:F) -> (out:Result<T,E>)
     where F:FnOnce(u64)->Result<(i32,T,E),E>,
-    requires forall|n:u64| run.requires((n,)),
-    ensures ({
-        let seconds=match timeout { Some(n)=>n, None=>30u64 };
-        (out.is_err() && run.ensures((seconds,),Err(out->Err_0))) ||
-            (exists|code:i32,stdout:T,stderr:E| #[trigger] run.ensures((seconds,),Ok((code,stdout,stderr))) &&
-                out==if code==0 { Ok(stdout) } else { Err(stderr) })
-    }),
+    requires run.requires((bootstrap_seconds(timeout),)),
+    ensures exists|observed:Result<(i32,T,E),E>|
+        #[trigger] run.ensures((bootstrap_seconds(timeout),),observed) &&
+        out==match observed {
+            Err(error)=>Err(error),
+            Ok((code,stdout,stderr))=>if code==0 { Ok(stdout) } else { Err(stderr) },
+        },
 {
     let seconds=match timeout { Some(n)=>n, None=>30 };
-    let (code,stdout,stderr)=run(seconds)?;
-    assert(run.ensures((seconds,),Ok((code,stdout,stderr))));
+    let observed=run(seconds);
+    assert(run.ensures((bootstrap_seconds(timeout),),observed));
+    let (code,stdout,stderr)=observed?;
     git_bytes(code,stdout,stderr)
 }
 
