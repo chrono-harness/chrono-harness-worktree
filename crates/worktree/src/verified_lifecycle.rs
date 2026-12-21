@@ -216,6 +216,20 @@ pub use crate::automatic::migration::{
     adopted_policy_binding_error, checkout_migration_ready, policy_migration_decision,
     policy_state_conflict, policy_state_present, store_current_policy,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::operation_scopes::{
+    Resource, checkout_component, cleanup_claims, decode_claim, implicit_claim, publish_claim,
+    recover_staging, release_claim, resolve_claim, resource_kind, scope_required, sweep_claim,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::scope::{
+    Admission, absent_address, account_entry, address_admission, audited_round, baseline_result,
+    bounded_input, checked_subtree, enter_directory, file_charge, final_scan, owner_observation,
+    owner_rounds, pinned_scope, pointer_step, registered_link, registration_target,
+    report_original, run_admitted, same_owner, scope_status, slot_result,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::scope::{authorized_owner, owner_completed};
 #[cfg(not(verus_keep_ghost))]

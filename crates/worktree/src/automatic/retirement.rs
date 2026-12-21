@@ -654,7 +654,7 @@ pub(super) fn absent(path: &Path) -> Result<bool, String> {
     .map(|present| !present)
 }
 #[cfg(not(verus_keep_ghost))]
-struct Entries(fs::ReadDir);
+pub(super) struct Entries(pub(super) fs::ReadDir);
 #[cfg(not(verus_keep_ghost))]
 impl DirectoryRows<std::io::Result<fs::DirEntry>> for Entries {
     // verus-boundary 7a0a70bcc528e1705b47cb6e69a501d3a6004b16a05893d274d1e1401c77eb44 Expose one native read_dir entry or error in stream order. Finite enumeration is assumed.
