@@ -1,5 +1,9 @@
 //! 已声明的临时目录按整个分配回收；目录内的测试输入与捕获共用寿命。
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::super::super::facts::equal_bytes;
+#[cfg(not(verus_keep_ghost))]
+use crate::facts::equal_bytes;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -364,6 +368,25 @@ pub fn stage_retirement<R:FnOnce()->Result<bool,String>,W:FnOnce()->Result<(),St
     }
     if !record()? { return Err("allocation record changed before metadata retirement".to_string()); }
     publish()
+}
+
+pub fn publish_retired<P:FnOnce()->Result<(),String>,I:FnOnce()->Result<bool,String>>(
+    current:Result<Vec<u8>,String>, expected:&[u8], publish:P, identity:I)
+    -> (out:Result<bool,String>)
+    requires publish.requires(()), identity.requires(()),
+    ensures match current {
+        Err(e)=>out==Err(e),
+        Ok(bytes)=>if bytes@!=expected@ {
+            out.is_err() && out->Err_0@=="metadata disposal owner changed"@
+        } else {
+            (out.is_err() && publish.ensures((),Err(out->Err_0))) ||
+                (publish.ensures((),Ok(())) && identity.ensures((),out))
+        },
+    },
+{
+    if !equal_bytes(current?.as_slice(),expected) { return Err("metadata disposal owner changed".to_string()); }
+    publish()?;
+    identity()
 }
 
 pub fn finish_retirement<G,W:FnOnce()->Result<(),String>,A:FnOnce()->bool>(
@@ -1022,7 +1045,7 @@ fn empty_trash(store: &Store, inputs: &PolicyInputs, r: &mut Runner) -> Result<u
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2d4bf3b13256f6a2512c82e15876609e04e3c88f72b7e846a02cf46d957dbb24 Use retirement_ready, stage_retirement and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
+// verus-boundary 1a7dae4f0cd05e1a7f4caf8777c748c391d1a71d4f59571bef81a53bc900fa93 Use retirement_ready, stage_retirement, publish_retired and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
 fn retire(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -1080,15 +1103,17 @@ fn retire(
     held.stable()?;
     store.stable(object)?;
     gate.stable()?;
-    if fs::read(trash.join("owner.json")).map_err(|e| e.to_string())? != owner {
-        return Err("metadata disposal owner changed".into());
-    }
     let destination = trash.join(sha256(object.path.as_bytes()));
     // This atomic handoff moves every receipt and the held allocation lease.
     // Interrupted physical removal is recovered by the constant namespace owner.
-    crate::artifact_disposal::publish_entry(&metadata, &destination)?;
+    let same = publish_retired(
+        fs::read(trash.join("owner.json")).map_err(|e| e.to_string()),
+        &owner,
+        || crate::artifact_disposal::publish_entry(&metadata, &destination),
+        || Ok(directory_id(&destination)? == rolling.metadata_identity),
+    )?;
     finish_retirement(
-        directory_id(&destination)? == rolling.metadata_identity,
+        same,
         &mut store.object_guard,
         || fs::remove_dir_all(&destination).map_err(|e| e.to_string()),
         || matches!(fs::symlink_metadata(&destination),Err(e) if e.kind()==std::io::ErrorKind::NotFound),

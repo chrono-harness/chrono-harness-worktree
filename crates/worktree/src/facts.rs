@@ -155,6 +155,56 @@ fn literal_component(part:&str) -> (ok:bool)
     ensures ok==(part@.len()!=0 && part@!="."@ && part@!=".."@),
 { !part.is_empty() && part!="." && part!=".." }
 
+fn exclude_directory<'a,R:FnOnce(&'a str)->bool,C:FnOnce(&'a str)->bool>(
+    directory:Option<&'a str>, relative:R, components:C) -> (ok:bool)
+    requires forall|s:&'a str| relative.requires((s,)) && components.requires((s,)),
+    ensures match directory {
+        None=>!ok,
+        Some(s)=>if ok { relative.ensures((s,),true) && components.ensures((s,),true) }
+            else { relative.ensures((s,),false) ||
+                (relative.ensures((s,),true) && components.ensures((s,),false)) },
+    },
+{
+    let Some(path)=directory else {return false;};
+    relative(path) && components(path)
+}
+
+#[verifier::prophetic]
+spec fn excluded<'a,F:Fn(&'a str)->Option<String>>(paths:Seq<&'a str>,n:nat,
+    render:F,patterns:Seq<String>) -> bool
+    decreases n,
+{
+    if n==0 { patterns.len()==0 } else {
+        let path=paths[n-1];
+        (render.ensures((path,),None) && excluded(paths,(n-1) as nat,render,patterns)) ||
+        (patterns.len()>0 && render.ensures((path,),Some(patterns.last())) &&
+            excluded(paths,(n-1) as nat,render,patterns.drop_last()))
+    }
+}
+
+fn exclusion_patterns<'a,F:Fn(&'a str)->Option<String>>(paths:&[&'a str], render:F)
+    -> (patterns:Vec<String>)
+    requires forall|s:&'a str| render.requires((s,)),
+    ensures excluded(paths@,paths@.len(),render,patterns@),
+{
+    let mut patterns=Vec::new();
+    let mut i=0usize;
+    while i<paths.len()
+        invariant i<=paths.len(), excluded(paths@,i as nat,render,patterns@),
+            forall|s:&'a str| render.requires((s,)),
+        decreases paths.len()-i,
+    {
+        let ghost prev=patterns@;
+        if let Some(pattern)=render(paths[i]) {
+            patterns.push(pattern);
+            assert(patterns@.drop_last() =~= prev);
+        }
+        assert(excluded(paths@,(i+1) as nat,render,patterns@));
+        i+=1;
+    }
+    patterns
+}
+
 fn sibling(parent:bool, root:bool, name:&[u8]) -> (keep:bool)
     ensures keep==(parent && !root && name.len()>=13 && name@.take(8)=="filemap.".spec_bytes()
         && name@.skip(name.len() as int-5)==".json".spec_bytes()),
@@ -583,16 +633,16 @@ pub(crate) fn artifact_directories(config: &Value) -> Result<Vec<&str>, String> 
     .collect()
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75b9da0dbef484d0463888b883cc7b5fc7689a558d7e279366ea9d8be74a1098 Use native suffix splitting, relative_path and literal_component before formatting literal Git exclusions.
+// verus-boundary 7aca7ece05f4f090c498af8bb3ef08d1b7138b209814ecb79d204567b0c2173b Bind exclusion_patterns and exclude_directory to native suffix splitting, relative_path, component iteration and literal Git formatting.
 pub(crate) fn artifact_exclusions(artifacts: &[&str]) -> Vec<String> {
-    artifacts
-        .iter()
-        .filter_map(|prefix| {
-            let path = prefix.strip_suffix('/')?;
-            (relative_path(path).is_ok() && path.split('/').all(literal_component))
-                .then(|| format!(":(top,exclude,literal){prefix}"))
-        })
-        .collect()
+    exclusion_patterns(artifacts, |prefix| {
+        exclude_directory(
+            prefix.strip_suffix('/'),
+            |s| relative_path(s).is_ok(),
+            |s| s.split('/').all(literal_component),
+        )
+        .then(|| format!(":(top,exclude,literal){prefix}"))
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq, Eq)]
