@@ -119,8 +119,11 @@ pub(crate) mod maintenance_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::maintenance::{
-    guarded_unlock, reach_commit, recovery_index, registration_conflict, report_field,
-    retention_count, retention_proof,
+    CleanupStep, checkout_effects, cleanup_steps, delete_matching_ref, detached_cleanup,
+    discard_directory, explicit_binding, fetch_absence, guarded_unlock, joined_effect,
+    maintenance_artifacts, maintenance_option, maintenance_status, reach_commit, receipt_digest,
+    recovery_index, registration_conflict, report_field, resume_publication, retention_count,
+    retention_proof, stable_inputs, start_context, target_present,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};

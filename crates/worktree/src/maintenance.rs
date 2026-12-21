@@ -174,6 +174,290 @@ pub fn registration_conflict(inside: bool, contains: bool, detached: bool, branc
 {
     inside || contains || (!detached && branch)
 }
+
+pub fn explicit_binding(schema: &str, digest: bool, path: bool, branch: bool, head: bool,
+    base: bool, retained_ref: bool, retained_commit: bool, removed: bool) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-worktree-maintenance/v1"@ && digest && path && branch
+        && head && base && retained_ref && retained_commit && removed),
+{
+    schema == "chrono-worktree-maintenance/v1" && digest && path && branch && head && base
+        && retained_ref && retained_commit && removed
+}
+
+pub fn maintenance_option<F: FnOnce() -> bool>(key: &str, value: &str, insert: F)
+    -> (ok: bool)
+    requires insert.requires(()),
+    ensures if (key@ == "--host-root"@ || key@ == "--config"@ || key@ == "--plan"@)
+        && value@ != ""@ { insert.ensures((),ok) } else { !ok },
+{
+    (key == "--host-root" || key == "--config" || key == "--plan") && value != "" && insert()
+}
+
+pub fn receipt_digest(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() == 64 && forall|i: int| 0 <= i < bytes.len() ==>
+        (facts::lowercase_hex(#[trigger] bytes@[i]) || 65 <= bytes@[i] <= 70)),
+{
+    if bytes.len() != 64 { return false; }
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len() == 64,
+            forall|j: int| 0 <= j < i ==>
+                (facts::lowercase_hex(#[trigger] bytes@[j]) || 65 <= bytes@[j] <= 70),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if !facts::is_lowercase_hex(b) && !(65 <= b && b <= 70) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn maintenance_status(schema: &str, command: &str, operation: &str)
+    -> (out: Result<&'static str, &'static str>)
+    ensures out == if schema@ != "chrono-worktree-maintenance/v1"@ || command@ != operation@ {
+            Err("maintenance schema or operation mismatch")
+        } else if operation@ == "resume-start"@ { Ok("created") }
+        else if operation@ == "inspect-rebind"@ { Ok("observed") }
+        else if operation@ == "rebind"@ || operation@ == "resume-rebind"@ { Ok("rebound") }
+        else if operation@ == "recover"@ || operation@ == "recover-interrupted"@ ||
+            operation@ == "reconcile-cleanup"@ { Ok("recovered") }
+        else { Ok("cleaned") },
+{
+    if schema != "chrono-worktree-maintenance/v1" || command != operation {
+        return Err("maintenance schema or operation mismatch");
+    }
+    if operation == "resume-start" { Ok("created") }
+    else if operation == "inspect-rebind" { Ok("observed") }
+    else if operation == "rebind" || operation == "resume-rebind" { Ok("rebound") }
+    else if operation == "recover" || operation == "recover-interrupted" ||
+        operation == "reconcile-cleanup" { Ok("recovered") }
+    else { Ok("cleaned") }
+}
+
+pub fn resume_publication(operation: &str, status: Option<&str>) -> (publish: bool)
+    ensures publish == (operation@ == "resume-start"@ && status.is_some() && status.unwrap()@ == "created"@),
+{
+    operation == "resume-start" && facts::identity_text(status,"created")
+}
+
+pub fn discard_directory<F: FnOnce() -> bool>(path: &[u8], unique: F) -> (valid: bool)
+    requires unique.requires(()),
+    ensures if path.len()>0 && path@.last()==47u8 {unique.ensures((),valid)} else {!valid},
+{
+    !path.is_empty() && path[path.len()-1] == 47u8 && unique()
+}
+
+pub fn maintenance_artifacts(count: Result<usize,String>) -> (out: Result<(),String>)
+    ensures match count {
+        Err(e) => out == Err(e),
+        Ok(n) => if n == 0 { out == Ok(()) }
+            else { out.is_err() && out->Err_0@ == "maintenance input/output lacks a registered artifact owner"@ },
+    },
+{
+    if count? != 0 { return Err("maintenance input/output lacks a registered artifact owner".to_string()); }
+    Ok(())
+}
+
+pub fn start_context(destination: bool, branch: bool, context: bool) -> (valid: bool)
+    ensures valid == (destination && branch && context),
+{
+    destination && branch && context
+}
+
+pub fn joined_effect(root: bool, success: bool, no_failure: bool, joined: bool, argv: bool)
+    -> (valid: bool)
+    ensures valid == (root && success && no_failure && joined && argv),
+{
+    root && success && no_failure && joined && argv
+}
+
+/// A successful unlock must follow the first completed add in this receipt.
+pub fn checkout_effects<F: Fn(usize, bool) -> bool>(count: usize, effect: F) -> (done: bool)
+    requires forall|i:usize, unlock:bool| i<count ==> effect.requires((i,unlock)),
+    ensures if done {
+        exists|a:usize,u:usize| a<u<count && #[trigger] effect.ensures((a,false),true)
+            && #[trigger] effect.ensures((u,true),true)
+    } else {
+        (forall|i:usize| i<count ==> #[trigger] effect.ensures((i,false),false)) ||
+        (exists|a:usize| a<count && #[trigger] effect.ensures((a,false),true)
+            && (forall|i:usize| i<a ==> #[trigger] effect.ensures((i,false),false))
+            && (forall|i:usize| a<i<count ==> #[trigger] effect.ensures((i,true),false)))
+    },
+{
+    let mut i = 0usize;
+    while i<count
+        invariant i<=count, forall|k:usize,b:bool| k<count ==> effect.requires((k,b)),
+            forall|k:usize| k<i ==> #[trigger] effect.ensures((k,false),false),
+        decreases count-i,
+    {
+        if effect(i,false) {
+            let mut u = i+1;
+            while u<count
+                invariant i<u<=count, effect.ensures((i,false),true),
+                    forall|k:usize,b:bool| k<count ==> effect.requires((k,b)),
+                    forall|k:usize| k<i ==> #[trigger] effect.ensures((k,false),false),
+                    forall|k:usize| i<k<u ==> #[trigger] effect.ensures((k,true),false),
+                decreases count-u,
+            {
+                if effect(u,true) { return true; }
+                u += 1;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn detached_cleanup(branch: &str, kind: &str) -> (out: Result<bool,&'static str>)
+    ensures out == if branch@ != "HEAD"@ { Ok(false) }
+        else if kind@ == "import"@ { Ok(true) }
+        else { Err("detached cleanup requires explicit current enrollment") },
+{
+    if branch != "HEAD" { return Ok(false); }
+    if kind != "import" { return Err("detached cleanup requires explicit current enrollment"); }
+    Ok(true)
+}
+
+pub fn target_present(read: Result<(),(bool,String)>, retry: bool) -> (out: Result<bool,String>)
+    ensures out == match read {
+        Ok(()) => Ok(true),
+        Err((missing,e)) => if missing && retry { Ok(false) } else { Err(e) },
+    },
+{
+    match read {
+        Ok(()) => Ok(true),
+        Err((missing,e)) => if missing && retry { Ok(false) } else { Err(e) },
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum CleanupStep {
+    Guard, Lock, LockedIdentity, Saved, Source, Dispose, Unlock,
+    UnlockedIdentity, Remove, Absent,
+}
+
+pub open spec fn cleanup_order() -> Seq<CleanupStep> {
+    seq![
+        CleanupStep::Guard, CleanupStep::Lock, CleanupStep::LockedIdentity,
+        CleanupStep::Saved, CleanupStep::Source, CleanupStep::Dispose,
+        CleanupStep::Source, CleanupStep::Saved, CleanupStep::Unlock,
+        CleanupStep::UnlockedIdentity, CleanupStep::Saved, CleanupStep::Source,
+        CleanupStep::Guard, CleanupStep::Remove, CleanupStep::Absent,
+    ]
+}
+
+#[verifier::prophetic]
+pub open spec fn cleanup_prefix<S,E,F: Fn(S,CleanupStep) -> Result<S,E>>(
+    initial: S, visit:F, states: Seq<S>, n:usize,
+) -> bool {
+    states.len() == n + 1 && states[0] == initial && n <= cleanup_order().len() &&
+        forall|j:usize| j<n ==> #[trigger] visit.ensures(
+            (states[j as int],cleanup_order()[j as int]),Ok(states[j as int+1]))
+}
+
+/// A failed check ends the sequence before the next effect.
+pub fn cleanup_steps<S,E,F: Fn(S,CleanupStep) -> Result<S,E>>(initial: S, visit: F)
+    -> (out: Result<(),E>)
+    requires forall|s:S,step:CleanupStep| visit.requires((s,step)),
+    ensures match out {
+        Ok(()) => exists|states:Seq<S>| #[trigger] cleanup_prefix(initial,visit,states,15),
+        Err(e) => exists|states:Seq<S>,i:usize| i<15 &&
+            #[trigger] cleanup_prefix(initial,visit,states,i) &&
+            visit.ensures((states[i as int],cleanup_order()[i as int]),Err(e)),
+    },
+{
+    let steps = [
+        CleanupStep::Guard, CleanupStep::Lock, CleanupStep::LockedIdentity,
+        CleanupStep::Saved, CleanupStep::Source, CleanupStep::Dispose,
+        CleanupStep::Source, CleanupStep::Saved, CleanupStep::Unlock,
+        CleanupStep::UnlockedIdentity, CleanupStep::Saved, CleanupStep::Source,
+        CleanupStep::Guard, CleanupStep::Remove, CleanupStep::Absent,
+    ];
+    assert(steps@ =~= cleanup_order());
+    let ghost mut states = seq![initial];
+    let mut current = initial;
+    let mut i = 0usize;
+    while i < steps.len()
+        invariant
+            steps@ == cleanup_order(), steps.len() == 15, i <= 15,
+            forall|s:S,step:CleanupStep| visit.requires((s,step)),
+            cleanup_prefix(initial,visit,states,i), current == states[i as int],
+        decreases 15 - i,
+    {
+        match visit(current, steps[i]) {
+            Err(e) => return Err(e),
+            Ok(next) => {
+                proof {
+                    let old_states = states;
+                    states = states.push(next);
+                    assert forall|j:usize| j<=i implies #[trigger] visit.ensures(
+                        (states[j as int],cleanup_order()[j as int]),Ok(states[j as int+1])) by {
+                        if j < i {
+                            assert(visit.ensures((old_states[j as int],cleanup_order()[j as int]),
+                                Ok(old_states[j as int+1])));
+                        }
+                    }
+                }
+                current = next;
+            },
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Compare the live object before calling the guard. Verify deletion before
+/// a caller can publish success. Keep all callback errors intact.
+pub fn delete_matching_ref<S, G, D, A>(state: S, actual: &str, expected: &str,
+    changed: &'static str, guard: G, delete: D, absent: A) -> (out: Result<S,String>)
+    where G: FnOnce(S) -> Result<S,String>, D: FnOnce(S) -> Result<S,String>,
+        A: FnOnce(S) -> Result<S,String>,
+    requires guard.requires((state,)),
+        forall|s:S| delete.requires((s,)) && absent.requires((s,)),
+    ensures if actual@ != expected@ { out.is_err() && out->Err_0@ == changed@ }
+        else { (out.is_err() && guard.ensures((state,),out)) ||
+            (exists|g:S| #[trigger] guard.ensures((state,),Ok(g)) &&
+                ((out.is_err() && delete.ensures((g,),out)) ||
+                (exists|d:S| #[trigger] delete.ensures((g,),Ok(d)) && absent.ensures((d,),out)))) },
+{
+    if actual != expected { return Err(changed.to_string()); }
+    let guarded = guard(state)?;
+    let removed = delete(guarded)?;
+    absent(removed)
+}
+
+pub fn fetch_absence<F: FnOnce() -> Result<i32,String>>(lookup: i32, symbolic: F)
+    -> (out: Result<bool,String>)
+    requires symbolic.requires(()),
+    ensures if lookup != 1 { out == Ok(false) } else { match out {
+        Err(e) => symbolic.ensures((),Err(e)),
+        Ok(ok) => exists|code:i32| #[trigger] symbolic.ensures((),Ok(code)) && ok == (code == 1),
+    }},
+{
+    if !fetch_ref_absent(lookup) { return Ok(false); }
+    Ok(direct_reference(symbolic()?))
+}
+
+pub fn stable_inputs<F: FnOnce() -> Result<Vec<u8>,String>>(first: Result<Vec<u8>,String>,
+    expected: &[u8], second: F, original: &[u8], reason: &'static str) -> (out: Result<(),String>)
+    requires second.requires(()),
+    ensures match first {
+        Err(e) => out == Err(e),
+        Ok(a) => if a@ != expected@ { out.is_err() && out->Err_0@ == reason@ }
+            else { (out.is_err() && second.ensures((),Err(out->Err_0))) ||
+                (exists|b:Vec<u8>| #[trigger] second.ensures((),Ok(b)) &&
+                    if b@ == original@ { out == Ok(()) }
+                    else { out.is_err() && out->Err_0@ == reason@ }) },
+    },
+{
+    if !unchanged_report(first?.as_slice(), expected) ||
+        !unchanged_report(second()?.as_slice(), original) {
+        return Err(reason.to_string());
+    }
+    Ok(())
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -320,6 +604,7 @@ pub(crate) enum Retention {
 
 /// Validate the producer's saved plan against its reported cleanup effect.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e39f493b62099515e7fd1f8a318df733fb74cba308edf8dcc2f9902e9f97252 Decode the original cleanup bytes and bind explicit_binding to the observed report fields and plan digest.
 pub(crate) fn explicit_plan(root: &Path, report: &Value) -> Result<(), String> {
     let plan = &report["maintenance_plan"];
     let bytes: Vec<u8> =
@@ -337,35 +622,36 @@ pub(crate) fn explicit_plan(root: &Path, report: &Value) -> Result<(), String> {
     else {
         return Err("original plan does not authorize explicit cleanup".into());
     };
-    if schema != "chrono-worktree-maintenance/v1"
-        || plan["sha256"] != sha256(&bytes)
-        || value!(root.join(path)) != report["destination"]
-        || report["branch_ref"] != branch
-        || report["head"] != head
-        || report["base"] != head
-        || report["retained_ref"] != retained_ref
-        || report["retained_commit"] != retained_commit
-        || report["branch_removed"] != remove_branch
-    {
+    if !explicit_binding(
+        &schema,
+        plan["sha256"] == sha256(&bytes),
+        value!(root.join(path)) == report["destination"],
+        report["branch_ref"] == branch,
+        report["head"] == head,
+        report["base"] == head,
+        report["retained_ref"] == retained_ref,
+        report["retained_commit"] == retained_commit,
+        report["branch_removed"] == remove_branch,
+    ) {
         return Err("explicit cleanup result differs from its original plan".into());
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5798cd0de619afb2d787310bc1cae449e8734b82e412590bbb51dd79150e55c6 Use maintenance_option, receipt_digest, maintenance_status, stable_inputs and resume_publication for native plan dispatch, policy reads and report effects.
 pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if args.len() != 7 {
         return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
     }
-    let mut values = BTreeMap::new();
-    for pair in args[1..].chunks_exact(2) {
-        if !["--host-root", "--config", "--plan"].contains(&pair[0].as_str())
-            || pair[1].is_empty()
-            || values.insert(pair[0].as_str(), pair[1].as_str()).is_some()
-        {
-            return Err("unknown, repeated or empty maintenance argument".into());
+    let values = crate::verified_lifecycle::replay_entries(BTreeMap::new(), 3, |mut values, i| {
+        let key = args[1 + i * 2].as_str();
+        let value = args[2 + i * 2].as_str();
+        if !maintenance_option(key, value, || values.insert(key, value).is_none()) {
+            return Err("unknown, repeated or empty maintenance argument".to_string());
         }
-    }
+        Ok(values)
+    })?;
     let root = fs::canonicalize(values["--host-root"]).map_err(|e| e.to_string())?;
     let config_path = values["--config"];
     let plan_path = values["--plan"];
@@ -382,7 +668,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             intent,
             ..
         } => {
-            if intent.sha256.len() != 64 || !intent.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !receipt_digest(intent.sha256.as_bytes()) {
                 return Err("invalid rebind intent digest".into());
             }
             (schema, "resume-rebind", head)
@@ -404,8 +690,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             receipt,
         } => {
             facts::full_oid(index_tree)?;
-            if receipt.sha256.len() != 64 || !receipt.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if !receipt_digest(receipt.sha256.as_bytes()) {
                 return Err("invalid original receipt digest".into());
             }
             (schema, "recover", head)
@@ -418,7 +703,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             ..
         } => {
             facts::full_oid(index_tree)?;
-            if intent.sha256.len() != 64 || !intent.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !receipt_digest(intent.sha256.as_bytes()) {
                 return Err("invalid recovery intent digest".into());
             }
             (schema, "recover-interrupted", head)
@@ -431,13 +716,18 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             ..
         } => {
             facts::full_oid(retained_commit)?;
-            let mut seen = BTreeSet::new();
-            for path in discard_artifacts {
-                if !path.ends_with('/') || !seen.insert(path) {
-                    return Err("invalid or duplicate artifact directory".into());
-                }
-                relative_path(path.trim_end_matches('/'))?;
-            }
+            crate::verified_lifecycle::recover_entries(
+                BTreeSet::new(),
+                discard_artifacts.len(),
+                |mut seen, i| {
+                    let path = &discard_artifacts[i];
+                    if !discard_directory(path.as_bytes(), || seen.insert(path)) {
+                        return Err("invalid or duplicate artifact directory".to_string());
+                    }
+                    relative_path(path.trim_end_matches('/'))?;
+                    Ok(seen)
+                },
+            )?;
             (schema, "cleanup", head)
         }
         Plan::ReconcileCleanup {
@@ -462,8 +752,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             ..
         } => {
             facts::full_oid(retained_commit)?;
-            if receipt.sha256.len() != 64 || !receipt.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if !receipt_digest(receipt.sha256.as_bytes()) {
                 return Err("invalid original receipt digest".into());
             }
             (schema, "cleanup-fetch", head)
@@ -476,16 +765,14 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             ..
         } => {
             facts::full_oid(retained_commit)?;
-            if intent.sha256.len() != 64 || !intent.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !receipt_digest(intent.sha256.as_bytes()) {
                 return Err("invalid fetch intent digest".into());
             }
             (schema, "cleanup-fetch-interrupted", head)
         }
     };
     facts::full_oid(head)?;
-    if schema != "chrono-worktree-maintenance/v1" || args[0] != operation {
-        return Err("maintenance schema or operation mismatch".into());
-    }
+    let status = maintenance_status(schema, &args[0], operation)?;
     let origin = config.check_inputs.clone();
     let mut resume_lease = None;
     let mut explicit = None;
@@ -495,20 +782,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         config,
         &config_bytes,
         operation,
-        if operation == "resume-start" {
-            "created"
-        } else if operation == "inspect-rebind" {
-            "observed"
-        } else if matches!(operation, "rebind" | "resume-rebind") {
-            "rebound"
-        } else if matches!(
-            operation,
-            "recover" | "recover-interrupted" | "reconcile-cleanup"
-        ) {
-            "recovered"
-        } else {
-            "cleaned"
-        },
+        status,
         |r, token, report| {
             if matches!(operation, "cleanup-fetch" | "cleanup-fetch-interrupted") {
                 report["fetch_ref_removal"] = value!("not-attempted");
@@ -531,11 +805,11 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             let host_config = r.config.host_config.clone();
             let (registrations, digest) =
                 start::registrations(r, &root, &source_head, &host_config)?;
-            if !registrations.filemap()["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["path"] == config_path)
+            let files = registrations.filemap()["files"].as_array().unwrap();
+            if crate::automatic::producer::loaded_index(files.len(), |i| {
+                files[i]["path"] == config_path
+            })
+            .is_none()
             {
                 return Err("maintenance policy is not registered in FILEMAP".into());
             }
@@ -617,12 +891,13 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                     allow_absent_ref,
                 }
                 .execute(r, &root, &registrations, report, || {
-                    if state_bytes(&root, plan_path)? != bytes
-                        || crate::configuration(&root, config_path)?.1 != config_bytes
-                    {
-                        return Err("remote cleanup plan or policy changed".into());
-                    }
-                    Ok(())
+                    stable_inputs(
+                        state_bytes(&root, plan_path),
+                        &bytes,
+                        || Ok(crate::configuration(&root, config_path)?.1),
+                        &config_bytes,
+                        "remote cleanup plan or policy changed",
+                    )
                 }),
                 Plan::ResumeStart {
                     receipt,
@@ -644,11 +919,13 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                     let base = field(&original, "base")?;
                     identity(r, &root, &path, &branch, &head, None)?;
                     r.git(&path, &["merge-base", "--is-ancestor", base, &head])?;
-                    if state_bytes(&root, &receipt.path)? != original_bytes
-                        || state_bytes(&root, plan_path)? != bytes
-                    {
-                        return Err("start receipt or recovery plan changed".into());
-                    }
+                    stable_inputs(
+                        state_bytes(&root, &receipt.path),
+                        &original_bytes,
+                        || state_bytes(&root, plan_path),
+                        &bytes,
+                        "start receipt or recovery plan changed",
+                    )?;
                     resume_lease = crate::automatic::resume_start(
                         r,
                         &root,
@@ -660,7 +937,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                         report,
                     )?;
                     identity(r, &root, &path, &branch, &head, None)?;
-                    for name in [
+                    let fields = [
                         "base",
                         "base_tree",
                         "branch_ref",
@@ -668,9 +945,16 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                         "context",
                         "creation_kind",
                         "destination",
-                    ] {
-                        report[name] = original[name].clone();
-                    }
+                    ];
+                    crate::automatic::inventory::inventory_pass(
+                        &mut *report,
+                        fields.len(),
+                        |report, i| {
+                            let name = fields[i];
+                            report[name] = original[name].clone();
+                            report
+                        },
+                    );
                     report["reconciled_head"] = value!(head);
                     Ok(())
                 }
@@ -848,7 +1132,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             }
         },
     )?;
-    if operation == "resume-start" && result["status"] == "created" {
+    if resume_publication(operation, result["status"].as_str()) {
         if let Some(crate::check_inputs::Policy::Full(policy)) = origin {
             crate::check_inputs::publish_resumed_origin(&root, &result, &policy)?;
         }
@@ -861,6 +1145,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3bec1817665fe5dfb609587cc2b14f66100ac98c8d788900e6be296bf8d2a1a1 Supply the actual Git argv, process completion and checkout context to checkout_effects, joined_effect and start_context.
 pub fn verify_completed_checkout(
     original: &Value,
     path: &Path,
@@ -870,27 +1155,18 @@ pub fn verify_completed_checkout(
     facts::full_oid(base)?;
     let started = field(original, "branch_started_at")?;
     let token = field(original, "lock_reason")?;
-    if original["destination"] != value!(path)
-        || original["branch_ref"] != branch
-        || original["context"]
-            != value!({"base":base, "candidate":base, "dev_tip":base, "fork_point":base,
-            "branch_ref":branch, "branch_started_at":started})
-    {
+    if !start_context(
+        original["destination"] == value!(path),
+        original["branch_ref"] == branch,
+        original["context"]
+            == value!({"base":base, "candidate":base, "dev_tip":base, "fork_point":base,
+            "branch_ref":branch, "branch_started_at":started}),
+    ) {
         return Err("start receipt does not bind the requested checkout and birth context".into());
     }
     let processes = original["processes"]
         .as_array()
         .ok_or("missing start processes")?;
-    let mut joined = processes
-        .iter()
-        .filter(|row| {
-            let process = &row["process"];
-            row["root"] == original["source_root"]
-                && process["exit_code"] == 0
-                && process["failure"].is_null()
-                && process["owned_work_joined"] == true
-        })
-        .map(|row| &row["argv"]);
     let add = value!([
         "--no-replace-objects",
         "worktree",
@@ -906,29 +1182,40 @@ pub fn verify_completed_checkout(
         base
     ]);
     let unlock = value!(["--no-replace-objects", "worktree", "unlock", path]);
-    if !joined.any(|argv| argv == &add) || !joined.any(|argv| argv == &unlock) {
+    if !checkout_effects(processes.len(), |i, releasing| {
+        let row = &processes[i];
+        let process = &row["process"];
+        joined_effect(
+            row["root"] == original["source_root"],
+            process["exit_code"] == 0,
+            process["failure"].is_null(),
+            process["owned_work_joined"] == true,
+            &row["argv"] == if releasing { &unlock } else { &add },
+        )
+    }) {
         return Err("start receipt has no completed Git creation and unlock".into());
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 604b729a230810e20431d4d69d791649dd6d76b7a0190d7dd63836c0268f9732 Pass native registry lookup results and errors to maintenance_artifacts.
 pub(crate) fn artifacts(registrations: &Registrations, paths: &[&str]) -> Result<(), String> {
     let paths: Vec<_> = paths.iter().map(|p| (*p).to_string()).collect();
-    if !registrations
-        .client
-        .nonartifact_paths(registrations.config(), &paths)?
-        .is_empty()
-    {
-        return Err("maintenance input/output lacks a registered artifact owner".into());
-    }
-    Ok(())
+    maintenance_artifacts(
+        registrations
+            .client
+            .nonartifact_paths(registrations.config(), &paths)
+            .map(|missing| missing.len()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ffd62bbf5d5a6b1b9864ff40323f6fa877759a33d87ebef1410bd619ace51b9a Resolve the Git output against the physical root using the native filesystem canonicalizer.
 fn physical(r: &mut Runner, root: &Path, args: &[&str]) -> Result<PathBuf, String> {
     let path = r.text(root, args)?;
     fs::canonicalize(root.join(path.trim())).map_err(|e| e.to_string())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7f585378366ec626e84f42394757ab14c56c665ce4222a8357ed5b421878d007 Request the Git common directory through the physical path adapter.
 fn common(r: &mut Runner, root: &Path) -> Result<PathBuf, String> {
     physical(r, root, &["rev-parse", "--git-common-dir"])
 }
@@ -1015,6 +1302,7 @@ fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str, String> {
     report_field(v[name].as_str(), || format!("original report lacks {name}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 580c28b9d7b4abd8f1d11c28c8a2ebfb3b78c802f9414b98e3f4669754aba5b9 Read registered receipt bytes and bind the first allowed operation and actual ownership fields to failed_report_identity.
 fn failed_report(
     root: &Path,
     config_path: &str,
@@ -1038,11 +1326,10 @@ fn failed_report(
     if !failed_report_identity(
         original["schema"].as_str(),
         original["status"].as_str(),
-        original["operation"].as_str().is_some_and(|operation| {
-            operations
-                .iter()
-                .any(|name| identity_text(Some(operation), name))
-        }),
+        crate::automatic::producer::loaded_index(operations.len(), |i| {
+            identity_text(original["operation"].as_str(), operations[i])
+        })
+        .is_some(),
         root.to_str()
             .is_some_and(|root| identity_text(original["source_root"].as_str(), root)),
         identity_text(original["config_path"].as_str(), config_path),
@@ -1054,6 +1341,7 @@ fn failed_report(
     Ok((original, bytes))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e363701126e6fe892a34cab2b236b2504c19efe051afcc46827fd5bb932899d6 Bind the original failed report and ledger_snapshot rechecks to release_reconciled.
 fn recover(
     r: &mut Runner,
     root: &Path,
@@ -1075,10 +1363,11 @@ fn recover(
         &["start", "reconstruct", "cleanup", "rebind"],
     )?;
     release_reconciled(r, root, report, &original, head, tree, || {
-        if !unchanged_report(&state_bytes(root, &receipt.path)?, &bytes) {
-            return Err("original report changed during recovery".into());
-        }
-        Ok(())
+        crate::verified_lifecycle::ledger_snapshot(
+            state_bytes(root, &receipt.path),
+            &bytes,
+            "original report changed during recovery".to_string(),
+        )
     })
 }
 #[cfg(not(verus_keep_ghost))]
@@ -1310,6 +1599,7 @@ impl Cleanup {
             start::cleanliness,
         )
     }
+    // verus-boundary d8e9b48edf49db7b31b756e0d8a4c542b2337f0b6a4192a673163c36a0c1902a Drive cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
     pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
@@ -1332,10 +1622,7 @@ impl Cleanup {
             "not-requested"
         });
         let branch_ref = checkout_reference(&self.branch);
-        if self.branch == "HEAD" {
-            if enrollment_kind != "import" {
-                return Err("detached cleanup requires explicit current enrollment".into());
-            }
+        if detached_cleanup(&self.branch, enrollment_kind)? {
             self.remove_branch = false;
             report["branch_removal"] = value!("not-applicable-detached");
         } else {
@@ -1368,84 +1655,118 @@ impl Cleanup {
         report["base"] = value!(self.head);
         report["retained_ref"] = value!(self.retained_ref);
         report["retained_commit"] = value!(self.retained_commit);
-        match fs::symlink_metadata(&target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.allow_absent_worktree => {
-                self.absent(r, root)?;
-                report["worktree_removal"] = value!("already-absent");
-            }
-            Err(e) => return Err(format!("cleanup worktree unavailable: {e}")),
-            Ok(_) => {
-                identity(r, root, &target, &self.branch, &self.head, None)?;
-                let config_path = r.config.host_config.clone();
-                let (target_registrations, _) =
-                    start::registrations(r, &target, &self.head, &config_path)?;
-                let mut disposal = target_registrations.config().clone();
-                crate::artifact_disposal::registered(
-                    &self.discard_artifacts,
-                    &[registrations.config(), target_registrations.config()],
-                )?;
-                disposal["artifacts"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|a| self.discard_artifacts.iter().any(|p| a["path"] == *p));
-                verify_source(r, &target, &disposal)?;
-                self.disposal_paths(r, &target)?;
-                let path = target.to_str().ok_or("cleanup path is not UTF-8")?;
-                recovery::publish(root, report)?;
-                guard(r)?;
-                r.git(root, &["worktree", "lock", "--reason", token, "--", path])?;
-                identity(r, root, &target, &self.branch, &self.head, Some(token))?;
-                self.saved(r, root)?;
-                verify_source(r, &target, &disposal)?;
-                let artifacts = self.disposal_paths(r, &target)?;
-                crate::artifact_disposal::dispose(
-                    &target,
-                    &self.discard_artifacts,
-                    &artifacts,
-                    report,
-                    || guard(r),
-                )?;
-                verify_source(r, &target, &disposal)?;
-                self.saved(r, root)?;
-                start::unlock(r, root, path, &branch_ref, &self.head)?;
-                identity(r, root, &target, &self.branch, &self.head, None)?;
-                self.saved(r, root)?;
-                verify_source(r, &target, &disposal)?;
-                guard(r)?;
-                report["worktree_removal"] = value!("attempted-unverified");
-                r.git(root, &["worktree", "remove", "--force", "--", path])?;
-                self.absent(r, root)?;
-                report["worktree_removed"] = value!(true);
-                report["worktree_removal"] = value!("verified-absent");
-            }
+        let observed = fs::symlink_metadata(&target).map(|_| ()).map_err(|e| {
+            (
+                e.kind() == std::io::ErrorKind::NotFound,
+                format!("cleanup worktree unavailable: {e}"),
+            )
+        });
+        if !target_present(observed, self.allow_absent_worktree)? {
+            self.absent(r, root)?;
+            report["worktree_removal"] = value!("already-absent");
+        } else {
+            identity(r, root, &target, &self.branch, &self.head, None)?;
+            let config_path = r.config.host_config.clone();
+            let (target_registrations, _) =
+                start::registrations(r, &target, &self.head, &config_path)?;
+            let mut disposal = target_registrations.config().clone();
+            crate::artifact_disposal::registered(
+                &self.discard_artifacts,
+                &[registrations.config(), target_registrations.config()],
+            )?;
+            disposal["artifacts"].as_array_mut().unwrap().retain(|a| {
+                crate::automatic::producer::loaded_index(self.discard_artifacts.len(), |i| {
+                    a["path"] == self.discard_artifacts[i]
+                })
+                .is_some()
+            });
+            verify_source(r, &target, &disposal)?;
+            self.disposal_paths(r, &target)?;
+            let path = target.to_str().ok_or("cleanup path is not UTF-8")?;
+            recovery::publish(root, report)?;
+            cleanup_steps(
+                (&mut *r, &mut *report, &mut guard),
+                |(r, report, guard), step| {
+                    match step {
+                        CleanupStep::Guard => guard(r)?,
+                        CleanupStep::Lock => {
+                            r.git(root, &["worktree", "lock", "--reason", token, "--", path])?;
+                        }
+                        CleanupStep::LockedIdentity => {
+                            identity(r, root, &target, &self.branch, &self.head, Some(token))?;
+                        }
+                        CleanupStep::Saved => self.saved(r, root)?,
+                        CleanupStep::Source => verify_source(r, &target, &disposal)?,
+                        CleanupStep::Dispose => {
+                            let artifacts = self.disposal_paths(r, &target)?;
+                            crate::artifact_disposal::dispose(
+                                &target,
+                                &self.discard_artifacts,
+                                &artifacts,
+                                report,
+                                || guard(r),
+                            )?;
+                        }
+                        CleanupStep::Unlock => {
+                            start::unlock(r, root, path, &branch_ref, &self.head)?
+                        }
+                        CleanupStep::UnlockedIdentity => {
+                            identity(r, root, &target, &self.branch, &self.head, None)?;
+                        }
+                        CleanupStep::Remove => {
+                            report["worktree_removal"] = value!("attempted-unverified");
+                            r.git(root, &["worktree", "remove", "--force", "--", path])?;
+                        }
+                        CleanupStep::Absent => self.absent(r, root)?,
+                    }
+                    Ok::<_, String>((r, report, guard))
+                },
+            )?;
+            report["worktree_removed"] = value!(true);
+            report["worktree_removal"] = value!("verified-absent");
         }
         self.saved(r, root)?;
         if self.remove_branch {
             let lookup = r.command(root, &["show-ref", "--verify", "--quiet", &branch_ref])?;
-            match lookup.exit_code {
-                1 if self.allow_absent_worktree => {
+            match fetch_ref_action(lookup.exit_code, self.allow_absent_worktree) {
+                FetchRefAction::AlreadyAbsent => {
                     report["branch_removal"] = value!("already-absent")
                 }
-                0 => {
+                FetchRefAction::CheckCommit => {
                     self.absent(r, root)?;
-                    if r.oid(root, &branch_ref)? != self.head {
-                        return Err("cleanup branch changed; preserve its current ref".into());
-                    }
-                    guard(r)?;
-                    report["branch_removal"] = value!("attempted-unverified");
-                    r.git(
-                        root,
-                        &["update-ref", "--no-deref", "-d", &branch_ref, &self.head],
+                    let actual = r.oid(root, &branch_ref)?;
+                    delete_matching_ref(
+                        &mut *r,
+                        &actual,
+                        &self.head,
+                        "cleanup branch changed; preserve its current ref",
+                        |r| {
+                            guard(r)?;
+                            Ok(r)
+                        },
+                        |r| {
+                            report["branch_removal"] = value!("attempted-unverified");
+                            r.git(
+                                root,
+                                &["update-ref", "--no-deref", "-d", &branch_ref, &self.head],
+                            )?;
+                            Ok(r)
+                        },
+                        |r| {
+                            let absent =
+                                r.command(root, &["show-ref", "--verify", "--quiet", &branch_ref])?;
+                            if !fetch_ref_absent(absent.exit_code) {
+                                return Err("branch absence was not verified after deletion".into());
+                            }
+                            Ok(r)
+                        },
                     )?;
-                    let absent =
-                        r.command(root, &["show-ref", "--verify", "--quiet", &branch_ref])?;
-                    if !fetch_ref_absent(absent.exit_code) {
-                        return Err("branch absence was not verified after deletion".into());
-                    }
                     report["branch_removed"] = value!(true);
                     report["branch_removal"] = value!("verified-absent");
                 }
-                n => return Err(format!("cleanup branch lookup exited {n}")),
+                FetchRefAction::Reject => {
+                    return Err(format!("cleanup branch lookup exited {}", lookup.exit_code));
+                }
             }
         }
         guard(r)?;
@@ -1455,6 +1776,7 @@ impl Cleanup {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d7834d09879bf6bc7f3e6c120d496519e2830d5dd492f2a1b1b6d6c9938ce6a Bind unresolved_fetch_report and ledger_snapshot to the failed fetch receipt and native input bytes.
 fn cleanup_fetch(
     r: &mut Runner,
     root: &Path,
@@ -1501,14 +1823,16 @@ fn cleanup_fetch(
         retained_commit,
         allow_absent,
         || {
-            if !unchanged_report(&state_bytes(root, &receipt.path)?, &bytes) {
-                return Err("original report changed during fetch-ref cleanup".into());
-            }
-            Ok(())
+            crate::verified_lifecycle::ledger_snapshot(
+                state_bytes(root, &receipt.path),
+                &bytes,
+                "original report changed during fetch-ref cleanup".to_string(),
+            )
         },
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8f62f73cd763dc2c87efe103cb73b02418ed9e72ec87e694eaca8855f2684dd2 Apply direct_reference, fetch_ref_action, delete_matching_ref and fetch_absence to retained commits and the native Git reference.
 fn cleanup_fetch_ref(
     r: &mut Runner,
     root: &Path,
@@ -1545,34 +1869,47 @@ fn cleanup_fetch_ref(
     match fetch_ref_action(exists.exit_code, allow_absent) {
         FetchRefAction::AlreadyAbsent => report["fetch_ref_removal"] = value!("already-absent"),
         FetchRefAction::CheckCommit => {
-            if !identity_text(Some(&r.oid(root, fetch_ref)?), head) {
-                return Err("temporary fetch ref changed; preserve its current value".into());
-            }
-            stable()?;
-            saved_commit(
-                r,
-                root,
+            let actual = r.oid(root, fetch_ref)?;
+            delete_matching_ref(
+                &mut *r,
+                &actual,
                 head,
-                retained_ref,
-                retained_commit,
-                &Retention::Ancestor,
+                "temporary fetch ref changed; preserve its current value",
+                |r| {
+                    stable()?;
+                    saved_commit(
+                        r,
+                        root,
+                        head,
+                        retained_ref,
+                        retained_commit,
+                        &Retention::Ancestor,
+                    )?;
+                    let symbolic = r.command(root, &["symbolic-ref", "--quiet", fetch_ref])?;
+                    if !direct_reference(symbolic.exit_code) {
+                        return Err("temporary fetch ref must be a direct ref".into());
+                    }
+                    Ok(r)
+                },
+                |r| {
+                    report["fetch_ref_removal"] = value!("attempted-unverified");
+                    r.git(root, &["update-ref", "--no-deref", "-d", fetch_ref, head])?;
+                    Ok(r)
+                },
+                |r| {
+                    let lookup =
+                        r.command(root, &["show-ref", "--verify", "--quiet", fetch_ref])?;
+                    if !fetch_absence(lookup.exit_code, || {
+                        Ok(r.command(root, &["symbolic-ref", "--quiet", fetch_ref])?
+                            .exit_code)
+                    })? {
+                        return Err(
+                            "temporary fetch-ref absence was not verified after deletion".into(),
+                        );
+                    }
+                    Ok(r)
+                },
             )?;
-            let symbolic = r.command(root, &["symbolic-ref", "--quiet", fetch_ref])?;
-            if !direct_reference(symbolic.exit_code) {
-                return Err("temporary fetch ref must be a direct ref".into());
-            }
-            report["fetch_ref_removal"] = value!("attempted-unverified");
-            r.git(root, &["update-ref", "--no-deref", "-d", fetch_ref, head])?;
-            if !fetch_ref_absent(
-                r.command(root, &["show-ref", "--verify", "--quiet", fetch_ref])?
-                    .exit_code,
-            ) {
-                return Err("temporary fetch-ref absence was not verified after deletion".into());
-            }
-            let symbolic = r.command(root, &["symbolic-ref", "--quiet", fetch_ref])?;
-            if !direct_reference(symbolic.exit_code) {
-                return Err("temporary fetch-ref absence was not verified after deletion".into());
-            }
             report["fetch_ref_removed"] = value!(true);
             report["fetch_ref_removal"] = value!("verified-absent");
         }
