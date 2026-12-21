@@ -30,7 +30,7 @@ rustix = { version = "1", features = ["fs", "net"] }
 sha2 = "0.11"
 sha1 = "0.11"
 miniz_oxide = "0.9"
-serde_jcs = "=0.4.0"
+serde_jcs = "=1.0.0"
 vstd = "=0.0.0-2026-12-13-1030"
 tracing-tunnel = { version = "=0.1.0", default-features = false, features = ["sender"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
