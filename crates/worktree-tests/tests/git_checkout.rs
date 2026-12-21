@@ -11798,6 +11798,74 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     assert!(!remote_ref.exists());
 
     let pub_args = ["--branch", "topic", "--commit", "HEAD"];
+    // A successful push still needs a separate positive observation.
+    let absent = in_topic(
+        "publish",
+        &pub_args,
+        2,
+        &[
+            verify("HEAD^{commit}", &head),
+            ref_format(),
+            ancestor(&head, "HEAD", 0),
+            push_url(&remote),
+            endpoint(&remote, &remote),
+            advertise(""),
+            push(&head),
+            advertise(""),
+        ],
+    );
+    assert_eq!(absent["error"], "remote does not retain the published commit");
+    assert!(!remote_ref.exists());
+    let mut malformed = advertise("");
+    malformed["stdout"] = json!("unexpected output");
+    malformed["stderr"] = json!("bad advertisement");
+    let observation = in_topic(
+        "publish",
+        &pub_args,
+        2,
+        &[
+            verify("HEAD^{commit}", &head),
+            ref_format(),
+            ancestor(&head, "HEAD", 0),
+            push_url(&remote),
+            endpoint(&remote, &remote),
+            malformed,
+        ],
+    );
+    assert_eq!(observation["error"], "remote observation failed: bad advertisement");
+    for (destination, error) in [
+        ("file:///repo%0", "invalid file remote encoding"),
+        ("file:///repo%XZ", "invalid file remote encoding"),
+        ("file://other/repo", "file remote must be local"),
+        ("one\ntwo", "publication requires one push endpoint"),
+    ] {
+        let mut urls = push_url(&remote);
+        urls["stdout"] = json!(format!("{destination}\n"));
+        let rejected = in_topic(
+            "publish",
+            &pub_args,
+            2,
+            &[verify("HEAD^{commit}", &head), ref_format(), ancestor(&head, "HEAD", 0), urls],
+        );
+        assert_eq!(rejected["error"], error);
+    }
+    let mut encoded = push_url(&topic);
+    encoded["stdout"] = json!(format!("file://localhost{}/%74op%69c\n", home.display()));
+    let alias = in_topic(
+        "publish",
+        &pub_args,
+        2,
+        &[
+            verify("HEAD^{commit}", &head),
+            ref_format(),
+            ancestor(&head, "HEAD", 0),
+            encoded,
+            endpoint(&topic, &common),
+        ],
+    );
+    assert_eq!(alias["error"], "publication remote is the local repository");
+    assert_eq!(read_ref(&local_ref), head);
+    assert!(!remote_ref.exists());
     assert_eq!(
         in_topic(
             "publish",

@@ -5,6 +5,279 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+fn finalize_branch<S,T,E,C,P>(state: S, joined: bool, matching: bool, snapshot: bool,
+    not_ready: E, mismatch: E, checkpoint: C, publish: P) -> (out: Result<(),E>)
+    where C: FnOnce(S) -> Result<(S,T),E>, P: FnOnce(S,T) -> Result<(),E>,
+    requires checkpoint.requires((state,)), forall|s:S,t:T| publish.requires((s,t)),
+    ensures if !joined || (!matching && !snapshot) { out == Err::<(),E>(not_ready) } else {
+        (out.is_err() && checkpoint.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S,t:T| #[trigger] checkpoint.ensures((state,),Ok((s,t))) &&
+            if matching { publish.ensures((s,t),out) } else { out == Err::<(),E>(mismatch) })
+    },
+{
+    if !finalize_checkpoint_allowed(joined,matching,snapshot) { return Err(not_ready); }
+    let (saved,commit) = checkpoint(state)?;
+    assert(checkpoint.ensures((state,),Ok((saved,commit))));
+    if !finalization_allowed(joined,matching) { return Err(mismatch); }
+    publish(saved,commit)
+}
+
+fn publish_revision<S,T,E,R,P>(state: S, branch: &str, selected: &str, mismatch: E,
+    resolve: R, publish: P) -> (out: Result<(),E>)
+    where R: FnOnce(S) -> Result<(S,T),E>, P: FnOnce(S,T) -> Result<(),E>,
+    requires resolve.requires((state,)), forall|s:S,t:T| publish.requires((s,t)),
+    ensures if branch@ != selected@ { out == Err::<(),E>(mismatch) } else {
+        (out.is_err() && resolve.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S,t:T| #[trigger] resolve.ensures((state,),Ok((s,t))) && publish.ensures((s,t),out))
+    },
+{
+    if branch != selected { return Err(mismatch); }
+    let (resolved,commit) = resolve(state)?;
+    assert(resolve.ensures((state,),Ok((resolved,commit))));
+    publish(resolved,commit)
+}
+
+
+spec fn digit(b: u8) -> Option<u8> {
+    if 48 <= b <= 57 { Some((b-48) as u8) }
+    else if 65 <= b <= 70 { Some((b-55) as u8) }
+    else if 97 <= b <= 102 { Some((b-87) as u8) }
+    else { None }
+}
+
+fn url_digit(b: u8) -> (out: Option<u8>)
+    ensures out == digit(b), out.is_some() ==> out->Some_0 <= 15,
+{
+    if b >= 48 && b <= 57 { Some(b-48) }
+    else if b >= 65 && b <= 70 { Some(b-55) }
+    else if b >= 97 && b <= 102 { Some(b-87) }
+    else { None }
+}
+
+spec fn escaped(input: Seq<u8>, i: int) -> bool {
+    i+2 < input.len() && digit(input[i+1]).is_some() && digit(input[i+2]).is_some()
+}
+
+spec fn decoded(input: Seq<u8>, end: int, bytes: Seq<u8>) -> bool
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 { end == 0 } else {
+        (end >= 1 && input[end-1] != 37 && bytes.last() == input[end-1] &&
+            decoded(input,end-1,bytes.drop_last())) ||
+        (end >= 3 && input[end-3] == 37 && escaped(input,end-3) &&
+            bytes.last() == 16 * digit(input[end-2])->Some_0 + digit(input[end-1])->Some_0 &&
+            decoded(input,end-3,bytes.drop_last()))
+    }
+}
+
+/// Return the offset of the first malformed escape without skipping a partial byte.
+fn decode_path(input: &[u8]) -> (out: Result<Vec<u8>,usize>)
+    ensures match out {
+        Ok(bytes) => decoded(input@,input.len() as int,bytes@),
+        Err(i) => i < input.len() && input@[i as int] == 37 && !escaped(input@,i as int)
+            && exists|prefix:Seq<u8>| #[trigger] decoded(input@,i as int,prefix),
+    },
+{
+    let mut bytes = Vec::new();
+    let mut i = 0usize;
+    while i < input.len()
+        invariant i <= input.len(), decoded(input@,i as int,bytes@),
+        decreases input.len() - i,
+    {
+        let ghost prefix = bytes@;
+        let byte = input[i];
+        if byte == 37 {
+            if input.len() - i < 3 { return Err(i); }
+            let Some(hi) = url_digit(input[i+1]) else { return Err(i); };
+            let Some(lo) = url_digit(input[i+2]) else { return Err(i); };
+            bytes.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            bytes.push(byte);
+            i += 1;
+        }
+        assert(bytes@.drop_last() =~= prefix);
+    }
+    Ok(bytes)
+}
+
+fn endpoint_form(file: bool, colon: bool, absolute: bool, here: bool, parent: bool)
+    -> (local: Option<bool>)
+    ensures local == if file { Some(true) } else if !colon || absolute || here || parent {
+        Some(false)
+    } else { None },
+{
+    if file { Some(true) } else if !colon || absolute || here || parent { Some(false) } else { None }
+}
+
+fn unique_endpoint<'a>(first: Option<&'a str>, extra: bool) -> (out: Result<&'a str,&'static str>)
+    ensures match first {
+        None => out == Err::<&str,&str>("push endpoint is empty"),
+        Some(url) => out == if url@ == ""@ { Err("push endpoint is empty") }
+            else if extra { Err("publication requires one push endpoint") } else { Ok(url) },
+    },
+{
+    let Some(url) = first else { return Err("push endpoint is empty"); };
+    if url == "" { return Err("push endpoint is empty"); }
+    if extra { return Err("publication requires one push endpoint"); }
+    Ok(url)
+}
+
+fn distinct_repository<T,E,F>(same: bool, error: E, convert: F) -> (out: Result<T,E>)
+    where F: FnOnce() -> Result<T,E>,
+    requires !same ==> convert.requires(()),
+    ensures if same { out == Err::<T,E>(error) } else { convert.ensures((),out) },
+{
+    if same { return Err(error); }
+    convert()
+}
+
+
+fn git_bytes<T,E>(code: i32, stdout: T, stderr: E) -> (out: Result<T,E>)
+    ensures out == if code == 0 { Ok(stdout) } else { Err(stderr) },
+{ if code == 0 { Ok(stdout) } else { Err(stderr) } }
+
+fn common_args<'a>(target: Option<&'a str>) -> (args: Vec<&'a str>)
+    ensures args@ == seq!["--no-replace-objects"] + (match target {
+        Some(path) => seq!["-C",path], None => seq![]
+    }) + seq!["rev-parse","--path-format=absolute","--git-common-dir"],
+{
+    let mut args = Vec::new();
+    args.push("--no-replace-objects");
+    if let Some(path) = target { args.push("-C"); args.push(path); }
+    args.push("rev-parse");
+    args.push("--path-format=absolute");
+    args.push("--git-common-dir");
+    args
+}
+
+fn anchor_mode(source: &str, path: &str) -> (mode: Option<bool>)
+    ensures mode == if path@ != "--path"@ { None }
+        else if source@ == "--anchor"@ { Some(true) }
+        else if source@ == "--common-dir"@ { Some(false) } else { None },
+{
+    if path != "--path" { None }
+    else if source == "--anchor" { Some(true) }
+    else if source == "--common-dir" { Some(false) } else { None }
+}
+
+fn summary_success(status: Option<&str>) -> (ok: bool)
+    ensures ok == (status.is_some() && (status->Some_0@ == "committed"@ ||
+        status->Some_0@ == "unchanged"@ || status->Some_0@ == "confirmed"@)),
+{
+    match status { Some(s) => s == "committed" || s == "unchanged" || s == "confirmed", None => false }
+}
+
+fn checkout_policy<E,F: FnOnce() -> Result<bool,E>>(top: bool, policy: F) -> (out: Result<bool,E>)
+    requires top ==> policy.requires(()),
+    ensures if top { policy.ensures((),out) } else { out == Ok::<bool,E>(false) },
+{ Ok(top && policy()?) }
+
+fn registered_checkout<E,C,T>(branch: bool, head: bool, common: C, top: T) -> (out: Result<bool,E>)
+    where C: FnOnce() -> Result<bool,E>, T: FnOnce() -> Result<bool,E>,
+    requires common.requires(()), top.requires(()),
+    ensures if !branch || !head { out == Ok::<bool,E>(false) } else {
+        (out != Ok::<bool,E>(true) && common.ensures((),out)) ||
+        (common.ensures((),Ok(true)) && top.ensures((),out))
+    },
+{ Ok(branch && head && common()? && top()?) }
+
+fn checkpoint_branch(checkpoint: bool, detached: bool, branch: &str) -> (allowed: bool)
+    ensures allowed == !(checkpoint && detached && branch@ == "HEAD"@),
+{ !(checkpoint && detached && branch == "HEAD") }
+
+fn save_index<S,E,H,A,D,C,F>(state: S, unmerged: bool, conflict: E, add: A, diff: D, commit: C, failed: F)
+    -> (out: Result<&'static str,E>)
+    where A: FnOnce(S) -> Result<S,E>, D: FnOnce(S) -> Result<(S,i32,H),E>,
+        C: FnOnce(S) -> Result<(),E>, F: FnOnce(H) -> E,
+    requires add.requires((state,)), forall|s:S| diff.requires((s,)),
+        forall|s:S| commit.requires((s,)), forall|detail:H| failed.requires((detail,)),
+    ensures if unmerged { out == Err::<&str,E>(conflict) } else {
+        (out.is_err() && add.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S| #[trigger] add.ensures((state,),Ok(s)) && (
+            (out.is_err() && diff.ensures((s,),Err(out->Err_0))) ||
+            (exists|t:S,code:i32,detail:H| #[trigger] diff.ensures((s,),Ok((t,code,detail))) &&
+                if code == 0 { out == Ok::<&str,E>("unchanged") }
+                else if code != 1 { out.is_err() && failed.ensures((detail,),out->Err_0) }
+                else { (out.is_err() && commit.ensures((t,),Err(out->Err_0))) ||
+                    (out == Ok::<&str,E>("committed") &&
+                        exists|r:Result<(),E>| #[trigger] commit.ensures((t,),r) && r.is_ok()) })
+        ))
+    },
+{
+    if unmerged { return Err(conflict); }
+    let staged = add(state)?;
+    assert(add.ensures((state,),Ok(staged)));
+    let (ready,code,detail) = diff(staged)?;
+    assert(diff.ensures((staged,),Ok((ready,code,detail))));
+    match checkpoint_change(code) {
+        Some(false) => Ok("unchanged"),
+        Some(true) => {
+            let saved = commit(ready);
+            assert(commit.ensures((ready,),saved));
+            saved?;
+            Ok("committed")
+        }
+        None => Err(failed(detail)),
+    }
+}
+
+fn observation<E,F: FnOnce() -> E>(code: i32, empty: bool, error: F) -> (out: Result<bool,E>)
+    requires error.requires(()),
+    ensures if code == 0 { out == Ok::<bool,E>(true) }
+        else if code == 2 && empty { out == Ok::<bool,E>(false) }
+        else { out.is_err() && error.ensures((),out->Err_0) },
+{
+    if code == 2 && empty { return Ok(false); }
+    if code != 0 { return Err(error()); }
+    Ok(true)
+}
+
+fn ancestry<E,F: FnOnce() -> E>(code: i32, error: F) -> (out: Result<bool,E>)
+    requires error.requires(()),
+    ensures if code == 0 { out == Ok::<bool,E>(true) }
+        else if code == 1 { out == Ok::<bool,E>(false) }
+        else { out.is_err() && error.ensures((),out->Err_0) },
+{
+    match code { 0 => Ok(true), 1 => Ok(false), _ => Err(error()) }
+}
+
+fn retains_commit<S,E,F,A>(state: S, equal: bool, fetch: F, ancestor: A) -> (out: Result<bool,E>)
+    where F: FnOnce(S) -> Result<S,E>, A: FnOnce(S) -> Result<bool,E>,
+    requires fetch.requires((state,)), forall|s:S| ancestor.requires((s,)),
+    ensures if equal { out == Ok::<bool,E>(true) } else {
+        (out.is_err() && fetch.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S| #[trigger] fetch.ensures((state,),Ok(s)) && ancestor.ensures((s,),out))
+    },
+{
+    if equal { return Ok(true); }
+    let fetched = fetch(state)?;
+    assert(fetch.ensures((state,),Ok(fetched)));
+    ancestor(fetched)
+}
+
+/// An accepted push alone cannot establish retention.
+fn confirm_tip<S,T,E,P,R>(state: S, prior: Result<Option<T>,E>, push: P, reread: R, lost: E)
+    -> (out: Result<T,E>)
+    where P: FnOnce(S) -> Result<S,E>, R: FnOnce(S) -> Result<Option<T>,E>,
+    requires push.requires((state,)), forall|s:S| reread.requires((s,)),
+    ensures match prior {
+        Err(e) => out == Err::<T,E>(e),
+        Ok(Some(tip)) => out == Ok::<T,E>(tip),
+        Ok(None) => (out.is_err() && push.ensures((state,),Err(out->Err_0))) ||
+            (exists|s:S| #[trigger] push.ensures((state,),Ok(s)) && match out {
+                Ok(tip) => reread.ensures((s,),Ok(Some(tip))),
+                Err(e) => reread.ensures((s,),Err(e)) || (lost == e && reread.ensures((s,),Ok(None))),
+            }),
+    },
+{
+    if let Some(tip) = prior? { return Ok(tip); }
+    let pushed = push(state)?;
+    assert(push.ensures((state,),Ok(pushed)));
+    match reread(pushed)? { Some(tip) => Ok(tip), None => Err(lost) }
+}
+
 /// Git diff reports an unchanged index with 0 and staged changes with 1.
 pub fn checkpoint_change(diff_exit: i32) -> (changed: Option<bool>)
     ensures changed == (if diff_exit == 0 { Some(false) }
@@ -64,10 +337,12 @@ mod native {
         Stale(&'a str),
     }
 
+    // verus-boundary a1e29ab6411ca3a34ccd551f18e0a8f15f562eeb258c04a628844f8cffe84eb6 Pass the native Git argv and the default thirty-second deadline to bootstrap_git_with_timeout.
     pub(crate) fn bootstrap_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         bootstrap_git_with_timeout(root, args, 30)
     }
 
+    // verus-boundary 5f7944c69c22f410d02689f0ce88807b038b48ab080555c24195834d43d2272c Apply git_bytes to the bounded native Git exit and captured stdout and stderr under the supplied PATH.
     pub(crate) fn bootstrap_git_with_timeout(
         root: &Path,
         args: &[&str],
@@ -84,21 +359,15 @@ mod native {
             output_limit_bytes: 1024 * 1024,
         };
         let result = run_process(root, &bootstrap, &[])?;
-        if result.exit_code != 0 {
-            return Err(result.stderr);
-        }
-        Ok(result.stdout_bytes)
+        super::git_bytes(result.exit_code, result.stdout_bytes, result.stderr)
     }
 
+    // verus-boundary c0dcaa48519a96633daa80aa67563de05f719be80234699ddf7b8893e6dd72c9 Use common_args for Git invocation, strip one record newline and canonicalize the native OS path.
     pub(crate) fn git_common_dir(root: &Path, target: Option<&str>) -> Result<PathBuf, String> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let mut args = vec!["--no-replace-objects"];
-        if let Some(target) = target {
-            args.extend(["-C", target]);
-        }
-        args.extend(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let args = super::common_args(target);
         let common = bootstrap_git(root, &args)?;
         let path = common
             .strip_suffix(b"\n")
@@ -108,6 +377,7 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    // verus-boundary bfa33d560000cb4ffe59f99ad42560851b7c5e2cd3a1c4a393168762243267e2 Use anchor_mode on native options and common_dir_exit on the two independently canonicalized paths after excluding Git environment overrides.
     pub(crate) fn require_common_dir(args: &[String]) -> crate::CliOutput {
         let invalid = |reason: &str, detail: &str| crate::CliOutput {
             exit_code: 2,
@@ -120,12 +390,12 @@ mod native {
                 "expected --anchor CHECKOUT or --common-dir DIR followed by --path TARGET",
             );
         };
-        if path != "--path" || !matches!(source.as_str(), "--anchor" | "--common-dir") {
+        let Some(checkout) = super::anchor_mode(source, path) else {
             return invalid(
                 "usage",
                 "expected --anchor CHECKOUT or --common-dir DIR followed by --path TARGET",
             );
-        }
+        };
         // Both Git observations must describe the supplied directories.
         for name in [
             "GIT_DIR",
@@ -138,7 +408,7 @@ mod native {
             }
         }
         let anchor = Path::new(anchor);
-        let expected = if source == "--anchor" {
+        let expected = if checkout {
             git_common_dir(anchor, None)
         } else if anchor.is_dir() {
             anchor.canonicalize().map_err(|e| e.to_string())
@@ -183,6 +453,7 @@ mod native {
         }
     }
 
+    // verus-boundary 2c441706d5b286bc17f3c4b41ddbdcda6f6af969e402a328c7fa1e75750af08c Read the committed HEAD policy blob through bootstrap_git and pass its bytes to the native configuration parser.
     pub(crate) fn committed_configuration(root: &Path) -> Result<(crate::Config, Vec<u8>), String> {
         // A checkpoint may include edits to its own configuration.
         let bytes = bootstrap_git(
@@ -198,14 +469,10 @@ mod native {
         crate::parse_configuration(bytes)
     }
 
+    // verus-boundary 96d3e485a7c3df74e04803379542b7efbcc32475ab5823a1a543a2cf747bd348 Use summary_success on the reported status before projecting checkpoint or publication JSON and rendering native refusal diagnostics.
     pub(crate) fn summary(args: &[String]) -> crate::CliOutput {
         let failure = match run_with_options(args, true) {
-            Ok(report)
-                if matches!(
-                    report["status"].as_str(),
-                    Some("committed" | "unchanged" | "confirmed")
-                ) =>
-            {
+            Ok(report) if super::summary_success(report["status"].as_str()) => {
                 let fields: &[&str] = if report["event"] == "worktree_checkpoint" {
                     &["event", "status", "branch", "parent", "commit"]
                 } else {
@@ -252,10 +519,12 @@ mod native {
         }
     }
 
+    // verus-boundary e238204909211e3e0e0b34a690b3e49899fdf58694ce46ee8c883fbd77d9f387 Invoke the native publication dispatcher with the ordinary branch check before any snapshot.
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         run_with_options(args, false)
     }
 
+    // verus-boundary b38eb02bb4855c98b90cbde451ad883e6ca10952d962b2eff3630d98d393aef4 Bind native argument, inventory and lease observations to checkout_policy, checkpoint_branch, registered_checkout, publish_revision and finalize_branch under the held checkout leases.
     fn run_with_options(args: &[String], snapshot_before_refusal: bool) -> Result<Value, String> {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let (root, operation, status) = match args.as_slice() {
@@ -326,9 +595,13 @@ mod native {
             status,
             |r, _, report| {
                 let invoking = r.checkout_identity(&root)?;
-                if invoking.top.canonicalize().map_err(|e| e.to_string())? != root
-                    || r.blob(&root, &invoking.head, CONFIG)? != bytes
-                {
+                if !super::checkout_policy(
+                    invoking.top.canonicalize().map_err(|e| e.to_string())? == root,
+                    || {
+                        r.blob(&root, &invoking.head, CONFIG)
+                            .map(|blob| blob == bytes)
+                    },
+                )? {
                     return Err("invoking checkout or committed policy changed".into());
                 }
                 let common = invoking.common.canonicalize().map_err(|e| e.to_string())?;
@@ -344,17 +617,29 @@ mod native {
                     return Err("target must be registered in the invoking repository".into());
                 }
                 let row = matching.pop().unwrap();
-                if matches!(operation, Operation::Checkpoint { .. })
-                    && row.contains_key("detached")
-                    && id.branch == "HEAD"
-                {
+                if !super::checkpoint_branch(
+                    matches!(operation, Operation::Checkpoint { .. }),
+                    row.contains_key("detached"),
+                    &id.branch,
+                ) {
                     return Err("checkpoint requires an attached branch".into());
                 }
-                if row.get("branch") != Some(&id.branch)
-                    || row.get("HEAD") != Some(&id.head)
-                    || id.common.canonicalize().map_err(|e| e.to_string())? != common
-                    || id.top.canonicalize().map_err(|e| e.to_string())? != target
-                {
+                if !super::registered_checkout(
+                    row.get("branch") == Some(&id.branch),
+                    row.get("HEAD") == Some(&id.head),
+                    || {
+                        id.common
+                            .canonicalize()
+                            .map(|p| p == common)
+                            .map_err(|e| e.to_string())
+                    },
+                    || {
+                        id.top
+                            .canonicalize()
+                            .map(|p| p == target)
+                            .map_err(|e| e.to_string())
+                    },
+                )? {
                     return Err("worktree registration or attachment changed".into());
                 }
                 let branch = id
@@ -374,31 +659,40 @@ mod native {
                         branch: selected,
                         revision,
                     } => {
-                        if branch != selected {
-                            return Err("publication branch differs from current checkout".into());
-                        }
-                        let commit = r.oid(&target, &format!("{revision}^{{commit}}"))?;
-                        publish(r, &target, &common, &remote, branch, &commit, report)?;
+                        super::publish_revision(
+                            r,
+                            branch,
+                            selected,
+                            "publication branch differs from current checkout".to_string(),
+                            |r| {
+                                let commit = r.oid(&target, &format!("{revision}^{{commit}}"))?;
+                                Ok((r, commit))
+                            },
+                            |r, commit| {
+                                publish(r, &target, &common, &remote, branch, &commit, report)
+                            },
+                        )?;
                     }
                     Operation::Finalize {
                         branch: selected,
                         joined,
                     } => {
-                        let matching_branch = branch == selected;
-                        if !super::finalize_checkpoint_allowed(
+                        super::finalize_branch(
+                            (r, report),
                             joined,
-                            matching_branch,
+                            branch == selected,
                             snapshot_before_refusal,
-                        ) {
-                            return Err(
-                                "finalization requires joined writers and a matching branch".into(),
-                            );
-                        }
-                        let commit = checkpoint(r, &target, &id, "", report)?;
-                        if !super::finalization_allowed(joined, matching_branch) {
-                            return Err("publication branch differs from current checkout".into());
-                        }
-                        publish(r, &target, &common, &remote, branch, &commit, report)?;
+                            "finalization requires joined writers and a matching branch"
+                                .to_string(),
+                            "publication branch differs from current checkout".to_string(),
+                            |(r, report)| {
+                                let commit = checkpoint(r, &target, &id, "", report)?;
+                                Ok(((r, report), commit))
+                            },
+                            |(r, report), commit| {
+                                publish(r, &target, &common, &remote, branch, &commit, report)
+                            },
+                        )?;
                     }
                     Operation::Stale(_) => {
                         if rows
@@ -424,6 +718,7 @@ mod native {
         )
     }
 
+    // verus-boundary ecd57df3158035160d42262a582162a62e7d6ce844c7bd7cc19c20c661fc8407 Apply save_index to observed conflicts, staging, diff and commit with the native file bytes. Observe attachment again before reporting the new HEAD.
     fn checkpoint(
         r: &mut Runner,
         path: &Path,
@@ -438,22 +733,26 @@ mod native {
             fs::read(&message_path)
                 .map_err(|error| format!("{}: {error}", message_path.display()))?
         };
-        if !r.git(path, &["ls-files", "--unmerged", "-z"])?.is_empty() {
-            return Err("unmerged index".into());
-        }
-        r.git(path, &["add", "-A", "--", "."])?;
-        let diff = r.command(path, &["diff", "--cached", "--quiet", "--exit-code"])?;
-        let status = match super::checkpoint_change(diff.exit_code) {
-            Some(false) => "unchanged",
-            Some(true) => {
+        let unmerged = !r.git(path, &["ls-files", "--unmerged", "-z"])?.is_empty();
+        let status = super::save_index(
+            &mut *r,
+            unmerged,
+            "unmerged index".to_owned(),
+            |r| {
+                r.git(path, &["add", "-A", "--", "."])?;
+                Ok(r)
+            },
+            |r| {
+                let diff = r.command(path, &["diff", "--cached", "--quiet", "--exit-code"])?;
+                Ok((r, diff.exit_code, diff.stderr))
+            },
+            |r| {
                 let result = r.input(path, &["commit", "-F", "-"], &message)?;
-                if result.exit_code != 0 {
-                    return Err(format!("Git commit failed: {}", result.stderr));
-                }
-                "committed"
-            }
-            None => return Err(format!("Git index comparison failed: {}", diff.stderr)),
-        };
+                super::git_bytes(result.exit_code, (), result.stderr)
+                    .map_err(|e| format!("Git commit failed: {e}"))
+            },
+            |detail| format!("Git index comparison failed: {detail}"),
+        )?;
         let after = r.checkout_identity(path)?;
         if after.branch != id.branch {
             return Err("checkout branch changed during checkpoint".into());
@@ -466,6 +765,7 @@ mod native {
         Ok(after.head)
     }
 
+    // verus-boundary dcb7d2ec9db2ad6f6813b5f79dd19b204ede6cf59c1a5bfdae39aaee6f8fae29 Normalize the local file URL authority and use decode_path on its absolute path bytes before native OsString conversion.
     fn file_url_path(url: &str) -> Result<PathBuf, String> {
         let path = url.strip_prefix("file://").ok_or("expected file URL")?;
         let path = path
@@ -475,24 +775,12 @@ mod native {
         if !path.starts_with('/') {
             return Err("file remote must be local".into());
         }
-        let mut input = path.bytes();
-        let mut decoded = Vec::new();
-        while let Some(byte) = input.next() {
-            if byte == b'%' {
-                let mut digit = || {
-                    input
-                        .next()
-                        .and_then(|b| (b as char).to_digit(16))
-                        .ok_or("invalid file remote encoding")
-                };
-                decoded.push((digit()? * 16 + digit()?) as u8);
-            } else {
-                decoded.push(byte);
-            }
-        }
+        let decoded =
+            super::decode_path(path.as_bytes()).map_err(|_| "invalid file remote encoding")?;
         Ok(OsString::from_vec(decoded).into())
     }
 
+    // verus-boundary 9e15fafee8a08e2b2fb7541ee4bf99496a2012d6269ee5472cbcd9b42971a1a1 Use unique_endpoint, endpoint_form and distinct_repository to select one native push URL and reject a local repository alias after canonicalization.
     fn endpoint(
         r: &mut Runner,
         path: &Path,
@@ -504,23 +792,17 @@ mod native {
             &["remote", "get-url", "--push", "--all", "--", remote],
         )?;
         let mut lines = urls.lines();
-        let url = lines
-            .next()
-            .filter(|u| !u.is_empty())
-            .ok_or("push endpoint is empty")?;
-        if lines.next().is_some() {
-            return Err("publication requires one push endpoint".into());
-        }
-        let local = if url.starts_with("file://") {
-            Some(file_url_path(url)?)
-        } else if !url.contains(':')
-            || url.starts_with('/')
-            || url.starts_with("./")
-            || url.starts_with("../")
-        {
-            Some(path.join(url))
-        } else {
-            None
+        let url = super::unique_endpoint(lines.next(), lines.next().is_some())?;
+        let local = match super::endpoint_form(
+            url.starts_with("file://"),
+            url.contains(':'),
+            url.starts_with('/'),
+            url.starts_with("./"),
+            url.starts_with("../"),
+        ) {
+            Some(true) => Some(file_url_path(url)?),
+            Some(false) => Some(path.join(url)),
+            None => None,
         };
         if let Some(local) = local {
             let local = local.canonicalize().map_err(|e| e.to_string())?;
@@ -528,21 +810,25 @@ mod native {
                 &local,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             )?;
-            if Path::new(git_common.trim_end())
+            let same = Path::new(git_common.trim_end())
                 .canonicalize()
                 .map_err(|e| e.to_string())?
-                == common
-            {
-                return Err("publication remote is the local repository".into());
-            }
-            return local
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "non-UTF8 remote".into());
+                == common;
+            return super::distinct_repository(
+                same,
+                "publication remote is the local repository".into(),
+                || {
+                    local
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| "non-UTF8 remote".into())
+                },
+            );
         }
         Ok(url.to_owned())
     }
 
+    // verus-boundary bc0db51f7360a42372cf40fc144ea91e2a69c9be25e897715ae8be02c9b11815 Use observation on Git exit and stdout length before parsing the exact branch and validating the advertised full OID.
     fn remote_tip(
         r: &mut Runner,
         path: &Path,
@@ -553,11 +839,10 @@ mod native {
             path,
             &["ls-remote", "--exit-code", "--heads", "--", url, reference],
         )?;
-        if observed.exit_code == 2 && observed.stdout_bytes.is_empty() {
+        if !super::observation(observed.exit_code, observed.stdout_bytes.is_empty(), || {
+            format!("remote observation failed: {}", observed.stderr)
+        })? {
             return Ok(None);
-        }
-        if observed.exit_code != 0 {
-            return Err(format!("remote observation failed: {}", observed.stderr));
         }
         let output = String::from_utf8(observed.stdout_bytes).map_err(|e| e.to_string())?;
         let (oid, name) = output
@@ -572,18 +857,15 @@ mod native {
         Ok(Some(oid.to_owned()))
     }
 
+    // verus-boundary 13f2af795e0336e059639a5092623701ff2355e36adf89eae014bbe0d3eddb16 Interpret the native merge-base exit and original stderr via ancestry.
     fn ancestor(r: &mut Runner, path: &Path, commit: &str, tip: &str) -> Result<bool, String> {
         let result = r.command(path, &["merge-base", "--is-ancestor", commit, tip])?;
-        match result.exit_code {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(format!(
-                "Git ancestry observation failed: {}",
-                result.stderr
-            )),
-        }
+        super::ancestry(result.exit_code, || {
+            format!("Git ancestry observation failed: {}", result.stderr)
+        })
     }
 
+    // verus-boundary 317ae5257d616ccb2ddf7479b476b1aac537d36961c660a7494a3ab57a3225fe Use retains_commit for equal tips or an ordered fetch and ancestry check of the observed remote commit.
     fn retained(
         r: &mut Runner,
         path: &Path,
@@ -594,23 +876,30 @@ mod native {
         let Some(tip) = remote_tip(r, path, url, reference)? else {
             return Ok(None);
         };
-        if tip == commit {
-            return Ok(Some(tip));
-        }
-        r.git(
-            path,
-            &[
-                "fetch",
-                "--no-write-fetch-head",
-                "--no-tags",
-                "--",
-                url,
-                &tip,
-            ],
+        let retained = super::retains_commit(
+            &mut *r,
+            tip == commit,
+            |r| {
+                r.git(
+                    path,
+                    &[
+                        "fetch",
+                        "--no-write-fetch-head",
+                        "--no-tags",
+                        "--",
+                        url,
+                        &tip,
+                    ],
+                )?;
+
+                Ok(r)
+            },
+            |r| ancestor(r, path, commit, &tip),
         )?;
-        Ok(ancestor(r, path, commit, &tip)?.then_some(tip))
+        Ok(retained.then_some(tip))
     }
 
+    // verus-boundary 514ee33607bca837696ffd66175c7e4f7246d0337c4d2d4c70bb27a36ea64f76 Bind the native reference and endpoint to confirm_tip after ancestry validation. Report retained_relation only on a confirmed observation.
     fn publish(
         r: &mut Runner,
         path: &Path,
@@ -626,17 +915,20 @@ mod native {
             return Err("publication commit is outside the current branch".into());
         }
         let url = endpoint(r, path, common, remote)?;
-        let tip = match retained(r, path, &url, &reference, commit)? {
-            Some(tip) => tip,
-            None => {
+        let prior = retained(r, path, &url, &reference, commit);
+        let tip = super::confirm_tip(
+            &mut *r,
+            prior,
+            |r| {
                 r.git(
                     path,
                     &["push", "--", &url, &format!("{commit}:{reference}")],
                 )?;
-                retained(r, path, &url, &reference, commit)?
-                    .ok_or("remote does not retain the published commit")?
-            }
-        };
+                Ok(r)
+            },
+            |r| retained(r, path, &url, &reference, commit),
+            "remote does not retain the published commit".to_string(),
+        )?;
         report["event"] = json!("worktree_publication");
         report["remote"] = json!(remote);
         report["endpoint"] = json!(url);
