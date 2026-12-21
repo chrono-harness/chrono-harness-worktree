@@ -47,7 +47,7 @@ fn reconstruction_schema(schema: &str) -> (ok: bool)
 
 fn same_revision(expected: &str, observed: &str) -> (ok: bool)
     ensures ok == (expected@ == observed@),
-{ expected == observed }
+{ expected != observed }
 
 fn patch_bytes<E,F: FnOnce() -> Result<Vec<u8>,E>>(count: usize, generate: F)
     -> (out: Result<Vec<u8>,E>)
