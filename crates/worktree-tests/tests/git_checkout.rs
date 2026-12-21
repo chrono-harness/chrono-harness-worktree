@@ -7346,6 +7346,149 @@ fn age_retirement_checks_receipt_owner_and_activity_again_before_deletion() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cleanup_checks_bind_pinned_and_advancing_refs_to_git_results() {
+    use policy::{LocalCleanup, RemoteCleanup, Retention};
+    let head = "a".repeat(40);
+    let pinned = "b".repeat(40);
+    let advanced = "c".repeat(40);
+    let target = "refs/heads/dev";
+    let remote = RemoteCleanup {
+        head: head.clone(),
+        retained_commit: pinned.clone(),
+        branch: "feature/topic".into(),
+        expected_url: "https://example.invalid/repo".into(),
+        retained_ref: target.into(),
+        retention: Retention::Ancestor,
+        allow_absent_ref: false,
+    };
+    let mut local = LocalCleanup {
+        path: "unused".into(),
+        branch: remote.branch.clone(),
+        head: head.clone(),
+        retained_ref: target.into(),
+        retained_commit: pinned.clone(),
+        retention: Retention::Ancestor,
+        allow_retained_ref_advance: false,
+        discard_artifacts: vec![],
+        remove_branch: true,
+        allow_absent_worktree: false,
+    };
+
+    let remote_pin = format!("{pinned}^{{commit}}");
+    let commit = format!("{head}^{{commit}}");
+    let query =
+        |reference: &str| format!("rev-parse --revs-only --end-of-options {reference} {commit}");
+    let ancestor = format!("merge-base --is-ancestor {head} {pinned}");
+    let advance = format!("merge-base --is-ancestor {pinned} {advanced}");
+    let success = format!("{pinned}\n{head}\n");
+    let changed = format!("{advanced}\n{head}\n");
+    for (reply, error) in [
+        (
+            format!("{advanced}\nbad\n"),
+            "expected full nonzero lowercase commit OID",
+        ),
+        (
+            format!("{advanced}\nbad\nextra\n"),
+            "cleanup retention inputs did not resolve to the expected object IDs",
+        ),
+        (
+            format!("{pinned}\n"),
+            "cleanup retention inputs did not resolve to the expected object IDs",
+        ),
+        (changed.clone(), "retained reference changed"),
+        (
+            format!("{pinned}\n{advanced}\n"),
+            "cleanup HEAD is not a commit",
+        ),
+    ] {
+        let mut calls = vec![];
+        let result = remote.saved(|args| {
+            calls.push(args.join(" "));
+            Ok(reply.as_bytes().to_vec())
+        });
+        assert_eq!(result.unwrap_err(), error);
+        assert_eq!(calls, [query(&remote_pin)]);
+    }
+    assert_eq!(
+        remote.saved(|_| Ok(vec![255])).unwrap_err(),
+        "Git output is not UTF-8"
+    );
+    assert_eq!(
+        remote.saved(|_| Err("resolve".into())).unwrap_err(),
+        "resolve"
+    );
+    let mut calls = vec![];
+    remote
+        .saved(|args| {
+            calls.push(args.join(" "));
+            Ok(success.as_bytes().to_vec())
+        })
+        .unwrap();
+    assert_eq!(calls, [query(&remote_pin), ancestor.clone()]);
+
+    assert_eq!(
+        local
+            .saved(|args| {
+                assert_eq!(
+                    args,
+                    [
+                        "rev-parse",
+                        "--revs-only",
+                        "--end-of-options",
+                        target,
+                        &commit
+                    ]
+                );
+                Ok(changed.as_bytes().to_vec())
+            })
+            .unwrap_err(),
+        "retained reference changed"
+    );
+    local.allow_retained_ref_advance = true;
+    for failed in [Some(1), Some(2), None] {
+        let mut calls = vec![];
+        let result = local.saved(|args| {
+            let i = calls.len();
+            calls.push(args.join(" "));
+            if failed == Some(i) {
+                return Err(format!("ancestry {i}"));
+            }
+            Ok(changed.as_bytes().to_vec())
+        });
+        let expected = [query(target), advance.clone(), ancestor.clone()];
+        assert_eq!(calls, expected[..failed.unwrap_or(2) + 1]);
+        assert_eq!(
+            result,
+            failed.map_or(Ok(()), |i| Err(format!("ancestry {i}")))
+        );
+    }
+
+    local.retention = Retention::SameTree;
+    for (second, expected) in [
+        (&head, Ok(())),
+        (
+            &pinned,
+            Err("retained commit does not preserve the exact worktree tree".to_string()),
+        ),
+    ] {
+        let mut calls = vec![];
+        let result = local.saved(|args| {
+            calls.push(args.join(" "));
+            Ok(format!("{changed}{head}\n{second}\n").into_bytes())
+        });
+        assert_eq!(
+            calls,
+            [
+                format!("{} {head}^{{tree}} {pinned}^{{tree}}", query(target)),
+                advance.clone()
+            ]
+        );
+        assert_eq!(result, expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn maintenance_retention_never_substitutes_ancestry_for_equal_trees() {
     use policy::{
         reach_commit, retained_reference_ancestor_required, retention_count, retention_proof,

@@ -105,7 +105,7 @@ pub mod remote;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::remote::{Advertised, already_absent, record_ref, retained_branch, single_endpoint};
 #[cfg(all(not(verus_keep_ghost), feature = "remote-observation-test"))]
-pub use crate::remote::{RemoteCheck, RemoteSelection};
+pub use crate::remote::{Cleanup as RemoteCleanup, RemoteCheck, RemoteSelection};
 #[cfg(verus_keep_ghost)]
 pub use remote::{Advertised, already_absent, record_ref, retained_branch, single_endpoint};
 
@@ -125,11 +125,12 @@ pub(crate) mod maintenance_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::maintenance::{
-    CleanupStep, checkout_effects, cleanup_steps, delete_matching_ref, detached_cleanup,
-    discard_directory, explicit_binding, fetch_absence, guarded_unlock, joined_effect,
-    maintenance_artifacts, maintenance_option, maintenance_status, reach_commit, receipt_digest,
-    recovery_index, registration_conflict, report_field, resume_publication, retention_count,
-    retention_proof, stable_inputs, start_context, target_present,
+    Cleanup as LocalCleanup, CleanupStep, Retention, checkout_effects, cleanup_steps,
+    delete_matching_ref, detached_cleanup, discard_directory, explicit_binding, fetch_absence,
+    guarded_unlock, joined_effect, maintenance_artifacts, maintenance_option, maintenance_status,
+    reach_commit, receipt_digest, recovery_index, registration_conflict, report_field,
+    resume_publication, retention_count, retention_proof, stable_inputs, start_context,
+    target_present,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};
