@@ -155,6 +155,12 @@ pub use check_inputs::{
 #[cfg(verus_keep_ghost)]
 #[path = "start.rs"]
 pub(crate) mod start_verification;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::start::{
+    cached_input, check_untracked, checkout_lock, live_checkout, parse_inventory,
+    paths as git_paths, select_blob,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};
 #[cfg(verus_keep_ghost)]

@@ -5,6 +5,167 @@ use vstd::prelude::*;
 
 verus! {
 
+fn explicit_read<F>(declared:bool, read:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires declared ==> read.requires(()),
+    ensures if declared { read.ensures((),out) } else { out.is_ok() },
+{
+    if declared { read() } else { Ok(()) }
+}
+
+fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, failed:B) -> (out:Result<T,String>)
+    where A:FnOnce(S,&T)->Result<Option<String>,String>, B:FnOnce(S,&String),
+    requires process.is_ok() ==> record.requires((records,&process->Ok_0,)),
+        process.is_err() ==> failed.requires((records,&process->Err_0,)),
+    ensures match process {
+        Err(e)=>failed.ensures((records,&e,),()) && out==Err::<T,String>(e),
+        Ok(p)=>match out {
+            Ok(v)=>v==p && record.ensures((records,&p,),Ok(None)),
+            Err(e)=>record.ensures((records,&p,),Err(e)) || record.ensures((records,&p,),Ok(Some(e))),
+        },
+    },
+{
+    match process {
+        Err(e)=>{ failed(records,&e); Err(e) },
+        Ok(p)=>{
+            let failure=record(records,&p)?;
+            recorded_process(p,failure)
+        },
+    }
+}
+
+
+fn valid_checkout_fields(count:usize, empty:bool) -> (ok:bool)
+    ensures ok==(count==5 && !empty),
+{ count==5 && !empty }
+
+fn fresh_destination<T>(target:T, observed:Result<(),(bool,String)>) -> (out:Result<T,String>)
+    ensures match observed {
+        Ok(())=>out.is_err() && out->Err_0@=="destination already exists; preserve it and choose a new path"@,
+        Err((true,_))=>out==Ok::<T,String>(target),
+        Err((false,e))=>out==Err::<T,String>(e),
+    },
+{
+    match observed {
+        Ok(())=>Err("destination already exists; preserve it and choose a new path".to_string()),
+        Err((true,_))=>Ok(target),Err((false,e))=>Err(e),
+    }
+}
+
+pub fn checkout_lock(count:usize, head:bool, branch:bool, token:bool, prunable:bool) -> (ok:bool)
+    ensures ok==(count==1 && head && branch && token && !prunable),
+{ count==1 && head && branch && token && !prunable }
+
+pub fn live_checkout<S,B,P>(runner:S, head:bool, branch:B, top:P) -> (out:Result<bool,String>)
+    where B:FnOnce(S)->Result<(S,bool),String>, P:FnOnce(S)->Result<bool,String>,
+    requires head ==> branch.requires((runner,)), forall|s:S| top.requires((s,)),
+    ensures if !head {out==Ok::<bool,String>(false)}
+        else { (out.is_err() && branch.ensures((runner,),Err(out->Err_0))) ||
+            exists|p:(S,bool)| #[trigger] branch.ensures((runner,),Ok(p)) &&
+                if p.1 { top.ensures((p.0,),out) } else { out==Ok::<bool,String>(false) } },
+{
+    if !head { return Ok(false); }
+    let pair=branch(runner)?;
+    if !pair.1 { return Ok(false); }
+    top(pair.0)
+}
+
+pub fn check_untracked<F>(snapshot:Result<(),String>, inspect:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires snapshot.is_ok() ==> inspect.requires(()),
+    ensures match snapshot {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>inspect.ensures((),out),
+    },
+{
+    snapshot?;
+    inspect()
+}
+
+fn empty_declarations(code:i32, empty_stdout:bool, empty_stderr:bool) -> (empty:bool)
+    ensures empty==(code==1 && empty_stdout && empty_stderr),
+{ code==1 && empty_stdout && empty_stderr }
+
+fn declared_submodule<F>(declared:bool, observe:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires declared ==> observe.requires(()),
+    ensures if declared { observe.ensures((),out) } else { out==Ok::<bool,String>(false) },
+{
+    if declared { observe() } else { Ok(false) }
+}
+
+fn clean_paths<T,F>(first:Option<T>, error:F) -> (out:Result<(),String>)
+    where F:FnOnce(T)->String,
+    requires first.is_some() ==> error.requires((first->Some_0,)),
+    ensures match first {
+        None=>out.is_ok(),Some(path)=>out.is_err() && error.ensures((path,),out->Err_0),
+    },
+{
+    match first { None=>Ok(()),Some(path)=>Err(error(path)) }
+}
+
+
+pub fn cached_input<S,T,R,W>(state:S, hit:Option<T>, read:R, save:W) -> (out:Result<T,String>)
+    where R:FnOnce(S)->Result<(S,T),String>, W:FnOnce(S,&T),
+    requires hit.is_none() ==> read.requires((state,)),
+        forall|s:S,v:&T| save.requires((s,v)),
+    ensures match hit {
+        Some(value)=>out==Ok::<T,String>(value),
+        None=>match out {
+            Err(e)=>read.ensures((state,),Err(e)),
+            Ok(v)=>exists|pair:(S,T)| #[trigger] read.ensures((state,),Ok(pair)) &&
+                pair.1==v && save.ensures((pair.0,&pair.1),()),
+        },
+    },
+{
+    if let Some(value)=hit { return Ok(value); }
+    let pair=read(state)?;
+    save(pair.0,&pair.1);
+    Ok(pair.1)
+}
+
+pub fn git_output<T,E>(code:i32, bytes:T, error:E) -> (out:Result<T,String>)
+    where E:FnOnce()->String,
+    requires code!=0 ==> error.requires(()),
+    ensures if code==0 { out==Ok::<T,String>(bytes) }
+        else { out.is_err() && error.ensures((),out->Err_0) },
+{
+    if code==0 { Ok(bytes) } else { Err(error()) }
+}
+
+pub fn recorded_process<T>(result:T, failure:Option<String>) -> (out:Result<T,String>)
+    ensures match failure { Some(e)=>out==Err::<T,String>(e), None=>out==Ok::<T,String>(result) },
+{
+    match failure { Some(e)=>Err(e), None=>Ok(result) }
+}
+
+pub fn stdout_limit(limit:Option<usize>, default:usize) -> (bytes:usize)
+    ensures bytes==match limit { Some(n)=>n,None=>default },
+{
+    match limit { Some(n)=>n,None=>default }
+}
+
+pub fn select_blob<S,T,B,G>(state:S, limit:Option<usize>, bounded:B, show:G) -> (out:Result<T,String>)
+    where B:FnOnce(S,usize)->Result<T,String>, G:FnOnce(S)->Result<T,String>,
+    requires limit.is_some() ==> bounded.requires((state,limit->Some_0)),
+        limit.is_none() ==> show.requires((state,)),
+    ensures match limit { Some(n)=>bounded.ensures((state,n),out), None=>show.ensures((state,),out) },
+{
+    match limit { Some(n)=>bounded(state,n), None=>show(state) }
+}
+
+pub fn sync_choice<T,B,F,D,K>(enabled:bool, branch:Option<B>, disabled:D, skipped:K, sync:F) -> (out:T)
+    where F:FnOnce(B)->T, D:FnOnce()->T, K:FnOnce()->T,
+    requires disabled.requires(()),skipped.requires(()),enabled && branch.is_some() ==> sync.requires((branch->Some_0,)),
+    ensures if !enabled { disabled.ensures((),out) } else {
+        match branch { Some(b)=>sync.ensures((b,),out), None=>skipped.ensures((),out) }
+    },
+{
+    if !enabled {return disabled();}
+    match branch {Some(b)=>sync(b), None=>skipped()}
+}
+
+
 /// Successful detached checkout evidence binds the sole Git registration to the requested commit.
 pub fn detached_checkout_matches(requested: &str, head: &str, detached: bool,
     unique_registration: bool) -> (accepted: bool)
@@ -149,38 +310,48 @@ pub(crate) struct CheckoutIdentity {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Runner {
+    // verus-boundary e0659bffae0658c8ef37c76838d81f7793703fa00765a3e643bf67f56773a44d Feed configuration and fetched branch observations to sync_choice before invoking Git synchronization.
     pub(crate) fn sync_default_branch(
         &mut self,
         root: &Path,
         fetched_branch: Option<&str>,
         base: &str,
     ) -> Value {
-        if !self.config.sync_default_branch {
-            return value!({"status":"disabled"});
-        }
-        let Some(branch) = fetched_branch else {
-            return value!({"status":"skipped","reason":"base was not fetched from the configured remote"});
-        };
-        let remote = self.config.remote.clone();
-        crate::default_branch::sync(self, root, &remote, branch, base)
+        sync_choice(
+            self.config.sync_default_branch,
+            fetched_branch,
+            || value!({"status":"disabled"}),
+            || value!({"status":"skipped","reason":"base was not fetched from the configured remote"}),
+            |branch| {
+                let remote = self.config.remote.clone();
+                crate::default_branch::sync(self, root, &remote, branch, base)
+            },
+        )
     }
 
+    // verus-boundary 955ad74007fb6e956f31b94276a01256a15929735f4f40ed3719ec46774892f1 Bind registration client creation and operation-local Arc reuse to cached_input.
     pub(crate) fn registration(&mut self) -> Result<Arc<crate::registration::Client>, String> {
-        if let Some(client) = &self.registration_client {
-            return Ok(Arc::clone(client));
-        }
-        let client = Arc::new(crate::registration::Client::bind(
-            &self.registration_root,
-            &self.config,
-            &self.environment,
-        )?);
-        self.registration_client = Some(Arc::clone(&client));
-        Ok(client)
+        let hit = self.registration_client.clone();
+        cached_input(
+            self,
+            hit,
+            |runner| {
+                let client = Arc::new(crate::registration::Client::bind(
+                    &runner.registration_root,
+                    &runner.config,
+                    &runner.environment,
+                )?);
+                Ok((runner, client))
+            },
+            |runner, client| runner.registration_client = Some(Arc::clone(client)),
+        )
     }
 
+    // verus-boundary 22008708d9c72059f28f00fc42875a76e85d51154ea1b54d9df24f14f32f6dca Send empty stdin to the same observed Git input route.
     pub(crate) fn command(&mut self, root: &Path, args: &[&str]) -> Result<ProcessResult, String> {
         self.input(root, args, &[])
     }
+    // verus-boundary f36f21116dc601bcffd211939df469102feb3806939cad22c55cbe5330281d92 Bind caller bytes and the configured timeout to observe with standard transport limits.
     pub(crate) fn input(
         &mut self,
         root: &Path,
@@ -189,6 +360,7 @@ impl Runner {
     ) -> Result<ProcessResult, String> {
         self.observe(root, args, input, false, None, self.config.timeout_seconds)
     }
+    // verus-boundary df4acff546f04de720d510baa3afb5ca41b2004e08ee7e4f29e23261a9a1c44a Supply native Git argv, pathspec environment, process evidence and retention scope to stdout_limit and process_record.
     fn observe(
         &mut self,
         root: &Path,
@@ -226,33 +398,32 @@ impl Runner {
             &spec,
             input,
             Some(&self.tool.sha256),
-            input_limit.unwrap_or(spec.output_limit_bytes),
+            stdout_limit(input_limit, spec.output_limit_bytes),
         );
-        match result {
-            Ok(process) => {
+        process_record(
+            &mut self.processes,
+            result,
+            |records, process| {
                 let mut record = value!({"root":root,"argv":argv});
                 record["process"] = process.compact()?;
                 if let Some(limit) = input_limit {
                     record["immutable_input_transport"] = value!({"stdout_limit_bytes":limit,
-                        "stderr_limit_bytes":self.config.output_limit_bytes});
+                    "stderr_limit_bytes":self.config.output_limit_bytes});
                 }
-                self.processes.push(record);
-                if let Some(error) = &process.failure {
-                    return Err(error.clone());
-                }
-                Ok(process)
-            }
-            Err(error) => {
-                self.processes
-                    .push(value!({"root":root,"argv":argv,"process":null,"error":error}));
-                Err(error)
-            }
-        }
+                records.push(record);
+                Ok(process.failure.clone())
+            },
+            |records, error| {
+                records.push(value!({"root":root,"argv":argv,"process":null,"error":error}));
+            },
+        )
     }
+    // verus-boundary 47c9cede9a22e71742252846574dff7d90f07717e43d650db4dde1e76c5d34b3 Pass observed Git process results to output without text conversion.
     pub(crate) fn git(&mut self, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let process = self.command(root, args)?;
         Self::output(process, args)
     }
+    // verus-boundary 1d6fe2e060d485a32d523c919f962e6ff2ce5fc31b70fc3d12561a3a1f7a250d Bind the host removal path and timeout to observe and accept completion through output.
     pub(crate) fn remove_host_checkout(
         &mut self,
         root: &Path,
@@ -263,6 +434,7 @@ impl Runner {
         let result = self.observe(root, &args, &[], false, None, seconds)?;
         Self::output(result, &args).map(|_| ())
     }
+    // verus-boundary d49588f55c014cda180004fec9bdcbba0cd413dbbfae931841ac7025824ea335 Supply the bounded index transport to observe and label its native JSON receipt before output.
     pub(crate) fn index_observation(
         &mut self,
         root: &Path,
@@ -284,6 +456,7 @@ impl Runner {
         }
         Self::output(result, args)
     }
+    // verus-boundary 90c9f27ef83ba0311fcacdc90aba27699d0ff0430538e258996d6f476c168b22 Use the command-specific literal pathspec environment and gate bytes through output.
     pub(crate) fn literal_inventory(
         &mut self,
         root: &Path,
@@ -292,18 +465,20 @@ impl Runner {
         let process = self.observe(root, args, &[], true, None, self.config.timeout_seconds)?;
         Self::output(process, args)
     }
+    // verus-boundary 29fb984e624377c8c4b7f247990319aadc57b62debf9938d2ad40c9cee703410 Bind process status and stderr formatting to git_output.
     fn output(process: ProcessResult, args: &[&str]) -> Result<Vec<u8>, String> {
-        if process.exit_code != 0 {
-            return Err(format!(
+        git_output(process.exit_code, process.stdout_bytes, || {
+            format!(
                 "Git {} exited {}: {}",
                 args[0], process.exit_code, process.stderr
-            ));
-        }
-        Ok(process.stdout_bytes)
+            )
+        })
     }
+    // verus-boundary 86898541b24ef5d3da1cd9dbb163ac9aec15bb5eb37b530122c937677701c801 Decode the admitted Git stdout using native strict UTF-8.
     pub(crate) fn text(&mut self, root: &Path, args: &[&str]) -> Result<String, String> {
         String::from_utf8(self.git(root, args)?).map_err(|_| "Git output is not UTF-8".into())
     }
+    // verus-boundary 92c9c973e874e367e9dc4afd4ff5d2d1fa9179c53f80fc558295f488884ff13d Bind the verified Git revision query and trimmed text to full_oid.
     pub(crate) fn oid(&mut self, root: &Path, revision: &str) -> Result<String, String> {
         let oid = self
             .text(
@@ -317,47 +492,66 @@ impl Runner {
     }
     /// Read the current checkout identity in one Git invocation. This is a live
     /// observation, never an immutable-object cache or a cross-effect snapshot.
+    // verus-boundary 7e0174b6b25b8639b0d1a7ab1cb3e6a4290a18536b7a7bec8a5317413b219078 Bind the live rev-parse request to the checkout_identity reader without caching.
     pub(crate) fn checkout_identity(&mut self, root: &Path) -> Result<CheckoutIdentity, String> {
         checkout_identity(root, |args| self.text(root, args))
     }
+    // verus-boundary 860a77c8d7c4d95dec18371d71d1e49040b9501343460814d56f5d8e1f43ceaf Use cached_input for validated root and OID keys with Git ls-tree and parse_tree.
     pub(crate) fn tree(&mut self, root: &Path, oid: &str) -> Result<Arc<facts::Tree>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned());
-        if let Some(tree) = self.immutable_trees.get(&key) {
-            return Ok(tree.clone());
-        }
-        let tree = Arc::new(facts::parse_tree(
-            &self.git(root, &["ls-tree", "-rz", "--full-tree", oid])?,
-        )?);
-        self.immutable_trees.insert(key, tree.clone());
-        Ok(tree)
+        let hit = self.immutable_trees.get(&key).cloned();
+        cached_input(
+            self,
+            hit,
+            |runner| {
+                let tree = Arc::new(facts::parse_tree(
+                    &runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?,
+                )?);
+                Ok((runner, tree))
+            },
+            |runner, tree| {
+                runner.immutable_trees.insert(key, Arc::clone(tree));
+            },
+        )
     }
+    // verus-boundary e67b55a7429cefc18ac7177d724e06124b42154e2f6f8694deeb85824ccc0149 Bind cached_input and select_blob to the configured limits, immutable input reader and Git show.
     pub(crate) fn blob(&mut self, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned(), path.to_owned());
-        if let Some(bytes) = self.immutable_blobs.get(&key) {
-            return Ok(bytes.clone());
-        }
-        // Keep original successful reads within this operation. Mutable HEAD,
-        // checkout bytes, attachment and policy comparisons still run each time.
-        let bytes = if let Some(limit) = self.config.immutable_input_limits.get(path).copied() {
-            facts::acquire_immutable_input(oid, path, limit, |args, input, transport| {
-                let process = self.observe(
-                    root,
-                    args,
-                    input,
-                    false,
-                    transport,
-                    self.config.timeout_seconds,
+        // Only successful immutable reads can be reused within this operation.
+        let hit = self.immutable_blobs.get(&key).cloned();
+        cached_input(
+            self,
+            hit,
+            |runner| {
+                let limit = runner.config.immutable_input_limits.get(path).copied();
+                let bytes = select_blob(
+                    &mut *runner,
+                    limit,
+                    |r, n| {
+                        facts::acquire_immutable_input(oid, path, n, |args, input, transport| {
+                            let process = r.observe(
+                                root,
+                                args,
+                                input,
+                                false,
+                                transport,
+                                r.config.timeout_seconds,
+                            )?;
+                            Self::output(process, args)
+                        })
+                    },
+                    |r| r.git(root, &["show", &format!("{oid}:{path}")]),
                 )?;
-                Self::output(process, args)
-            })?
-        } else {
-            self.git(root, &["show", &format!("{oid}:{path}")])?
-        };
-        self.immutable_blobs.insert(key, bytes.clone());
-        Ok(bytes)
+                Ok((runner, bytes))
+            },
+            |runner, bytes| {
+                runner.immutable_blobs.insert(key, bytes.clone());
+            },
+        )
     }
+    // verus-boundary 942f7531d2a5414aed9f78a71a87f1e3627ef221515912b42a48ee5b72e58e3f Pass pending declarations through recover_entries and explicit_read before batching uncached objects and restoring request order.
     fn registry_blobs(
         &mut self,
         root: &Path,
@@ -377,11 +571,14 @@ impl Runner {
             .cloned()
             .collect::<Vec<_>>();
         // Explicit data contracts bypass diagnostic-sized registry batching.
-        for path in &pending {
-            if self.config.immutable_input_limits.contains_key(path) {
-                self.blob(root, oid, path)?;
-            }
-        }
+        crate::verified_lifecycle::recover_entries(&mut *self, pending.len(), |runner, i| {
+            let path = &pending[i];
+            explicit_read(
+                runner.config.immutable_input_limits.contains_key(path),
+                || runner.blob(root, oid, path).map(|_| ()),
+            )?;
+            Ok::<_, String>(runner)
+        })?;
         let pending = pending
             .into_iter()
             .filter(|path| {
@@ -413,6 +610,7 @@ impl Runner {
             })
             .collect())
     }
+    // verus-boundary 237629ce304607c6a8d3344d05034df40ed1fca22fac1fb31880c98f42bafaba Supply the NUL-delimited worktree list to parse_inventory.
     pub(crate) fn inventory(
         &mut self,
         root: &Path,
@@ -423,6 +621,7 @@ impl Runner {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 281815b0e3c43d557acf0dc615cd132115815ac1309e4763d01e3c2041eec4b5 Feed native rev-parse fields to valid_checkout_fields and full_oid before joining paths.
 pub(crate) fn checkout_identity(
     root: &Path,
     git: impl FnOnce(&[&str]) -> Result<String, String>,
@@ -437,7 +636,7 @@ pub(crate) fn checkout_identity(
         "HEAD",
     ])?;
     let fields: Vec<_> = observed.trim_end_matches('\n').split('\n').collect();
-    if fields.len() != 5 || fields.iter().any(|field| field.is_empty()) {
+    if !valid_checkout_fields(fields.len(), fields.iter().any(|field| field.is_empty())) {
         return Err("invalid Git checkout identity observation".into());
     }
     facts::full_oid(fields[3])?;
@@ -450,36 +649,39 @@ pub(crate) fn checkout_identity(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+// verus-boundary ca30fc0da4483ed69d56f07f081e5cfda728eae4fdae3db17d82e2ee08180db5 Use unique_entry for each native worktree field and require a worktree path.
+pub fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
     let mut rows = vec![];
     for record in text.split("\0\0").filter(|r| !r.is_empty()) {
         let mut fields = BTreeMap::new();
         for field in record.split('\0').filter(|s| !s.is_empty()) {
             let (key, v) = field.split_once(' ').unwrap_or((field, ""));
-            if fields.insert(key.into(), v.into()).is_some() {
-                return Err("duplicate Git worktree inventory field".into());
-            }
+            facts::unique_entry(
+                fields.insert(key.into(), v.into()).is_none(),
+                "duplicate Git worktree inventory field",
+            )?;
         }
-        if !fields.contains_key("worktree") {
-            return Err("missing Git worktree inventory path".into());
-        }
+        facts::unique_entry(
+            fields.contains_key("worktree"),
+            "missing Git worktree inventory path",
+        )?;
         rows.push(fields);
     }
     Ok(rows)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7c5052b46072ca0933cb45c88eab79bdba03483ca5cb89fbe6e6409d6cdff459 Supply canonical parent and literal destination metadata to fresh_destination.
 fn destination(path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("destination has no parent")?;
     let name = path.file_name().ok_or("destination has no name")?;
     let target = fs::canonicalize(parent)
         .map_err(|e| format!("destination parent: {e}"))?
         .join(name);
-    match fs::symlink_metadata(&target) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(target),
-        Ok(_) => Err("destination already exists; preserve it and choose a new path".into()),
-        Err(e) => Err(e.to_string()),
-    }
+    let observed = fs::symlink_metadata(&target)
+        .map(|_| ())
+        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+    fresh_destination(target, observed)
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn detached(args: &[String]) -> Result<Value, String> {
@@ -570,6 +772,7 @@ pub(crate) fn detached(args: &[String]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d79167931cf2eda0e48979ec9fef238a1171839cfdadcd93c2e0808c14b1e96 Bind checkout_lock and live_checkout to unique inventory, Git branch and physical top-level observations.
 pub(crate) fn ensure_identity(
     r: &mut Runner,
     source: &Path,
@@ -583,20 +786,35 @@ pub(crate) fn ensure_identity(
         .iter()
         .filter(|row| row.get("worktree").is_some_and(|s| Path::new(s) == target))
         .collect();
-    if rows.len() != 1
-        || rows[0].get("HEAD").map(String::as_str) != Some(base)
-        || rows[0].get("branch") != Some(&format!("refs/heads/{branch}"))
-        || rows[0].get("locked").map(String::as_str) != Some(token)
-        || rows[0].contains_key("prunable")
-    {
+    let row = rows.first();
+    if !checkout_lock(
+        rows.len(),
+        row.and_then(|m| m.get("HEAD")).map(String::as_str) == Some(base),
+        row.and_then(|m| m.get("branch")) == Some(&format!("refs/heads/{branch}")),
+        row.and_then(|m| m.get("locked")).map(String::as_str) == Some(token),
+        row.is_some_and(|m| m.contains_key("prunable")),
+    ) {
         return Err("created worktree identity or lock changed; preserve it for recovery".into());
     }
-    if r.oid(target, "HEAD")? != base
-        || r.text(target, &["symbolic-ref", "HEAD"])?.trim() != format!("refs/heads/{branch}")
-        || fs::canonicalize(r.text(target, &["rev-parse", "--show-toplevel"])?.trim())
+    let same = r.oid(target, "HEAD")? == base;
+    if !live_checkout(
+        r,
+        same,
+        |runner| {
+            let branch_matches = runner.text(target, &["symbolic-ref", "HEAD"])?.trim()
+                == format!("refs/heads/{branch}");
+            Ok((runner, branch_matches))
+        },
+        |runner| {
+            Ok(fs::canonicalize(
+                runner
+                    .text(target, &["rev-parse", "--show-toplevel"])?
+                    .trim(),
+            )
             .map_err(|e| e.to_string())?
-            != target
-    {
+                == target)
+        },
+    )? {
         return Err(
             "created checkout differs from requested clean snapshot; preserve it for recovery"
                 .into(),
@@ -605,50 +823,56 @@ pub(crate) fn ensure_identity(
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn paths(bytes: Vec<u8>) -> Result<BTreeSet<String>, String> {
+// verus-boundary 8549358ee8f27d9e0a9ae934aaaf5368565388b12cdf2253f5a9150b339f4564 Bind UTF-8 and relative path conversion to complete_inventory and unique_entry.
+pub fn paths(bytes: Vec<u8>) -> Result<BTreeSet<String>, String> {
     let text = String::from_utf8(bytes).map_err(|_| "Git path is not UTF-8")?;
-    if !text.is_empty() && !text.ends_with('\0') {
+    if !facts::complete_inventory(text.as_bytes()) {
         return Err("incomplete Git path inventory".into());
     }
     let mut paths = BTreeSet::new();
     for path in text.split('\0').filter(|p| !p.is_empty()) {
         crate::document::relative_path(path)?;
-        if !paths.insert(path.to_string()) {
-            return Err("duplicate Git path".into());
-        }
+        facts::unique_entry(paths.insert(path.to_string()), "duplicate Git path")?;
     }
     Ok(paths)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b89f3b836bdbe7fb708c521847a1a9897710deeaf226c60c22a6d53112cd2128 Resolve the current HEAD through oid and pass the live value to cleanliness_at.
 pub(crate) fn cleanliness(r: &mut Runner, target: &Path, config: &Value) -> Result<(), String> {
     let head = r.oid(target, "HEAD")?;
     cleanliness_at(r, target, &head, config)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 04387ed65d89cfee7b7525587ee892130f7c3d9d3b30b2d49345e3494735fbfc Run check_untracked after exact_checkout for lifecycle consumers.
 pub(crate) fn cleanliness_at(
     r: &mut Runner,
     target: &Path,
     candidate: &str,
     config: &Value,
 ) -> Result<(), String> {
-    exact_checkout(r, target, candidate)?;
-    untracked(r, target, config)
+    check_untracked(exact_checkout(r, target, candidate), || {
+        untracked(r, target, config)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ff5e833ae7eeed5c61a95f9bdb3840a76712650156e3d1c87cbd6e0e5ee44f9f Use observe_checkout with separate gitlink admission disabled.
 pub(crate) fn exact_checkout(r: &mut Runner, target: &Path, tree: &str) -> Result<(), String> {
     observe_checkout(r, target, tree, false)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8572b26eacc989bbe4efe740ced2d4018fb24c75cb475ff055602f39a63743b0 Use check_untracked after a snapshot that observes declared submodules.
 pub(crate) fn check_input_cleanliness(
     r: &mut Runner,
     target: &Path,
     candidate: &str,
     config: &Value,
 ) -> Result<(), String> {
-    observe_checkout(r, target, candidate, true)?;
-    untracked(r, target, config)
+    check_untracked(observe_checkout(r, target, candidate, true), || {
+        untracked(r, target, config)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 25324ec89b5f5a21d77c8c57ff53b10a2c30b935e8324ed0fd9add128c64e61d Bind the Git index and tree to checkout_changes_with_gitlinks, empty_declarations, declared_submodule and clean_paths.
 fn observe_checkout(
     r: &mut Runner,
     target: &Path,
@@ -665,9 +889,10 @@ fn observe_checkout(
         }
         let result = (|| {
             if declarations.is_none() {
-                let paths = if expected.get(".gitmodules").is_some_and(|entry| {
-                    entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755")
-                }) {
+                let paths = if expected
+                    .get(".gitmodules")
+                    .is_some_and(|entry| facts::regular_blob(&entry.kind, &entry.mode))
+                {
                     let object = format!("{tree}:.gitmodules");
                     let args = [
                         "config",
@@ -679,10 +904,11 @@ fn observe_checkout(
                         r"^submodule\..*\.path$",
                     ];
                     let observed = r.command(target, &args)?;
-                    if observed.exit_code == 1
-                        && observed.stdout_bytes.is_empty()
-                        && observed.stderr.is_empty()
-                    {
+                    if empty_declarations(
+                        observed.exit_code,
+                        observed.stdout_bytes.is_empty(),
+                        observed.stderr.is_empty(),
+                    ) {
                         BTreeSet::new()
                     } else {
                         facts::gitmodule_paths(&Runner::output(observed, &args)?)?
@@ -695,28 +921,29 @@ fn observe_checkout(
                 };
                 declarations = Some(paths);
             }
-            if !declarations
-                .as_ref()
-                .is_some_and(|paths| paths.contains(path))
-            {
-                return Ok(false);
-            }
-            facts::gitlink_checkout_matches(target, path, oid, |directory, args| {
-                r.git(directory, args)
-            })
+            declared_submodule(
+                declarations
+                    .as_ref()
+                    .is_some_and(|paths| paths.contains(path)),
+                || {
+                    facts::gitlink_checkout_matches(target, path, oid, |directory, args| {
+                        r.git(directory, args)
+                    })
+                },
+            )
         })();
         result.map_err(|error: String| {
             format!("E_SNAPSHOT_DIRTY: cannot verify submodule {path:?}: {error}")
         })
     })?;
-    if let Some(path) = changes.first() {
-        return Err(format!(
+    clean_paths(changes.first(), |path| {
+        format!(
             "E_SNAPSHOT_DIRTY: index or working tree differs from the requested snapshot at {path:?}; preserve it for recovery"
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f3d011e0b63923d95dc3a14eadf005d86af864b8c6c69404af9192df1340246f Use literal registered exclusions and feed registration results to clean_paths.
 pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result<(), String> {
     let artifacts = facts::artifact_directories(config)?;
     let exclusions = facts::artifact_exclusions(&artifacts);
@@ -736,16 +963,12 @@ pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result
     let observed: Vec<_> = paths(r.literal_inventory(target, &args)?)?
         .into_iter()
         .collect();
-    if let Some(path) = r
-        .registration()?
-        .nonartifact_paths(config, &observed)?
-        .first()
-    {
-        return Err(format!(
+    let unexpected = r.registration()?.nonartifact_paths(config, &observed)?;
+    clean_paths(unexpected.first(), |path| {
+        format!(
             "E_SNAPSHOT_DIRTY: untracked path {path:?} is outside the registered artifact directories; preserve it for recovery"
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn execute(
