@@ -26,6 +26,136 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn reconstruction_unlock_requires_all_three_checks() {
+    use chrono_worktree::{apply_reconstruction_patch, complete_reconstruction};
+    let mut called = false;
+    assert_eq!(
+        apply_reconstruction_patch(
+            0,
+            || {
+                called = true;
+                Ok(1)
+            },
+            |n| n
+        ),
+        Ok(())
+    );
+    assert!(!called);
+    assert_eq!(apply_reconstruction_patch(1, || Ok(9), |n| n), Err(9));
+    assert_eq!(apply_reconstruction_patch(1, || Err(7), |_| 8), Err(7));
+    for (subset, same, clean, expected, trace) in [
+        (false, Ok(true), Ok(()), Err("extra"), ""),
+        (true, Err("read"), Ok(()), Err("read"), "H"),
+        (true, Ok(false), Ok(()), Err("drift"), "H"),
+        (true, Ok(true), Err("dirty"), Err("dirty"), "HC"),
+        (true, Ok(true), Ok(()), Ok(()), "HCU"),
+    ] {
+        let mut log = String::new();
+        let out = complete_reconstruction(
+            &mut log,
+            subset,
+            "extra",
+            "drift",
+            |s| {
+                s.push('H');
+                Ok((s, same?))
+            },
+            |s| {
+                s.push('C');
+                clean?;
+                Ok(s)
+            },
+            |s| {
+                s.push('U');
+                Ok(())
+            },
+        );
+        assert_eq!(out, expected);
+        assert_eq!(log, trace);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reconstruction_rejects_bad_inputs_before_creation() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let policy = ".chrono-harness/worktree.json";
+    let plan = ".chrono-harness/state/plan.json";
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let args = [
+        "reconstruct",
+        "--host-root",
+        root.to_str().unwrap(),
+        "--config",
+        policy,
+        "--kind",
+        "integration",
+        "--name",
+        "test",
+        "--path",
+        "destination",
+        "--plan",
+        plan,
+    ]
+    .map(str::to_owned);
+    let reject = |args: &[String], expected: &str| {
+        let out = chrono_worktree::run(args);
+        assert_eq!(out.exit_code, 2);
+        assert!(out.stderr.contains(expected), "{}", out.stderr);
+        assert!(!root.join("destination").exists());
+        assert!(!root.join(".chrono-harness/state/worktrees").exists());
+    };
+    let mut duplicate = args.clone();
+    duplicate[11] = "--name".into();
+    reject(&duplicate, "E_WORKTREE_ARGUMENT");
+    let mut config = json!({"schema":"chrono-worktree-config/v1","host_config":".chrono-harness/config.json",
+        "remote":"origin","git":{"program":"git","expected_version":null,"sha256":null},
+        "environment":{"inherit":[],"values":{}},"timeout_seconds":10,"output_limit_bytes":1024,
+        "report_directory":".chrono-harness/state/worktrees/","check_inputs":null});
+    let save = |value: &serde_json::Value| fs::write(root.join(policy), value.to_string()).unwrap();
+    save(&config);
+    reject(&args, "v1 does not accept");
+    config.as_object_mut().unwrap().remove("check_inputs");
+    config["schema"] = json!("chrono-worktree-config/v2");
+    save(&config);
+    reject(&args, "v2 requires");
+    config["schema"] = json!("chrono-worktree-config/v3");
+    for (field, error) in [
+        ("expected_version", "remove git.expected_version"),
+        ("sha256", "remove git.sha256"),
+    ] {
+        config["git"][field] = json!("not allowed");
+        save(&config);
+        reject(&args, error);
+        config["git"][field] = json!(null);
+    }
+    for limit in [0, 67108865] {
+        config["immutable_input_limits"] = json!({"source":limit});
+        save(&config);
+        reject(&args, "immutable input limit");
+    }
+    config["immutable_input_limits"] = json!({"source":67108864});
+    save(&config);
+    for changes in [
+        json!([{"path":"source","action":"retire","reason":"  "}]),
+        json!([{"path":"source","action":"carry"},{"path":"source","action":"carry"}]),
+    ] {
+        let bytes = json!({"schema":"chrono-worktree-reconstruction/v1","base":"a".repeat(40),
+            "candidate":"b".repeat(40),"changes":changes})
+        .to_string();
+        fs::write(root.join(plan), &bytes).unwrap();
+        reject(
+            &args,
+            "duplicate reconstruction path or retirement without a reason",
+        );
+        assert_eq!(fs::read_to_string(root.join(plan)).unwrap(), bytes);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn document_stream_retries_interrupts_and_stops_at_the_first_error() {
     use std::io::{self, Read, Write};
 

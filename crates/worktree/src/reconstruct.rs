@@ -40,6 +40,60 @@ struct Change {
     reason: Option<String>,
 }
 verus! {
+
+fn reconstruction_schema(schema: &str) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-worktree-reconstruction/v1"@),
+{ schema == "chrono-worktree-reconstruction/v1" }
+
+fn same_revision(expected: &str, observed: &str) -> (ok: bool)
+    ensures ok == (expected@ == observed@),
+{ expected == observed }
+
+fn patch_bytes<E,F: FnOnce() -> Result<Vec<u8>,E>>(count: usize, generate: F)
+    -> (out: Result<Vec<u8>,E>)
+    requires count > 0 ==> generate.requires(()),
+    ensures if count == 0 { out.is_ok() && out->Ok_0@.len() == 0 }
+        else { generate.ensures((),out) },
+{ if count == 0 { Ok(Vec::new()) } else { generate() } }
+
+pub fn apply_patch<E,F,D>(len: usize, apply: F, failure: D) -> (out: Result<(),E>)
+    where F: FnOnce() -> Result<i32,E>, D: FnOnce(i32) -> E,
+    requires len > 0 ==> apply.requires(()), forall|n:i32| failure.requires((n,)),
+    ensures if len == 0 { out.is_ok() } else { match out {
+        Ok(()) => apply.ensures((),Ok(0i32)),
+        Err(e) => apply.ensures((),Err(e)) || exists|n:i32| n != 0 &&
+            #[trigger] apply.ensures((),Ok(n)) && failure.ensures((n,),e),
+    }},
+{
+    if len == 0 { return Ok(()); }
+    let code = apply()?;
+    assert(apply.ensures((),Ok(code)));
+    if code != 0 { return Err(failure(code)); }
+    Ok(())
+}
+
+/// No unlock until the staged paths, source HEAD and source cleanliness agree.
+pub fn complete_reconstruction<S,E,H,C,U>(state: S, subset: bool, extra: E, drift: E,
+    stable: H, clean: C, unlock: U) -> (out: Result<(),E>)
+    where H: FnOnce(S) -> Result<(S,bool),E>, C: FnOnce(S) -> Result<S,E>, U: FnOnce(S) -> Result<(),E>,
+    requires stable.requires((state,)), forall|s:S| clean.requires((s,)), forall|s:S| unlock.requires((s,)),
+    ensures if !subset { out == Err::<(),E>(extra) } else {
+        (out.is_err() && stable.ensures((state,),Err(out->Err_0))) ||
+        (out == Err::<(),E>(drift) && exists|s:S| #[trigger] stable.ensures((state,),Ok((s,false)))) ||
+        (exists|s:S| #[trigger] stable.ensures((state,),Ok((s,true))) && (
+            (out.is_err() && clean.ensures((s,),Err(out->Err_0))) ||
+            (exists|t:S| #[trigger] clean.ensures((s,),Ok(t)) && unlock.ensures((t,),out))))
+    },
+{
+    if !subset { return Err(extra); }
+    let (checked,same) = stable(state)?;
+    assert(stable.ensures((state,),Ok((checked,same))));
+    if !same { return Err(drift); }
+    let ready = clean(checked)?;
+    assert(clean.ensures((checked,),Ok(ready)));
+    unlock(ready)
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, serde::Deserialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(rename_all = "lowercase"))]
 pub(crate) enum Action { Carry, Retire }
@@ -95,6 +149,7 @@ pub(crate) struct Input {
     choices: BTreeMap<String, Action>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0fa2645fe8c9a9b349609c692bd02df543537ee363bf2f44ba278e0194bdfdf3 Check reconstruction_schema, native full object IDs and relative paths, then use valid_choice on each map insertion and trimmed retirement reason.
 pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     relative_path(path)?;
     if !path.starts_with(".chrono-harness/state/") {
@@ -102,7 +157,7 @@ pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     }
     let bytes = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
     let plan: Plan = decode(&bytes)?;
-    if plan.schema != "chrono-worktree-reconstruction/v1" {
+    if !reconstruction_schema(&plan.schema) {
         return Err("unsupported reconstruction plan schema".into());
     }
     facts::full_oid(&plan.base)?;
@@ -128,6 +183,7 @@ pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a562569d81bc4d14ddfed05850e45bb07daae91d41193d7ce9a69d21d659e7b Use same_revision for the endpoints and HEAD, select_path on ordered inventory, patch_bytes and apply_patch for Git IO, and complete_reconstruction before releasing the creation lock.
 pub(crate) fn execute(
     r: &mut Runner,
     o: &Start,
@@ -137,11 +193,14 @@ pub(crate) fn execute(
     input: Input,
 ) -> Result<(), String> {
     report["reconstruction"] = value!({"path":input.path,"sha256":sha256(&input.bytes),"input_bytes":input.bytes,"source_base":input.base,"source_candidate":input.candidate});
-    if r.oid(&o.root, "HEAD")? != input.candidate {
+    if !same_revision(&input.candidate, &r.oid(&o.root, "HEAD")?) {
         return Err("reconstruction candidate differs from source HEAD".into());
     }
     for revision in [&input.base, &input.candidate] {
-        if r.oid(&o.root, &format!("{revision}^{{commit}}"))? != *revision {
+        if !same_revision(
+            revision,
+            &r.oid(&o.root, &format!("{revision}^{{commit}}"))?,
+        ) {
             return Err("reconstruction endpoint is not a commit".into());
         }
     }
@@ -196,9 +255,7 @@ pub(crate) fn execute(
             Selection::Retire => {}
         }
     }
-    let patch = if carried.is_empty() {
-        vec![]
-    } else {
+    let patch = patch_bytes(carried.len(), || {
         let mut argv = vec![
             "--literal-pathspecs",
             "diff",
@@ -214,11 +271,11 @@ pub(crate) fn execute(
             "--",
         ];
         argv.extend(carried.iter().map(String::as_str));
-        r.git(&o.root, &argv)?
-    };
+        r.git(&o.root, &argv)
+    })?;
     report["reconstruction"]["patch_sha256"] = value!(sha256(&patch));
     report["reconstruction"]["carried_paths"] = value!(carried);
-    if r.oid(&o.root, "HEAD")? != input.candidate {
+    if !same_revision(&input.candidate, &r.oid(&o.root, "HEAD")?) {
         return Err("source HEAD changed during reconstruction preparation".into());
     }
     // Keep the original creation lock until the staged result is verified.
@@ -237,19 +294,22 @@ pub(crate) fn execute(
         .to_string();
     report["context"]["candidate"] = Value::Null;
     let target_path = Path::new(&target);
-    if !patch.is_empty() {
-        let applied = r.input(
-            target_path,
-            &["apply", "--3way", "--index", "--binary", "-"],
-            &patch,
-        )?;
-        if applied.exit_code != 0 {
-            return Err(format!(
-                "reconstruction apply exited {}; preserve worktree and lock for AI reconciliation",
-                applied.exit_code
-            ));
-        }
-    }
+    apply_patch(
+        patch.len(),
+        || {
+            r.input(
+                target_path,
+                &["apply", "--3way", "--index", "--binary", "-"],
+                &patch,
+            )
+            .map(|applied| applied.exit_code)
+        },
+        |code| {
+            format!(
+                "reconstruction apply exited {code}; preserve worktree and lock for AI reconciliation"
+            )
+        },
+    )?;
     start::ensure_identity(r, &o.root, target_path, &branch, &base, token)?;
     let tree = r.text(target_path, &["write-tree"])?.trim().to_string();
     facts::full_oid(&tree)?;
@@ -268,17 +328,26 @@ pub(crate) fn execute(
             "--",
         ],
     )?)?;
-    if !staged.is_subset(&carried) {
-        return Err("reconstruction changed an undeclared path; preserve worktree and lock".into());
-    }
-    if r.oid(&o.root, "HEAD")? != input.candidate {
-        return Err("source HEAD changed during reconstruction; preserve both worktrees".into());
-    }
-    start::cleanliness(r, &o.root, registrations.config())?;
-    report["reconstruction"]["index_tree"] = value!(tree);
-    report["reconstruction"]["staged_paths"] = value!(staged);
-    report["recovery"] = value!(
-        "Old work is preserved. Review the staged reconstruction, reconcile semantics, commit, then run the registered canonical check with new evidence."
-    );
-    start::unlock(r, &o.root, &target, &format!("refs/heads/{branch}"), &base)
+    complete_reconstruction(
+        r,
+        staged.is_subset(&carried),
+        "reconstruction changed an undeclared path; preserve worktree and lock".to_string(),
+        "source HEAD changed during reconstruction; preserve both worktrees".to_string(),
+        |r| {
+            let same = same_revision(&input.candidate, &r.oid(&o.root, "HEAD")?);
+            Ok((r, same))
+        },
+        |r| {
+            start::cleanliness(r, &o.root, registrations.config())?;
+            Ok(r)
+        },
+        |r| {
+            report["reconstruction"]["index_tree"] = value!(tree);
+            report["reconstruction"]["staged_paths"] = value!(staged);
+            report["recovery"] = value!(
+                "Old work is preserved. Review the staged reconstruction, reconcile semantics, commit, then run the registered canonical check with new evidence."
+            );
+            start::unlock(r, &o.root, &target, &format!("refs/heads/{branch}"), &base)
+        },
+    )
 }

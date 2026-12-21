@@ -644,6 +644,24 @@ fn fetch_cleanup_distinguishes_a_conflict_from_an_explicit_absent_retry() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn cli_diagnostic_and_write_failures(code: u8) {
+    use policy::cli::{diagnostic_exit, write_progress, session_result};
+    let unexpected = || -> (n:u8) ensures n == 7u8, { 7u8 };
+    let same = diagnostic_exit(code,Some(code as i32),unexpected);
+    let failed = diagnostic_exit(code,Some(2),unexpected);
+    let signalled = diagnostic_exit(code,None,unexpected);
+    assert(same == Ok::<u8,u8>(code) && failed == Ok::<u8,u8>(2u8) && signalled == Err::<u8,u8>(7u8));
+    let interrupted = write_progress(4,Err(4u8),true,5u8);
+    let stalled = write_progress(4,Ok(0usize),false,5u8);
+    let partial = write_progress(4,Ok(3usize),false,5u8);
+    let error = write_progress(4,Err(4u8),false,5u8);
+    assert(interrupted == Ok::<usize,u8>(0usize) && partial == Ok::<usize,u8>(3usize));
+    assert(stalled == Err::<usize,u8>(5u8) && error == Err::<usize,u8>(4u8));
+    let first = session_result(Err(7u8),Err(9u8));
+    assert(first == Err::<u8,u8>(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
 fn cli_write_results(code: u8, primary: u32, secondary: u32) {
     use policy::cli::published_exit;
     let normal = published_exit::<u32>(code, Ok(()), Ok(()));
