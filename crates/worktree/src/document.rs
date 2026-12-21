@@ -2,6 +2,74 @@
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn clean_byte(b:u8) -> bool {
+    b!=0 && b!=10 && b!=13 && b!=92
+}
+
+pub fn relative_input<F>(value:&[u8],normal:F) -> (ok:bool)
+    where F:FnOnce()->bool,
+    requires normal.requires(()),
+    ensures if value.len()>0 && (forall|j:int| 0<=j<value.len() ==> clean_byte(value@[j])) {
+        normal.ensures((),ok)
+    } else { !ok },
+{
+    if value.len()==0 { return false; }
+    let mut i=0usize;
+    while i<value.len()
+        invariant i<=value.len(),forall|j:int| 0<=j<i ==> clean_byte(value@[j]),
+        decreases value.len()-i,
+    {
+        let b=value[i];
+        if b==0 || b==10 || b==13 || b==92 {
+            assert(!clean_byte(value@[i as int]));
+            return false;
+        }
+        i+=1;
+    }
+    normal()
+}
+
+pub fn checked_component<F>(read:Result<bool,(bool,String)>,rejected:F)
+    -> (out:Result<(),String>)
+    where F:FnOnce()->String,
+    requires rejected.requires(()),
+    ensures match read {
+        Ok(true)=>out.is_err() && rejected.ensures((),out->Err_0),
+        Ok(false)=>out==Ok(()),
+        Err((missing,e))=>if missing { out==Ok(()) } else { out==Err(e) },
+    },
+{
+    match read {
+        Ok(true)=>Err(rejected()),
+        Err((false,e))=>Err(e),
+        _=>Ok(()),
+    }
+}
+
+pub fn path_segment<T,E,L,F,B>(current:T,resolved:Result<T,(bool,E)>,depth:usize,
+    link:L,follow:F,limit:B) -> (out:Result<T,E>)
+    where L:FnOnce(&T)->bool,F:FnOnce(T,usize)->Result<T,E>,B:FnOnce()->E,
+    requires link.requires((&current,)),depth<40 ==> follow.requires((current,(depth+1) as usize)),limit.requires(()),
+    ensures match resolved {
+        Ok(path)=>out==Ok(path),
+        Err((false,e))=>out==Err(e),
+        Err((true,_))=>(link.ensures((&current,),false) && out==Ok(current)) ||
+            (link.ensures((&current,),true) && if depth>=40 {
+                out.is_err() && limit.ensures((),out->Err_0)
+            } else { follow.ensures((current,(depth+1) as usize),out) }),
+    },
+{
+    match resolved {
+        Ok(path)=>Ok(path),
+        Err((false,e))=>Err(e),
+        Err((true,_))=>{
+            if !link(&current) { return Ok(current); }
+            if depth>=40 { return Err(limit()); }
+            follow(current,depth+1)
+        },
+    }
+}
+
 /// Count exactly the bytes written to the output and incorporated into SHA-256.
 pub fn add_stream_bytes(total: u64, read: u64) -> (next: Option<u64>)
     ensures match next {
@@ -82,24 +150,26 @@ pub(crate) fn valid_digest(text: &str) -> bool {
     crate::verified_owner_publication::valid_stage_digest(text.as_bytes())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e9685faa6dd4273fc5a16faa50c1f656042bb44514403278c6935d2a29258da5 Supply bytes and native component classification to relative_input, formatting the rejected path with Rust debug escaping.
 pub(crate) fn relative_path(value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.contains(['\0', '\n', '\r', '\\'])
-        || Path::new(value)
+    if !relative_input(value.as_bytes(), || {
+        Path::new(value)
             .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
+            .all(|part| matches!(part, Component::Normal(_)))
+    }) {
         return Err(format!("invalid relative path: {value:?}"));
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
 // realpath semantics also apply to an absent leaf after a previous removal.
+// verus-boundary c2c1ed10a20db14748f23029ddb2af569a0dcdf0a2d42ce77b1266306f42b7b9 Bind the process working directory and original path to resolve_from at depth zero.
 pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
     resolve_from(std::env::current_dir()?, path, 0)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fb441f9d1fe8ec1b097befbad5ddc4e462827fab695fc4aa9566ba9e5b44fc87 Bind platform path components, canonicalization and symbolic link reads to path_segment and its bounded depth checks.
 fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<PathBuf> {
     if let Ok(physical) = current.join(path).canonicalize() {
         return Ok(physical);
@@ -114,25 +184,27 @@ fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<P
             }
             Normal(part) => {
                 current.push(part);
-                match current.canonicalize() {
-                    Ok(physical) => current = physical,
-                    Err(e)
-                        if matches!(
+                let resolved = current.canonicalize().map_err(|e| {
+                    (
+                        matches!(
                             e.kind(),
                             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        if current.is_symlink() {
-                            if depth >= 40 {
-                                return Err(io::Error::other("too many symbolic links"));
-                            }
-                            let target = fs::read_link(&current)?;
-                            current.pop();
-                            current = resolve_from(current, &target, depth + 1)?;
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
+                        ),
+                        e,
+                    )
+                });
+                current = path_segment(
+                    current,
+                    resolved,
+                    depth,
+                    |p| p.is_symlink(),
+                    |mut link, next| {
+                        let target = fs::read_link(&link)?;
+                        link.pop();
+                        resolve_from(link, &target, next)
+                    },
+                    || io::Error::other("too many symbolic links"),
+                )?;
             }
             Prefix(_) => return Err(io::Error::other("unsupported path prefix")),
         }
@@ -141,21 +213,18 @@ fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<P
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 217768d2eb7a5ff8a1f4dc359236ffe446cae22bb6d442ee8bebcb790c3607b6 Bind native path traversal and symlink_metadata results to relative_path and checked_component.
 pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut current = root.to_owned();
     for part in Path::new(relative).components() {
         current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_symlink() => {
-                return Err(format!(
-                    "symlink path is not allowed: {}",
-                    current.display()
-                ));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
-        }
+        checked_component(
+            fs::symlink_metadata(&current)
+                .map(|meta| meta.is_symlink())
+                .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e.to_string())),
+            || format!("symlink path is not allowed: {}", current.display()),
+        )?;
     }
     Ok(current)
 }
