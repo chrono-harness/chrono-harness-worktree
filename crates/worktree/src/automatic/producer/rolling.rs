@@ -126,44 +126,327 @@ pub fn staged_rights<L,G,E,F:FnOnce()->Result<Option<G>,E>>(lease:Result<Option<
     let Some(g)=gate()? else { return Ok(None); };
     Ok(Some((held,g)))
 }
+
+/// The filesystem supplies finite observations in depth-first order.
+/// A missing row ends only the current directory, not the whole scan.
+pub trait DirectoryStack<T,D> {
+    spec fn pending(&self)->Seq<Option<T>>;
+    spec fn depth(&self)->nat;
+    fn open(&self)->(yes:bool)
+        ensures yes == (self.depth()>0);
+    fn read(&mut self)->(row:Option<T>)
+        requires old(self).depth()>0,
+        ensures old(self).pending().len()>0, row == old(self).pending()[0],
+            final(self).pending()==old(self).pending().drop_first(), final(self).depth()==old(self).depth();
+    fn descend(&mut self,dir:D)
+        ensures final(self).depth()==old(self).depth()+1, final(self).pending()==old(self).pending();
+    fn ascend(&mut self)
+        requires old(self).depth()>0,
+        ensures final(self).depth()+1==old(self).depth(), final(self).pending()==old(self).pending();
+}
+
+#[verifier::prophetic]
+pub open spec fn walked<S,T,D,E,F:Fn(S,T)->Result<Option<(S,Option<D>)>,E>>(
+    rows:Seq<Option<T>>, start:S, depth:nat, states:Seq<(S,nat)>, visit:F) -> bool {
+    0 < states.len() <= rows.len()+1 && states[0]==(start,depth) &&
+    forall|i:int| 0<=i<states.len()-1 ==> {
+        let (s,n)=states[i];
+        let (t,m)=#[trigger] states[i+1];
+        n>0 && match rows[i] {
+            None => s==t && m+1==n,
+            Some(row) => (m==n && visit.ensures((s,row),Ok(Some((t,None))))) ||
+                (m==n+1 && exists|dir:D| #[trigger] visit.ensures((s,row),Ok(Some((t,Some(dir)))))),
+        }
+    }
+}
+
+pub fn scan_tree<S,T,D,E,I:DirectoryStack<T,D>,F:Fn(S,T)->Result<Option<(S,Option<D>)>,E>>(
+    stack:I,start:S,visit:F) -> (out:Result<Option<S>,E>)
+    requires forall|s:S,t:T| visit.requires((s,t)),
+    ensures exists|states:Seq<(S,nat)>| #[trigger] walked(stack.pending(),start,stack.depth(),states,visit)
+        && match out {
+            Ok(Some(s)) => states.last()==(s,0nat),
+            _ => states.last().1>0 && states.len()<=stack.pending().len()
+                && match stack.pending()[states.len()-1] {
+                    None => false,
+                    Some(t) => visit.ensures((states.last().0,t),
+                        match out { Err(e)=>Err(e), _=>Ok(None) }),
+                },
+        },
+{
+    let ghost rows=stack.pending();
+    let ghost mut states=seq![(start,stack.depth())];
+    let mut io=stack;
+    let mut state=start;
+    assert(rows.skip(0) =~= rows);
+    while io.open()
+        invariant rows==stack.pending(), walked(rows,start,stack.depth(),states,visit),
+            states.last()==(state,io.depth()), io.pending()==rows.skip(states.len() as int - 1),
+            forall|s:S,t:T| visit.requires((s,t)),
+        decreases io.pending().len(),
+    {
+        let ghost i=states.len() as int-1;
+        let ghost old_depth=io.depth();
+        let ghost previous=state;
+        let row=io.read();
+        assert(row==rows[i]);
+        match row {
+            None => io.ascend(),
+            Some(t) => match visit(state,t) {
+                Err(e) => { assert(visit.ensures((previous,t),Err(e))); return Err(e); },
+                Ok(None) => { assert(visit.ensures((previous,t),Ok(None))); return Ok(None); },
+                Ok(Some((next,child))) => {
+                    assert(visit.ensures((previous,t),Ok(Some((next,child)))));
+                    state=next;
+                    if let Some(dir)=child {
+                        assert(visit.ensures((previous,t),Ok(Some((next,Some(dir))))));
+                        io.descend(dir);
+                        assert(exists|d:D| #[trigger] visit.ensures((previous,t),Ok(Some((next,Some(d))))));
+                    }
+                },
+            },
+        }
+        proof {
+            assert(states[i]==(previous,old_depth));
+            assert(old_depth>0);
+            assert(match rows[i] {
+                None=>state==previous && io.depth()+1==old_depth,
+                Some(t)=>(io.depth()==old_depth && visit.ensures((previous,t),Ok(Some((state,None))))) ||
+                    (io.depth()==old_depth+1 && exists|d:D| #[trigger] visit.ensures((previous,t),Ok(Some((state,Some(d)))))),
+            });
+            let prev=states;
+            states=states.push((state,io.depth()));
+            assert forall|j:int| 0<=j<=i implies {
+                let (s,n)=states[j];
+                let (u,m)=#[trigger] states[j+1];
+                n>0 && match rows[j] {
+                    None=>s==u && m+1==n,
+                    Some(t)=>(m==n && visit.ensures((s,t),Ok(Some((u,None))))) ||
+                        (m==n+1 && exists|dir:D| #[trigger] visit.ensures((s,t),Ok(Some((u,Some(dir)))))),
+                }
+            } by {
+                if j<i { assert(prev[j+1]==states[j+1]); }
+            }
+            assert(io.pending() =~= rows.skip(i+1));
+        }
+    }
+    Ok(Some(state))
+}
+pub fn idle_member(volume:bool,git:bool) -> (allowed:bool)
+    ensures allowed == (volume && !git),
+{
+    volume && !git
+}
+
+pub fn idle_child<D,E,F:FnOnce()->Result<D,E>>(directory:bool,file:bool,link:bool,read:F)
+    -> (out:Result<Option<Option<D>>,E>)
+    requires read.requires(()),
+    ensures if directory { match out {
+        Ok(Some(Some(d)))=>read.ensures((),Ok(d)), Err(e)=>read.ensures((),Err(e)), _=>false,
+    } } else {out == if file || link { Ok(Some(None)) } else { Ok(None) }},
+{
+    if directory { return Ok(Some(Some(read()?))); }
+    if file || link { Ok(Some(None)) } else { Ok(None) }
+}
+
+pub fn disposal_intent(digest:bool,schema:&str,path:bool,identity:bool,birth:bool,terminal:bool)
+    -> (valid:bool)
+    ensures valid == (digest && schema@ == "chrono-rolling-directory-disposal/v1"@ &&
+        path && identity && birth && terminal),
+{
+    digest && schema == "chrono-rolling-directory-disposal/v1" && path && identity && birth && terminal
+}
+
+pub fn physical_allocation<F:FnOnce()->Result<bool,String>>(missing_after_intent:bool,disposed:bool,same:F)
+    -> (out:Result<(),String>)
+    requires same.requires(()),
+    ensures if missing_after_intent { out == Ok(()) }
+        else if disposed {out.is_err() && out->Err_0@ == "disposed rolling directory has reappeared"@}
+        else { match out {
+            Ok(())=> same.ensures((),Ok(true)),
+            Err(e)=>same.ensures((),Err(e)) || (same.ensures((),Ok(false)) &&
+                e@ == "producer artifact identity changed; preserve object"@),
+        }},
+{
+    if missing_after_intent { return Ok(()); }
+    if disposed { return Err("disposed rolling directory has reappeared".to_string()); }
+    if !same()? { return Err("producer artifact identity changed; preserve object".to_string()); }
+    Ok(())
+}
+
+pub fn diagnostic_lease<L,F:FnOnce(&L)->Result<(),String>>(held:Option<L>,stable:F)
+    -> (out:Result<L,String>)
+    requires forall|l:&L| stable.requires((l,)),
+    ensures match held {
+        None=>out.is_err() && out->Err_0@ == "allocation is being recovered"@,
+        Some(l)=> (out==Ok(l) && stable.ensures((&l,),Ok(()))) ||
+            (out.is_err() && stable.ensures((&l,),Err(out->Err_0))),
+    },
+{
+    let Some(lease)=held else { return Err("allocation is being recovered".to_string()); };
+    stable(&lease)?;
+    Ok(lease)
+}
+
+pub fn allow_missing<F:FnOnce()->bool>(not_found:bool,intent:bool,err:String,recheck:F)
+    -> (out:Result<bool,String>)
+    requires recheck.requires(()),
+    ensures if not_found && intent {out.is_ok() && recheck.ensures((),out->Ok_0)} else {out==Err(err)},
+{
+    if not_found && intent { Ok(recheck()) } else { Err(err) }
+}
+
+pub fn before_unlink<S:FnOnce()->Result<(),String>,I:FnOnce()->Result<bool,String>>(
+    same_record:bool,source:S,idle:I) -> (out:Result<(),String>)
+    requires source.requires(()),idle.requires(()),
+    ensures if !same_record {out.is_err() && out->Err_0@ == "rolling allocation references changed before deletion"@}
+        else {(out.is_err() && source.ensures((),out)) ||
+            (source.ensures((),Ok(())) && match out {
+                Ok(())=>idle.ensures((),Ok(true)),
+                Err(e)=>idle.ensures((),Err(e)) || (idle.ensures((),Ok(false)) &&
+                    e@ == "temporary allocation changed during disposal"@),
+            })},
+{
+    if !same_record { return Err("rolling allocation references changed before deletion".to_string()); }
+    source()?;
+    if !idle()? { return Err("temporary allocation changed during disposal".to_string()); }
+    Ok(())
+}
+
+pub fn trash_owner<W:FnOnce()->Result<(),String>,R:FnOnce()->Result<Vec<u8>,String>,
+    V:FnOnce(&Vec<u8>)->Result<bool,String>>(fresh:bool,write:W,read:R,verify:V)
+    -> (out:Result<Vec<u8>,String>)
+    requires write.requires(()),read.requires(()),forall|b:&Vec<u8>|verify.requires((b,)),
+    ensures (fresh && out.is_err() && write.ensures((),Err(out->Err_0))) ||
+        ((!fresh || write.ensures((),Ok(()))) && ((out.is_err() && read.ensures((),out)) ||
+            (exists|bytes:Vec<u8>| #[trigger] read.ensures((),Ok(bytes)) && match out {
+                Ok(b)=>b==bytes && verify.ensures((&bytes,),Ok(true)),
+                Err(e)=>verify.ensures((&bytes,),Err(e)) || (verify.ensures((&bytes,),Ok(false)) &&
+                    e@ == "metadata disposal namespace differs"@),
+            }))),
+{
+    if fresh { write()?; }
+    let bytes=read()?;
+    if !verify(&bytes)? { return Err("metadata disposal namespace differs".to_string()); }
+    Ok(bytes)
+}
+
+pub fn trash_entry(directory:bool,file:bool,symlink:bool) -> (out:Result<bool,&'static str>)
+    ensures out == if directory { Ok(true) } else if file || symlink { Ok(false) }
+        else { Err("special file in metadata disposal namespace") },
+{
+    if directory { return Ok(true); }
+    if file || symlink { Ok(false) } else { Err("special file in metadata disposal namespace") }
+}
+
+pub fn retirement_ready<F:FnOnce()->bool>(disposed:bool,released:bool,present:F) -> (ok:bool)
+    requires present.requires(()),
+    ensures if disposed && released {present.ensures((),!ok)} else {!ok},
+{
+    disposed && released && !present()
+}
+
+pub fn stage_retirement<R:FnOnce()->Result<bool,String>,W:FnOnce()->Result<(),String>,A:FnOnce()->bool>(
+    staged:bool,record:R,publish:W,active:A) -> (out:Result<(),String>)
+    requires record.requires(()),publish.requires(()),active.requires(()),
+    ensures if staged { match out {
+        Ok(())=>active.ensures((),false),
+        Err(e)=>active.ensures((),true) && e@ == "retired allocation has an active declaration"@,
+    }} else {
+        (out.is_err() && record.ensures((),Err(out->Err_0))) ||
+        (record.ensures((),Ok(false)) && out.is_err() && out->Err_0@ == "allocation record changed before metadata retirement"@) ||
+        (record.ensures((),Ok(true)) && publish.ensures((),out))
+    },
+{
+    if staged {
+        if active() { return Err("retired allocation has an active declaration".to_string()); }
+        return Ok(());
+    }
+    if !record()? { return Err("allocation record changed before metadata retirement".to_string()); }
+    publish()
+}
+
+pub fn finish_retirement<G,W:FnOnce()->Result<(),String>,A:FnOnce()->bool>(
+    same:bool,guard:&mut Option<G>,remove:W,absent:A) -> (out:Result<(),String>)
+    requires remove.requires(()), absent.requires(()),
+    ensures if !same { *final(guard)==*old(guard) && out.is_err() && out->Err_0@ == "retired metadata identity changed"@ }
+        else {final(guard).is_none() && ((out.is_err() && remove.ensures((),out)) ||
+            (remove.ensures((),Ok(())) && match out {
+                Ok(())=>absent.ensures((),true),
+                Err(e)=>absent.ensures((),false) && e@ == "metadata disposal absence not established"@,
+            }))},
+{
+    if !same { return Err("retired metadata identity changed".to_string()); }
+    *guard=None;
+    remove()?;
+    if !absent() { return Err("metadata disposal absence not established".to_string()); }
+    Ok(())
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 
+#[cfg(not(verus_keep_ghost))]
+struct Levels(Vec<fs::ReadDir>);
+
+#[cfg(not(verus_keep_ghost))]
+impl DirectoryStack<std::io::Result<fs::DirEntry>, fs::ReadDir> for Levels {
+    // verus-boundary 97dfeb0a79ec8f422df3d5806a520b9f84d44f8227dcdcbdd4733c332bc7e91d Observe whether the native directory stack has a current level.
+    fn open(&self) -> bool {
+        !self.0.is_empty()
+    }
+    // verus-boundary b9a7c44964d9e8f5b67ffe026a6bc02fd458f67d2765cb6031edb3efef6b7611 Read one entry or end marker from the top native ReadDir.
+    fn read(&mut self) -> Option<std::io::Result<fs::DirEntry>> {
+        self.0.last_mut().unwrap().next()
+    }
+    // verus-boundary 77c30478bf7c138cc8180bbc9fc306adb56267f36add56fcf58180dc8df8bf31 Push the opened child iterator requested by scan_tree.
+    fn descend(&mut self, dir: fs::ReadDir) {
+        self.0.push(dir);
+    }
+    // verus-boundary b7201c1defc02b68a0446ca453fb9fc03990b2416224f914548f4c752e72307d Pop the exhausted directory requested by scan_tree.
+    fn ascend(&mut self) {
+        self.0.pop();
+    }
+}
+
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
 /// never follow links or take custody of a nested checkout or another volume.
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
+// verus-boundary 6f48ebe63eb43f2ce65efc5ecaf693e6ff1b119b652dba7c2e981b9038cda821 Provide filesystem and clock observations to scan_tree, idle_member and idle_child without following links.
+pub fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
     let root = fs::symlink_metadata(path)?;
     if !root.is_dir() {
         return Ok(None);
     }
-    let mut latest = root.modified()?;
-    let mut pending = vec![fs::read_dir(path)?];
-    while let Some(entries) = pending.last_mut() {
-        let Some(entry) = entries.next() else {
-            pending.pop();
-            continue;
-        };
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        if meta.dev() != root.dev()
-            || entry
-                .file_name()
-                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
-        {
-            return Ok(None);
-        }
-        latest = latest.max(meta.modified()?);
-        if meta.is_dir() {
-            pending.push(fs::read_dir(entry.path())?);
-        } else if !meta.is_file() && !meta.is_symlink() {
-            return Ok(None);
-        }
-    }
-    Ok(latest.elapsed().ok().map(|age| age.as_secs()))
+    let latest = root.modified()?;
+    let observed = scan_tree(
+        Levels(vec![fs::read_dir(path)?]),
+        latest,
+        |latest, entry| {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if !idle_member(
+                meta.dev() == root.dev(),
+                entry
+                    .file_name()
+                    .eq_ignore_ascii_case(std::ffi::OsStr::new(".git")),
+            ) {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let latest = latest.max(meta.modified()?);
+            Ok(
+                idle_child(meta.is_dir(), meta.is_file(), meta.is_symlink(), || {
+                    fs::read_dir(entry.path())
+                })?
+                .map(|child| (latest, child)),
+            )
+        },
+    )?;
+    Ok(observed
+        .and_then(|latest| latest.elapsed().ok())
+        .map(|age| age.as_secs()))
 }
 
 #[derive(Clone, Deserialize)]
@@ -242,8 +525,10 @@ pub(super) fn now() -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d241ae160a14c013ce3e6d00b99ee9a99c39d1162a47cc06ce309b2b8be27738 Use disposal_intent and physical_allocation with native metadata addresses, receipt bytes and filesystem identities.
 pub(super) fn physical_stable(directory: &Path, object: &Object) -> Result<(), String> {
     let path = no_symlink_parents(directory, &object.path)?;
+    let mut missing = false;
     if let Some(rolling) = &object.rolling {
         if rolling.metadata != format!("rolling-metadata/{}", sha256(object.path.as_bytes()))
             || directory_id(&no_symlink_parents(directory, &rolling.metadata)?)?
@@ -255,28 +540,24 @@ pub(super) fn physical_stable(directory: &Path, object: &Object) -> Result<(), S
             let bytes = fs::read(no_symlink_parents(directory, &receipt.path)?)
                 .map_err(|e| e.to_string())?;
             let intent = json(&bytes)?;
-            if sha256(&bytes) != receipt.sha256
-                || intent["schema"] != "chrono-rolling-directory-disposal/v1"
-                || intent["path"] != object.path
-                || intent["identity"] != object.identity
-                || intent["birth"] != value!(object.intent)
-                || intent["terminal"] != value!(rolling.terminal)
-            {
+            if !disposal_intent(
+                sha256(&bytes) == receipt.sha256,
+                intent["schema"].as_str().unwrap_or_default(),
+                intent["path"] == object.path,
+                intent["identity"] == object.identity,
+                intent["birth"] == value!(object.intent),
+                intent["terminal"] == value!(rolling.terminal),
+            ) {
                 return Err("rolling directory disposal binding changed".into());
             }
-            if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Ok(());
-            }
-        }
-        if rolling.disposed {
-            return Err("disposed rolling directory has reappeared".into());
+            missing = matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
         }
     }
-    if directory_id(&path)? != object.identity {
-        return Err("producer artifact identity changed; preserve object".into());
-    }
-    Ok(())
+    physical_allocation(
+        missing,
+        object.rolling.as_ref().is_some_and(|d| d.disposed),
+        || Ok(directory_id(&path)? == object.identity),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -303,6 +584,7 @@ impl TemporaryHost {
     /// nor grants deletion rights over a shared store or any enclosing checkout.
     #[cfg(feature = "producer-birth-test")]
     #[doc(hidden)]
+    // verus-boundary d63bdd33ccb155f6746702de19e34a2abc5bd85a9b602c5cc87d3ec0ddea6bfe Feed private fixture entries and types to scan_tree, producer_namespace_member, walk_directory and producer_namespace_retired.
     pub fn retired_fixture_store(directory: &Path, producer: &str) -> Result<bool, String> {
         match fs::symlink_metadata(directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -320,41 +602,55 @@ impl TemporaryHost {
         if !errors.is_empty() {
             return Err("fixture producer registrations are unknown".into());
         }
-        let mut metadata_empty = true;
-        let mut members_known = true;
-        for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            use crate::verified_lifecycle::{ProducerNamespaceMember, producer_namespace_member};
-            let name = entry.file_name();
-            let member = name
-                .to_str()
-                .map(producer_namespace_member)
-                .unwrap_or(ProducerNamespaceMember::Unknown);
-            match member {
-                ProducerNamespaceMember::Owner => members_known &= kind.is_file(),
-                ProducerNamespaceMember::Records => members_known &= kind.is_dir(),
-                ProducerNamespaceMember::Metadata => {
-                    if !kind.is_dir() {
-                        return Ok(false);
+        let levels = Levels(vec![fs::read_dir(directory).map_err(|e| e.to_string())?]);
+        let Some((metadata_empty, members_known)) = scan_tree(
+            levels,
+            (true, true),
+            |(mut metadata_empty, mut members_known), entry| {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                use crate::verified_lifecycle::{
+                    ProducerNamespaceMember, producer_namespace_member,
+                };
+                let name = entry.file_name();
+                let member = name
+                    .to_str()
+                    .map(producer_namespace_member)
+                    .unwrap_or(ProducerNamespaceMember::Unknown);
+                match member {
+                    ProducerNamespaceMember::Owner => members_known &= kind.is_file(),
+                    ProducerNamespaceMember::Records => members_known &= kind.is_dir(),
+                    ProducerNamespaceMember::Metadata => {
+                        if !kind.is_dir() {
+                            return Ok::<_, String>(None);
+                        }
+                        metadata_empty &= fs::read_dir(entry.path())
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .transpose()
+                            .map_err(|e| e.to_string())?
+                            .is_none();
                     }
-                    metadata_empty &= fs::read_dir(entry.path())
-                        .map_err(|e| e.to_string())?
-                        .next()
-                        .transpose()
-                        .map_err(|e| e.to_string())?
-                        .is_none();
-                }
-                ProducerNamespaceMember::Disposals if kind.is_dir() => {
-                    let (trash, _) = trash(&store)?;
-                    for pending in fs::read_dir(trash).map_err(|e| e.to_string())? {
-                        let pending = pending.map_err(|e| e.to_string())?;
-                        metadata_empty &= pending.file_name() == "owner.json";
+                    ProducerNamespaceMember::Disposals if kind.is_dir() => {
+                        let (trash, _) = trash(&store)?;
+                        let entries = fs::read_dir(trash).map_err(|e| e.to_string())?;
+                        metadata_empty = super::super::retirement::walk_directory(
+                            super::super::retirement::Entries(entries),
+                            metadata_empty,
+                            |empty, pending| {
+                                let pending = pending.map_err(|e| e.to_string())?;
+                                Ok(empty & (pending.file_name() == "owner.json"))
+                            },
+                        )?;
                     }
+                    _ => members_known = false,
                 }
-                _ => members_known = false,
-            }
-        }
+                Ok(Some(((metadata_empty, members_known), None)))
+            },
+        )?
+        else {
+            return Ok(false);
+        };
         gate.stable()?;
         store.owner_stable()?;
         Ok(crate::verified_lifecycle::producer_namespace_retired(
@@ -493,6 +789,7 @@ impl TemporaryHost {
         Self::retain_registered_diagnostic(directory, &owner.producer, &self.path)
     }
 
+    // verus-boundary 5da865980e6cde8fe0f6814173ec78abfaa99962019bd902029d808a2d0c2bf9 Use diagnostic_lease before marking and saving the bound rolling registration.
     pub fn retain_registered_diagnostic(
         directory: &Path,
         producer: &str,
@@ -509,15 +806,16 @@ impl TemporaryHost {
             .cache_lease
             .as_ref()
             .ok_or("allocation lease missing")?;
-        let held = Lease::acquire(
-            &no_symlink_parents(directory, &binding.path)?,
-            Some(&binding.id),
-            false,
-            false,
-            None,
-        )?
-        .ok_or("allocation is being recovered")?;
-        held.stable()?;
+        let _held = diagnostic_lease(
+            Lease::acquire(
+                &no_symlink_parents(directory, &binding.path)?,
+                Some(&binding.id),
+                false,
+                false,
+                None,
+            )?,
+            Lease::stable,
+        )?;
         Arc::make_mut(&mut store.state.objects[i])
             .rolling
             .as_mut()
@@ -528,6 +826,7 @@ impl TemporaryHost {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 26e2116f031f3771b55604412687a6fd5e19919112987ddefefcede1ee00b308 Apply rolling_keep, rolling_deadline, all_released, rolling_disposal, allow_missing and before_unlink to lease, clock, source and staged receipt IO.
 pub(super) fn drain(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -557,10 +856,8 @@ pub(super) fn drain(
         retention.interrupted_keep_seconds,
     );
     // A birth deadline cannot shorten an active task or its diagnostic window.
-    let expires = since
-        .checked_add(keep.max(21600))
-        .ok_or("temporary expiry overflow")?;
-    let released = object.consumers.values().all(|c| c.released);
+    let expires = rolling_deadline(since, keep.max(21600), None, "temporary expiry overflow")?;
+    let released = all_released(object.consumers.values());
     if !crate::verified_lifecycle::rolling_disposal(
         true,
         now()? >= expires,
@@ -587,12 +884,12 @@ pub(super) fn drain(
     let allocation = directory.join(&object.path);
     let idle = || match idle_seconds(&allocation) {
         Ok(age) => Ok(temporary_idle(age, 0)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && rolling.disposal_intent.is_some() => {
-            Ok(
-                matches!(fs::symlink_metadata(&allocation), Err(missing) if missing.kind() == std::io::ErrorKind::NotFound),
-            )
-        }
-        Err(e) => Err(e.to_string()),
+        Err(e) => allow_missing(
+            e.kind() == std::io::ErrorKind::NotFound,
+            rolling.disposal_intent.is_some(),
+            e.to_string(),
+            || matches!(fs::symlink_metadata(&allocation),Err(missing) if missing.kind()==std::io::ErrorKind::NotFound),
+        ),
     };
     if !idle()? {
         return Ok(protected("recent directory activity or unsafe member"));
@@ -632,13 +929,11 @@ pub(super) fn drain(
             inputs.stable(r)?;
             held.stable()?;
             store.stable(&current)?;
-            if fs::read(&record_path).map_err(|e| e.to_string())? != record {
-                return Err("rolling allocation references changed before deletion".into());
-            }
-            crate::artifact_disposal::source_safe(r, &inputs.policy.coordinator_root, &name)?;
-            if !idle()? {
-                return Err("temporary allocation changed during disposal".into());
-            }
+            before_unlink(
+                fs::read(&record_path).map_err(|e| e.to_string())? == record,
+                || crate::artifact_disposal::source_safe(r, &inputs.policy.coordinator_root, &name),
+                idle,
+            )?;
             held.stable()?;
             store.stable(&current)
         },
@@ -664,6 +959,7 @@ pub(super) fn drain(
 // A constant owner declaration gives this staging directory one narrow purpose:
 // complete removal of already retired producer metadata. No per-file catalogue.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a5e51b9eedef0ed3bfaf72c360bae91a80a1460c087ad0bd286b227dd0a6d12b Use trash_owner with create_dir outcomes, exclusive owner publication and byte readback.
 fn trash(store: &Store) -> Result<(PathBuf, Vec<u8>), String> {
     let path = no_symlink_parents(&store.directory, "rolling-disposals")?;
     let fresh = match fs::create_dir(&path) {
@@ -675,17 +971,17 @@ fn trash(store: &Store) -> Result<(PathBuf, Vec<u8>), String> {
         "identity":directory_id(&path)?,"owner_sha256":sha256(&store.owner_bytes),
         "children":"exclusively-retired-metadata"});
     let declaration = path.join("owner.json");
-    if fresh {
-        write_json(&declaration, &expected, true)?;
-    }
-    let bytes = fs::read(&declaration).map_err(|e| e.to_string())?;
-    if json(&bytes)? != expected {
-        return Err("metadata disposal namespace differs".into());
-    }
+    let bytes = trash_owner(
+        fresh,
+        || write_json(&declaration, &expected, true).map(drop),
+        || fs::read(&declaration).map_err(|e| e.to_string()),
+        |bytes| Ok(json(bytes)? == expected),
+    )?;
     Ok((path, bytes))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f8c7ec5eeb2d52a87ad23090629db6fe2ef3c2667a81b409717c8536bd2c5189 Use walk_directory and trash_entry under the native gate with ownership checks before each removal.
 fn empty_trash(store: &Store, inputs: &PolicyInputs, r: &mut Runner) -> Result<usize, String> {
     let (path, owner) = trash(store)?;
     let Some(gate) = DirectoryGate::available(&path)? else {
@@ -697,33 +993,36 @@ fn empty_trash(store: &Store, inputs: &PolicyInputs, r: &mut Runner) -> Result<u
         .to_str()
         .ok_or("metadata path UTF8")?;
     crate::artifact_disposal::source_safe(r, &inputs.policy.coordinator_root, relative)?;
-    let mut count = 0;
-    for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name() == "owner.json" {
-            continue;
-        }
-        inputs.stable(r)?;
-        store.owner_stable()?;
-        gate.stable()?;
-        if fs::read(path.join("owner.json")).map_err(|e| e.to_string())? != owner {
-            return Err("metadata disposal owner changed".into());
-        }
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_dir() {
-            fs::remove_dir_all(entry.path())
-        } else if kind.is_file() || kind.is_symlink() {
-            fs::remove_file(entry.path())
-        } else {
-            return Err("special file in metadata disposal namespace".into());
-        }
-        .map_err(|e| e.to_string())?;
-        count += 1;
-    }
+    let entries = fs::read_dir(&path).map_err(|e| e.to_string())?;
+    let (count, _) = super::super::retirement::walk_directory(
+        super::super::retirement::Entries(entries),
+        (0usize, r),
+        |(count, r), entry| {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name() == "owner.json" {
+                return Ok((count, r));
+            }
+            inputs.stable(r)?;
+            store.owner_stable()?;
+            gate.stable()?;
+            if fs::read(path.join("owner.json")).map_err(|e| e.to_string())? != owner {
+                return Err("metadata disposal owner changed".into());
+            }
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if trash_entry(kind.is_dir(), kind.is_file(), kind.is_symlink())? {
+                fs::remove_dir_all(entry.path())
+            } else {
+                fs::remove_file(entry.path())
+            }
+            .map_err(|e| e.to_string())?;
+            Ok((count + 1, r))
+        },
+    )?;
     Ok(count)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2d4bf3b13256f6a2512c82e15876609e04e3c88f72b7e846a02cf46d957dbb24 Use retirement_ready, stage_retirement and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
 fn retire(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -747,10 +1046,11 @@ fn retire(
     if now()? < expires {
         return Ok(value!({"status":"retained","expires":expires}));
     }
-    if !rolling.disposed
-        || object.consumers.values().any(|c| !c.released)
-        || fs::symlink_metadata(store.directory.join(&object.path)).is_ok()
-    {
+    if !retirement_ready(
+        rolling.disposed,
+        all_released(object.consumers.values()),
+        || fs::symlink_metadata(store.directory.join(&object.path)).is_ok(),
+    ) {
         return Err(
             "metadata retirement requires released consumers and verified physical absence".into(),
         );
@@ -765,18 +1065,17 @@ fn retire(
     let metadata = no_symlink_parents(&store.directory, &rolling.metadata)?;
     let archived = metadata.join("retired-record.json");
     let active = no_symlink_parents(&store.directory, &Store::record_name(&object.path)?)?;
-    if !staged {
-        let bytes = fs::read(&active).map_err(|e| e.to_string())?;
-        let declaration = json(&bytes)?;
-        if declaration["object"] != value!(object)
-            || declaration["owner_sha256"] != sha256(&store.owner_bytes)
-        {
-            return Err("allocation record changed before metadata retirement".into());
-        }
-        crate::artifact_disposal::publish_entry(&active, &archived)?;
-    } else if active.exists() {
-        return Err("retired allocation has an active declaration".into());
-    }
+    stage_retirement(
+        staged,
+        || {
+            let bytes = fs::read(&active).map_err(|e| e.to_string())?;
+            let declaration = json(&bytes)?;
+            Ok(declaration["object"] == value!(object)
+                && declaration["owner_sha256"] == sha256(&store.owner_bytes))
+        },
+        || crate::artifact_disposal::publish_entry(&active, &archived),
+        || active.exists(),
+    )?;
     inputs.stable(r)?;
     held.stable()?;
     store.stable(object)?;
@@ -788,15 +1087,12 @@ fn retire(
     // This atomic handoff moves every receipt and the held allocation lease.
     // Interrupted physical removal is recovered by the constant namespace owner.
     crate::artifact_disposal::publish_entry(&metadata, &destination)?;
-    if directory_id(&destination)? != rolling.metadata_identity {
-        return Err("retired metadata identity changed".into());
-    }
-    drop(store.object_guard.take());
-    fs::remove_dir_all(&destination).map_err(|e| e.to_string())?;
-    match fs::symlink_metadata(&destination) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        _ => return Err("metadata disposal absence not established".into()),
-    }
+    finish_retirement(
+        directory_id(&destination)? == rolling.metadata_identity,
+        &mut store.object_guard,
+        || fs::remove_dir_all(&destination).map_err(|e| e.to_string()),
+        || matches!(fs::symlink_metadata(&destination),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+    )?;
     Ok(value!({"status":"disposed","physical_absence":"verified"}))
 }
 

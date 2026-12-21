@@ -63,6 +63,35 @@ pub fn inventory_contains_source<E, F>(index: Result<Vec<u8>, E>, deletions: F)
         },
     }
 }
+pub fn source_repository<E>(observed:Result<(),(bool,E)>) -> (out:Result<bool,E>)
+    ensures out == match observed {
+        Ok(()) => Ok(true), Err((true,_)) => Ok(false), Err((false,e)) => Err(e),
+    },
+{
+    match observed { Ok(())=>Ok(true), Err((true,_))=>Ok(false), Err((false,e))=>Err(e) }
+}
+
+pub fn physical_kind(dir:bool,file:bool,link:bool) -> (label:&'static str)
+    ensures label == if dir { "directory" } else if file { "file" } else if link { "link" } else { "special" },
+{
+    if dir { "directory" } else if file { "file" } else if link { "link" } else { "special" }
+}
+
+pub fn remove_bound<B:FnOnce()->Result<(),String>,I:FnOnce()->Result<bool,String>,
+    R:FnOnce(bool)->Result<(),String>>(dir:bool,file:bool,link:bool,before:B,identity:I,remove:R)
+    -> (out:Result<(),String>)
+    requires before.requires(()),identity.requires(()),remove.requires((dir,)),
+    ensures if !dir && !file && !link {out.is_err() && out->Err_0@ == "artifact contains a special file; preserve it"@}
+        else {(out.is_err() && before.ensures((),out)) ||
+            (before.ensures((),Ok(())) && ((out.is_err() && identity.ensures((),Err(out->Err_0))) ||
+                (identity.ensures((),Ok(false)) && out.is_err() && out->Err_0@ == "artifact identity changed before effect"@) ||
+                (identity.ensures((),Ok(true)) && remove.ensures((dir,),out))))},
+{
+    if !dir && !file && !link { return Err("artifact contains a special file; preserve it".to_string()); }
+    before()?;
+    if !identity()? { return Err("artifact identity changed before effect".to_string()); }
+    remove(dir)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -199,27 +228,21 @@ pub(crate) fn observed_artifact_footprint(path: &Path) -> Result<(ArtifactFootpr
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn identity(path: &Path) -> Result<String, String> {
+// verus-boundary 9bbdf9e8bac62282922ddcee10361fb20ff5979d132d4b116476fe97b7f9bcc7 Project native device and inode with the physical_kind label.
+pub fn identity(path: &Path) -> Result<String, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     let kind = metadata.file_type();
-    let label = if kind.is_dir() {
-        "directory"
-    } else if kind.is_file() {
-        "file"
-    } else if kind.is_symlink() {
-        "link"
-    } else {
-        "special"
-    };
+    let label = physical_kind(kind.is_dir(), kind.is_file(), kind.is_symlink());
     Ok(format!("{}:{}:{label}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn dispose_entry(
+// verus-boundary d1bdf8da37082de0a5a5b24bc13f27159ccc6704372dd74d84db099522f36180 Use remove_bound to run the custody callback then recheck the physical identity before the selected native removal.
+pub fn dispose_entry(
     root: &Path,
     relative: &str,
     expected: &str,
-    mut before_effect: impl FnMut() -> Result<(), String>,
+    before_effect: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     relative_path(relative)?;
     let relative = Path::new(relative);
@@ -236,22 +259,25 @@ pub(crate) fn dispose_entry(
     let kind = fs::symlink_metadata(&path)
         .map_err(|error| error.to_string())?
         .file_type();
-    if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
-        return Err("artifact contains a special file; preserve it".into());
-    }
-    before_effect()?;
-    if identity(&resolve()?)? != expected {
-        return Err("artifact identity changed before effect".into());
-    }
-    if kind.is_dir() {
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
-    .map_err(|error| error.to_string())
+    remove_bound(
+        kind.is_dir(),
+        kind.is_file(),
+        kind.is_symlink(),
+        before_effect,
+        || Ok(identity(&resolve()?)? == expected),
+        |directory| {
+            if directory {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
+            .map_err(|error| error.to_string())
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 65a42af2a8c79b593b000425f109a73661a5df9a0aa82d3e7c3e7778207daf88 Invoke the native atomic rename with NOREPLACE and retain its error.
 pub(crate) fn publish_entry(source: &Path, destination: &Path) -> Result<(), String> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
@@ -259,12 +285,17 @@ pub(crate) fn publish_entry(source: &Path, destination: &Path) -> Result<(), Str
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ac3e446af0df5de5bb942ead0eea76ebddae008a6bfb34458da49515b0648dde Use source_repository and inventory_contains_source with the native Git index and staged deletion queries.
 pub(crate) fn source_safe(r: &mut Runner, root: &Path, relative: &str) -> Result<(), String> {
     relative_path(relative)?;
-    match fs::symlink_metadata(root.join(".git")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => (),
+    if !source_repository(
+        fs::symlink_metadata(root.join(".git"))
+            .map(drop)
+            .map_err(|error| (error.kind() == std::io::ErrorKind::NotFound, error)),
+    )
+    .map_err(|error| error.to_string())?
+    {
+        return Ok(());
     }
     // Staged deletions and rename sources no longer appear in ls-files.
     let tracked = r.literal_inventory(

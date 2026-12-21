@@ -43,9 +43,158 @@ pub(crate) fn protected_source(committed: bool, staged: bool) -> (keep: bool)
 {
     committed || staged
 }
+
+pub fn copy_member(bound:bool, disposed:bool, evidence:bool) -> (ok:bool)
+    ensures ok == (bound && !disposed && !evidence),
+{
+    bound && !disposed && !evidence
+}
+
+pub fn hook_allowed(git:bool, hook:bool, leaf:bool, components:usize) -> (ok:bool)
+    ensures ok == (!git || (hook && leaf && components == 1)),
+{
+    !git || (hook && leaf && components == 1)
+}
+
+pub fn nested_binding(registry:bool,identity:bool,intent:bool) -> (valid:bool)
+    ensures valid == (registry && identity && intent),
+{
+    registry && identity && intent
+}
+
+pub fn transfer_binding(registry:bool,owner:bool,identity:bool,intent:bool,
+    lease:bool,disposed:bool,evidence:bool) -> (ok:bool)
+    ensures ok == (registry && owner && identity && intent && lease && !disposed && !evidence),
+{
+    owner && nested_binding(registry,identity,intent) && copy_member(lease,disposed,evidence)
+}
+
+pub fn same_registration(original:bool, digest:bool, length:bool, git:bool,
+    leases:bool, nested:bool) -> (same:bool)
+    ensures same == (original && digest && length && git && leases && nested),
+{
+    original && digest && length && git && leases && nested
+}
+
+pub fn regular_input<T,F:FnOnce()->Result<T,String>>(regular:bool,error:&'static str,read:F)
+    -> (out:Result<T,String>)
+    requires read.requires(()),
+    ensures if regular { read.ensures((),out) } else { out.is_err() && out->Err_0@ == error@ },
+{
+    if !regular { return Err(error.to_string()); }
+    read()
+}
+
+pub fn check_original<F:FnOnce()->Result<bool,String>>(first:Result<bool,String>, second:F,
+    message:&'static str) -> (out:Result<(),String>)
+    requires second.requires(()),
+    ensures match first {
+        Err(e) => out == Err(e),
+        Ok(false) => out.is_err() && out->Err_0@ == message@,
+        Ok(true) => match out {
+            Ok(()) => second.ensures((),Ok(true)),
+            Err(e) => second.ensures((),Err(e)) || (e@ == message@ && second.ensures((),Ok(false))),
+        },
+    },
+{
+    if !first? || !second()? { return Err(message.to_string()); }
+    Ok(())
+}
+
+pub fn publish_original<E>(publication:Result<(),(bool,E)>) -> (out:Result<(),E>)
+    ensures out == match publication { Err((false,e)) => Err(e), _ => Ok(()) },
+{
+    match publication { Err((false,e)) => Err(e), _ => Ok(()) }
+}
+
+pub fn relocate_source<F:FnOnce()->Result<bool,String>>(exists:bool, matches:F) -> (out:Result<bool,String>)
+    requires matches.requires(()),
+    ensures if exists { matches.ensures((),out) } else { out == Ok(false) },
+{
+    if !exists { return Ok(false); }
+    matches()
+}
+
+pub fn custody_plan(schema:&str, head:bool, released:bool, reason:bool, objects:usize) -> (ok:bool)
+    ensures ok == (schema@ == "chrono-fixture-body-custody/v1"@ && head && released && reason && objects > 0),
+{
+    schema == "chrono-fixture-body-custody/v1" && head && released && reason && objects > 0
+}
+
+pub fn custody_selection(fresh:bool, members:usize) -> (ok:bool)
+    ensures ok == (fresh && members > 0),
+{
+    fresh && members > 0
+}
+
+pub fn root_checkout<F:FnOnce()->bool>(directory:bool,git:F) -> (out:Result<bool,&'static str>)
+    requires git.requires(()),
+    ensures if directory {out.is_ok() && git.ensures((),out->Ok_0)}
+        else {out == Err("copied body source root is unavailable")},
+{
+    if !directory { return Err("copied body source root is unavailable"); }
+    Ok(git())
+}
+
+pub fn body_intent(digest:bool,schema:&str,allocation:bool,identity:bool,producer:bool,
+    member:bool,original:bool,content:bool,length:bool,root:bool,leases:bool,nested:bool) -> (valid:bool)
+    ensures valid == (digest && schema@ == "chrono-fixture-copied-input/v1"@ && allocation && identity &&
+        producer && member && original && content && length && root && leases && nested),
+{
+    digest && schema == "chrono-fixture-copied-input/v1" && allocation && identity && producer && member
+        && same_registration(original,content,length,root,leases,nested)
+}
+
+pub fn verify_original<F:FnOnce()->Result<bool,String>>(known:bool,read:F) -> (out:Result<bool,String>)
+    requires read.requires(()),
+    ensures if known { out == Ok(false) } else { match out {
+        Ok(update) => update && read.ensures((),Ok(true)),
+        Err(e) => read.ensures((),Err(e)) || (read.ensures((),Ok(false)) &&
+            e@ == "copied input original unavailable or changed"@),
+    } },
+{
+    if known { return Ok(false); }
+    if !read()? { return Err("copied input original unavailable or changed".to_string()); }
+    Ok(true)
+}
+
+pub fn copied_file(kind:Result<Option<bool>,String>) -> (out:Result<bool,String>)
+    ensures match kind {
+        Err(e) => out == Err(e), Ok(None) => out == Ok(false), Ok(Some(true)) => out == Ok(true),
+        Ok(Some(false)) => out.is_err() && out->Err_0@ == "copied body is not a regular file; preserve original member"@,
+    },
+{
+    match kind? {
+        None => Ok(false), Some(true) => Ok(true),
+        Some(false) => Err("copied body is not a regular file; preserve original member".to_string()),
+    }
+}
+
+pub fn removed_body<F:FnOnce()->bool>(effect:Result<(),String>,absent:F) -> (out:Result<(),String>)
+    requires absent.requires(()),
+    ensures match effect {
+        Err(e) => out == Err(e),
+        Ok(()) => match out {
+            Ok(()) => absent.ensures((),true),
+            Err(e) => absent.ensures((),false) && e@ == "removed member absence unverified"@,
+        },
+    },
+{
+    effect?;
+    if !absent() { return Err("removed member absence unverified".to_string()); }
+    Ok(())
+}
+
+pub fn body_status(failed:bool,protected:bool) -> (status:&'static str)
+    ensures status == if failed { "failed" } else if protected { "protected" } else { "recovered" },
+{
+    if failed { "failed" } else if protected { "protected" } else { "recovered" }
+}
 }
 #[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::replay_entries;
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Serialize, Deserialize)]
@@ -77,6 +226,7 @@ struct NestedConsumer {
 // The exclusive nested lease prevents new reference publication while this
 // reads the exact existing registry. No directory/object discovery is involved.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7d36ff782610a9c42c44f9144104fd96acc6ac21e2437c5eeec4e6b9c400eefc Traverse exact declarations through visit_producer_stores, loaded_index, nested_binding and all_released under the held leases.
 fn nested_released(
     allocation: &Path,
     member: &str,
@@ -86,56 +236,67 @@ fn nested_released(
     if bindings.len() != leases.len() {
         return Err("nested fixture custody requires exact registry reference bindings".into());
     }
-    for binding in bindings {
-        let directory = no_symlink_parents(allocation, &binding.directory)?;
-        let mut store = Store::open(&directory, &binding.producer, false)?;
-        store.load(&binding.allocation)?;
-        let object = store
-            .state
-            .objects
-            .iter()
-            .find(|o| o.path == binding.allocation)
-            .ok_or("nested diagnostic allocation is not registered")?;
-        if store.state.directory_id != binding.registry_identity
-            || object.identity != binding.identity
-            || value!(object.intent) != value!(binding.intent)
-        {
-            return Err("nested diagnostic producer binding changed; preserve member".into());
-        }
-        let root = Path::new(&binding.directory).join(&binding.allocation);
-        if !Path::new(member).starts_with(&root) {
-            return Err("copied body lies outside its nested diagnostic allocation".into());
-        }
-        let lease = object
-            .cache_lease
-            .as_ref()
-            .ok_or("nested diagnostic has no kernel lease")?;
-        let lease_path = Path::new(&binding.directory).join(&lease.path);
-        if !leases
-            .iter()
-            .any(|held| Path::new(&held.path) == lease_path && held.id == lease.id)
-        {
-            return Err("nested diagnostic reference is not bound to its held lease".into());
-        }
-        store.stable(object)?;
-        if object.consumers.values().any(|c| !c.released) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    visit_producer_stores((), bindings, &|(), _, binding| {
+        (
+            (),
+            (|| {
+                let directory = no_symlink_parents(allocation, &binding.directory)?;
+                let mut store = Store::open(&directory, &binding.producer, false)?;
+                store.load(&binding.allocation)?;
+                let index = loaded_index(store.state.objects.len(), |i| {
+                    store.state.objects[i].path == binding.allocation
+                })
+                .ok_or("nested diagnostic allocation is not registered")?;
+                let object = &store.state.objects[index];
+                if !nested_binding(
+                    store.state.directory_id == binding.registry_identity,
+                    object.identity == binding.identity,
+                    value!(object.intent) == value!(binding.intent),
+                ) {
+                    return Err(
+                        "nested diagnostic producer binding changed; preserve member".into(),
+                    );
+                }
+                let root = Path::new(&binding.directory).join(&binding.allocation);
+                if !Path::new(member).starts_with(&root) {
+                    return Err("copied body lies outside its nested diagnostic allocation".into());
+                }
+                let lease = object
+                    .cache_lease
+                    .as_ref()
+                    .ok_or("nested diagnostic has no kernel lease")?;
+                let lease_path = Path::new(&binding.directory).join(&lease.path);
+                if loaded_index(leases.len(), |i| {
+                    Path::new(&leases[i].path) == lease_path && leases[i].id == lease.id
+                })
+                .is_none()
+                {
+                    return Err("nested diagnostic reference is not bound to its held lease".into());
+                }
+                store.stable(object)?;
+                Ok(all_released(object.consumers.values()))
+            })(),
+        )
+    })
+    .1
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d81d64551d0907e4ad9f69b2c3fef76544890fb925cce65a148db8dadbdea7f6 Use regular_input before reading the digest and length of native file bytes.
 fn input(path: &Path) -> Result<(String, u64), String> {
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !m.is_file() {
-        return Err("copied fixture input must be a regular file; preserve it".into());
-    }
-    let (digest, _) = crate::document::file_identity(path)?;
-    Ok((digest, m.len()))
+    regular_input(
+        m.is_file(),
+        "copied fixture input must be a regular file; preserve it",
+        || {
+            let (digest, _) = crate::document::file_identity(path)?;
+            Ok((digest, m.len()))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c2e89373daf3e032583af8bd358d3ee84e901f8aa98254d3875931e390ca2a50 Use check_original and publish_original for source, temporary file, no-clobber publication and winner recheck.
 fn original(
     directory: &Path,
     source: &Path,
@@ -149,29 +310,33 @@ fn original(
         let temporary =
             tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::copy(source, temporary.path()).map_err(|e| e.to_string())?;
-        if input(source)? != (digest.clone(), length)
-            || input(temporary.path())? != (digest.clone(), length)
-        {
-            return Err("copied input changed during original custody transfer".into());
-        }
+        check_original(
+            input(source).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
+            || input(temporary.path()).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
+            "copied input changed during original custody transfer",
+        )?;
         temporary.as_file().sync_all().map_err(|e| e.to_string())?;
         observer("copy-original-publish");
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => (),
-            // Another protected copy can publish the same content-addressed
-            // original. Verify that winner below; never replace its bytes.
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.to_string()),
-        }
+        // A concurrent publication is accepted only after verifying its actual bytes below.
+        publish_original(
+            temporary
+                .persist_noclobber(&path)
+                .map(drop)
+                .map_err(|e| (e.error.kind() == std::io::ErrorKind::AlreadyExists, e)),
+        )
+        .map_err(|e| e.to_string())?;
     }
     let identity = fingerprint(&path)?;
-    if input(&path)? != (digest.clone(), length) || fingerprint(&path)? != identity {
-        return Err("retained copied-input original differs; preserve bodies".into());
-    }
+    check_original(
+        input(&path).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
+        || Ok(fingerprint(&path)? == identity),
+        "retained copied-input original differs; preserve bodies",
+    )?;
     Ok((name, digest, length, identity))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4a0149f9d0043e3903ec1bddb399e7d8bb6329f8be910e9506fadcd83a4ddbb3 Bind copy_member, hook_allowed, transfer_binding and same_registration to the original custody transfer and native registration.
 fn register(
     store: Store,
     i: usize,
@@ -191,19 +356,16 @@ fn register(
     }
     let object = &store.state.objects[i];
     store.stable(object)?;
-    if object
-        .cache_lease
-        .as_ref()
-        .map(|binding| binding.id.as_str())
-        != Some(lease.id())
-        || object.disposed
-        || object.evidence.contains_key(member)
-    {
+    if !copy_member(
+        object.cache_lease.as_ref().map(|b| b.id.as_str()) == Some(lease.id()),
+        object.disposed,
+        object.evidence.contains_key(member),
+    ) {
         return Err(
             "copied body needs temporary ownership and cannot replace original evidence".into(),
         );
     }
-    let mut hook_leaf = false;
+    let mut hook_leaf = None;
     if let Some(root) = &git_root {
         if root != "." {
             relative_path(root)?;
@@ -215,18 +377,19 @@ fn register(
                 .strip_prefix(&format!("{root}/"))
                 .ok_or("body lies outside declared Git root")?
         };
-        hook_leaf = relative
-            .strip_prefix(".git/hooks/")
-            .is_some_and(|leaf| !leaf.is_empty() && Path::new(leaf).components().count() == 1);
+        hook_leaf = relative.strip_prefix(".git/hooks/");
     }
-    if Path::new(member)
-        .components()
-        .any(|part| part.as_os_str() == ".git")
-        && !hook_leaf
-    {
+    if !hook_allowed(
+        Path::new(member)
+            .components()
+            .any(|part| part.as_os_str() == ".git"),
+        hook_leaf.is_some(),
+        hook_leaf.is_some_and(|leaf| !leaf.is_empty()),
+        hook_leaf.map_or(0, |leaf| Path::new(leaf).components().count()),
+    ) {
         return Err("Git identity and unretained commits cannot be fixture bodies".into());
     }
-    if require_released && object.consumers.values().any(|c| !c.released) {
+    if require_released && !all_released(object.consumers.values()) {
         return Err("fixture allocation has an unreleased diagnostic consumer".into());
     }
     let directory = store.directory.clone();
@@ -247,38 +410,38 @@ fn register(
     lease.stable()?;
     let mut store = Store::open(&directory, &producer, false)?;
     store.load(&allocation)?;
-    let i = store
-        .state
-        .objects
-        .iter()
-        .position(|object| object.path == allocation)
-        .ok_or("copy allocation disappeared during original custody transfer")?;
+    let i = loaded_index(store.state.objects.len(), |i| {
+        store.state.objects[i].path == allocation
+    })
+    .ok_or("copy allocation disappeared during original custody transfer")?;
     let object = &store.state.objects[i];
-    if store.state.directory_id != registry_identity
-        || store.state.owner_id != owner_identity
-        || object.identity != allocation_identity
-        || value!(object.intent) != value!(producer_intent)
-        || value!(object.cache_lease) != value!(cache_lease)
-        || object.disposed
-        || object.evidence.contains_key(member)
-    {
+    if !transfer_binding(
+        store.state.directory_id == registry_identity,
+        store.state.owner_id == owner_identity,
+        object.identity == allocation_identity,
+        value!(object.intent) == value!(producer_intent),
+        value!(object.cache_lease) == value!(cache_lease),
+        object.disposed,
+        object.evidence.contains_key(member),
+    ) {
         return Err("copy allocation binding changed during original custody transfer".into());
     }
     store.stable(object)?;
-    if require_released && object.consumers.values().any(|c| !c.released) {
+    if require_released && !all_released(object.consumers.values()) {
         return Err("fixture allocation has an unreleased diagnostic consumer".into());
     }
     if fingerprint(&no_symlink_parents(&directory, &name)?)? != original_identity {
         return Err("retained copied-input original changed before registration".into());
     }
     if let Some(existing) = object.bodies.get(member) {
-        if existing.original != name
-            || existing.sha256 != digest
-            || existing.length != length
-            || existing.git_root != git_root
-            || value!(existing.leases) != value!(leases)
-            || value!(existing.nested_consumers) != value!(nested_consumers)
-        {
+        if !same_registration(
+            existing.original == name,
+            existing.sha256 == digest,
+            existing.length == length,
+            existing.git_root == git_root,
+            value!(existing.leases) == value!(leases),
+            value!(existing.nested_consumers) == value!(nested_consumers),
+        ) {
             return Err("copied body registration changed; preserve member".into());
         }
         return Ok(store.directory.join(name));
@@ -315,6 +478,7 @@ fn register(
 impl TemporaryHost {
     /// A real fixture move carries only its already enrolled copy members.
     /// Publish destination membership before rename; originals and old intents survive.
+    // verus-boundary ad980bb162afdd546d433bc305dbe568a2d492ff18bea84995de8deca1d9a4c8 Use replay_entries and relocate_source to re-enroll only unchanged native copies in the declared allocation.
     pub fn relocate_copies(
         directory: &Path,
         producer: &str,
@@ -338,35 +502,38 @@ impl TemporaryHost {
             .map_err(|e| e.to_string())?;
         let mut store = Store::open(directory, producer, false)?;
         store.load(object)?;
-        let record = store
-            .state
-            .objects
-            .iter()
-            .find(|o| o.path == object)
-            .ok_or("relocation allocation is not enrolled")?;
+        let index = loaded_index(store.state.objects.len(), |i| {
+            store.state.objects[i].path == object
+        })
+        .ok_or("relocation allocation is not enrolled")?;
+        let record = &store.state.objects[index];
         store.stable(record)?;
         if record.rolling.is_some() {
             return Ok(());
         }
         let bodies = record.bodies.clone();
         drop(store);
-        for (member, body) in bodies {
+        replay_entries(bodies.iter(), bodies.len(), |mut entries, _| {
+            let (member, body) = entries.next().unwrap();
             if !body.leases.is_empty() {
                 return Err(
                     "copy relocation with nested custody requires an explicit bound migration"
                         .into(),
                 );
             }
-            let Ok(tail) = Path::new(&member).strip_prefix(old_relative) else {
-                continue;
+            let Ok(tail) = Path::new(member).strip_prefix(old_relative) else {
+                return Ok::<_, String>(entries);
             };
-            let source = allocation.join(&member);
+            let source = allocation.join(member);
             // Changed/missing inputs retain their prior diagnostics and never
             // acquire reconstructible membership at a new path.
-            if !source.exists() || input(&source)? != (body.sha256, body.length) {
-                continue;
+            if !relocate_source(source.exists(), || {
+                input(&source)
+                    .map(|(d, n)| copied_content_matches(&d, n, &body.sha256, body.length))
+            })? {
+                return Ok::<_, String>(entries);
             }
-            let root = body.git_root.map(|root| {
+            let root = body.git_root.as_deref().map(|root| {
                 let relative = if root == "." {
                     PathBuf::new()
                 } else {
@@ -385,13 +552,15 @@ impl TemporaryHost {
                 root.as_deref(),
                 "actual enrolled fixture copy relocation",
             )?;
-        }
+            Ok(entries)
+        })?;
         Ok(())
     }
 
     /// Declare a real copy before it is produced. The returned original is retained
     /// independently of this allocation and can be used by the existing copy route.
     /// No outcome or diagnostic consumer is released by this operation.
+    // verus-boundary 7b01eb69a3e38dab6400a1bdab994ad67966bc1c40c1478fa707a36025a6f470 Forward the real copy arguments to register_copy_observed without an observer.
     pub fn register_copy(
         directory: &Path,
         producer: &str,
@@ -414,6 +583,7 @@ impl TemporaryHost {
     /// Deterministic scheduling of the real copy transfer in dedicated tests.
     #[cfg(feature = "producer-birth-test")]
     #[doc(hidden)]
+    // verus-boundary 8ff7b357aec2199af5309dce8673d4af8c1a17506b1e70d19d8bc2d8e353e517 Forward the same real copy arguments with a deterministic test observer.
     pub fn register_copy_with_observer(
         directory: &Path,
         producer: &str,
@@ -434,6 +604,7 @@ impl TemporaryHost {
         )
     }
 
+    // verus-boundary 372766a02faffc2649fc258347d637ecab8e9c6be1d88acbb5e0d185ba9a2ba1 Resolve the native allocation with loaded_index and check whole-directory source files with regular_input before lease release.
     fn register_copy_observed(
         directory: &Path,
         producer: &str,
@@ -457,12 +628,10 @@ impl TemporaryHost {
         let member = parts.as_path().to_str().ok_or("copy member UTF-8")?;
         let mut store = Store::open(directory, producer, false)?;
         store.load(object)?;
-        let i = store
-            .state
-            .objects
-            .iter()
-            .position(|o| o.path == object)
-            .ok_or("copy destination has no exact allocation registration")?;
+        let i = loaded_index(store.state.objects.len(), |i| {
+            store.state.objects[i].path == object
+        })
+        .ok_or("copy destination has no exact allocation registration")?;
         let binding = store.state.objects[i]
             .cache_lease
             .as_ref()
@@ -479,13 +648,13 @@ impl TemporaryHost {
         if store.state.objects[i].rolling.is_some() {
             store.stable(&store.state.objects[i])?;
             no_symlink_parents(&allocation, member)?;
-            if !fs::symlink_metadata(source)
-                .map_err(|e| e.to_string())?
-                .is_file()
-            {
-                return Err("whole-directory fixture input must be a regular file".into());
-            }
-            lease.stable()?;
+            regular_input(
+                fs::symlink_metadata(source)
+                    .map_err(|e| e.to_string())?
+                    .is_file(),
+                "whole-directory fixture input must be a regular file",
+                || lease.stable(),
+            )?;
             // Whole-directory custody already covers future copies, including
             // their evidence window; do not duplicate each input in body-inputs.
             return Ok(source.to_owned());
@@ -558,6 +727,7 @@ struct Member {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // verus-boundary 530b217d58bfb1f4c16cc372b8e5adb2a3f3b9dc5fe3b62eb67b364db5a42800 Bind custody_plan, custody_selection, inventory_pass, replay_entries and drain_result to current policy, exact leases and original member IO.
     pub(in crate::automatic) fn adopt_fixture_bodies(
         &self,
         r: &mut Runner,
@@ -570,158 +740,188 @@ impl Manager {
         }
         let bytes = crate::recovery::state_bytes(target, plan_path)?;
         let plan: Custody = decode(&bytes)?;
-        if plan.schema != "chrono-fixture-body-custody/v1"
-            || plan.head != self.inputs.anchor_head
-            || !plan.current_consumers_released
-            || plan.reason.trim().is_empty()
-            || plan.objects.is_empty()
-        {
+        if !custody_plan(
+            &plan.schema,
+            plan.head == self.inputs.anchor_head,
+            plan.current_consumers_released,
+            !plan.reason.trim().is_empty(),
+            plan.objects.len(),
+        ) {
             return Err(
                 "fixture custody must bind current HEAD and actual current consumer disposition"
                     .into(),
             );
         }
         let custody = Store::receipt_in(&self.directory, "fixture-custody-input", &json(&bytes)?)?;
-        let mut failures = vec![];
         report["fixture_body_adoption"] = value!([]);
-        let mut seen = BTreeSet::new();
-        for selected in plan.objects {
-            let outcome = (|| -> Result<(), String> {
-                if !seen.insert((selected.producer.clone(), selected.allocation.clone()))
-                    || selected.members.is_empty()
-                {
-                    return Err("duplicate or empty fixture custody selection".into());
-                }
-                let policy = self
-                    .inputs
-                    .policy
-                    .retained_producers
-                    .iter()
-                    .find(|p| p.id == selected.producer && p.fixture_bodies)
+        let count = plan.objects.len();
+        let (_, _, _, _, failures) = super::super::inventory::inventory_pass(
+            (
+                plan.objects.into_iter(),
+                BTreeSet::new(),
+                r,
+                report,
+                Vec::new(),
+            ),
+            count,
+            |(mut selections, mut seen, r, report, mut failures), _| {
+                let selected = selections.next().unwrap();
+                let outcome = (|| -> Result<(), String> {
+                    if !custody_selection(
+                        seen.insert((selected.producer.clone(), selected.allocation.clone())),
+                        selected.members.len(),
+                    ) {
+                        return Err("duplicate or empty fixture custody selection".into());
+                    }
+                    let producers = &self.inputs.policy.retained_producers;
+                    let index = loaded_index(producers.len(), |i| {
+                        producers[i].id == selected.producer && producers[i].fixture_bodies
+                    })
                     .ok_or("fixture body class is not adopted for this producer")?;
-                let directory = policy.directory(target)?;
-                let mut store = Store::open(&directory, &selected.producer, false)?;
-                store.load(&selected.allocation)?;
-                let i = store
-                    .state
-                    .objects
-                    .iter()
-                    .position(|o| o.path == selected.allocation)
-                    .ok_or("unknown allocation is never imported by fixture custody")?;
-                let object = &store.state.objects[i];
-                if object.identity != selected.identity
-                    || value!(object.intent) != value!(selected.intent)
-                {
-                    return Err("custody selection does not bind original producer identity".into());
-                }
-                store.stable(object)?;
-                let binding = object
-                    .cache_lease
-                    .as_ref()
-                    .ok_or("fixture custody has no kernel owner")?;
-                let lease = Lease::acquire(
-                    &no_symlink_parents(&directory, &binding.path)?,
-                    Some(&binding.id),
-                    false,
-                    true,
-                    None,
-                )?
-                .ok_or("fixture allocation still has supported holders")?;
-                if object.consumers.values().any(|c| !c.released) {
-                    return Err("fixture allocation has an unreleased diagnostic consumer".into());
-                }
-                drop(store);
-                let allocation = directory.join(&selected.allocation);
-                for member in selected.members {
-                    let physical = no_symlink_parents(&allocation, &member.path)?;
-                    if input(&physical)? != (member.sha256.clone(), member.length) {
-                        return Err(format!("custody member differs: {}", member.path));
-                    }
-                    protect_source(r, &allocation, &member.path, member.git_root.as_deref())?;
-                    relative_path(&member.recipe)?;
-                    let mut dependencies = vec![];
-                    for binding in &member.leases {
-                        dependencies.push(
-                            Lease::acquire(
-                                &no_symlink_parents(&allocation, &binding.path)?,
-                                Some(&binding.id),
-                                false,
-                                true,
-                                None,
-                            )?
-                            .ok_or("nested registered consumer remains live")?,
-                        );
-                    }
-                    if !nested_released(
-                        &allocation,
-                        &member.path,
-                        &member.nested_consumers,
-                        &member.leases,
-                    )? {
-                        return Err(
-                            "nested registered diagnostic consumer remains unreleased".into()
-                        );
-                    }
-                    let source = r.blob(target, &self.inputs.anchor_head, &member.recipe)?;
-                    self.stable(r)?;
-                    lease.stable()?;
+                    let policy = &producers[index];
+                    let directory = policy.directory(target)?;
                     let mut store = Store::open(&directory, &selected.producer, false)?;
                     store.load(&selected.allocation)?;
-                    let i = store
-                        .state
-                        .objects
-                        .iter()
-                        .position(|o| o.path == selected.allocation)
-                        .ok_or("custody allocation disappeared during original transfer")?;
+                    let i = loaded_index(store.state.objects.len(), |i| {
+                        store.state.objects[i].path == selected.allocation
+                    })
+                    .ok_or("unknown allocation is never imported by fixture custody")?;
                     let object = &store.state.objects[i];
                     if object.identity != selected.identity
                         || value!(object.intent) != value!(selected.intent)
                     {
-                        return Err("custody selection changed during original transfer".into());
+                        return Err(
+                            "custody selection does not bind original producer identity".into()
+                        );
                     }
-                    register(
-                        store,
-                        i,
-                        &member.path,
-                        &physical,
-                        member.git_root,
-                        member.leases,
-                        member.nested_consumers,
-                        value!({"route":"current-custodian-transition", "custody":custody,
+                    store.stable(object)?;
+                    let binding = object
+                        .cache_lease
+                        .as_ref()
+                        .ok_or("fixture custody has no kernel owner")?;
+                    let lease = Lease::acquire(
+                        &no_symlink_parents(&directory, &binding.path)?,
+                        Some(&binding.id),
+                        false,
+                        true,
+                        None,
+                    )?
+                    .ok_or("fixture allocation still has supported holders")?;
+                    if !all_released(object.consumers.values()) {
+                        return Err(
+                            "fixture allocation has an unreleased diagnostic consumer".into()
+                        );
+                    }
+                    drop(store);
+                    let allocation = directory.join(&selected.allocation);
+                    let count = selected.members.len();
+                    let _ = replay_entries(
+                        (selected.members.into_iter(), &mut *r),
+                        count,
+                        |(mut entries, r), _| {
+                            let member = entries.next().unwrap();
+                            let physical = no_symlink_parents(&allocation, &member.path)?;
+                            if input(&physical)? != (member.sha256.clone(), member.length) {
+                                return Err(format!("custody member differs: {}", member.path));
+                            }
+                            protect_source(
+                                r,
+                                &allocation,
+                                &member.path,
+                                member.git_root.as_deref(),
+                            )?;
+                            relative_path(&member.recipe)?;
+                            let _dependencies = replay_entries(
+                                Vec::new(),
+                                member.leases.len(),
+                                |mut dependencies, i| {
+                                    let binding = &member.leases[i];
+                                    dependencies.push(
+                                        Lease::acquire(
+                                            &no_symlink_parents(&allocation, &binding.path)?,
+                                            Some(&binding.id),
+                                            false,
+                                            true,
+                                            None,
+                                        )?
+                                        .ok_or("nested registered consumer remains live")?,
+                                    );
+                                    Ok::<_, String>(dependencies)
+                                },
+                            )?;
+                            if !nested_released(
+                                &allocation,
+                                &member.path,
+                                &member.nested_consumers,
+                                &member.leases,
+                            )? {
+                                return Err(
+                                    "nested registered diagnostic consumer remains unreleased"
+                                        .into(),
+                                );
+                            }
+                            let source =
+                                r.blob(target, &self.inputs.anchor_head, &member.recipe)?;
+                            self.stable(r)?;
+                            lease.stable()?;
+                            let mut store = Store::open(&directory, &selected.producer, false)?;
+                            store.load(&selected.allocation)?;
+                            let i = loaded_index(store.state.objects.len(), |i| {
+                                store.state.objects[i].path == selected.allocation
+                            })
+                            .ok_or("custody allocation disappeared during original transfer")?;
+                            let object = &store.state.objects[i];
+                            if object.identity != selected.identity
+                                || value!(object.intent) != value!(selected.intent)
+                            {
+                                return Err(
+                                    "custody selection changed during original transfer".into()
+                                );
+                            }
+                            register(
+                                store,
+                                i,
+                                &member.path,
+                                &physical,
+                                member.git_root,
+                                member.leases,
+                                member.nested_consumers,
+                                value!({"route":"current-custodian-transition", "custody":custody,
                         "reason":plan.reason, "recipe":member.recipe,"recipe_sha256":sha256(&source),
                         "member_identity":crate::ownership::identity(&physical)?,
                         "candidate":self.inputs.anchor_head, "past_outcome":"unchanged"}),
-                        &lease,
-                        true,
-                        |_| {},
+                                &lease,
+                                true,
+                                |_| {},
+                            )?;
+                            Ok::<_, String>((entries, r))
+                        },
                     )?;
-                }
-                Ok(())
-            })();
-            let mut row = value!({"producer":selected.producer,"allocation":selected.allocation,
+                    Ok(())
+                })();
+                let mut row = value!({"producer":selected.producer,"allocation":selected.allocation,
                 "disposal":"not-performed","historical_outcome":"unchanged"});
-            match outcome {
-                Ok(()) => row["status"] = value!("adopted"),
-                Err(error) => {
-                    failures.push(error.clone());
-                    row["status"] = value!("failed");
-                    row["error"] = value!(error);
+                match outcome {
+                    Ok(()) => row["status"] = value!("adopted"),
+                    Err(error) => {
+                        failures.push(error.clone());
+                        row["status"] = value!("failed");
+                        row["error"] = value!(error);
+                    }
                 }
-            }
-            report["fixture_body_adoption"]
-                .as_array_mut()
-                .unwrap()
-                .push(row);
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("; "))
-        }
+                report["fixture_body_adoption"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(row);
+                (selections, seen, r, report, failures)
+            },
+        );
+        drain_result(failures.len(), || failures.join("; "))
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2b833cb56a632afe686fc6f2c2bf282cdfbd305804f4dcce403e7c5a2d931e44 Use root_checkout and protected_source with the declared native Git identity and observed tree and index.
 fn protect_source(
     r: &mut Runner,
     allocation: &Path,
@@ -735,12 +935,9 @@ fn protect_source(
             no_symlink_parents(allocation, root)?
         };
         let metadata = fs::symlink_metadata(&directory).map_err(|e| e.to_string())?;
-        if !metadata.is_dir() {
-            return Err("copied body source root is unavailable".into());
-        }
         // The producer explicitly names this possible Git root. Absence here
         // does not discover a parent or import any other worktree.
-        if !directory.join(".git").exists() {
+        if !root_checkout(metadata.is_dir(), || directory.join(".git").exists())? {
             return Ok(());
         }
         let observed = r.checkout_identity(&directory)?;
@@ -764,6 +961,7 @@ fn protect_source(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3cd7e97a2a707c7fae5e69ad63cd33a94942191509f79261adf0389fddb5992b Use inventory_pass, body_intent, verify_original, visit_producer_stores, copied_file, admit_copy, removed_body and body_status with actual receipt and disposal IO.
 pub(super) fn drain(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -775,211 +973,212 @@ pub(super) fn drain(
     originals: &mut BTreeMap<PathBuf, String>,
 ) -> Result<Value, String> {
     let allocation = directory.join(&object.path);
-    let mut row = value!({"class":"copied-input/v1", "members":[],"original_custody":"retained"});
-    let mut failures = vec![];
-    for (member, body) in &object.bodies {
-        let outcome = (|| -> Result<Value, String> {
-            if !policy.fixture_bodies {
-                return Err("copied fixture class no longer adopted".into());
-            }
-            let bytes = fs::read(no_symlink_parents(directory, &body.intent.path)?)
-                .map_err(|e| e.to_string())?;
-            let intent = json(&bytes)?;
-            if sha256(&bytes) != body.intent.sha256
-                || intent["schema"] != "chrono-fixture-copied-input/v1"
-                || intent["allocation"] != object.path
-                || intent["identity"] != object.identity
-                || intent["producer_intent"] != value!(object.intent)
-                || intent["member"] != *member
-                || intent["original"] != body.original
-                || intent["sha256"] != body.sha256
-                || intent["length"] != body.length
-                || intent["git_root"] != value!(body.git_root)
-                || intent["leases"] != value!(body.leases)
-                || intent
-                    .get("nested_consumers")
-                    .cloned()
-                    .unwrap_or_else(|| value!([]))
-                    != value!(body.nested_consumers)
-            {
-                return Err("copied body intent binding changed".into());
-            }
-            let original = no_symlink_parents(directory, &body.original)?;
-            let original_id = fingerprint(&original)?;
-            if !originals
-                .get(&original)
-                .is_some_and(|prior| prior == &original_id)
-            {
-                if input(&original)? != (body.sha256.clone(), body.length) {
-                    return Err("copied input original unavailable or changed".into());
+    let row = value!({"class":"copied-input/v1", "members":[],"original_custody":"retained"});
+    let (_, _, _, mut row, failures, protected) = super::super::inventory::inventory_pass(
+        (object.bodies.iter(), r, originals, row, Vec::new(), false),
+        object.bodies.len(),
+        |(mut bodies, r, originals, mut row, mut failures, protected), _| {
+            let (member, body) = bodies.next().unwrap();
+            let outcome = (|| -> Result<Value, String> {
+                if !policy.fixture_bodies {
+                    return Err("copied fixture class no longer adopted".into());
                 }
-                originals.insert(original.clone(), original_id.clone());
-            }
-            let mut dependencies = vec![];
-            for binding in &body.leases {
-                match Lease::acquire(
-                    &no_symlink_parents(&allocation, &binding.path)?,
-                    Some(&binding.id),
-                    false,
-                    true,
-                    None,
-                )? {
-                    Some(held) => dependencies.push(held),
-                    None => {
-                        return Ok(
-                            value!({"path":member,"status":"protected","reason":"live explicitly bound nested consumer","lease":binding.path}),
+                let bytes = fs::read(no_symlink_parents(directory, &body.intent.path)?)
+                    .map_err(|e| e.to_string())?;
+                let intent = json(&bytes)?;
+                if !body_intent(
+                    sha256(&bytes) == body.intent.sha256,
+                    intent["schema"].as_str().unwrap_or_default(),
+                    intent["allocation"] == object.path,
+                    intent["identity"] == object.identity,
+                    intent["producer_intent"] == value!(object.intent),
+                    intent["member"] == *member,
+                    intent["original"] == body.original,
+                    intent["sha256"] == body.sha256,
+                    intent["length"] == body.length,
+                    intent["git_root"] == value!(body.git_root),
+                    intent["leases"] == value!(body.leases),
+                    intent
+                        .get("nested_consumers")
+                        .cloned()
+                        .unwrap_or_else(|| value!([]))
+                        == value!(body.nested_consumers),
+                ) {
+                    return Err("copied body intent binding changed".into());
+                }
+                let original = no_symlink_parents(directory, &body.original)?;
+                let original_id = fingerprint(&original)?;
+                if verify_original(originals.get(&original) == Some(&original_id), || {
+                    let (digest, length) = input(&original)?;
+                    Ok(copied_content_matches(
+                        &digest,
+                        length,
+                        &body.sha256,
+                        body.length,
+                    ))
+                })? {
+                    originals.insert(original.clone(), original_id.clone());
+                }
+                let (dependencies, ready) =
+                    visit_producer_stores(Vec::new(), &body.leases, &|mut held, _, binding| {
+                        let acquired =
+                            no_symlink_parents(&allocation, &binding.path).and_then(|path| {
+                                Lease::acquire(&path, Some(&binding.id), false, true, None)
+                            });
+                        let ready = acquired.map(|lease| match lease {
+                            Some(lease) => {
+                                held.push(lease);
+                                true
+                            }
+                            None => false,
+                        });
+                        (held, ready)
+                    });
+                if !ready? {
+                    let binding = &body.leases[dependencies.len()];
+                    return Ok(
+                        value!({"path":member,"status":"protected","reason":"live explicitly bound nested consumer","lease":binding.path}),
+                    );
+                }
+                if !nested_released(&allocation, member, &body.nested_consumers, &body.leases)? {
+                    return Ok(
+                        value!({"path":member,"status":"protected","reason":"unreleased explicitly bound nested diagnostic consumer"}),
+                    );
+                }
+                let path = no_symlink_parents(&allocation, member)?;
+                if !copied_file(match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                    Ok(m) => Ok(Some(m.is_file() && !m.file_type().is_symlink())),
+                })? {
+                    return Ok(value!({"path":member,"status":"already-absent"}));
+                }
+                if let Some(expected) = intent["provenance"]["member_identity"].as_str() {
+                    if crate::ownership::identity(&path)? != expected {
+                        return Err(
+                            "legacy copied member identity changed; preserve replacement".into(),
                         );
                     }
                 }
-            }
-            if !nested_released(&allocation, member, &body.nested_consumers, &body.leases)? {
-                return Ok(
-                    value!({"path":member,"status":"protected","reason":"unreleased explicitly bound nested diagnostic consumer"}),
-                );
-            }
-            let path = no_symlink_parents(&allocation, member)?;
-            match fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(value!({"path":member,"status":"already-absent"}));
-                }
-                Err(e) => return Err(e.to_string()),
-                Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
-                    return Err(
-                        "copied body is not a regular file; preserve original member".into(),
-                    );
-                }
-                Ok(_) => (),
-            }
-            if let Some(expected) = intent["provenance"]["member_identity"].as_str() {
-                if crate::ownership::identity(&path)? != expected {
-                    return Err(
-                        "legacy copied member identity changed; preserve replacement".into(),
-                    );
-                }
-            }
-            let footprint = artifact_disposal::artifact_footprint(&path)?;
-            let before_id = crate::ownership::identity(&path)?;
-            let effect = value!({"schema":"chrono-fixture-body-disposal-intent/v1", "allocation":object.path,
+                let footprint = artifact_disposal::artifact_footprint(&path)?;
+                let before_id = crate::ownership::identity(&path)?;
+                let effect = value!({"schema":"chrono-fixture-body-disposal-intent/v1", "allocation":object.path,
                 "identity":object.identity,"member":member,"member_identity":before_id,"body_intent":body.intent,
                 "footprint_before":footprint, "physical_release_bytes":Value::Null});
-            let intent = Store::receipt_in(directory, "fixture-body-disposal-intent", &effect)?;
-            let mut result = value!({"path":member,"intent":intent,"footprint_before":footprint,"status":"failed","original":body.original,"physical_release_bytes":Value::Null});
-            let report_root = body
-                .git_root
-                .as_ref()
-                .map(|root| {
-                    if root == "." {
-                        allocation.clone()
-                    } else {
-                        allocation.join(root)
+                let intent = Store::receipt_in(directory, "fixture-body-disposal-intent", &effect)?;
+                let mut result = value!({"path":member,"intent":intent,"footprint_before":footprint,"status":"failed","original":body.original,"physical_release_bytes":Value::Null});
+                let report_root = body
+                    .git_root
+                    .as_ref()
+                    .map(|root| {
+                        if root == "." {
+                            allocation.clone()
+                        } else {
+                            allocation.join(root)
+                        }
+                    })
+                    .unwrap_or_else(|| allocation.clone());
+                let report_member = path
+                    .strip_prefix(&report_root)
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or("report overlap path UTF-8")?;
+                let _retention = crate::removal::Guard::one(&report_root, report_member)?;
+                let effect = crate::artifact_disposal::dispose_entry(
+                    &allocation,
+                    member,
+                    // Custody's durable member identity is device:inode. Its
+                    // already verified regular-file meaning supplies the shared
+                    // effect owner's type tag; keep the old intent unchanged.
+                    &format!("{before_id}:file"),
+                    || {
+                        // The shared effect owner calls this immediately before
+                        // unlink and rechecks physical identity afterwards. Keep
+                        // all live admission here instead of repeating content and
+                        // Git reads on both sides of intent publication.
+                        admit_copy(
+                            crate::ownership::identity(&path)? == before_id,
+                            || {
+                                let (digest, length) = input(&path)?;
+                                Ok(copied_content_matches(
+                                    &digest,
+                                    length,
+                                    &body.sha256,
+                                    body.length,
+                                ))
+                            },
+                            || Ok(fingerprint(&original)? == original_id),
+                        )?;
+                        protect_source(r, &allocation, member, body.git_root.as_deref())?;
+                        inputs.stable(r)?;
+                        lease.stable()?;
+                        Store::stable_in(directory, &policy.id, registry_id, object)?;
+                        replay_entries((), dependencies.len(), |(), i| dependencies[i].stable())?;
+                        if let Some(retention) = &_retention {
+                            retention.stable()?;
+                        }
+                        Ok(())
+                    },
+                );
+                match removed_body(
+                    effect.map_err(|e| e.to_string()),
+                    || matches!(fs::symlink_metadata(&path), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                ) {
+                    Ok(()) => {
+                        result["status"] = value!("verified-absent");
+                        result["footprint_after"] =
+                            value!(artifact_disposal::artifact_footprint(&path)?);
                     }
-                })
-                .unwrap_or_else(|| allocation.clone());
-            let report_member = path
-                .strip_prefix(&report_root)
-                .map_err(|e| e.to_string())?
-                .to_str()
-                .ok_or("report overlap path UTF-8")?;
-            let _retention = crate::removal::Guard::one(&report_root, report_member)?;
-            match crate::artifact_disposal::dispose_entry(
-                &allocation,
-                member,
-                // Custody's durable member identity is device:inode. Its
-                // already verified regular-file meaning supplies the shared
-                // effect owner's type tag; keep the old intent unchanged.
-                &format!("{before_id}:file"),
-                || {
-                    // The shared effect owner calls this immediately before
-                    // unlink and rechecks physical identity afterwards. Keep
-                    // all live admission here instead of repeating content and
-                    // Git reads on both sides of intent publication.
-                    admit_copy(
-                        crate::ownership::identity(&path)? == before_id,
-                        || {
-                            let (digest, length) = input(&path)?;
-                            Ok(copied_content_matches(
-                                &digest,
-                                length,
-                                &body.sha256,
-                                body.length,
-                            ))
-                        },
-                        || Ok(fingerprint(&original)? == original_id),
-                    )?;
-                    protect_source(r, &allocation, member, body.git_root.as_deref())?;
-                    inputs.stable(r)?;
-                    lease.stable()?;
-                    Store::stable_in(directory, &policy.id, registry_id, object)?;
-                    for dependency in &dependencies {
-                        dependency.stable()?;
-                    }
-                    if let Some(retention) = &_retention {
-                        retention.stable()?;
-                    }
-                    Ok(())
-                },
-            ) {
-                Ok(()) if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    result["status"] = value!("verified-absent");
-                    result["footprint_after"] =
-                        value!(artifact_disposal::artifact_footprint(&path)?);
+                    Err(e) => result["error"] = value!(e.to_string()),
                 }
-                Ok(()) => result["error"] = value!("removed member absence unverified"),
-                Err(e) => result["error"] = value!(e.to_string()),
+                result["receipt"] = value!(Store::receipt_in(
+                    directory,
+                    "fixture-body-disposal-result",
+                    &result
+                )?);
+                Ok(result)
+            })();
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) => value!({"path":member,"status":"failed","error":error}),
+            };
+            if result["status"] == "failed" {
+                failures.push(result["error"].clone());
             }
-            result["receipt"] = value!(Store::receipt_in(
-                directory,
-                "fixture-body-disposal-result",
-                &result
-            )?);
-            Ok(result)
-        })();
-        let result = match outcome {
-            Ok(result) => result,
-            Err(error) => value!({"path":member,"status":"failed","error":error}),
-        };
-        if result["status"] == "failed" {
-            failures.push(result["error"].clone());
-        }
-        row["members"].as_array_mut().unwrap().push(result);
-    }
-    row["status"] = value!(if !failures.is_empty() {
-        "failed"
-    } else if row["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["status"] == "protected")
-    {
-        "protected"
-    } else {
-        "recovered"
-    });
+            let protected = protected || result["status"] == "protected";
+            row["members"].as_array_mut().unwrap().push(result);
+            (bodies, r, originals, row, failures, protected)
+        },
+    );
+    row["status"] = value!(body_status(!failures.is_empty(), protected));
     row["failures"] = value!(failures);
     Ok(row)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 50ac989801244f3a0c3ba2b2959c321fd078e0a325380eed3e5b65ae0c85ec08 Read native Unix identity and generation fields only for regular_input.
 pub(super) fn fingerprint(path: &Path) -> Result<String, String> {
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !m.is_file() {
-            return Err("retained original is not a regular file".into());
-        }
-        Ok(format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mode(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec()
-        ))
+        regular_input(
+            m.is_file(),
+            "retained original is not a regular file",
+            || {
+                Ok(format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{}",
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mode(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                ))
+            },
+        )
     }
     #[cfg(not(unix))]
     {

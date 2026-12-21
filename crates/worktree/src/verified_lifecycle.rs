@@ -266,9 +266,13 @@ pub use automatic_verification::service::{
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::artifact_disposal::{dispose_entry, identity as disposal_identity};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::automatic::producer::rolling::{
-    allocation_report, publish_terminal, rolling_deadline, staged_binding, staged_rights,
-    terminal_once,
+    allocation_report, allow_missing, before_unlink, disposal_intent, finish_retirement,
+    idle_seconds, physical_allocation, publish_terminal, retirement_ready, rolling_deadline,
+    stage_retirement, staged_binding, staged_rights, terminal_once, trash_entry, trash_owner,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
