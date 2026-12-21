@@ -109,6 +109,13 @@ fn main() -> ExitCode {
             "{invocation} {arguments}"
         )
         .unwrap();
+        if case.join("replace-service-record").exists() {
+            fs::write(
+                case.join("coordinator/.git/host/service.json"),
+                b"replacement",
+            )
+            .unwrap();
+        }
         if case.join("reject-service-control").exists() {
             eprintln!("fixture manager refused");
             return ExitCode::from(1);

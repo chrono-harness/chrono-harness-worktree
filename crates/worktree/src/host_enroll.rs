@@ -17,6 +17,7 @@ pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (acc
 use super::*;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6d4d15bd8f9660e1b0ee6868cd4dbf6bd883fe37517b5ad10724671b2f817bc Construct the worker command and environment, then bind its stdout and exit to service_process.
 fn checked_process(
     cwd: &Path,
     program: &str,
@@ -47,14 +48,9 @@ fn checked_process(
         output_limit_bytes: 1024 * 1024,
     };
     let result = run_process(cwd, &command, &[])?;
-    if result.exit_code != 0 {
-        return Err(format!(
-            "{program} exited {}: {}",
-            result.exit_code,
-            result.stderr.trim()
-        ));
-    }
-    Ok(result.stdout)
+    crate::host_service::service_process(result.exit_code, result.stdout, |code| {
+        format!("{program} exited {code}: {}", result.stderr.trim())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -325,21 +321,24 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 97fe21aa6ee937b6358e574638220897174fa4dd3a8626ec37114d18bdcad889 Bind manage_service to the native bootstrap path or the ordered systemd reload and enable calls.
 fn activate(layout: &ServiceLayout) -> Result<(), String> {
-    if layout.manager == "launchd" {
-        let (domain, _) = layout
-            .target
-            .rsplit_once('/')
-            .ok_or("invalid launchd target")?;
-        stop(
-            &layout.state,
-            "launchctl",
-            &["bootstrap", domain, path_text(&layout.files[0])?],
-        )
-    } else {
-        stop(&layout.state, "systemctl", &["--user", "daemon-reload"])?;
-        systemd_triggers(layout, "enable")
-    }
+    crate::host_service::manage_service(
+        layout.manager,
+        || {
+            let (domain, _) = layout
+                .target
+                .rsplit_once('/')
+                .ok_or("invalid launchd target")?;
+            stop(
+                &layout.state,
+                "launchctl",
+                &["bootstrap", domain, path_text(&layout.files[0])?],
+            )
+        },
+        || stop(&layout.state, "systemctl", &["--user", "daemon-reload"]),
+        || systemd_triggers(layout, "enable"),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -452,20 +451,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     }
     let reloading = layout.manager == "launchd" && old[0].is_some();
     if reloading {
-        let (code, reason) =
-            manager_call(&layout.state, "launchctl", &["bootout", &layout.target])?;
-        if code != 0 {
-            let (printed, stderr) =
-                manager_call(&layout.state, "launchctl", &["print", &layout.target])?;
-            if printed == 0
-                || !stderr.contains(&format!(
-                    "Could not find service \"{}\" in domain",
-                    layout.label
-                ))
-            {
-                return Err(reason);
-            }
-        }
+        bootout(&layout, |_, reason| reason)?;
     }
     let mut service = json!({"manager":layout.manager,"target":layout.target,"files":layout.files,"provider":if legacy {"legacy"} else {"chrono-worktree"},
         "scope":if layout.manager=="launchd" {"user-login"} else {"user-session"}});
@@ -535,17 +521,16 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9918a110e5b89dab26345f03c81b0a27cd4512c5b577fc44f2465cee56d16679 Render the original service receipt or error using service_output.
 pub(crate) fn install(args: &[String]) -> crate::CliOutput {
-    match install_service(args) {
-        Ok(receipt) => crate::CliOutput {
-            exit_code: 0,
-            stdout: format!("{receipt}\n"),
-            stderr: String::new(),
-        },
-        Err(reason) => crate::CliOutput {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!("{}\n", json!({"status":"failed","reason":reason})),
-        },
+    let (exit_code, stdout, stderr) = crate::host_service::service_output(
+        install_service(args),
+        |receipt| format!("{receipt}\n"),
+        |reason| format!("{}\n", json!({"status":"failed","reason":reason})),
+    );
+    crate::CliOutput {
+        exit_code,
+        stdout,
+        stderr,
     }
 }
