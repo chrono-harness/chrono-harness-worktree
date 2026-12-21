@@ -53,6 +53,104 @@ pub(crate) fn complete_inventory(bytes:&[u8]) -> (complete:bool)
     bytes.len()==0 || bytes[bytes.len()-1]==0
 }
 
+fn inventory_text<'a,F>(raw:&'a [u8], decode:F) -> (out:Result<&'a str,String>)
+    where F:FnOnce(&'a [u8])->Result<&'a str,String>,
+    requires decode.requires((raw,)),
+    ensures if raw.len()==0 || raw@[raw.len()-1]==0 { decode.ensures((raw,),out) }
+        else { out.is_err() && out->Err_0@=="incomplete Git inventory"@ },
+{
+    if !complete_inventory(raw) { return Err("incomplete Git inventory".to_string()); }
+    decode(raw)
+}
+
+pub(crate) open spec fn delimiter(bytes:Seq<u8>, pair:bool, at:int) -> bool {
+    at < bytes.len() && bytes[at]==0 && (!pair || (at+1 < bytes.len() && bytes[at+1]==0))
+}
+
+pub(crate) open spec fn segment(bytes:Seq<u8>, pair:bool, start:usize, end:usize, next:usize) -> bool {
+    start <= end <= bytes.len() &&
+    (forall|k:int| start<=k<end ==> !#[trigger] delimiter(bytes,pair,k)) &&
+    (if end==bytes.len() { next==end } else {
+        delimiter(bytes,pair,end as int) && next==end+if pair {2int} else {1int}
+    })
+}
+
+fn next_segment(bytes:&[u8], pair:bool, start:usize) -> (out:(usize,usize))
+    requires start<bytes.len(),
+    ensures segment(bytes@,pair,start,out.0,out.1), start<out.1<=bytes.len(),
+{
+    let mut i=start;
+    while i<bytes.len()
+        invariant start<=i<=bytes.len(),
+            forall|k:int| start<=k<i ==> !#[trigger] delimiter(bytes@,pair,k),
+        decreases bytes.len()-i,
+    {
+        if bytes[i]==0 {
+            if !pair { return (i,i+1); }
+            if i+1<bytes.len() && bytes[i+1]==0 { return (i,i+2); }
+        }
+        i+=1;
+    }
+    (i,i)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn consumed<S,F:Fn(S,usize,usize)->Result<S,String>>(bytes:Seq<u8>,pair:bool,skip:bool,
+    initial:S, visit:F, trace:Seq<(usize,usize,S)>) -> bool
+{
+    trace.len()>0 && trace[0]==(0usize,0usize,initial) &&
+    forall|i:int| 0<=i<trace.len()-1 ==> {
+        let previous = trace[i];
+        let row = #[trigger] trace[i+1];
+        previous.0<row.0 && segment(bytes,pair,previous.0,row.1,row.0) &&
+        (if skip && previous.0==row.1 { row.2==previous.2 }
+         else { visit.ensures((previous.2,previous.0,row.1),Ok(row.2)) })
+    }
+}
+
+/// Visit every row through the first error, without materializing a second inventory.
+pub(crate) fn walk_nul<S,F:Fn(S,usize,usize)->Result<S,String>>(
+    bytes:&[u8], pair:bool, skip:bool, initial:S, visit:F,
+) -> (out:Result<S,String>)
+    requires forall|s:S,a:usize,b:usize| a<=b<=bytes.len() ==> visit.requires((s,a,b)),
+    ensures match out {
+        Ok(s)=>exists|trace:Seq<(usize,usize,S)>|
+            #[trigger] consumed(bytes@,pair,skip,initial,visit,trace) &&
+            trace.last().0==bytes.len() && trace.last().2==s,
+        Err(e)=>exists|trace:Seq<(usize,usize,S)>,b:usize,n:usize|
+            #[trigger] consumed(bytes@,pair,skip,initial,visit,trace) &&
+            #[trigger] segment(bytes@,pair,trace.last().0,b,n) &&
+            (!skip || trace.last().0!=b) && visit.ensures((trace.last().2,trace.last().0,b),Err(e)),
+    },
+{
+    let mut pos=0;
+    let ghost mut trace=seq![(0usize,0usize,initial)];
+    let mut state=initial;
+    while pos<bytes.len()
+        invariant pos<=bytes.len(), consumed(bytes@,pair,skip,initial,visit,trace),
+            trace.last().0==pos, trace.last().2==state,
+            forall|s:S,a:usize,b:usize| a<=b<=bytes.len() ==> visit.requires((s,a,b)),
+        decreases bytes.len()-pos,
+    {
+        let (end,next)=next_segment(bytes,pair,pos);
+        let updated=if skip && pos==end { state } else { visit(state,pos,end)? };
+        proof {
+            trace=trace.push((next,end,updated));
+            assert(consumed(bytes@,pair,skip,initial,visit,trace));
+        }
+        state=updated;
+        pos=next;
+    }
+    Ok(state)
+}
+
+fn mark_change<S,F:FnOnce(S)->S>(changes:S, changed:bool, insert:F) -> (out:S)
+    requires changed ==> insert.requires((changes,)),
+    ensures if changed { insert.ensures((changes,),out) } else { out==changes },
+{
+    if changed { insert(changes) } else { changes }
+}
+
 fn literal_component(part:&str) -> (ok:bool)
     ensures ok==(part@.len()!=0 && part@!="."@ && part@!=".."@),
 { !part.is_empty() && part!="." && part!=".." }
@@ -153,6 +251,32 @@ fn gitlink_stage(mode:&str, stage:&str) -> (valid:bool)
     ensures valid==(mode@!="160000"@ && stage@=="0"@),
 { mode!="160000" && stage=="0" }
 
+
+fn batch_count(expected:usize, actual:usize) -> (out:Result<(),&'static str>)
+    ensures if actual==expected { out.is_ok() } else {
+        out==Err::<(),&str>("Git batch metadata count differs from requested paths") },
+{
+    unique_entry(actual==expected,"Git batch metadata count differs from requested paths")
+}
+
+fn finish_batch<T>(tail:&[u8], result:T) -> (out:Result<T,String>)
+    ensures if tail.len()==0 { out==Ok::<T,String>(result) }
+        else { out.is_err() && out->Err_0@=="trailing Git batch bytes"@ },
+{
+    if tail.len()==0 { Ok(result) } else { Err("trailing Git batch bytes".to_string()) }
+}
+
+fn batch_range<S,T,A,B>(state:S, first:usize, end:usize, single:A, multiple:B)
+    -> (out:Result<T,String>)
+    where A:FnOnce(S,usize)->Result<T,String>, B:FnOnce(S,usize,usize)->Result<T,String>,
+    requires single.requires((state,first,)), multiple.requires((state,first,end)),
+    ensures if end<=first { out.is_err() && out->Err_0@=="empty Git batch range"@ }
+        else if end==first+1 { single.ensures((state,first,),out) }
+        else { multiple.ensures((state,first,end),out) },
+{
+    if end<=first { return Err("empty Git batch range".to_string()); }
+    if end-first==1 { single(state,first) } else { multiple(state,first,end) }
+}
 
 fn frame<'a>(data:&'a [u8], header:&[u8], size:usize)
     -> (out:Result<(&'a [u8],&'a [u8]),&'static str>)
@@ -501,12 +625,11 @@ pub fn filemap_siblings(root: &str, tree: &Tree) -> Result<Vec<String>, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75f206b51b705df029681082a158596b315fc90197cf42ff77d68ebdbe9171fd Verify complete_inventory before UTF-8 conversion and native NUL splitting.
+// verus-boundary 03a1a68963c783008b95ddf13e6710510be1bfd389c74d98ca4701cbc534d3ba Bind inventory_text to strict UTF-8 decoding and split complete NUL-delimited records.
 pub(crate) fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
-    if !complete_inventory(raw) {
-        return Err("incomplete Git inventory".into());
-    }
-    let text = std::str::from_utf8(raw).map_err(|_| "non-UTF8 Git inventory")?;
+    let text = inventory_text(raw, |bytes| {
+        std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
+    })?;
     Ok(text.split_terminator('\0'))
 }
 #[cfg(not(verus_keep_ghost))]
@@ -650,40 +773,62 @@ pub fn checkout_changes(root: &Path, expected: &Tree, index: &[u8]) -> Result<Ve
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b8b8eefcb8be0eecb74b4267b4bda182704b568a9cf29fbe5df8c27fa82f69f5 Bind native ordered sets to index_entry_changed, unique_entry and match_stage using the supplied gitlink observer.
+// verus-boundary 4db13fb80d92782de66ae55bbf8b5a136c624d4ac3b34d3a1a33a6450916d7b1 Use walk_nul for the index and replay_entries for the ordered tree. Bind stage identity, match_stage and mark_change to native sets and observers.
 pub fn checkout_changes_with_gitlinks(
     root: &Path,
     expected: &Tree,
     index: &[u8],
     mut gitlink_matches: impl FnMut(&str, &str) -> Result<bool, String>,
 ) -> Result<Vec<String>, String> {
-    let mut stages = BTreeSet::new();
-    let mut changed = BTreeSet::new();
-    for row in records(index)? {
-        let ([mode, oid, stage], path) = fields(row, "index")?;
-        full_oid(oid)?;
-        let tree = expected
-            .get(path)
-            .map(|entry| (entry.mode.as_str(), entry.oid.as_str()));
-        let differs = crate::verified_lifecycle::index_entry_changed(stage, mode, oid, tree)?;
-        unique_entry(stages.insert((path, stage)), "duplicate Git index stage")?;
-        if differs {
-            changed.insert(path.to_owned());
-        }
-    }
-    for (path, entry) in expected {
-        let matched = match_stage(
-            stages.contains(&(path.as_str(), "0")),
-            &entry.mode,
-            &entry.kind,
-            changed.contains(path),
-            || gitlink_matches(path, &entry.oid),
-            || matches(root, path, entry),
-        )?;
-        if !matched {
-            changed.insert(path.clone());
-        }
-    }
+    let text = inventory_text(index, |bytes| {
+        std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
+    })?;
+    let (stages, changed) = walk_nul(
+        index,
+        false,
+        false,
+        (BTreeSet::new(), BTreeSet::new()),
+        |(mut stages, changed), start, end| {
+            let row = &text[start..end];
+            let ([mode, oid, stage], path) = fields(row, "index")?;
+            full_oid(oid)?;
+            let tree = expected
+                .get(path)
+                .map(|entry| (entry.mode.as_str(), entry.oid.as_str()));
+            let differs = crate::verified_lifecycle::index_entry_changed(stage, mode, oid, tree)?;
+            unique_entry(stages.insert((path, stage)), "duplicate Git index stage")?;
+            Ok((
+                stages,
+                mark_change(changed, differs, |mut changed| {
+                    changed.insert(path.to_owned());
+                    changed
+                }),
+            ))
+        },
+    )?;
+    let (_, _, changed) = crate::verified_lifecycle::replay_entries(
+        (expected.iter(), &mut gitlink_matches, changed),
+        expected.len(),
+        |(mut entries, observe, changed), _| {
+            let (path, entry) = entries.next().ok_or("incomplete checkout tree")?;
+            let matched = match_stage(
+                stages.contains(&(path.as_str(), "0")),
+                &entry.mode,
+                &entry.kind,
+                changed.contains(path),
+                || observe(path, &entry.oid),
+                || matches(root, path, entry),
+            )?;
+            Ok::<_, String>((
+                entries,
+                observe,
+                mark_change(changed, !matched, |mut changed| {
+                    changed.insert(path.clone());
+                    changed
+                }),
+            ))
+        },
+    )?;
     Ok(changed.into_iter().collect())
 }
 
@@ -850,7 +995,7 @@ pub fn acquire_immutable_input(
 /// Use independent show calls for very small sets. Otherwise partition complete
 /// cat-file frames under the same stdout bound as the caller's original Git observations.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 512a875bf5ff5ac7983650429d261d0bb88a151233fa9b57882da70d8f75ab8c Bind unique_entry, use_batch, packed_count, read_batches and frame to Git transport and verify each framed object.
+// verus-boundary a521f50bf8ae216b76f12187867b45f652a48a294f4313bd921a470771975598 Bind ordered path and frame replay, batch_count, read_batches, batch_range and finish_batch to Git and original object verification.
 pub fn acquire_registry_blobs(
     oid: &str,
     paths: &[String],
@@ -858,16 +1003,25 @@ pub fn acquire_registry_blobs(
     mut git: impl FnMut(&[&str], &[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     full_oid(oid)?;
-    let mut seen = BTreeSet::new();
-    for path in paths {
+    use crate::verified_lifecycle::{recover_entries, replay_entries};
+    recover_entries(BTreeSet::new(), paths.len(), |mut seen, i| {
+        let path = &paths[i];
         relative_path(path)?;
         unique_entry(seen.insert(path), "duplicate registered blob path")?;
-    }
+        Ok::<_, String>(seen)
+    })?;
     if !use_batch(paths.len(), limit) {
-        return paths
-            .iter()
-            .map(|path| Ok((path.clone(), git(&["show", &format!("{oid}:{path}")], &[])?)))
-            .collect();
+        let (_, result) = replay_entries(
+            (&mut git, Vec::with_capacity(paths.len())),
+            paths.len(),
+            |(git, mut result), i| {
+                let path = &paths[i];
+                let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
+                result.push((path.clone(), bytes));
+                Ok::<_, String>((git, result))
+            },
+        )?;
+        return Ok(result);
     }
     let input = paths
         .iter()
@@ -881,9 +1035,7 @@ pub fn acquire_registry_blobs(
         .split('\n')
         .map(|line| Blob::metadata(line, oid.len()))
         .collect::<Result<Vec<_>, _>>()?;
-    if blobs.len() != paths.len() {
-        return Err("Git batch metadata count differs from requested paths".into());
-    }
+    batch_count(paths.len(), blobs.len())?;
     let (_, result) = read_batches(
         (&mut git, Vec::with_capacity(paths.len())),
         paths.len(),
@@ -892,30 +1044,40 @@ pub fn acquire_registry_blobs(
             let blob = &blobs[first + i];
             (blob.header().len(), blob.length)
         },
-        |(git, mut result), first, end| {
-            if end - first == 1 {
-                let path = &paths[first];
-                let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
-                blobs[first].verify(&bytes)?;
-                result.push((path.clone(), bytes));
-                return Ok((git, result));
-            }
-            let input = blobs[first..end]
-                .iter()
-                .map(|blob| format!("{}\n", blob.oid))
-                .collect::<String>();
-            let original = git(&["cat-file", "--batch"], input.as_bytes())?;
-            let mut cursor = original.as_slice();
-            for (blob, path) in blobs[first..end].iter().zip(&paths[first..end]) {
-                let (bytes, tail) = frame(cursor, blob.header().as_bytes(), blob.length)?;
-                cursor = tail;
-                blob.verify(bytes)?;
-                result.push((path.clone(), bytes.to_vec()));
-            }
-            if !cursor.is_empty() {
-                return Err("trailing Git batch bytes".into());
-            }
-            Ok((git, result))
+        |state, first, end| {
+            batch_range(
+                state,
+                first,
+                end,
+                |(git, mut result), first| {
+                    let path = &paths[first];
+                    let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
+                    blobs[first].verify(&bytes)?;
+                    result.push((path.clone(), bytes));
+                    Ok((git, result))
+                },
+                |(git, result), first, end| {
+                    let input = blobs[first..end]
+                        .iter()
+                        .map(|blob| format!("{}\n", blob.oid))
+                        .collect::<String>();
+                    let original = git(&["cat-file", "--batch"], input.as_bytes())?;
+                    let (tail, result) = replay_entries(
+                        (original.as_slice(), result),
+                        end - first,
+                        |(cursor, mut result), offset| {
+                            let i = first + offset;
+                            let blob = &blobs[i];
+                            let (bytes, tail) =
+                                frame(cursor, blob.header().as_bytes(), blob.length)?;
+                            blob.verify(bytes)?;
+                            result.push((paths[i].clone(), bytes.to_vec()));
+                            Ok::<_, String>((tail, result))
+                        },
+                    )?;
+                    finish_batch(tail, (git, result))
+                },
+            )
         },
     )?;
     Ok(result)

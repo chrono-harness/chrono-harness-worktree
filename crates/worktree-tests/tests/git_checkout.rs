@@ -9464,7 +9464,19 @@ fn registry_rechecks_after_explicit_reads_and_preserves_request_order() {
     let second = pending_paths(&first, |path| path == "explicit");
     assert_eq!(second, ["z", "z"]);
     assert_eq!(
-        registry_order(&paths, |p| p.len()),
+        registry_order(&paths, |p| match p.as_str() {
+            "z" => Some(1),
+            "cached" => None,
+            _ => panic!("read beyond first cache miss"),
+        }),
+        Err(1)
+    );
+    assert_eq!(
+        registry_order::<u8, _>(&[], |_| panic!("empty read")),
+        Ok(vec![])
+    );
+    assert_eq!(
+        registry_order(&paths, |p| Some(p.len())).unwrap(),
         [
             ("z".to_string(), 1),
             ("cached".to_string(), 6),
@@ -9599,6 +9611,20 @@ fn checkout_records_preserve_literal_paths_and_reject_ambiguous_input() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["worktree"], "/a b");
     assert_eq!(rows[0]["locked"], "");
+    let extra =
+        policy::parse_inventory("\0\0worktree /caf\u{e9}\0\0\0worktree /b c\0locked why now")
+            .unwrap();
+    assert_eq!(extra[0]["worktree"], "/caf\u{e9}");
+    assert_eq!(extra[1]["locked"], "why now");
+    assert_eq!(
+        policy::parse_inventory("\0\0worktree one\0\0HEAD x\0\0worktree a\0worktree b")
+            .unwrap_err(),
+        "missing Git worktree inventory path"
+    );
+    assert_eq!(
+        policy::parse_inventory("worktree a\0worktree b\0\0HEAD x").unwrap_err(),
+        "duplicate Git worktree inventory field"
+    );
     assert_eq!(
         policy::parse_inventory("worktree a\0worktree b").unwrap_err(),
         "duplicate Git worktree inventory field"
@@ -9730,6 +9756,58 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn gitlink_admission_requires_authority_and_a_loaded_declaration() {
+    use policy::{admit_gitlink, module_source};
+    let forbidden = |_| -> Result<((), bool), String> { panic!("disabled declaration read") };
+    let observe = |_| -> Result<bool, String> { panic!("unapproved checkout observation") };
+    assert_eq!(
+        admit_gitlink(false, (), forbidden, |_| panic!("lookup"), observe),
+        Ok(false)
+    );
+    assert_eq!(
+        admit_gitlink(
+            true,
+            (),
+            |_| Err("declaration read".to_string()),
+            |_: bool| panic!("lookup"),
+            observe
+        ),
+        Err("declaration read".into())
+    );
+    assert_eq!(
+        admit_gitlink(true, (), |_| Ok(((), false)), |declared| declared, observe),
+        Ok(false)
+    );
+    assert_eq!(
+        admit_gitlink(
+            true,
+            2,
+            |s| Ok((s + 1, true)),
+            |declared| declared,
+            |s| {
+                assert_eq!(s, 3);
+                Err("checkout".into())
+            }
+        ),
+        Err("checkout".into())
+    );
+    let read = |_| -> Result<((), bool), String> { panic!("unnecessary Git config") };
+    assert_eq!(
+        module_source((), Some(true), || panic!("cached"), false, read),
+        Ok(((), true))
+    );
+    assert_eq!(
+        module_source((), None, || false, false, read),
+        Ok(((), false))
+    );
+    assert_eq!(
+        module_source((), None, || true, false, |_| Ok(((), true))),
+        Ok(((), true))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn gitlink_snapshot_requires_a_matching_index_and_an_empty_or_clean_checkout() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -9737,6 +9815,40 @@ fn gitlink_snapshot_requires_a_matching_index_and_an_empty_or_clean_checkout() {
     let module = root.join(name);
     let expected = parse_tree(format!("160000 commit {COMMIT}\t{name}\0").as_bytes()).unwrap();
     let index = format!("160000 {COMMIT} 0\t{name}\0");
+    let rejected = |index: &str| {
+        checkout_changes_with_gitlinks(&root, &expected, index.as_bytes(), |_, _| {
+            panic!("read before completing index")
+        })
+        .unwrap_err()
+    };
+    assert_eq!(
+        rejected(&format!("{index}{index}bad\0")),
+        "duplicate Git index stage"
+    );
+    assert_eq!(rejected(&format!("{index}\0")), "invalid Git index row");
+    assert_eq!(rejected(&format!("{index}bad")), "incomplete Git inventory");
+    let multi =
+        parse_tree(format!("160000 commit {COMMIT}\tb\x00160000 commit {COMMIT}\ta\0").as_bytes())
+            .unwrap();
+    let both = format!("160000 {COMMIT} 0\tb\x00160000 {COMMIT} 0\ta\0");
+    let mut visited = Vec::new();
+    assert_eq!(
+        checkout_changes_with_gitlinks(&root, &multi, both.as_bytes(), |p, _| {
+            visited.push(p.to_owned());
+            Ok(false)
+        })
+        .unwrap(),
+        ["a", "b"]
+    );
+    assert_eq!(visited, ["a", "b"]);
+    assert_eq!(
+        checkout_changes_with_gitlinks(&root, &multi, both.as_bytes(), |p, _| {
+            assert_eq!(p, "a");
+            Err("first gitlink".into())
+        })
+        .unwrap_err(),
+        "first gitlink"
+    );
     let observe_disk = |declared: bool, staged: &str| {
         checkout_changes_with_gitlinks(&root, &expected, staged.as_bytes(), |path, oid| {
             if !declared {

@@ -366,12 +366,48 @@ fn empty_declarations(code:i32, empty_stdout:bool, empty_stderr:bool) -> (empty:
     ensures empty==(code==1 && empty_stdout && empty_stderr),
 { code==1 && empty_stdout && empty_stderr }
 
-fn declared_submodule<F>(declared:bool, observe:F) -> (out:Result<bool,String>)
-    where F:FnOnce()->Result<bool,String>,
-    requires declared ==> observe.requires(()),
-    ensures if declared { observe.ensures((),out) } else { out==Ok::<bool,String>(false) },
+pub fn module_source<S,T,F,R>(state:S, cached:Option<T>, regular:F, empty:T, read:R)
+    -> (out:Result<(S,T),String>)
+    where F:FnOnce()->bool, R:FnOnce(S)->Result<(S,T),String>,
+    requires cached.is_none() ==> regular.requires(()), read.requires((state,)),
+    ensures match cached {
+        Some(paths)=>out==Ok::<(S,T),String>((state,paths)),
+        None=>(regular.ensures((),false) && out==Ok::<(S,T),String>((state,empty))) ||
+            (regular.ensures((),true) && read.ensures((state,),out)),
+    },
 {
-    if declared { observe() } else { Ok(false) }
+    if let Some(paths)=cached { return Ok((state,paths)); }
+    if !regular() { return Ok((state,empty)); }
+    read(state)
+}
+
+pub fn admit_gitlink<S,T,L,C,O>(enabled:bool, state:S, load:L, contains:C, observe:O)
+    -> (out:Result<bool,String>)
+    where L:FnOnce(S)->Result<(S,T),String>, C:FnOnce(T)->bool, O:FnOnce(S)->Result<bool,String>,
+    requires enabled ==> load.requires((state,)), forall|t:T| contains.requires((t,)),
+        forall|s:S| observe.requires((s,)),
+    ensures if !enabled { out==Ok::<bool,String>(false) } else {
+        (out.is_err() && load.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S,t:T| #[trigger] load.ensures((state,),Ok((s,t))) &&
+            ((contains.ensures((t,),false) && out==Ok::<bool,String>(false)) ||
+             (contains.ensures((t,),true) && observe.ensures((s,),out))))
+    },
+{
+    if !enabled { return Ok(false); }
+    let (ready, paths)=load(state)?;
+    assert(load.ensures((state,),Ok((ready,paths))));
+    if !contains(paths) { return Ok(false); }
+    observe(ready)
+}
+
+fn module_output<T,F>(code:i32, stdout_empty:bool, stderr_empty:bool, empty:T, parse:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires parse.requires(()),
+    ensures if code==1 && stdout_empty && stderr_empty { out==Ok::<T,String>(empty) }
+        else { parse.ensures((),out) },
+{
+    if empty_declarations(code,stdout_empty,stderr_empty) { Ok(empty) } else { parse() }
 }
 
 fn clean_paths<T,F>(first:Option<T>, error:F) -> (out:Result<(),String>)
@@ -425,23 +461,34 @@ pub fn pending_paths<F:Fn(&String)->bool>(paths:&[String], hit:F) -> (pending:Ve
     pending
 }
 
-pub fn registry_order<T,F:Fn(&String)->T>(paths:&[String], get:F) -> (out:Vec<(String,T)>)
+pub fn registry_order<T,F:Fn(&String)->Option<T>>(paths:&[String], get:F)
+    -> (result:Result<Vec<(String,T)>,usize>)
     requires forall|p:&String| get.requires((p,)),
-    ensures out.len()==paths.len(), forall|i:int| 0<=i<paths.len() ==>
-        (#[trigger] out@[i]).0@ == paths@[i]@ && get.ensures((&paths@[i],),out@[i].1),
+    ensures match result {
+        Ok(out)=>out.len()==paths.len() && forall|i:int| 0<=i<paths.len() ==>
+            (#[trigger] out@[i]).0@ == paths@[i]@ && get.ensures((&paths@[i],),Some(out@[i].1)),
+        Err(i)=>i<paths.len() && get.ensures((&paths@[i as int],),None) &&
+            (exists|prefix:Seq<(String,T)>| #[trigger] prefix.len()==i &&
+                forall|j:int| 0<=j<i ==> (#[trigger] prefix[j]).0@==paths@[j]@ &&
+                    get.ensures((&paths@[j],),Some(prefix[j].1))),
+    },
 {
     let mut out = Vec::with_capacity(paths.len());
     let mut i = 0;
     while i < paths.len()
-        invariant forall|p:&String| get.requires((p,)), i<=paths.len(), out.len()==i, forall|j:int| 0<=j<i ==>
-            (#[trigger] out@[j]).0@ == paths@[j]@ && get.ensures((&paths@[j],),out@[j].1),
+        invariant forall|p:&String| get.requires((p,)), i<=paths.len(), out.len()==i,
+            forall|j:int| 0<=j<i ==>
+                (#[trigger] out@[j]).0@ == paths@[j]@ && get.ensures((&paths@[j],),Some(out@[j].1)),
         decreases paths.len()-i,
     {
         let path = &paths[i];
-        out.push((path.clone(),get(path)));
+        let Some(value)=get(path) else {
+            return Err(i);
+        };
+        out.push((path.clone(),value));
         i+=1;
     }
-    out
+    Ok(out)
 }
 
 pub fn cached_input<S,T,R,W>(state:S, hit:Option<T>, read:R, save:W) -> (out:Result<T,String>)
@@ -891,7 +938,7 @@ impl Runner {
             },
         )
     }
-    // verus-boundary 167497655f556a8701ab3528bb7e2f4bf8518523b4e166dd4b79a6d72f6a9add Use pending_paths before and after recover_entries and explicit_read. Insert native batch results and retrieve cached bytes in registry_order.
+    // verus-boundary 908c5221c0b58060e1f404972a96c4455732cbf5ce1c79f700b4b69373356bf6 Bind pending_paths and explicit reads to the cache. Replay acquired rows before registry_order checks each requested value.
     fn registry_blobs(
         &mut self,
         root: &Path,
@@ -925,13 +972,22 @@ impl Runner {
                 Self::output(process, args)
             },
         )?;
-        for (path, bytes) in acquired {
+        let count = acquired.len();
+        crate::verified_lifecycle::recover_entries(
+            (&mut self.immutable_blobs, acquired.into_iter()),
+            count,
+            |(cache, mut entries), _| {
+                let (path, bytes) = entries.next().ok_or("incomplete registry batch")?;
+                cache.insert((root.to_path_buf(), oid.into(), path), bytes);
+                Ok::<_, String>((cache, entries))
+            },
+        )?;
+        registry_order(paths, |path| {
             self.immutable_blobs
-                .insert((root.to_path_buf(), oid.into(), path), bytes);
-        }
-        Ok(registry_order(paths, |path| {
-            self.immutable_blobs[&(root.to_path_buf(), oid.into(), path.clone())].clone()
-        }))
+                .get(&(root.to_path_buf(), oid.into(), path.clone()))
+                .cloned()
+        })
+        .map_err(|i| format!("missing registered blob after acquisition: {}", paths[i]))
     }
     // verus-boundary 237629ce304607c6a8d3344d05034df40ed1fca22fac1fb31880c98f42bafaba Supply the NUL-delimited worktree list to parse_inventory.
     pub(crate) fn inventory(
@@ -969,25 +1025,38 @@ pub(crate) fn checkout_identity(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ca30fc0da4483ed69d56f07f081e5cfda728eae4fdae3db17d82e2ee08180db5 Use unique_entry for each native worktree field and require a worktree path.
+// verus-boundary bce3469c463631469466f1cf8b45108c95c0dec08d9b6cf02234e401d0b789e5 Bind both levels of walk_nul to native UTF-8 fields and unique_entry to map insertion and worktree presence.
 pub fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let mut rows = vec![];
-    for record in text.split("\0\0").filter(|r| !r.is_empty()) {
-        let mut fields = BTreeMap::new();
-        for field in record.split('\0').filter(|s| !s.is_empty()) {
-            let (key, v) = field.split_once(' ').unwrap_or((field, ""));
-            facts::unique_entry(
-                fields.insert(key.into(), v.into()).is_none(),
-                "duplicate Git worktree inventory field",
+    facts::walk_nul(
+        text.as_bytes(),
+        true,
+        true,
+        Vec::new(),
+        |mut rows, start, end| {
+            let record = &text[start..end];
+            let fields = facts::walk_nul(
+                record.as_bytes(),
+                false,
+                true,
+                BTreeMap::new(),
+                |mut fields, a, b| {
+                    let field = &record[a..b];
+                    let (key, v) = field.split_once(' ').unwrap_or((field, ""));
+                    facts::unique_entry(
+                        fields.insert(key.into(), v.into()).is_none(),
+                        "duplicate Git worktree inventory field",
+                    )?;
+                    Ok(fields)
+                },
             )?;
-        }
-        facts::unique_entry(
-            fields.contains_key("worktree"),
-            "missing Git worktree inventory path",
-        )?;
-        rows.push(fields);
-    }
-    Ok(rows)
+            facts::unique_entry(
+                fields.contains_key("worktree"),
+                "missing Git worktree inventory path",
+            )?;
+            rows.push(fields);
+            Ok(rows)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1191,7 +1260,7 @@ pub(crate) fn check_input_cleanliness(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 25324ec89b5f5a21d77c8c57ff53b10a2c30b935e8324ed0fd9add128c64e61d Bind the Git index and tree to checkout_changes_with_gitlinks, empty_declarations, declared_submodule and clean_paths.
+// verus-boundary 4a781f559ddc2c9883ce9371bc06de3785f5388b1849e333605f7554177d8ad5 Bind admit_gitlink, module_source and module_output to the native declaration cache, config reads and checkout observer before clean_paths.
 fn observe_checkout(
     r: &mut Runner,
     target: &Path,
@@ -1202,55 +1271,55 @@ fn observe_checkout(
     let index = r.git(target, &["ls-files", "--stage", "-z"])?;
     let mut declarations = None;
     let changes = facts::checkout_changes_with_gitlinks(target, &expected, &index, |path, oid| {
-        // Lifecycle operations do not yet preserve a submodule's own repository.
-        if !observe_submodules {
-            return Ok(false);
-        }
-        let result = (|| {
-            if declarations.is_none() {
-                let paths = if expected
-                    .get(".gitmodules")
-                    .is_some_and(|entry| facts::regular_blob(&entry.kind, &entry.mode))
-                {
-                    let object = format!("{tree}:.gitmodules");
-                    let args = [
-                        "config",
-                        "--no-includes",
-                        "--null",
-                        "--blob",
-                        &object,
-                        "--get-regexp",
-                        r"^submodule\..*\.path$",
-                    ];
-                    let observed = r.command(target, &args)?;
-                    if empty_declarations(
-                        observed.exit_code,
-                        observed.stdout_bytes.is_empty(),
-                        observed.stderr.is_empty(),
-                    ) {
-                        BTreeSet::new()
-                    } else {
-                        facts::gitmodule_paths(&Runner::output(observed, &args)?)?
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect()
-                    }
-                } else {
-                    BTreeSet::new()
-                };
-                declarations = Some(paths);
-            }
-            declared_submodule(
-                declarations
-                    .as_ref()
-                    .is_some_and(|paths| paths.contains(path)),
-                || {
-                    facts::gitlink_checkout_matches(target, path, oid, |directory, args| {
-                        r.git(directory, args)
-                    })
-                },
-            )
-        })();
+        let result = admit_gitlink(
+            observe_submodules,
+            &mut *r,
+            |r| {
+                let (r, paths) = module_source(
+                    r,
+                    declarations.take(),
+                    || {
+                        expected
+                            .get(".gitmodules")
+                            .is_some_and(|entry| facts::regular_blob(&entry.kind, &entry.mode))
+                    },
+                    BTreeSet::new(),
+                    |r| {
+                        let object = format!("{tree}:.gitmodules");
+                        let args = [
+                            "config",
+                            "--no-includes",
+                            "--null",
+                            "--blob",
+                            &object,
+                            "--get-regexp",
+                            r"^submodule\..*\.path$",
+                        ];
+                        let observed = r.command(target, &args)?;
+                        let paths = module_output(
+                            observed.exit_code,
+                            observed.stdout_bytes.is_empty(),
+                            observed.stderr.is_empty(),
+                            BTreeSet::new(),
+                            || {
+                                Ok(facts::gitmodule_paths(&Runner::output(observed, &args)?)?
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect())
+                            },
+                        )?;
+                        Ok((r, paths))
+                    },
+                )?;
+                Ok((r, declarations.insert(paths)))
+            },
+            |paths| paths.contains(path),
+            |r| {
+                facts::gitlink_checkout_matches(target, path, oid, |directory, args| {
+                    r.git(directory, args)
+                })
+            },
+        );
         result.map_err(|error: String| {
             format!("E_SNAPSHOT_DIRTY: cannot verify submodule {path:?}: {error}")
         })
