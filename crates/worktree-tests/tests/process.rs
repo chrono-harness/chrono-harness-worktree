@@ -495,6 +495,69 @@ fn bounded_process_records_raw_streams_actual_pid_and_checked_compaction() {
     assert_eq!(compact["encoding"], "chrono-retained-process/v2");
     assert!(run(dir.path(), vec!["streams".into()], &input, 8, 2, 5, true).is_err());
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn process_limits_reject_bad_inputs_and_preserve_exact_prefixes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let bad = run(dir, vec!["bad\0arg".into()], b"", 8, 8, 5, false).unwrap_err();
+    assert_eq!(bad, "invalid command or resource bounds");
+    assert_eq!(
+        run(dir, vec![], b"", 8, 8, 0, false).unwrap_err(),
+        "invalid command or resource bounds"
+    );
+    assert_eq!(
+        run(dir, vec![], b"", 0, 8, 5, false).unwrap_err(),
+        "invalid output transport limit"
+    );
+    let (p, compact) = run(dir, vec!["streams".into()], b"abcdef", 5, 2, 5, false).unwrap();
+    assert_eq!(p["stdout_bytes"], json!(b"abcde"));
+    assert_eq!(p["stdout_complete"], false);
+    assert_eq!(p["stdout_sha256"], digest(b"abcde"));
+    assert_eq!(compact["stdout_length"], 5);
+    assert!(
+        p["failure"]
+            .as_str()
+            .unwrap()
+            .contains("stdout bound (5 B)")
+    );
+    assert_eq!(p["owned_work_joined"], true);
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn capture_decisions(stored:usize,limit:usize,read:usize) {
+    use policy::child_io::{stream_chunk,after_wait,Deadline,first_bound,finish_capture};
+    let (taken,exceeded)=stream_chunk(limit,stored,read,false);
+    if stored<=limit {
+        assert(taken<=read && stored+taken<=limit);
+        assert(exceeded==(taken<read));
+    }
+    let full=stream_chunk(8,7,1,false);
+    let partial=stream_chunk(8,7,2,false);
+    let sticky=stream_chunk(8,8,0,true);
+    assert(full==(1usize,false) && partial==(1usize,true) && sticky==(0usize,true));
+    let first=after_wait(false,false);
+    let again=after_wait(false,true);
+    assert(first is Timeout && again is Stop);
+    let kept=first_bound(true,true,true);
+    let output=first_bound(false,true,true);
+    assert(kept.is_none() && output==Some("stdout"));
+    let incomplete=finish_capture::<u8,u8>(Ok(7),Ok(()),Ok(()),true);
+    let transfer=finish_capture::<u8,u8>(Ok(7),Err(1),Err(2),false);
+    let reaping=finish_capture::<u8,u8>(Err(3),Err(1),Err(2),false);
+    assert(incomplete==Ok::<(u8,bool),u8>((7u8,false)));
+    assert(transfer==Err::<(u8,bool),u8>(1u8) && reaping==Err::<(u8,bool),u8>(3u8));
+}
+
+fn both_originals_fit() {
+    let ok=policy::process::packed_streams(67108864,0);
+    let too_large=policy::process::packed_streams(0,67108865);
+    assert(ok && !too_large);
+}
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn timeout_and_output_limit_leave_partial_results_and_reap_the_child() {

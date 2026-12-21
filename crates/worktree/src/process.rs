@@ -3,6 +3,111 @@
 use vstd::prelude::*;
 
 verus! {
+
+fn process_outcome(failure:Option<&str>) -> (out:Result<(),String>)
+    ensures match failure {None=>out.is_ok(),Some(e)=>out.is_err() && out->Err_0@==e@},
+{ match failure {None=>Ok(()),Some(e)=>Err(e.to_string())} }
+
+
+fn command_bounds(empty:bool,nul:bool,bad_arg:bool,bad_env:bool,seconds:u64,limit:usize) -> (valid:bool)
+    ensures valid==(!empty && !nul && !bad_arg && !bad_env && seconds>0 && 1<=limit<=67108864),
+{ !empty && !nul && !bad_arg && !bad_env && seconds>0 && transport_limit(limit) }
+
+fn environment_entry(empty:bool,invalid:bool,nul:bool) -> (valid:bool)
+    ensures valid==(!empty && !invalid && !nul),
+{ !empty && !invalid && !nul }
+
+pub(crate) fn program_source<T,D,P>(direct:bool,local:D,search:P) -> (out:Result<Option<T>,String>)
+    where D:FnOnce()->Option<T>, P:FnOnce()->Result<Option<T>,String>,
+    requires direct ==> local.requires(()), !direct ==> search.requires(()),
+    ensures if direct {out.is_ok() && local.ensures((),out->Ok_0)} else {search.ensures((),out)},
+{ if direct {Ok(local())} else {search()} }
+
+fn reserve_original<T,R,F>(path:T,publication:Option<R>,limit:u64,reserve:F) -> (out:Result<T,String>)
+    where F:FnOnce(R,T,u64)->Result<T,String>,
+    requires publication.is_some() ==> reserve.requires((publication->Some_0,path,limit)),
+    ensures match publication {None=>out==Ok::<T,String>(path),Some(r)=>reserve.ensures((r,path,limit),out)},
+{ match publication {None=>Ok(path),Some(r)=>reserve(r,path,limit)} }
+
+fn isolated_environment(git:bool,pinned:bool) -> (clear:bool)
+    ensures clear==(git || pinned),
+{ git || pinned }
+
+/// Reserve both stream files in order before creating the launch record.
+pub(crate) fn evidence_files<T,C,L>(out_limit:u64,err_limit:u64,create:C,launch:L)
+    -> (out:Result<(T,T,T),String>)
+    where C:Fn(&'static str,u64)->Result<T,String>, L:FnOnce()->Result<T,String>,
+    requires create.requires(("stdout",out_limit)),create.requires(("stderr",err_limit)),launch.requires(()),
+    ensures match out {
+        Ok((a,b,c))=>create.ensures(("stdout",out_limit),Ok(a)) &&
+            create.ensures(("stderr",err_limit),Ok(b)) && launch.ensures((),Ok(c)),
+        Err(e)=>create.ensures(("stdout",out_limit),Err(e)) ||
+            exists|a:T| #[trigger] create.ensures(("stdout",out_limit),Ok(a)) &&
+                (create.ensures(("stderr",err_limit),Err(e)) ||
+                    exists|b:T| #[trigger] create.ensures(("stderr",err_limit),Ok(b)) && launch.ensures((),Err(e))),
+    },
+{
+    let stdout=create("stdout",out_limit)?;
+    let stderr=create("stderr",err_limit)?;
+    Ok((stdout,stderr,launch()?))
+}
+
+pub(crate) fn launch_written<T,E,C,W>(child:T,written:Result<(),E>,cancel:C,reap:W) -> (out:Result<T,E>)
+    where C:FnOnce(T)->T,W:FnOnce(T),
+    requires written.is_err() ==> cancel.requires((child,)),forall|c:T| reap.requires((c,)),
+    ensures match written {
+        Ok(())=>out==Ok::<T,E>(child),
+        Err(e)=>out==Err::<T,E>(e) && exists|c:T| #[trigger] cancel.ensures((child,),c) && reap.ensures((c,),()),
+    },
+{
+    match written {
+        Ok(())=>Ok(child),
+        Err(e)=>{reap(cancel(child));Err(e)},
+    }
+}
+
+fn declared_program(path:bool,environment:bool) -> (ok:bool)
+    ensures ok==(path || environment),
+{ path || environment }
+
+pub(crate) fn checked_stream<T,H,C>(size:usize,text:T,hash:H,compress:C) -> (out:Result<Vec<u8>,String>)
+    where T:FnOnce()->bool,H:FnOnce()->bool,C:FnOnce()->Vec<u8>,
+    requires text.requires(()),hash.requires(()),compress.requires(()),
+    ensures match out {
+        Ok(v)=>size<=67108864 && text.ensures((),true) && hash.ensures((),true) && compress.ensures((),v),
+        Err(e)=>e@=="inconsistent original process stream"@ &&
+            (size>67108864 || text.ensures((),false) || (text.ensures((),true) && hash.ensures((),false))),
+    },
+{
+    if size>67108864 || !text() || !hash() {return Err("inconsistent original process stream".to_string());}
+    Ok(compress())
+}
+
+pub(crate) fn packed_streams(out:usize,err:usize) -> (zipped:bool)
+    ensures zipped==(out<=67108864 && err<=67108864),
+{ out<=67108864 && err<=67108864 }
+
+fn launch_matches(same:bool) -> (out:Result<(),String>)
+    ensures if same {out.is_ok()} else {out.is_err() && out->Err_0@=="launch original differs from joined native process"@},
+{ if same {Ok(())} else {Err("launch original differs from joined native process".to_string())} }
+
+pub(crate) fn compiler_request(args:&[String]) -> (matched:bool)
+    ensures matched==(args@.len()==12 &&
+        args@[0]@=="--crate-type=lib"@ && args@[1]@=="--no-cheating"@ &&
+        args@[2]@=="--no-external-by-default"@ && args@[3]@=="--num-threads"@ &&
+        args@[4]@=="2"@ && args@[5]@=="--output-json"@ && args@[6]@=="--compile"@ &&
+        args@[8]@.len()>0 && args@[9]@=="-o"@ && args@[11]@=="-Zchecksum-hash-algorithm=sha256"@),
+{
+    args.len()==12 && args[0].as_str()=="--crate-type=lib" && args[1].as_str()=="--no-cheating" &&
+        args[2].as_str()=="--no-external-by-default" && args[3].as_str()=="--num-threads" &&
+        args[4].as_str()=="2" && args[5].as_str()=="--output-json" && args[6].as_str()=="--compile" &&
+        !args[8].is_empty() && args[9].as_str()=="-o" && args[11].as_str()=="-Zchecksum-hash-algorithm=sha256"
+}
+
+fn compiler_pair(library:bool,nested:bool,emit:&str,expected:&str) -> (accept:bool)
+    ensures accept==(library && !nested && emit@==expected@),
+{ library && !nested && emit==expected }
+
 pub(crate) fn transport_limit(bytes: usize) -> (valid: bool)
     ensures valid == (1 <= bytes <= 67108864),
 {
@@ -51,45 +156,51 @@ pub struct CommandSpec {
     pub output_limit_bytes: usize,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1dc3e86bbbb07f7537840522c09541f3dc345dc95918c907d15f99c40bc82a7 Bind native string and environment observations to environment_entry, command_bounds and transport_limit.
 pub(crate) fn validate_command(s: &CommandSpec) -> Result<(), String> {
-    if s.program.is_empty()
-        || s.program.contains('\0')
-        || s.args.iter().any(|a| a.contains('\0'))
-        || s.env
-            .iter()
-            .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
-        || s.timeout_seconds == 0
-        || !transport_limit(s.output_limit_bytes)
-    {
+    if !command_bounds(
+        s.program.is_empty(),
+        s.program.contains('\0'),
+        s.args.iter().any(|a| a.contains('\0')),
+        s.env.iter().any(|(key, value)| {
+            !environment_entry(
+                key.is_empty(),
+                key.contains(['=', '\0']),
+                value.contains('\0'),
+            )
+        }),
+        s.timeout_seconds,
+        s.output_limit_bytes,
+    ) {
         return Err("invalid command or resource bounds".into());
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ad81a3d23b37598d0786da7bbffa1a063593c8e955d2494cc37000bcb4357663 Use program_source for a direct path or first regular file in native PATH order.
 pub(crate) fn resolve_program(
     root: &Path,
     name: &str,
     environment: Option<&str>,
 ) -> Result<PathBuf, String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
-    if name.contains('/') {
-        let path = root.join(name);
-        if path.is_file() {
-            return Ok(path);
-        }
-    } else {
-        let path = environment
-            .map(OsString::from)
-            .or_else(|| std::env::var_os("PATH"))
-            .ok_or("PATH missing")?;
-        for dir in std::env::split_paths(&path) {
-            let candidate = root.join(dir).join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(format!("executable not found: {name}"))
+    program_source(
+        name.contains('/'),
+        || {
+            let path = root.join(name);
+            path.is_file().then_some(path)
+        },
+        || {
+            let path = environment
+                .map(OsString::from)
+                .or_else(|| std::env::var_os("PATH"))
+                .ok_or("PATH missing")?;
+            Ok(std::env::split_paths(&path)
+                .map(|dir| root.join(dir).join(name))
+                .find(|p| p.is_file()))
+        },
+    )?
+    .ok_or_else(|| format!("executable not found: {name}"))
 }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, Serialize, Deserialize)]
@@ -133,17 +244,17 @@ pub(crate) struct Evidence<'a> {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Evidence<'_> {
+    // verus-boundary 8c81e17e07ba7fbbf32bb38dcc95baadb94213922c1d7b2120e9df1e4c775bb7 Apply reserve_original to the publication capability before exclusive native file creation.
     fn create(&self, name: &str, limit: u64) -> Result<fs::File, String> {
         let path = self.directory.join(name);
-        let path = if let Some(publication) = self.publication {
-            publication.reserve_file(&path, limit)?
-        } else {
-            path
-        };
+        let path = reserve_original(path, self.publication, limit, |publication, path, limit| {
+            publication.reserve_file(&path, limit)
+        })?;
         fs::File::create_new(path).map_err(|e| e.to_string())
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 25589a038eefa0358c30fbc252ba1bd6ec7a077f09a358e9fbfe6c9f7a9ad5fd Forward the supplied evidence, executable digest and independent output limit to execute without Git mode.
 pub(crate) fn observed(
     root: &Path,
     s: &CommandSpec,
@@ -156,6 +267,7 @@ pub(crate) fn observed(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 494afc51a9035cc182b20553440e1b8e56403fd32164dfe56a3d120fc63d1237 Pass Git mode, optional pinned digest and raw input to execute without separate publication files.
 pub(crate) fn git_process(
     root: &Path,
     s: &CommandSpec,
@@ -167,6 +279,7 @@ pub(crate) fn git_process(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5c9c5c9bc84bcb3c04fac9482314f0eee76d662f76ebdad26a1baba8f7313f02 Use isolated_environment, executable_matches and evidence_files before spawn. Apply launch_written on native record persistence and capture the joined process with child_io.
 fn execute(
     root: &Path,
     s: &CommandSpec,
@@ -187,7 +300,7 @@ fn execute(
         return Err("prelaunch executable digest mismatch".into());
     }
     let mut command = Command::new(&executable);
-    let isolated = git || expected.is_some();
+    let isolated = isolated_environment(git, expected.is_some());
     if isolated {
         command.env_clear();
     }
@@ -235,18 +348,21 @@ fn execute(
     let mut streams = [None, None];
     let mut launch = None;
     if let Some(original) = evidence {
-        streams = [
-            Some(original.create("stdout", stdout_limit as u64)?),
-            Some(original.create("stderr", s.output_limit_bytes as u64)?),
-        ];
-        launch = Some(
-            original.create(
-                "launch.json",
-                serde_json::to_vec(&launch_record(u32::MAX))
-                    .map_err(|e| e.to_string())?
-                    .len() as u64,
-            )?,
-        );
+        let (stdout, stderr, record) = evidence_files(
+            stdout_limit as u64,
+            s.output_limit_bytes as u64,
+            |name, limit| original.create(name, limit),
+            || {
+                original.create(
+                    "launch.json",
+                    serde_json::to_vec(&launch_record(u32::MAX))
+                        .map_err(|e| e.to_string())?
+                        .len() as u64,
+                )
+            },
+        )?;
+        streams = [Some(stdout), Some(stderr)];
+        launch = Some(record);
     }
     let mut child = command
         .spawn()
@@ -258,11 +374,18 @@ fn execute(
         let stored = serde_json::to_writer(&mut launch, &launch_record(child_pid))
             .map_err(std::io::Error::other)
             .and_then(|()| launch.sync_all());
-        if let Err(error) = stored {
-            unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) };
-            let _ = child.wait();
-            return Err(error.to_string());
-        }
+        child = launch_written(
+            child,
+            stored,
+            |child| {
+                unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) };
+                child
+            },
+            |mut child| {
+                let _ = child.wait();
+            },
+        )
+        .map_err(|e| e.to_string())?;
     }
     let captured = crate::child_io::capture(
         child,
@@ -332,18 +455,18 @@ fn execute(
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f21b1000eb07e9bdf5494157341a96f356249dc5747f65cfa9f6beadf06d1a4e Apply process_outcome to the captured failure before returning the recorded result.
 pub(crate) fn run_process(
     root: &Path,
     s: &CommandSpec,
     input: &[u8],
 ) -> Result<ProcessResult, String> {
     let process = observed(root, s, input, None, s.output_limit_bytes, None)?;
-    if let Some(error) = &process.failure {
-        return Err(error.clone());
-    }
+    process_outcome(process.failure.as_deref())?;
     Ok(process)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ee6535b76fa7370d5aa144eea33686e0f088ebd4c95a4bf40eb182606dfc8a8f Forward the pinned digest and command limit to observed.
 pub(crate) fn run_process_observed(
     root: &Path,
     s: &CommandSpec,
@@ -353,6 +476,7 @@ pub(crate) fn run_process_observed(
     observed(root, s, input, Some(digest), s.output_limit_bytes, None)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7730151cdcd91a4543d566c4e70d9d5517889f06cdadd8a775cc8ef9f171f117 Forward the pinned digest and caller data bound to observed.
 pub fn run_process_observed_data(
     root: &Path,
     s: &CommandSpec,
@@ -372,6 +496,7 @@ pub(crate) struct Tool {
     pub(crate) version: ProcessResult,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 891a3d1e81bb57e237d5400589f1035a0da790baf4fc76da7de062ac36b1c2da Apply declared_program before binding the native version process and executable identity.
 pub(crate) fn tool(
     root: &Path,
     program: &str,
@@ -380,7 +505,7 @@ pub(crate) fn tool(
     timeout: u64,
     limit: usize,
 ) -> Result<Tool, String> {
-    if !program.contains('/') && !env.contains_key("PATH") {
+    if !declared_program(program.contains('/'), env.contains_key("PATH")) {
         return Err("tool resolution requires declared PATH".into());
     }
     let s = CommandSpec {
@@ -409,6 +534,7 @@ pub(crate) fn tool(
 impl ProcessResult {
     /// Both original streams have already been observed. Encode their checked
     /// bytes once using the public retained-process representation.
+    // verus-boundary cc77811221fa093d87abd8bbd9b79fef004832dd09125ad30fd80d3d8f9f0407 Apply checked_stream before native compression and packed_streams to both sizes before serializing the retained encoding.
     pub fn compact(&self) -> Result<Value, String> {
         let streams = [
             (
@@ -426,17 +552,14 @@ impl ProcessResult {
         ];
         let mut compressed = vec![];
         for (_, bytes, text, hash) in &streams {
-            if bytes.len() > 64 * 1024 * 1024
-                || String::from_utf8_lossy(bytes) != text.as_str()
-                || sha256(bytes) != hash.as_str()
-            {
-                return Err("inconsistent original process stream".into());
-            }
-            compressed.push(miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1));
+            compressed.push(checked_stream(
+                bytes.len(),
+                || String::from_utf8_lossy(bytes) == text.as_str(),
+                || sha256(bytes) == hash.as_str(),
+                || miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1),
+            )?);
         }
-        let zipped = compressed
-            .iter()
-            .all(|packed| packed.len() <= 64 * 1024 * 1024);
+        let zipped = packed_streams(compressed[0].len(), compressed[1].len());
         let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         let record = value.as_object_mut().unwrap();
         for ((name, bytes, _, _), packed) in streams.into_iter().zip(compressed) {
@@ -465,44 +588,31 @@ impl ProcessResult {
         );
         Ok(value)
     }
+    // verus-boundary a4d5d98daa9e07d91f1790a9b417196ff581fe2449b6e85cf05c9f8f97c037cf Deliver equality of decoded launch JSON and the native joined process record to launch_matches.
     pub(crate) fn validate_launch(&self, path: &Path) -> Result<(), String> {
         let value = crate::document::json(&fs::read(path).map_err(|e| e.to_string())?)?;
         let expected = json!({"schema":"chrono-process-launch/v2","launcher_pid":self.launcher_pid,"child_pid":self.child_pid,"argv":self.argv,"cwd":self.cwd,"executable":self.executable,"sha256":self.sha256,
             "environment_digest":self.environment_digest,"ownership_fds":self.ownership_fds,"stdin_sha256":self.stdin_sha256,"timeout_seconds":self.timeout_seconds,"output_limit_bytes":self.output_limit_bytes});
-        if expected != value {
-            return Err("launch original differs from joined native process".into());
-        }
-        Ok(())
+        launch_matches(expected == value)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8579658ce577bcf3605687319f0f66ec6e185e4b056440f53e8a62b1adef7881 Apply compiler_request and compiler_pair to the original argv before binding both compiler outputs to the operation directory.
 pub(crate) fn bind_compiler_directory(args: &mut [String], directory: &str) {
-    if args.len() != 12
-        || args[..7]
-            != [
-                "--crate-type=lib",
-                "--no-cheating",
-                "--no-external-by-default",
-                "--num-threads",
-                "2",
-                "--output-json",
-                "--compile",
-            ]
-        || args[8].is_empty()
-        || args[9] != "-o"
-        || args[11] != "-Zchecksum-hash-algorithm=sha256"
-    {
+    if !compiler_request(args) {
         return;
     }
     let original = &args[10];
     let Some(name) = original.strip_prefix("{operation_state}/") else {
         return;
     };
-    if !name.ends_with(".rlib")
-        || name.contains('/')
-        || args[7] != format!("--emit=link={original},dep-info={original}.d")
-    {
+    if !compiler_pair(
+        name.ends_with(".rlib"),
+        name.contains('/'),
+        &args[7],
+        &format!("--emit=link={original},dep-info={original}.d"),
+    ) {
         return;
     }
     let bound = format!("{directory}/{name}");

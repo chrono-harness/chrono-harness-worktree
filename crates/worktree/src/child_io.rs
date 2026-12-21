@@ -3,6 +3,121 @@
 use vstd::prelude::*;
 
 verus! {
+
+fn release_reaped<T,E,F>(result:Result<T,E>,release:F) -> (out:Result<T,E>)
+    where F:FnOnce(),
+    requires result.is_ok() ==> release.requires(()),
+    ensures out==result, result.is_ok() ==> release.ensures((),()),
+{
+    let status=result?;
+    release();
+    Ok(status)
+}
+
+
+fn configure_flags<F>(current:i32,set:F) -> (ok:bool)
+    where F:FnOnce(i32)->i32,
+    requires current>=0 ==> set.requires((current,)),
+    ensures if current<0 {!ok} else {exists|r:i32| #[trigger] set.ensures((current,),r) && ok==(r>=0)},
+{
+    if current<0 {return false;}
+    let r=set(current);
+    assert(set.ensures((current,),r));
+    r>=0
+}
+
+fn retry_read(interrupted:bool,blocked:bool) -> (retry:bool)
+    ensures retry==(interrupted || blocked),
+{ interrupted || blocked }
+
+fn enabled_fd(fd:Option<i32>) -> (raw:i32)
+    ensures raw==match fd {Some(n)=>n,None=>-1i32},
+{ match fd {Some(n)=>n,None=>-1} }
+
+/// Bound each write by the remaining space. Once truncated, later EOF cannot
+/// restore completeness even when there were no more bytes to read.
+pub(crate) fn stream_chunk(limit:usize,stored:usize,received:usize,truncated:bool)
+    -> (out:(usize,bool))
+    ensures out.0<=received,
+        stored<=limit ==> stored+out.0<=limit,
+        stored+received<=limit ==> out.0==received,
+        stored<=limit && stored+received>limit ==> stored+out.0==limit,
+        out.1==(truncated || stored+received>limit),
+{
+    let room=if limit>=stored {limit-stored} else {0};
+    let count=if received<=room {received} else {room};
+    (count,truncated || stored>limit || count<received)
+}
+
+fn open_streams(input:bool,output:bool,error:bool,lineage:bool,terminal:bool) -> (wait:bool)
+    ensures wait==(input || output || error || lineage || terminal),
+{ input || output || error || lineage || terminal }
+
+fn start_cancellation(failed:bool,cancelled:bool) -> (cancel:bool)
+    ensures cancel==(failed && !cancelled),
+{ failed && !cancelled }
+
+pub(crate) enum Deadline { Ready, Timeout, Stop }
+
+pub(crate) fn after_wait(ready:bool,cancelled:bool) -> (next:Deadline)
+    ensures (next is Ready)==ready,
+        (next is Timeout)==(!ready && !cancelled),
+        (next is Stop)==(!ready && cancelled),
+{
+    if ready {Deadline::Ready} else if cancelled {Deadline::Stop} else {Deadline::Timeout}
+}
+
+pub(crate) enum WriteAction { Again, Close, Fail }
+
+pub(crate) fn write_failure(interrupted:bool,blocked:bool,broken:bool) -> (action:WriteAction)
+    ensures (action is Again)==(interrupted || blocked),
+        (action is Close)==(!interrupted && !blocked && broken),
+        (action is Fail)==(!interrupted && !blocked && !broken),
+{
+    if retry_read(interrupted,blocked) {WriteAction::Again}
+    else if broken {WriteAction::Close} else {WriteAction::Fail}
+}
+
+fn ready_stream<E,F>(ready:bool,receive:F) -> (close:Result<bool,E>)
+    where F:FnOnce()->Result<bool,E>,
+    requires ready ==> receive.requires(()),
+    ensures if ready {receive.ensures((),close)} else {close==Ok::<bool,E>(false)},
+{ if ready {receive()} else {Ok(false)} }
+
+pub(crate) fn first_bound(failed:bool,output:bool,error:bool) -> (name:Option<&'static str>)
+    ensures name==if failed {None} else if output {Some("stdout")} else if error {Some("stderr")} else {None},
+{
+    if failed {None} else if output {Some("stdout")} else if error {Some("stderr")} else {None}
+}
+
+/// The OS may fail to reap. Once reaped, prefer the transfer error to an
+/// observer error, and do not turn an unclosed lineage into joined work.
+pub(crate) fn finish_capture<T,E>(reaped:Result<T,E>,transfer:Result<(),E>,
+    observed:Result<(),E>,lineage_open:bool) -> (out:Result<(T,bool),E>)
+    ensures out==match reaped {
+        Err(e)=>Err(e),
+        Ok(status)=>match transfer {
+            Err(e)=>Err(e),
+            Ok(())=>match observed {Err(e)=>Err(e),Ok(())=>Ok((status,!lineage_open))},
+        },
+    },
+{
+    let status=reaped?;
+    transfer?;
+    observed?;
+    Ok((status,!lineage_open))
+}
+
+fn exit_pending(status:i32,interrupted:bool) -> (again:bool)
+    ensures again==(status!=0 && interrupted),
+{ status!=0 && interrupted }
+
+fn cancel_owned<T,F>(child:Option<T>,kill:F)
+    where F:FnOnce(T),
+    requires child.is_some() ==> kill.requires((child->Some_0,)),
+    ensures child.is_some() ==> kill.ensures((child->Some_0,),()),
+{ if let Some(c)=child {kill(c);} }
+
 /// poll accepts whole signed milliseconds. Round up so a positive remainder always blocks.
 pub(crate) fn poll_millis(nanos: u128) -> (timeout: i32)
     ensures
@@ -41,14 +156,18 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5c14f0f96ef5edc7dffb7d6b883edaade4e28da8bfb8bb64a78a423ae74406d9 Use configure_flags on fcntl GETFL and SETFL results and preserve errno on either failure.
 fn nonblocking(fd: RawFd) -> io::Result<()> {
     let options = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if options < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, options | libc::O_NONBLOCK) } < 0 {
+    if !configure_flags(options, |flags| unsafe {
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)
+    }) {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 36866e894ddf328fda3096686f697dda23f830eafabf26031de2c307322d9d72 Use exit_pending on waitid WNOWAIT and the native interrupted error. Kernel delivery determines when waiting ends.
 fn observe_exit(pid: u32) -> io::Result<()> {
     loop {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -64,7 +183,7 @@ fn observe_exit(pid: u32) -> io::Result<()> {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
+        if !exit_pending(status, error.kind() == io::ErrorKind::Interrupted) {
             return Err(error);
         }
     }
@@ -73,19 +192,22 @@ fn observe_exit(pid: u32) -> io::Result<()> {
 struct OwnedChild(Option<Child>);
 #[cfg(not(verus_keep_ghost))]
 impl OwnedChild {
+    // verus-boundary 16291de39aa0a48e0127d3326238e9dd4c9349a4d1745a50ea8cb724818ba70a Apply cancel_owned to the held child handle and signal its native process group.
     fn cancel(&self) {
-        if let Some(child) = &self.0 {
+        cancel_owned(self.0.as_ref(), |child| {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        }
+        });
     }
+    // verus-boundary 464300970817aeea486f6f54974129d298a86fb145325ef56d2a3cd3feb9033f Use release_reaped to retain the native child handle when wait fails.
     fn reap(mut self) -> io::Result<ExitStatus> {
-        let status = self.0.as_mut().unwrap().wait()?;
-        self.0.take();
-        Ok(status)
+        release_reaped(self.0.as_mut().unwrap().wait(), || {
+            self.0.take();
+        })
     }
 }
 #[cfg(not(verus_keep_ghost))]
 impl Drop for OwnedChild {
+    // verus-boundary 0e9fb629d705a12b7e28264880f01087edb6caed38ef46fcbe0e6cf991f5a5a7 Cancel the held group through cancel_owned and wait on any remaining native child during destruction.
     fn drop(&mut self) {
         self.cancel();
         if let Some(child) = &mut self.0 {
@@ -102,6 +224,7 @@ pub(crate) struct Stream {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Stream {
+    // verus-boundary 40325cf4dacb6b23f10389bd1c4f2a7e7a7acc7607324cfe4fe1093345c5a63e Initialize an empty native buffer with its own transfer limit and no prior truncation or EOF.
     fn new(limit: usize) -> Self {
         Self {
             bytes: vec![],
@@ -110,6 +233,7 @@ impl Stream {
             exceeded: false,
         }
     }
+    // verus-boundary 137cdd2fa51c2399ba7c1fa432872541881f72768d45269f3bfd3e2879d76f02 Use stream_chunk on native byte counts and retry_read on read errors. Mirror only the allowed bytes to the reserved file.
     fn receive(
         &mut self,
         input: &mut impl Read,
@@ -122,18 +246,19 @@ impl Stream {
                 Ok(true)
             }
             Ok(n) => {
-                let count = n.min(self.limit - self.bytes.len());
+                let (count, exceeded) =
+                    stream_chunk(self.limit, self.bytes.len(), n, self.exceeded);
                 if let Some(file) = original {
                     file.write_all(&buffer[..count])?;
                 }
                 self.bytes.extend_from_slice(&buffer[..count]);
-                self.exceeded |= count != n;
+                self.exceeded = exceeded;
                 Ok(false)
             }
             Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                if retry_read(
+                    e.kind() == io::ErrorKind::Interrupted,
+                    e.kind() == io::ErrorKind::WouldBlock,
                 ) =>
             {
                 Ok(false)
@@ -152,14 +277,16 @@ pub(crate) struct Captured {
     pub(crate) failure: Option<String>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 725a62bb63768382c774d116e9c5e278cffad6a1684d8972840e671a9c9669a9 Use enabled_fd on native raw descriptors and initialize an empty poll result.
 fn descriptor(fd: Option<RawFd>, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
-        fd: fd.unwrap_or(-1),
+        fd: enabled_fd(fd),
         events,
         revents: 0,
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 519bb39e0d0982cd96cac4eefad5a2ac4131e4e9f99f31df202611967f78c184 Feed the monotonic deadline and poll observations to poll_millis and poll_reply before retrying or returning.
 fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -181,6 +308,7 @@ fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool>
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 224090aee1f4d30b69a380ad083ac5cbd653dce2265e605583c4c2511efe385b Apply open_streams, start_cancellation, after_wait, write_failure, ready_stream and first_bound to kernel events. Use finish_capture after joining the observer and reaping the child.
 pub(crate) fn capture(
     child: Child,
     lineage: UnixStream,
@@ -227,13 +355,14 @@ pub(crate) fn capture(
         })?;
     let mut cancelled = false;
     let result = (|| -> io::Result<()> {
-        while stdin.is_some()
-            || stdout.is_some()
-            || stderr.is_some()
-            || lineage.is_some()
-            || terminal.is_some()
-        {
-            if failure.is_some() && !cancelled {
+        while open_streams(
+            stdin.is_some(),
+            stdout.is_some(),
+            stderr.is_some(),
+            lineage.is_some(),
+            terminal.is_some(),
+        ) {
+            if start_cancellation(failure.is_some(), cancelled) {
                 child.cancel();
                 cancelled = true;
                 // Reap the direct child even if a detached descendant retains an original.
@@ -247,42 +376,45 @@ pub(crate) fn capture(
                 descriptor(lineage.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN),
                 descriptor(terminal.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN),
             ];
-            if !wait(&mut fds, deadline)? {
-                if cancelled {
-                    break;
+            match after_wait(wait(&mut fds, deadline)?, cancelled) {
+                Deadline::Ready => (),
+                Deadline::Stop => break,
+                Deadline::Timeout => {
+                    failure.get_or_insert_with(|| {
+                        format!("worktree command exceeded its timeout ({timeout:?})")
+                    });
+                    continue;
                 }
-                failure.get_or_insert_with(|| {
-                    format!("worktree command exceeded its timeout ({timeout:?})")
-                });
-                continue;
             }
             if fds[0].revents != 0 {
                 let writer = stdin.as_mut().unwrap();
                 match writer.write(input) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(n) => input = &input[n..],
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                        stdin.take();
-                    }
-                    Err(e) => return Err(e),
+                    Err(e) => match write_failure(
+                        e.kind() == io::ErrorKind::Interrupted,
+                        e.kind() == io::ErrorKind::WouldBlock,
+                        e.kind() == io::ErrorKind::BrokenPipe,
+                    ) {
+                        WriteAction::Again => (),
+                        WriteAction::Close => {
+                            stdin.take();
+                        }
+                        WriteAction::Fail => return Err(e),
+                    },
                 }
                 if input.is_empty() {
                     stdin.take();
                 }
             }
-            if fds[1].revents != 0
-                && captured_out.receive(stdout.as_mut().unwrap(), &mut originals[0])?
-            {
+            if ready_stream(fds[1].revents != 0, || {
+                captured_out.receive(stdout.as_mut().unwrap(), &mut originals[0])
+            })? {
                 stdout.take();
             }
-            if fds[2].revents != 0
-                && captured_err.receive(stderr.as_mut().unwrap(), &mut originals[1])?
-            {
+            if ready_stream(fds[2].revents != 0, || {
+                captured_err.receive(stderr.as_mut().unwrap(), &mut originals[1])
+            })? {
                 stderr.take();
             }
             if fds[3].revents != 0 {
@@ -307,15 +439,19 @@ pub(crate) fn capture(
             if fds[4].revents != 0 {
                 terminal.take();
             }
-            for (name, stream) in [("stdout", &captured_out), ("stderr", &captured_err)] {
-                if stream.exceeded {
-                    failure.get_or_insert_with(|| {
-                        format!(
-                            "worktree command exceeded its {name} bound ({} B)",
-                            stream.limit
-                        )
-                    });
-                }
+            if let Some(name) = first_bound(
+                failure.is_some(),
+                captured_out.exceeded,
+                captured_err.exceeded,
+            ) {
+                let limit = if name == "stdout" {
+                    captured_out.limit
+                } else {
+                    captured_err.limit
+                };
+                failure = Some(format!(
+                    "worktree command exceeded its {name} bound ({limit} B)"
+                ));
             }
         }
         for original in originals.into_iter().flatten() {
@@ -329,14 +465,12 @@ pub(crate) fn capture(
     let observed = notified
         .join()
         .map_err(|_| io::Error::other("child exit observation thread panicked"))?;
-    let status = child.reap()?;
-    result?;
-    observed?;
+    let (status, joined) = finish_capture(child.reap(), result, observed, lineage.is_some())?;
     Ok(Captured {
         status,
         stdout: captured_out,
         stderr: captured_err,
-        joined: lineage.is_none(),
+        joined,
         failure,
     })
 }
