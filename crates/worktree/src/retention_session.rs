@@ -1,9 +1,46 @@
 //! Versioned final-original protocol over a Unix socket. JSON travels on stdout and kernel capabilities on the socket.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::MaintenanceEvent;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::MaintenanceEvent;
 use vstd::prelude::*;
 
 verus! {
 pub(crate) const DESCRIPTOR_BATCH: usize = 32;
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(untagged))]
+pub enum Frame<T> {
+    Observation { observation: T },
+    Complete(Result<T,String>),
+}
+
+fn maintenance_event<T>(frame:Result<Frame<T>,String>)
+    -> (event:MaintenanceEvent<T>)
+    ensures event == match frame {
+        Ok(Frame::Observation { observation }) => MaintenanceEvent::Observation(observation),
+        Ok(Frame::Complete(result)) => MaintenanceEvent::Complete(result),
+        Err(error) => MaintenanceEvent::Complete(Err(error)),
+    },
+{
+    match frame {
+        Ok(Frame::Observation { observation }) => MaintenanceEvent::Observation(observation),
+        Ok(Frame::Complete(result)) => MaintenanceEvent::Complete(result),
+        Err(error) => MaintenanceEvent::Complete(Err(error)),
+    }
+}
+
+fn finish_request<S,F>(encoded:Result<S,String>, write:F) -> (out:Result<(),String>)
+    where F: FnOnce(S,u8) -> Result<(),String>,
+    requires encoded.is_ok() ==> write.requires((encoded.unwrap(),10u8)),
+    ensures match encoded {
+        Err(e) => out == Err(e),
+        Ok(s) => write.ensures((s,10u8),out),
+    },
+{
+    write(encoded?,10u8)
+}
 
 pub(crate) fn read_descriptor_batch(count: usize) -> (read: Result<bool, &'static str>)
     ensures
@@ -57,7 +94,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Session {
+pub struct Session {
     child: Child,
     socket: UnixStream,
     output: Option<BufReader<ChildStdout>>,
@@ -73,24 +110,13 @@ struct MaintenanceFeed<'a, F> {
 impl<F: FnMut(Value)> policy::WaitSource<policy::MaintenanceEvent<Value>, Value>
     for MaintenanceFeed<'_, F>
 {
-    // verus-boundary d6fcc4ed6cb44f74f149723a728c4649fd8704d662172c95bdcc054777faa7cb Decode one untagged JSON frame from session stdout, representing a transport or serde error as a terminal error.
+    // verus-boundary a414973527db29267eb2c75506878585e3a206fbb13effb372c6472ff9c2a84e Decode a native JSON line, then forward its observation, terminal result or error to maintenance_event.
     fn receive_event(&mut self) -> policy::MaintenanceEvent<Value> {
-        use policy::MaintenanceEvent;
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Frame {
-            Observation { observation: Value },
-            Complete(Result<Value, String>),
-        }
-        match self
-            .session
-            .receive()
-            .and_then(|line| serde_json::from_str::<Frame>(&line).map_err(|e| e.to_string()))
-        {
-            Ok(Frame::Observation { observation }) => MaintenanceEvent::Observation(observation),
-            Ok(Frame::Complete(outcome)) => MaintenanceEvent::Complete(outcome),
-            Err(error) => MaintenanceEvent::Complete(Err(error)),
-        }
+        maintenance_event(
+            self.session
+                .receive()
+                .and_then(|line| serde_json::from_str(&line).map_err(|e| e.to_string())),
+        )
     }
 
     // verus-boundary c1dac8c8a2203ca121c1d86e09a65c98b2cba0ddda3f6fb52ced8020345c5127 Invoke the inventory observer with the supplied JSON row.
@@ -122,8 +148,8 @@ impl Drop for Session {
 
 #[cfg(not(verus_keep_ghost))]
 impl Session {
-    // verus-boundary c5f0fc20012acc876aee413c3df5059e72d6b7a60fca04ee6df1b65ff06da4b6 Provide the native socket pair, round policy, context, command arguments and process launch to the maintenance_carrier decision.
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+    // verus-boundary f96b10788ee0aee17583983290a7ec4597fac37343e4d30f51333369a3dfbfd2 Provide the native socket pair, round policy, context, command arguments and process launch to the maintenance_carrier decision.
+    pub fn open(root: &Path) -> Result<Self, String> {
         let (socket, input) = UnixStream::pair().map_err(|e| e.to_string())?;
         let program = crate::installed_tool("chrono-harness");
         let mut command = Command::new(program);
@@ -158,10 +184,14 @@ impl Session {
         })
     }
 
-    // verus-boundary 022b4bb147307163b784b3c42b47fa0f135845551b4847405c8ef9bc6745b8eb Serialize one JSON request onto the socket and terminate the frame with a newline.
+    // verus-boundary 2071ba3a22aeecf1137775386f0d4fe73b784a2b8588b136e661f398f9f14623 Supply the JSON writer result and socket write to finish_request.
     fn send(&mut self, request: Value) -> Result<(), String> {
-        serde_json::to_writer(&mut self.socket, &request).map_err(|e| e.to_string())?;
-        self.socket.write_all(b"\n").map_err(|e| e.to_string())
+        let encoded = serde_json::to_writer(&mut self.socket, &request)
+            .map(|()| &mut self.socket)
+            .map_err(|e| e.to_string());
+        finish_request(encoded, |socket, newline| {
+            socket.write_all(&[newline]).map_err(|e| e.to_string())
+        })
     }
 
     // verus-boundary bcc1375985c9d8a7fb2d0bbdc814dab4b745e5a797794ff49a9e759af9501039 Supply native stdout read and EOF child status to session_line.
@@ -230,8 +260,8 @@ impl Session {
     }
 
     /// The owner emits observations as they occur. The inventory writer consumes each row immediately.
-    // verus-boundary 0c51efa1b3495d7c70bd5f603aacb707f027551b20c64249014d701d3b307be6 Supply the native request writer and frame and inventory adapters to session_request and observe_rows.
-    pub(crate) fn observe_maintenance(
+    // verus-boundary 99591f7621304a07de8ee88dec0b6786b9dc43e4465d06d88e1e1a15fb628899 Supply the native request writer and frame and inventory adapters to session_request and observe_rows.
+    pub fn observe_maintenance(
         &mut self,
         request: Value,
         observe: impl FnMut(Value),
@@ -246,8 +276,8 @@ impl Session {
         )
     }
 
-    // verus-boundary 5e7b083884e6aefdbcb4370ce7f7b775cae3e6a2c9f8219c2f5765c3c602ea11 Supply the JSON request at the offset required by collect_rights and the native receive_batch adapter.
-    pub(crate) fn descriptors(&mut self) -> Result<Vec<OwnedFd>, String> {
+    // verus-boundary 0cd2ab2809575b4073d25bafbf7e571b1a5852cd33f139ac44e6509aaeb76d20 Supply the JSON request at the offset required by collect_rights and the native receive_batch adapter.
+    pub fn descriptors(&mut self) -> Result<Vec<OwnedFd>, String> {
         policy::collect_rights(
             self,
             |s, offset| {

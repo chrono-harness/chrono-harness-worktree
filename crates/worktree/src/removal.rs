@@ -21,7 +21,7 @@ use serde_json::json;
 use std::{cell::RefCell, fs, os::fd::AsFd, path::Path};
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Guard {
+pub struct Guard {
     session: RefCell<Session>,
     // The subprocess and any deliberately handed-off child share the original open descriptions.
     _capabilities: crate::process_fds::Scope,
@@ -29,8 +29,8 @@ pub(crate) struct Guard {
 
 #[cfg(not(verus_keep_ghost))]
 impl Guard {
-    // verus-boundary 30d4c890961eff63e12a8dee8705f81e71b97f4933807d12bbb46c197e70c903 Borrow a singleton path list for the native removal guard.
-    pub(crate) fn one(root: &Path, path: &str) -> Result<Option<Self>, String> {
+    // verus-boundary ee7aa95b87e2ff7a50d36eb910a9a9dea7ae599fd597549efbff85b29d326d26 Borrow a singleton path list for the native removal guard.
+    pub fn one(root: &Path, path: &str) -> Result<Option<Self>, String> {
         Self::open(root, &[path.to_owned()])
     }
 
@@ -66,8 +66,8 @@ impl Guard {
         )
     }
 
-    // verus-boundary a3dfb5022e266b3c83f44210eeafa304c7add716bc606e3876308ccd8d91da1c Borrow the retained native session to issue the check-removal request.
-    pub(crate) fn stable(&self) -> Result<(), String> {
+    // verus-boundary 9bbe2d588e0f0c1958755e253f3377ebf5058dfce7522b05af13f11498a08e24 Borrow the retained native session to issue the check-removal request.
+    pub fn stable(&self) -> Result<(), String> {
         self.session
             .borrow_mut()
             .call(json!({"operation":"check-removal"}))
