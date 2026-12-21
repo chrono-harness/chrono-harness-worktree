@@ -158,6 +158,66 @@ fn inventory_failure_cannot_fall_back_to_an_unreferenced_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn selected_host_document_validates_every_platform_before_reading_the_target() {
+    use chrono_worktree::selected_policy;
+    use serde_json::json;
+    let entry = ".chrono-harness/config.json";
+    let target = ".chrono-harness/local.json";
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let select = |doc: serde_json::Value, next: serde_json::Value, historical| {
+        let mut reads = vec![];
+        let result = selected_policy(entry, historical, |path| {
+            reads.push(path.to_owned());
+            let value = if path == entry {
+                &doc
+            } else {
+                assert_eq!(path, target);
+                &next
+            };
+            Ok(serde_json::to_vec(value).unwrap())
+        });
+        (result, reads)
+    };
+    let v5 = json!({"schema_version":5});
+    let selector =
+        json!({"schema":"chrono-git-configs/v1","platforms":{(platform.clone()):target}});
+    let (result, reads) = select(selector.clone(), v5.clone(), false);
+    assert_eq!(result.unwrap(), target);
+    assert_eq!(reads, [entry, target]);
+    for invalid in [
+        json!(null),
+        json!({"schema":null}),
+        json!({"schema":"unknown"}),
+        json!({"schema":"chrono-git-configs/v1","platforms":{"other":target}}),
+        json!({"schema":"chrono-git-configs/v1","platforms":{(platform.clone()):entry}}),
+        json!({"schema":"chrono-git-configs/v1","platforms":{(platform.clone()):target,"zzzz":"outside"}}),
+        json!({"schema":"chrono-git-configs/v1","platforms":{(platform.clone()):target,"zzzz ":target}}),
+    ] {
+        let (result, reads) = select(invalid, v5.clone(), false);
+        assert!(result.is_err());
+        assert_eq!(reads, [entry]);
+    }
+    for (version, historical, accepted) in [
+        (3, false, false),
+        (3, true, true),
+        (4, false, false),
+        (4, true, true),
+        (5, false, true),
+        (6, true, false),
+    ] {
+        let policy = json!({"schema_version":version});
+        let (result, reads) = select(policy.clone(), v5.clone(), historical);
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(reads, [entry]);
+        let (result, reads) = select(selector.clone(), policy, historical);
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(reads, [entry, target]);
+    }
+    assert!(select(selector.clone(), selector, true).0.is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn artifact_filter_preserves_order_multiplicity_and_directory_boundaries() {
     for part in ["", ".", "..", ".git"] {
         assert!(!policy::artifact_component(part));

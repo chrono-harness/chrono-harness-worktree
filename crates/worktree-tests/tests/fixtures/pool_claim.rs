@@ -196,6 +196,101 @@ mod native {
         }
     }
     #[test]
+    fn claim_branch_and_object_width_checks_run_before_publication() {
+        let f = Fixture::new();
+        let capture = |branch: &str, base: &str, old: &str| {
+            Claim::capture(branch, base, &f.top, &f.admin, SOURCE, old, "reuse", &[])
+        };
+        for bad in [
+            "main",
+            "refs/heads/",
+            "refs/heads/.hidden",
+            "refs/heads/a.lock/x",
+            "refs/heads/a..b",
+            "refs/heads/a.",
+            "refs/heads/a@{b",
+            "refs/heads/a//b",
+            "refs/heads/a/",
+            "refs/heads/a b",
+            "refs/heads/a?b",
+            "refs/heads/a\\b",
+            "refs/heads/a\u{7f}",
+            SOURCE,
+        ] {
+            assert!(capture(bad, OID, OLD).is_err(), "{bad:?}");
+        }
+        let wide = "f".repeat(64);
+        assert!(capture(TARGET, &wide, &wide).is_ok());
+        assert!(capture(TARGET, &wide, OLD).is_err());
+        assert!(capture(TARGET, &"F".repeat(40), OLD).is_err());
+        assert!(capture(TARGET, &"b".repeat(39), OLD).is_err());
+        assert!(capture(TARGET, OID, &"g".repeat(40)).is_err());
+        assert!(!f.marker.exists());
+    }
+
+    #[test]
+    fn claim_publication_propagates_the_first_failure_and_only_syncs_after_install() {
+        use std::cell::Cell;
+        for (stop, expected, last) in [
+            ("write", Err("write"), 0),
+            ("sync", Err("sync"), 1),
+            ("occupied", Err("a pool reservation already exists"), 2),
+            ("install", Err("install"), 2),
+            ("directory", Err("directory"), 3),
+            ("done", Ok(()), 3),
+        ] {
+            let phase = Cell::new(0);
+            let result = pool_claim::publish_claim(
+                if stop == "write" {
+                    Err("write".into())
+                } else {
+                    Ok(7)
+                },
+                |item| {
+                    assert_eq!((item, phase.replace(1)), (7, 0));
+                    if stop == "sync" {
+                        Err("sync".into())
+                    } else {
+                        Ok(8)
+                    }
+                },
+                |item| {
+                    assert_eq!((item, phase.replace(2)), (8, 1));
+                    match stop {
+                        "occupied" => Err((true, "exists".into())),
+                        "install" => Err((false, "install".into())),
+                        _ => Ok(()),
+                    }
+                },
+                || {
+                    assert_eq!(phase.replace(3), 2);
+                    if stop == "directory" {
+                        Err("directory".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(
+                (result, phase.get()),
+                (expected.map_err(str::to_owned), last)
+            );
+        }
+        assert_eq!(
+            pool_claim::open_marker::<u8>(Err((false, "read".into()))),
+            Err("read".into())
+        );
+        assert_eq!(
+            pool_claim::read_regular(false, || panic!("non-regular")),
+            Err("invalid pool reservation file".into())
+        );
+        assert_eq!(
+            pool_claim::source_claim(Err("bad".into()), || panic!("invalid")),
+            Err("bad".into())
+        );
+    }
+
+    #[test]
     fn occupied_or_symbolic_marker_is_preserved() {
         let f = Fixture::new();
         fs::write(&f.marker, b"first writer").unwrap();
