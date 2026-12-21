@@ -2005,6 +2005,14 @@ fn copied_member_rechecks_winner_and_changed_original_before_registration() {
         .unwrap()
         .path();
     let before = fs::read(&record).unwrap();
+    let register =
+        |recipe| TemporaryHost::register_copy(&dir, "tests", &source, &destination, None, recipe);
+    assert_eq!(
+        register(" \t\n").unwrap_err(),
+        "copy producer recipe is required"
+    );
+    assert!(!winner.exists());
+    assert_eq!(fs::read(&record).unwrap(), before);
     let run = |phase: &str, bytes: &[u8]| {
         TemporaryHost::register_copy_with_observer(
             &dir,
@@ -2033,7 +2041,7 @@ fn copied_member_rechecks_winner_and_changed_original_before_registration() {
     );
     assert_eq!(fs::read(&record).unwrap(), before);
     fs::write(&winner, b"one").unwrap();
-    assert_eq!(run("", b"").unwrap(), winner);
+    assert_eq!(register("fixture").unwrap(), winner);
     let published = fs::read(&record).unwrap();
     assert_ne!(published, before);
     fs::create_dir(destination.parent().unwrap()).unwrap();
@@ -2360,8 +2368,98 @@ fn producer_registration_rejects_duplicate_before_decoding_the_second_value() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn native_capture_retains_requests_streams_and_only_actual_joins() {
+    use chrono_worktree::TemporaryHost;
+    use serde_json::{Value, json};
+    use std::process::Command;
+    let mock = env!("CARGO_BIN_EXE_mock-worktree-child");
+    for (bind, input, fail) in [
+        (true, None, false),
+        (false, None, false),
+        (false, Some(&b""[..]), false),
+        (false, Some(&b"\0\xffa"[..]), false),
+        (false, Some(&b"keep"[..]), true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let host = TemporaryHost::allocate(&dir, "tests", &["target/".into()], "run-").unwrap();
+        let root = host.path();
+        let program = if fail {
+            dir.join("missing-mock")
+        } else {
+            mock.into()
+        };
+        let mut command = Command::new(&program);
+        command.arg("streams");
+        let out = match input {
+            Some(bytes) => TemporaryHost::capture_bound_input(root, &mut command, bytes),
+            None if bind => host.capture_output(&mut command),
+            None => TemporaryHost::capture_bound_output(root, &mut command),
+        };
+        let mut entries =
+            fs::read_dir(root.join(".chrono-harness/state/command-captures")).unwrap();
+        let capture = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(capture.join(name)).unwrap()).unwrap()
+        };
+        let intent = read("intent.json");
+        assert_eq!(intent["program"], json!(program));
+        assert_eq!(intent["argv"], json!(["streams"]));
+        assert_eq!(intent["task_completion"], "not-claimed");
+        if bind {
+            assert_eq!(
+                intent["explicit_environment_sha256"]["TMPDIR"],
+                hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()))
+            );
+        }
+        let stdin = capture.join("stdin.bytes");
+        if let Some(bytes) = input {
+            assert_eq!(fs::read(stdin).unwrap(), bytes);
+            assert_eq!(
+                intent["stdin"],
+                json!({"path":"stdin.bytes","length":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))})
+            );
+        } else {
+            assert_eq!(intent["stdin"], Value::Null);
+            assert!(!stdin.exists());
+        }
+        let stdout = fs::read(capture.join("stdout.bytes")).unwrap();
+        let stderr = fs::read(capture.join("stderr.bytes")).unwrap();
+        if fail {
+            assert!(out.is_err());
+            assert!(stdout.is_empty() && stderr.is_empty());
+            assert!(!capture.join("started.json").exists());
+            assert!(!capture.join("result.json").exists());
+            continue;
+        }
+        let out = out.unwrap();
+        assert_eq!(stdout, input.unwrap_or_default());
+        assert_eq!(stderr, [0xff, 0xfe]);
+        assert_eq!((out.stdout, out.stderr), (stdout, stderr));
+        assert_eq!(out.status.code(), Some(7));
+        let started = read("started.json");
+        let result = read("result.json");
+        assert!(started["child_pid"].as_u64().unwrap() > 0);
+        assert_eq!(started["child_pid"], result["child_pid"]);
+        assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["joined"], true);
+        assert_eq!(result["task_completion"], "not-claimed");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn native_input_and_join_keep_wait_errors_ahead_of_pid_publication() {
     use std::cell::Cell;
+    assert_eq!(
+        policy::capture_streams(|| Err::<u8, _>("stdout"), || panic!()),
+        Err("stdout")
+    );
+    assert_eq!(
+        policy::capture_streams(|| Ok(7), || Err("stderr")),
+        Err("stderr")
+    );
     let calls = Cell::new(0);
     for (started, joined, want) in [
         (Ok(1), Ok(3), Ok(3)),
@@ -2879,6 +2977,52 @@ fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
         Err("kernel".into())
     );
     assert!(attempts.1.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_expiry_keeps_terminal_windows_and_clock_errors() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let policy: policy::RollingPolicy = serde_json::from_value(serde_json::json!({
+        "success_keep_seconds":1,"failure_keep_seconds":35000,
+        "interrupted_keep_seconds":27000,"metadata_keep_seconds":9
+    }))
+    .unwrap();
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = seconds();
+    let (born, expires) = policy.birth_window().unwrap();
+    assert!((before..=seconds()).contains(&born));
+    assert_eq!(expires, born + 27000);
+    for (terminal, diagnostics, expected) in [
+        (None, true, 27010),
+        (Some((50000, false)), false, 71600),
+        (Some((50000, false)), true, 85000),
+        (Some((50000, true)), false, 85000),
+    ] {
+        assert_eq!(
+            policy::physical_expiry(10, terminal, diagnostics, 1, 35000, 27000),
+            Ok(expected)
+        );
+    }
+    assert_eq!(
+        policy::physical_expiry(0, Some((u64::MAX - 21600, false)), false, 21600, 0, 0),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        policy::physical_expiry(u64::MAX - 21599, None, false, 0, 0, 0),
+        Err("temporary expiry overflow")
+    );
+    assert_eq!(policy::reached_deadline(Ok(9), 10), Ok(false));
+    assert_eq!(policy::reached_deadline(Ok(10), 10), Ok(true));
+    assert_eq!(
+        policy::reached_deadline(Err("clock".into()), 10),
+        Err("clock".into())
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5902,6 +6046,79 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn observe_producer_drain(
+    inputs: &policy::PolicyInputs,
+    runner: &mut policy::Runner,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    use chrono_worktree::RetainedArtifact;
+    use serde_json::json;
+    let directory = ".chrono-harness/state/producer-test/";
+    let path = root.join(directory);
+    let producer = |id: &str| -> policy::ProducerPolicy {
+        serde_json::from_value(
+            json!({"id":id,"directory":directory,"generated_outputs":["target/"]}),
+        )
+        .unwrap()
+    };
+    let mut out = json!({"producer_objects":[]});
+    producer("runs").drain(inputs, runner, &mut out)?;
+    assert_eq!(out["producer_objects"][0]["status"], "protected-unknown");
+    assert!(!path.exists());
+    let allocation = path.join("active");
+    fs::create_dir_all(&allocation).unwrap();
+    let artifact = RetainedArtifact::begin(
+        &path,
+        "runs",
+        &allocation,
+        &["target/".into()],
+        "reader",
+        "evidence",
+    )?;
+    drop(artifact);
+    let owner = fs::read(path.join("objects.json")).unwrap();
+    let record = fs::read_dir(path.join("producer-records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = fs::read(&record).unwrap();
+    producer("runs").drain(inputs, runner, &mut out)?;
+    let row = &out["producer_objects"][1];
+    assert_eq!(row["status"], "protected");
+    assert_eq!(row["path"], format!("{directory}active"));
+    assert_eq!(row["evidence"], "retained");
+    assert_eq!(
+        producer("other")
+            .drain(inputs, runner, &mut out)
+            .unwrap_err(),
+        "producer owner identity differs; preserve objects"
+    );
+    assert_eq!(out["producer_objects"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(fs::read(path.join("objects.json")).unwrap(), owner);
+    assert!(allocation.is_dir());
+    assert_eq!(
+        policy::drain_records(
+            7,
+            Some("active"),
+            |state, address| {
+                assert_eq!((state, address), (7, "active"));
+                Err::<(), _>("load")
+            },
+            |_| panic!()
+        ),
+        Err("load")
+    );
+    assert_eq!(
+        policy::drain_records(8, None, |_, _| panic!(), |state| Ok::<_, ()>(state)),
+        Ok(8)
+    );
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn observe_fixed_registration(
     runner: &mut policy::Runner,
     snapshot: policy::Registrations,
@@ -5967,6 +6184,7 @@ fn observe_fixed_registration(
         "policy_source_commit":"a".repeat(64),"source_commit":"b".repeat(64),
         "lifecycle_coordinator_root":root})
     );
+    observe_producer_drain(&inputs, runner, root)?;
     let manager = Manager::from_inputs(
         runner,
         inputs,
@@ -7533,6 +7751,51 @@ fn directory_leases_share_only_the_original_physical_directory() {
             .err()
             .unwrap()
             .starts_with("directory ownership ")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn lease_kernel_passes_nanoseconds_before_reacquiring_the_real_file() {
+    if run_lease_test_in_child("lease_kernel_passes_nanoseconds_before_reacquiring_the_real_file") {
+        return;
+    }
+    use policy::{KernelAttempts, WaitSource};
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let held = tmp.as_file();
+    held.try_lock().unwrap();
+    let file = fs::File::open(tmp.path()).unwrap();
+    let mut observed = vec![];
+    let mut io = KernelAttempts {
+        file: &file,
+        exclusive: true,
+        timed_from: Some(Instant::now()),
+        sleep: |delay: Duration| {
+            if observed.is_empty() {
+                held.unlock().unwrap();
+            }
+            observed.push(delay);
+        },
+    };
+    let stop = policy::wait_lease(&mut io, Some(30_000_000_000));
+    assert_eq!(
+        policy::finish_lease(stop, || Ok(7), || panic!()),
+        Ok(Some(7))
+    );
+    assert!(matches!(
+        held.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    io.apply_event(1);
+    io.apply_event(17);
+    assert_eq!(
+        observed,
+        [
+            Duration::from_millis(10),
+            Duration::from_nanos(1),
+            Duration::from_nanos(17)
+        ]
     );
 }
 
