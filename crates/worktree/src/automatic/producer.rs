@@ -614,6 +614,53 @@ pub fn activate_partition<G,S,W>(lease:Result<(),String>, gate:G, source:S, writ
     write()
 }
 
+fn receipt_address(prefix:&str, digest:&str) -> (path:String)
+    ensures path@ == prefix@ + "-"@ + digest@ + ".json"@,
+{
+    let mut path = prefix.to_string();
+    path.push_str("-");
+    path.push_str(digest);
+    path.push_str(".json");
+    path
+}
+
+fn reference_prefix(metadata:Option<&str>) -> (prefix:String)
+    ensures prefix@ == match metadata {
+        None => "producer-reference"@,
+        Some(dir) => dir@ + "/producer-reference"@,
+    },
+{
+    match metadata {
+        None => "producer-reference".to_string(),
+        Some(dir) => {
+            let mut prefix = dir.to_string();
+            prefix.push_str("/producer-reference");
+            prefix
+        }
+    }
+}
+
+fn store_outputs<P,O>(resolved:Result<(P,O,P),String>) -> (out:Result<(P,O),String>)
+    ensures match resolved {
+        Ok((path,outputs,_)) => out == Ok::<(P,O),String>((path,outputs)),
+        Err(e) => out == Err::<(P,O),String>(e),
+    },
+{
+    let (path,outputs,_) = resolved?;
+    Ok((path,outputs))
+}
+
+fn check_registration(registered:Result<bool,String>) -> (out:Result<(),String>)
+    ensures match registered {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(false) => out == Ok::<(),String>(()),
+        Ok(true) => out.is_err() && out->Err_0@ == "producer artifact is already registered"@,
+    },
+{
+    if registered? { return Err("producer artifact is already registered".to_string()); }
+    Ok(())
+}
+
 pub fn retain_receipt<T,D,W>(existing:Result<Option<T>,String>, decode:D, write:W)
     -> (out:Result<T,String>)
     where D:FnOnce(&T)->Result<bool,String>, W:FnOnce()->Result<T,String>,
@@ -771,6 +818,21 @@ pub fn reference_signal<T,F:FnOnce(T)>(release:bool, root:Option<T>, announce:F)
         if let Some(t) = root { announce(t); return true; }
     }
     false
+}
+
+pub fn commit_reference<R,T,S,F>(receipt:Result<R,String>, save:S, release:bool,
+    root:Option<T>, announce:F) -> (out:Result<(),String>)
+    where S:FnOnce(R)->Result<(),String>, F:FnOnce(T),
+    requires forall|r:R| save.requires((r,)), forall|t:T| announce.requires((t,)),
+    ensures match receipt {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(r) => save.ensures((r,),out) &&
+            (out.is_ok() && release && root.is_some() ==> announce.ensures((root->Some_0,),())),
+    },
+{
+    save(receipt?)?;
+    reference_signal(release,root,announce);
+    Ok(())
 }
 
 pub fn loaded_index<F:Fn(usize)->bool>(count:usize, matches:F) -> (out:Option<usize>)
@@ -1944,11 +2006,11 @@ impl Store {
         Self::receipt_in(&self.directory, prefix, value)
     }
 
-    // verus-boundary 436f285996a94410f7a9ce7ad275ce76c408b427891bdcafc3545fd9bd45b148 Supply file reads, JSON equality and immutable publication to retain_receipt.
+    // verus-boundary 478901d64b553b9d69c7ef8829f4b5b1f88cd3bdd06f731bdda38197c4668a17 Bind receipt_address and retain_receipt to serialized bytes, hashing, native reads and immutable writes.
     fn receipt_in(directory: &Path, prefix: &str, value: &Value) -> Result<Receipt, String> {
-        let name = format!(
-            "{prefix}-{}.json",
-            sha256(&serde_json::to_vec(value).map_err(|e| e.to_string())?)
+        let name = receipt_address(
+            prefix,
+            &sha256(&serde_json::to_vec(value).map_err(|e| e.to_string())?),
         );
         let physical = no_symlink_parents(directory, &name)?;
         let existing = match fs::read(&physical) {
@@ -2067,14 +2129,13 @@ impl RetainedArtifact {
 
     /// Resolve publication through the same committed policy and coordinator as drain.
     /// This does not release consumers, drain stores, or authorize checkout disposal.
-    // verus-boundary d1bcb23310c30267078d6c31ebd4f329d8ee358bec1f8310962dbb79d1fd0f58 Expose the selected producer path and declared outputs from resolve_store.
+    // verus-boundary e210a478430aa3133a297f889f9d27449d63b95bc5fc794d67f04d6374aa8fa9 Supply the non-temporary resolve_store result to store_outputs.
     pub fn registered_store(
         host_root: &Path,
         config_path: &str,
         producer: &str,
     ) -> Result<(PathBuf, Vec<String>), String> {
-        Self::resolve_store(host_root, config_path, producer, false)
-            .map(|(path, outputs, _)| (path, outputs))
+        store_outputs(Self::resolve_store(host_root, config_path, producer, false))
     }
 
     // verus-boundary 6e82a83a4e2d512eb3c6e4b01aaa15e7256a56d9e6bba8f639fc9c2e077e77af Return take_resolved_store for the single requested producer.
@@ -2213,7 +2274,7 @@ impl RetainedArtifact {
         )
     }
 
-    // verus-boundary 4433fef808c4695c39ac59fcce3788963dfa95d3383561fc76b805d61694414d Bind named_consumer, fresh_object and the exact record save to the physical allocation and intent.
+    // verus-boundary e21fe6b2360dd8a45890da83f0c4c97ee0b9ea9c48d5e6540f20b8fd8257db6a Bind named_consumer, fresh_object, check_registration and the exact record save to the physical allocation and intent.
     fn begin_observed(
         directory: &Path,
         producer: &str,
@@ -2242,9 +2303,7 @@ impl RetainedArtifact {
         }
         let identity = directory_id(&no_symlink_parents(directory, &object)?)?;
         store.bind(&object)?;
-        if store.contains(&object)? {
-            return Err("producer artifact is already registered".into());
-        }
+        check_registration(store.contains(&object))?;
         observer("object-record-admitted");
         let intent = store.receipt(
             "producer-intent",
@@ -2387,7 +2446,7 @@ impl RetainedArtifact {
         self.reference(consumer, reason, true)
     }
 
-    // verus-boundary 286cb3df87494b0f046071ab1ef92cebc55ecd25af60f233a4d961265a4a4ff4 Bind loaded_index and reference_state to the live lease, receipt and save before reference_signal.
+    // verus-boundary f48d80bbd7916de60d3797fb0f11890efff712353d143939a791b7f4a1f4318d Bind reference_state, reference_prefix and commit_reference to the lease, receipt, save and release notification.
     fn reference(&self, consumer: &str, reason: &str, released: bool) -> Result<(), String> {
         if !named_consumer(consumer, reason) {
             return Err("consumer/release reason required".into());
@@ -2423,30 +2482,32 @@ impl RetainedArtifact {
             released,
             object.consumers.contains_key(consumer),
         )?;
-        let prefix = object.rolling.as_ref().map_or_else(
-            || "producer-reference".to_owned(),
-            |rolling| format!("{}/producer-reference", rolling.metadata),
-        );
+        let prefix = reference_prefix(object.rolling.as_ref().map(|r| r.metadata.as_str()));
         let receipt = store.receipt(
             &prefix,
             &value!({"schema":"chrono-retained-artifact-reference/v1",
             "path":object.path,"identity":object.identity,"intent":object.intent,
             "consumer":consumer,"released":released,"reason":reason}),
-        )?;
-        Arc::make_mut(&mut store.state.objects[i]).consumers.insert(
-            consumer.into(),
-            Reference {
-                released,
-                reason: reason.into(),
-                receipt: Some(receipt),
-            },
         );
-        store.save(i)?;
-        drop(store);
-        reference_signal(released, self.maintenance_root.as_ref(), |root| {
-            crate::maintenance_signal::announce_adopted(root, "producer-release");
-        });
-        Ok(())
+        commit_reference(
+            receipt,
+            |receipt| {
+                Arc::make_mut(&mut store.state.objects[i]).consumers.insert(
+                    consumer.into(),
+                    Reference {
+                        released,
+                        reason: reason.into(),
+                        receipt: Some(receipt),
+                    },
+                );
+                store.save(i)?;
+                drop(store);
+                Ok(())
+            },
+            released,
+            self.maintenance_root.as_ref(),
+            |root| crate::maintenance_signal::announce_adopted(root, "producer-release"),
+        )
     }
 }
 
@@ -2462,14 +2523,18 @@ pub struct TemporaryHost {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemporaryHost {
-    // verus-boundary fa1482d2c42f8b19ac8e518a0cde9ea30f02178546365e7d9f88e83888cc4ec0 Project directory and outputs from the temporary resolve_store call.
+    // verus-boundary 5b80eee20aa89f6d963dee948755cfe6501127921fc9c2966fef38fc70c478b4 Supply the temporary resolve_store result to store_outputs.
     pub fn registered_store(
         host_root: &Path,
         config_path: &str,
         producer: &str,
     ) -> Result<(PathBuf, Vec<String>), String> {
-        RetainedArtifact::resolve_store(host_root, config_path, producer, true)
-            .map(|(path, outputs, _)| (path, outputs))
+        store_outputs(RetainedArtifact::resolve_store(
+            host_root,
+            config_path,
+            producer,
+            true,
+        ))
     }
 
     // verus-boundary 9e0c82474e7b52f365e5cb2e54098ed3fd9829ec2d70fa5beafe513cefd22c7a Forward literal native parameters without a rolling owner to allocate_owned.

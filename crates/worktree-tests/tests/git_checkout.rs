@@ -2451,6 +2451,342 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn registered_producers_bind_committed_outputs_and_refuse_unowned_paths() {
+    use chrono_worktree::{RetainedArtifact, TemporaryHost};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    let config = ".chrono-harness/worktree.json";
+    let policy = ".chrono-harness/cleanup.json";
+    let entry = ".chrono-harness/config.json";
+    let reports = ".chrono-harness/state/reports/";
+    let state = ".chrono-harness/state/cleanup/";
+    let objects = ".chrono-harness/state/objects/";
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let head = "a".repeat(64);
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,"automatic_cleanup":policy,
+        "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":reports});
+    let cleanup = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":root,
+    "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
+    "remove_branch":false,"allow_evidence_disposal":false,
+    "artifacts":[{"path":objects,"disposition":"evidence-retain"}],
+    "retained_producers":[
+        {"id":"runs","directory":format!("{objects}runs/"),"generated_outputs":["target/"]},
+        {"id":"temp","directory":format!("{objects}temp/"),"generated_outputs":["out/","bin/"],"temporary":true}
+    ]});
+    let host = json!({"schema_version":5,
+        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
+        "artifacts":[{"path":reports,"tracked":false},{"path":state,"tracked":false},{"path":objects,"tracked":false}]});
+    fs::write(root.join(config), settings.to_string()).unwrap();
+    fs::write(root.join(policy), cleanup.to_string()).unwrap();
+    let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
+    let blob = |path: &str, body: &str| {
+        step(
+            &["--no-replace-objects", "show", &format!("{head}:{path}")],
+            "",
+            body,
+        )
+    };
+    let identity = step(
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+        "",
+        &format!(
+            "{}\n.git\n{}\n{head}\nrefs/heads/dev\n",
+            root.display(),
+            root.join(".git").display()
+        ),
+    );
+    let mut direct = step(
+        &[
+            "--no-replace-objects",
+            "symbolic-ref",
+            "--quiet",
+            "refs/heads/dev",
+        ],
+        "",
+        "",
+    );
+    direct["exit"] = json!(1);
+    let mut check = String::new();
+    let mut headers = String::new();
+    let mut input = String::new();
+    let mut data = String::new();
+    for (path, doc) in [
+        ("judges", json!({})),
+        ("projects", json!({"projects":[]})),
+        ("files", json!({"files":[{"path":config},{"path":policy}]})),
+        ("workflow", json!({"target_branch":"dev"})),
+    ] {
+        let bytes = doc.to_string();
+        let oid = hex::encode(Sha256::digest(format!("blob {}\0{bytes}", bytes.len())));
+        let header = format!("{oid} blob {}\n", bytes.len());
+        check.push_str(&format!("{head}:{path}\n"));
+        headers.push_str(&header);
+        input.push_str(&format!("{oid}\n"));
+        data.push_str(&format!("{header}{bytes}\n"));
+    }
+    let mut plan = vec![
+        step(&["--version"], "", "git version 2.49.0\n"),
+        step(
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                "HEAD",
+            ],
+            "",
+            &head,
+        ),
+        blob(config, &settings.to_string()),
+        blob(policy, &cleanup.to_string()),
+        step(
+            &["--no-replace-objects", "check-ref-format", "refs/heads/dev"],
+            "",
+            "",
+        ),
+        direct,
+        identity.clone(),
+        blob(entry, &host.to_string()),
+        step(
+            &["--no-replace-objects", "cat-file", "--batch-check"],
+            &check,
+            &headers,
+        ),
+        step(
+            &["--no-replace-objects", "cat-file", "--batch"],
+            &input,
+            &data,
+        ),
+        identity,
+    ];
+    let run = |temporary: bool, name: &str, steps: &[serde_json::Value]| {
+        fs::write(root.join("git-plan"), serde_json::to_vec(steps).unwrap()).unwrap();
+        fs::write(root.join("git-trace"), []).unwrap();
+        let result = if temporary {
+            TemporaryHost::registered_store(&root, config, name)
+        } else {
+            RetainedArtifact::registered_store(&root, config, name)
+        };
+        let trace = fs::read_to_string(root.join("git-trace")).unwrap();
+        assert_eq!(trace.lines().count(), steps.len(), "{result:?} {trace}");
+        result
+    };
+    assert_eq!(
+        run(false, "runs", &plan).unwrap(),
+        (root.join(objects).join("runs"), vec!["target/".to_owned()])
+    );
+    assert_eq!(
+        run(true, "temp", &plan).unwrap(),
+        (
+            root.join(objects).join("temp"),
+            vec!["out/".to_owned(), "bin/".to_owned()]
+        )
+    );
+    assert!(!root.join(objects).exists());
+    plan.pop();
+    assert_eq!(
+        run(true, "runs", &plan).unwrap_err(),
+        "temporary producer is not prospectively adopted"
+    );
+    assert_eq!(
+        run(false, "unknown", &plan).unwrap_err(),
+        "retained producer store is not declared by its owner"
+    );
+    let alias = root.join(objects.trim_end_matches('/'));
+    symlink(&root, &alias).unwrap();
+    for temporary in [false, true] {
+        assert_eq!(
+            run(temporary, "temp", &plan).unwrap_err(),
+            format!("symlink path is not allowed: {}", alias.display())
+        );
+    }
+    assert_eq!(fs::read_link(alias).unwrap(), root);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_birth_and_reference_preserve_originals_on_collision() {
+    use chrono_worktree::RetainedArtifact;
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let allocation = root.join("run");
+    fs::create_dir(&allocation).unwrap();
+    let outputs = ["target/".to_owned()];
+    let mut events = Vec::new();
+    let artifact = RetainedArtifact::begin_with_birth_observer(
+        &root,
+        "runs",
+        &allocation,
+        &outputs,
+        "reader",
+        "original",
+        |event| events.push(event.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(
+        events,
+        [
+            "store-open-entered",
+            "birth-gate-entered",
+            "birth-gate-acquired",
+            "registry-read-entered",
+            "registry-read-returned",
+            "store-open-returned",
+            "object-record-admitted"
+        ]
+    );
+    let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let record = root.join(format!("producer-records/{}.json", digest(b"run")));
+    let read = || fs::read(&record).unwrap();
+    let object = || serde_json::from_slice::<Value>(&read()).unwrap()["object"].clone();
+    let verify = |prefix: &str, receipt: &Value| {
+        let bytes = fs::read(root.join(receipt["path"].as_str().unwrap())).unwrap();
+        assert_eq!(receipt["sha256"], digest(&bytes));
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            receipt["path"],
+            format!(
+                "{prefix}-{}.json",
+                digest(&serde_json::to_vec(&data).unwrap())
+            )
+        );
+        data
+    };
+    let first = read();
+    let intent = verify("producer-intent", &object()["intent"]);
+    assert_eq!(intent["consumer"], "reader");
+    assert_eq!(intent["generated_outputs"], json!(outputs));
+    assert_eq!(
+        RetainedArtifact::begin(&root, "runs", &allocation, &outputs, "reader", "again")
+            .err()
+            .unwrap(),
+        "producer artifact must be one new exact child directory"
+    );
+    assert_eq!(
+        artifact.acquire("second", "waiting").unwrap_err(),
+        "unsealed/disposed producer artifact cannot acquire or release consumers"
+    );
+    assert_eq!(read(), first);
+    for file in ["stdout.bin", "stderr.bin", "binding.json"] {
+        fs::write(allocation.join(file), b"{}").unwrap();
+    }
+    artifact.seal().unwrap();
+    let sealed = read();
+    let snapshot = object();
+    verify("producer-publication", &snapshot["publication"]);
+    assert_eq!(
+        artifact.release("unknown", "done").unwrap_err(),
+        "unknown consumer cannot publish released state"
+    );
+    assert_eq!(
+        artifact.acquire("", "waiting").unwrap_err(),
+        "consumer/release reason required"
+    );
+    let request = json!({"schema":"chrono-retained-artifact-reference/v1","path":"run",
+        "identity":snapshot["identity"],"intent":snapshot["intent"],"consumer":"second",
+        "released":false,"reason":"waiting"});
+    let path = root.join(format!(
+        "producer-reference-{}.json",
+        digest(&serde_json::to_vec(&request).unwrap())
+    ));
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(
+        artifact.acquire("second", "waiting").unwrap_err(),
+        "producer receipt collision"
+    );
+    assert_eq!(read(), sealed);
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    let original = serde_json::to_vec(&request).unwrap();
+    fs::write(&path, &original).unwrap();
+    artifact.acquire("second", "waiting").unwrap();
+    let acquired = object();
+    let reference = &acquired["consumers"]["second"];
+    assert_eq!(reference["released"], false);
+    assert_eq!(verify("producer-reference", &reference["receipt"]), request);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    artifact.release("second", "done").unwrap();
+    let released = object();
+    let end = verify(
+        "producer-reference",
+        &released["consumers"]["second"]["receipt"],
+    );
+    assert_eq!(end["released"], true);
+    assert_eq!(end["reason"], "done");
+    assert_eq!(
+        released["consumers"]["reader"],
+        snapshot["consumers"]["reader"]
+    );
+    assert_eq!(released["intent"], snapshot["intent"]);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_reference_signals_only_after_a_saved_release() {
+    use policy::commit_reference;
+    assert_eq!(
+        commit_reference(
+            Err("receipt".into()),
+            |_: u8| panic!(),
+            true,
+            Some(7),
+            |_| panic!()
+        ),
+        Err("receipt".into())
+    );
+    assert_eq!(
+        commit_reference(
+            Ok(3),
+            |r| {
+                assert_eq!(r, 3);
+                Err("save".into())
+            },
+            true,
+            Some(7),
+            |_| panic!()
+        ),
+        Err("save".into())
+    );
+    for (release, root) in [(false, Some(7)), (true, None), (true, Some(7))] {
+        let events = std::cell::RefCell::new(Vec::new());
+        commit_reference(
+            Ok(3),
+            |r| {
+                events.borrow_mut().push(r);
+                Ok(())
+            },
+            release,
+            root,
+            |id| events.borrow_mut().push(id),
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            if release && root.is_some() {
+                vec![3, 7]
+            } else {
+                vec![3]
+            }
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn producer_declarations_use_native_names_defaults_and_first_match() {
     use policy::{ProducerDeclarations, ProducerLookupError, find_producer_declaration};
     let rows: Vec<policy::ProducerPolicy> = serde_json::from_str(
