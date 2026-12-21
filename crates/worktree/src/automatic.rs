@@ -1,5 +1,7 @@
 //! Opt-in lifecycle cleanup with explicit terminal and kernel-quiescent cache phases.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::facts;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -119,7 +121,7 @@ fn bootstrap_bytes(local:&[u8], committed:Result<Vec<u8>,String>, mismatch:&str)
     },
 {
     let bytes=committed?;
-    if crate::facts::equal_bytes(local,&bytes) {Ok(())} else {Err(mismatch.to_string())}
+    if facts::equal_bytes(local,&bytes) {Ok(())} else {Err(mismatch.to_string())}
 }
 
 fn bootstrap_argv<'a>(script:&'a str,root:&'a str,policy:&'a str) -> (out:Vec<&'a str>)
