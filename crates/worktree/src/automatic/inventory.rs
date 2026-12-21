@@ -8,6 +8,12 @@ use vstd::prelude::*;
 use super::super::Disposition;
 
 verus! {
+pub fn elapsed_millis(ms:u128) -> (out:Option<u64>)
+    ensures if ms > u64::MAX {out.is_none()} else {out==Some(ms as u64)},
+{
+    if ms > u64::MAX as u128 {None} else {Some(ms as u64)}
+}
+
 /// Preserve each matching action's original index, including repeated addresses.
 pub fn append_action_index(mut indices: Vec<usize>, matches: bool, index: usize)
     -> (out: Vec<usize>)
@@ -481,8 +487,8 @@ use crate::retention::{self, Publication};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2410a4c6befed9382ea9182584f5235416f064d3d3127de9a1fe9cb489d934d2 Read SystemTime and translate the native epoch and conversion errors.
-pub(super) fn timestamp() -> Result<u64, String> {
+// verus-boundary 5ab158fd23b98f97f81b8a2dae461011a55f5824cebb1589517524a21bb0a614 Read SystemTime and translate the native epoch and conversion errors.
+pub fn timestamp() -> Result<u64, String> {
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -567,7 +573,7 @@ pub fn compact_retention_record(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct Report {
+pub struct Report {
     root: PathBuf,
     path: String,
     output: std::io::BufWriter<fs::File>,
@@ -587,8 +593,8 @@ pub(super) struct Report {
 
 #[cfg(not(verus_keep_ghost))]
 impl Report {
-    // verus-boundary 95b252e6d6bdfb8704ffffa8ec0191813b1226b3f9a6e572b6d690015b5925f5 Bind path checks, adoption, descriptor JSON and file handles to open_inventory.
-    pub(super) fn begin(root: &Path, parent: &mut Value) -> Result<Self, String> {
+    // verus-boundary 294609ad5a78f0b572fa413582bf00a67a79e815468e18b5dd47feac1325cf61 Bind path checks, adoption, descriptor JSON and file handles to open_inventory.
+    pub fn begin(root: &Path, parent: &mut Value) -> Result<Self, String> {
         let parent_path = parent["report_path"]
             .as_str()
             .ok_or("maintenance report path")?
@@ -687,8 +693,8 @@ impl Report {
         );
     }
 
-    // verus-boundary 12c232cd458d0705ccb5557fa1984fe49788bf2856c8d318dfcf80dbff52482d Bind lstat, clock, footprint and JSON fields to observe_root and timed_measurement.
-    pub(super) fn measure(&mut self, path: &Path) -> Value {
+    // verus-boundary 5b6e0357d9bea8ede25c972b460d30a40b68e5b68b77b33ec715ede5c424d894 Bind lstat, clock, footprint and JSON fields to observe_root and timed_measurement.
+    pub fn measure(&mut self, path: &Path) -> Value {
         let started = timestamp();
         let parent = path
             .parent()
@@ -921,8 +927,8 @@ impl Report {
         );
     }
 
-    // verus-boundary 52e374f408e8cf9721a0dbb818c57552d585d77ae40480fa2e596e6fe46adcd0 Adapt native iterators, parent JSON, writer, identity and guard to the verified passes and publication steps.
-    pub(super) fn finish(mut self, parent: &mut Value) -> Result<(), String> {
+    // verus-boundary 765b46529119025510f0e31877ae4e4ea8ff26f360f6e444974dca652bb6f60e Adapt native iterators, parent JSON, writer, identity and guard to elapsed_millis, the verified passes and publication steps.
+    pub fn finish(mut self, parent: &mut Value) -> Result<(), String> {
         let worktrees = std::mem::take(&mut self.worktree_addresses);
         let count = worktrees.len();
         let _ = inventory_pass(
@@ -974,7 +980,7 @@ impl Report {
             "path":self.path,"format":"jsonl","rows":self.rows,"byte_length":self.bytes,
             "status":status,"member_enumeration_complete":members,"measurements_complete":measurements,
             "window_started_unix_millis":self.started,"window_finished_unix_millis":finished,
-            "elapsed_millis":u64::try_from(self.began.elapsed().as_millis()).ok(),
+            "elapsed_millis":elapsed_millis(self.began.elapsed().as_millis()),
             "publication_complete":false,"errors":self.errors,"physical_release_bytes":null});
         self.record(
             value!({"kind":"completion","data_rows":self.rows,"data_bytes":self.bytes,
