@@ -4,6 +4,11 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::super::accepts_enrollment_branch;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::accepts_enrollment_branch;
+
 verus! {
 // The caller holds the original exclusive lease. Cleanup observations are
 // diagnostic history; actual unjoined work still prevents checkout adoption.
@@ -72,6 +77,249 @@ pub fn adopted_policy_binding_error(digest_valid: bool, input_keys_valid: bool,
         Some("current adopted policy digest differs from its committed inputs")
     } else { None }
 }
+
+/// Preserve the first mismatch, including an error reading the fixed source.
+/// A different HEAD is insufficient authority to read replacement inputs.
+pub fn migration_source<F:FnOnce() -> Result<bool,String>>(same_head:bool, inputs:F)
+    -> (out: Result<(),String>)
+    requires same_head ==> inputs.requires(()),
+    ensures match out {
+        Ok(()) => same_head && inputs.ensures((),Ok(true)),
+        Err(e) => (same_head && inputs.ensures((),Err(e))) ||
+            (e@ == "cleanup policy source changed before adoption"@ &&
+                (!same_head || inputs.ensures((),Ok(false)))),
+    },
+{
+    if !same_head || !inputs()? {
+        return Err("cleanup policy source changed before adoption".to_string());
+    }
+    Ok(())
+}
+
+pub fn migration_receipt(schema:&str, birth:bool, previous:bool, handoff:&str, disposal:&str)
+    -> (valid:bool)
+    ensures valid == (schema@ == "chrono-worktree-policy-migration/v1"@ && birth && previous
+        && handoff@ == "not-claimed"@ && disposal@ == "not-performed"@),
+{
+    schema == "chrono-worktree-policy-migration/v1" && birth && previous
+        && handoff == "not-claimed" && disposal == "not-performed"
+}
+
+pub fn historical_source(head:Result<(),String>, keys:bool, digest:bool) -> (out:Result<(),String>)
+    ensures match head {
+        Err(e) => out == Err(e),
+        Ok(()) => if keys && digest { out == Ok(()) }
+            else { out.is_err() && (out->Err_0)@ == "adopted cleanup source does not bind policy inputs"@ },
+    },
+{
+    head?;
+    if !keys || !digest { return Err("adopted cleanup source does not bind policy inputs".to_string()); }
+    Ok(())
+}
+
+pub fn migration_blob<T,R,D>(path:Result<(),String>, present:bool, read:R, matches:D)
+    -> (out:Result<Option<T>,String>)
+    where R:FnOnce() -> Result<T,String>, D:FnOnce(&Option<T>) -> bool,
+    requires read.requires(()), forall|v:&Option<T>| matches.requires((v,)),
+    ensures match path {
+        Err(e) => out == Err(e),
+        Ok(()) => match out {
+            Ok(v) => matches.ensures((&v,),true) && match v {
+                None => !present, Some(t) => present && read.ensures((),Ok(t)),
+            },
+            Err(e) => (present && read.ensures((),Err(e))) ||
+                (e@ == "migration source does not match retained policy inputs"@ &&
+                    (exists|v:Option<T>| #[trigger] matches.ensures((&v,),false) && match v {
+                        None => !present, Some(t) => present && read.ensures((),Ok(t)),
+                    })),
+        },
+    },
+{
+    path?;
+    let value = if present { Some(read()?) } else { None };
+    if !matches(&value) { return Err("migration source does not match retained policy inputs".to_string()); }
+    Ok(value)
+}
+
+
+pub fn migration_enrollment(status:&str) -> (ok:bool)
+    ensures ok == (status@ == "active"@ || status@ == "retained"@),
+{
+    status == "active" || status == "retained"
+}
+
+pub fn migration_branch<'a>(observed:&'a str, local:Option<&'a str>) -> (out:Result<&'a str,&'static str>)
+    ensures out == if observed@ == "HEAD"@ { Ok(observed) } else { match local {
+        Some(branch) => Ok(branch),
+        None => Err("checkout migration requires a local branch or explicit imported checkout"),
+    } },
+{
+    if observed == "HEAD" { return Ok(observed); }
+    match local {
+        Some(branch) => Ok(branch),
+        None => Err("checkout migration requires a local branch or explicit imported checkout"),
+    }
+}
+
+pub fn checkout_change<'a>(branch:&'a str, current:&str, original:&str,
+    status:&str, terminal:bool, kind:&str, feature:bool, integration:bool)
+    -> (out:Result<Option<Option<&'a str>>,&'static str>)
+    ensures out == if branch@ == current@ { Ok(None) }
+        else if status@ != "active"@ || terminal {
+            Err("checkout migration preserves pending work; reconcile its use, result or terminal handoff first")
+        } else if kind@ == "import"@ || (branch@ != "HEAD"@ && kind@ == "birth"@ && (feature || integration)) {
+            Ok(Some(if branch@ == original@ { None } else { Some(branch) }))
+        } else { Err("checkout migration requires a registered local work branch or explicit imported checkout") },
+{
+    if branch == current { return Ok(None); }
+    // Uses and handoff are reconciled only after the candidate is qualified.
+    if !checkout_migration_ready(status,terminal,false,false) {
+        return Err("checkout migration preserves pending work; reconcile its use, result or terminal handoff first");
+    }
+    if (branch == "HEAD" && kind != "import") ||
+        !accepts_enrollment_branch(kind,feature || integration) {
+        return Err("checkout migration requires a registered local work branch or explicit imported checkout");
+    }
+    Ok(Some(if branch == original { None } else { Some(branch) }))
+}
+
+pub fn policy_admission(explicit:bool, own:bool, addresses:bool) -> (out:Result<(),&'static str>)
+    ensures out == if !explicit && !own {
+        Err("migration target must adopt its own committed policy/configuration")
+    } else if !addresses { Err("policy input address relocation requires a separate explicit migration") }
+        else { Ok(()) },
+{
+    if !explicit && !own { return Err("migration target must adopt its own committed policy/configuration"); }
+    if !addresses { return Err("policy input address relocation requires a separate explicit migration"); }
+    Ok(())
+}
+
+pub fn changed_policy(digest:bool, inputs:bool, source:bool) -> (changed:bool)
+    ensures changed == !(digest && inputs && source),
+{
+    !digest || !inputs || !source
+}
+
+pub fn transfer_birth<T>(adopted:bool, fact:Option<T>) -> (handoff:Option<T>)
+    ensures handoff == if adopted { None } else { fact },
+{
+    if adopted { None } else { fact }
+}
+
+pub fn current_binding<T>(changed:bool, previous:T, next:T) -> (binding:T)
+    ensures binding == if changed { next } else { previous },
+{
+    if changed { next } else { previous }
+}
+
+pub fn policy_snapshots<T,E,F:FnOnce()->Result<Vec<T>,E>>(previous:Result<Vec<T>,E>, next:F)
+    -> (out:Result<Vec<T>,E>)
+    requires next.requires(()),
+    ensures match previous {
+        Err(e) => out == Err(e),
+        Ok(p) => match out {
+            Err(e) => next.ensures((),Err(e)),
+            Ok(rows) => exists|n:Vec<T>| #[trigger] next.ensures((),Ok(n)) && rows@ == p@ + n@,
+        },
+    },
+{
+    let mut rows = previous?;
+    let mut added = next()?;
+    rows.append(&mut added);
+    Ok(rows)
+}
+
+pub fn recheck_policy<T,F:FnOnce(T)->Result<bool,String>>(target:Result<bool,String>, source:Option<T>, read:F)
+    -> (out:Result<(),String>)
+    requires forall|t:T| read.requires((t,)),
+    ensures match target {
+        Err(e) => out == Err(e),
+        Ok(false) => out.is_err() && (out->Err_0)@ == "migration target policy changed before adoption"@,
+        Ok(true) => match source {
+            None => out == Ok(()),
+            Some(s) => match out {
+                Ok(()) => read.ensures((s,),Ok(true)),
+                Err(e) => read.ensures((s,),Err(e)) ||
+                    (read.ensures((s,),Ok(false)) && e@ == "cleanup policy source changed before adoption"@),
+            },
+        },
+    },
+{
+    if !target? { return Err("migration target policy changed before adoption".to_string()); }
+    if let Some(s) = source {
+        if !read(s)? { return Err("cleanup policy source changed before adoption".to_string()); }
+    }
+    Ok(())
+}
+
+pub enum MigrationFailure<E> {
+    ResultHandoff(E),
+    Interrupted(E),
+    Unchanged(E),
+    Pending,
+}
+
+#[verifier::prophetic]
+pub open spec fn handoff_state<S,E,H:FnOnce(S)->Result<S,E>>(initial:S, changed:bool, pending:bool, handoff:H, s:S) -> bool {
+    if changed && pending { handoff.ensures((initial,),Ok(s)) } else { s == initial }
+}
+
+/// The checked candidate has not been installed. Reconcile a pending result
+/// before uses, then qualify the freshly read enrollment, never the old copy.
+pub fn settle_migration<S,E,H,U,Q>(state:S, changed:bool, pending:bool, handoff:H, uses:U, ready:Q)
+    -> (out:Result<S,MigrationFailure<E>>)
+    where H:FnOnce(S)->Result<S,E>, U:FnOnce(S)->Result<S,E>, Q:FnOnce(&S)->bool,
+    requires handoff.requires((state,)), forall|s:S| uses.requires((s,)),
+        forall|s:&S| ready.requires((s,)),
+    ensures match out {
+        Err(MigrationFailure::ResultHandoff(e)) => changed && pending && handoff.ensures((state,),Err(e)),
+        _ => exists|s:S| #[trigger] handoff_state(state,changed,pending,handoff,s) && match out {
+                Err(MigrationFailure::Interrupted(e)) => changed && uses.ensures((s,),Err(e)),
+                Err(MigrationFailure::Unchanged(e)) => !changed && uses.ensures((s,),Err(e)),
+                Err(MigrationFailure::Pending) => changed && exists|t:S| #[trigger] uses.ensures((s,),Ok(t)) &&
+                    ready.ensures((&t,),false),
+                Ok(t) => uses.ensures((s,),Ok(t)) && (!changed || ready.ensures((&t,),true)),
+                _ => false,
+            },
+    },
+{
+    let s = if changed && pending {
+        match handoff(state) {
+            Ok(s) => s,
+            Err(e) => return Err(MigrationFailure::ResultHandoff(e)),
+        }
+    } else { state };
+    assert(handoff_state(state,changed,pending,handoff,s));
+    let t = match uses(s) {
+        Ok(t) => t,
+        Err(e) => return Err(if changed { MigrationFailure::Interrupted(e) } else { MigrationFailure::Unchanged(e) }),
+    };
+    if changed && !ready(&t) { return Err(MigrationFailure::Pending); }
+    Ok(t)
+}
+
+pub fn protect_migration<T,F:FnOnce(T)->Result<(),String>>(receipt:Option<T>, protect:F)
+    -> (out:Result<(),String>)
+    requires forall|t:T| protect.requires((t,)),
+    ensures match receipt { None => out == Ok(()), Some(t) => protect.ensures((t,),out) },
+{
+    match receipt { None => Ok(()), Some(t) => protect(t) }
+}
+
+pub fn binding_source<T,E>(target:T, source:Option<(Result<(),E>,T,bool,bool)>)
+    -> (out:Result<(T,bool,bool),E>)
+    ensures match source {
+        None => out == Ok((target,true,true)),
+        Some((oid,inputs,keys,digests)) => match oid {
+            Err(e) => out == Err(e),
+            Ok(()) => out == Ok((inputs,keys,digests)),
+        },
+    },
+{
+    let Some((oid,inputs,keys,digests)) = source else { return Ok((target,true,true)); };
+    oid?;
+    Ok((inputs,keys,digests))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -98,6 +346,7 @@ pub(super) struct PolicyBinding {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // verus-boundary 37d3d60e1248e5d3211d6c05286b3254035f1189ad0708358a08ead23e7f69e7 Git HEAD and policy bytes feed migration_source.
     pub(super) fn committed_policy_source(&self, r: &mut Runner) -> Result<PolicySource, String> {
         let inputs = BTreeMap::from([
             (
@@ -109,18 +358,23 @@ impl Manager {
                 Some(sha256(&self.inputs.policy_bytes)),
             ),
         ]);
-        if r.oid(&self.inputs.source_root, "HEAD")? != self.inputs.source_head
-            || self.target_policy_inputs(r, &self.inputs.source_root, &self.inputs.source_head)?
-                != inputs
-        {
-            return Err("cleanup policy source changed before adoption".into());
-        }
+        migration_source(
+            r.oid(&self.inputs.source_root, "HEAD")? == self.inputs.source_head,
+            || {
+                Ok(self.target_policy_inputs(
+                    r,
+                    &self.inputs.source_root,
+                    &self.inputs.source_head,
+                )? == inputs)
+            },
+        )?;
         Ok(PolicySource {
             head: self.inputs.source_head.clone(),
             inputs,
         })
     }
 
+    // verus-boundary 7fbae1584ab618acf5aae50fc9fcbad55e8d2857a52e522dc4ba754ac50697eb JSON receipts, birth identity and map equality feed replay_entries and migration_receipt.
     pub(super) fn policy_binding(&self, e: &Entry) -> Result<PolicyBinding, String> {
         if let Some(binding) = &e.adopted_policy {
             if policy_state_conflict(true, !e.policy_migrations.is_empty()) {
@@ -129,7 +383,7 @@ impl Manager {
             self.validate_adopted_binding(binding)?;
             return Ok(binding.clone());
         }
-        let mut binding = PolicyBinding {
+        let binding = PolicyBinding {
             policy_sha256: e.policy_sha256.clone(),
             head: e.enrollment["observed_head"]
                 .as_str()
@@ -139,32 +393,37 @@ impl Manager {
                 .map_err(|_| "enrollment lacks original target policy input bindings")?,
             policy_source: None,
         };
-        for receipt in &e.policy_migrations {
-            let report = json(&self.receipt(receipt)?)?;
-            if report["schema"] != "chrono-worktree-policy-migration/v1"
-                || report["binding"] != Self::birth_binding(e)
-                || report["previous"] != value!(binding)
-                || report["terminal_handoff"] != "not-claimed"
-                || report["disposal"] != "not-performed"
-            {
-                return Err("policy migration chain does not bind this enrollment".into());
-            }
-            binding = serde_json::from_value(report["next"].clone())
-                .map_err(|e| format!("invalid migrated policy binding: {e}"))?;
-            facts::full_oid(&binding.head)?;
-            if let Some(source) = &binding.policy_source {
-                facts::full_oid(&source.head)?;
-                if source.inputs.keys().ne(binding.inputs.keys())
-                    || source.inputs.get(&self.inputs.policy_path)
-                        != Some(&Some(binding.policy_sha256.clone()))
-                {
-                    return Err("adopted cleanup source does not bind policy inputs".into());
+        crate::verified_lifecycle::replay_entries(
+            binding,
+            e.policy_migrations.len(),
+            |binding, i| {
+                let report = json(&self.receipt(&e.policy_migrations[i])?)?;
+                if !migration_receipt(
+                    report["schema"].as_str().unwrap_or_default(),
+                    report["binding"] == Self::birth_binding(e),
+                    report["previous"] == value!(binding),
+                    report["terminal_handoff"].as_str().unwrap_or_default(),
+                    report["disposal"].as_str().unwrap_or_default(),
+                ) {
+                    return Err("policy migration chain does not bind this enrollment".into());
                 }
-            }
-        }
-        Ok(binding)
+                let next: PolicyBinding = serde_json::from_value(report["next"].clone())
+                    .map_err(|e| format!("invalid migrated policy binding: {e}"))?;
+                facts::full_oid(&next.head)?;
+                if let Some(source) = &next.policy_source {
+                    historical_source(
+                        facts::full_oid(&source.head),
+                        source.inputs.keys().eq(next.inputs.keys()),
+                        source.inputs.get(&self.inputs.policy_path)
+                            == Some(&Some(next.policy_sha256.clone())),
+                    )?;
+                }
+                Ok(next)
+            },
+        )
     }
 
+    // verus-boundary b1e1f52f491c914e4b7078d2dd9d11bb47906d99f01a3aaea867fabc073e40b9 OID and digest observations feed binding_source and adopted_policy_binding_error.
     pub(super) fn validate_adopted_binding(&self, binding: &PolicyBinding) -> Result<(), String> {
         facts::full_oid(&binding.head)?;
         let input_keys_valid = binding.inputs.keys().eq(BTreeMap::from([
@@ -177,10 +436,11 @@ impl Manager {
             .values()
             .flatten()
             .all(|digest| crate::document::valid_digest(digest));
-        let (source_inputs, source_keys_valid, source_digests_valid) =
-            if let Some(source) = &binding.policy_source {
-                facts::full_oid(&source.head)?;
+        let (source_inputs, source_keys_valid, source_digests_valid) = binding_source(
+            &binding.inputs,
+            binding.policy_source.as_ref().map(|source| {
                 (
+                    facts::full_oid(&source.head),
                     &source.inputs,
                     source.inputs.keys().eq(binding.inputs.keys()),
                     source
@@ -189,9 +449,8 @@ impl Manager {
                         .flatten()
                         .all(|digest| crate::document::valid_digest(digest)),
                 )
-            } else {
-                (&binding.inputs, true, true)
-            };
+            }),
+        )?;
         if let Some(error) = adopted_policy_binding_error(
             crate::document::valid_digest(&binding.policy_sha256),
             input_keys_valid,
@@ -206,6 +465,7 @@ impl Manager {
         Ok(())
     }
 
+    // verus-boundary dbbcbd2e18091bec9a1c33c6ac11ab7070d3b7bb3fba463c20caa96d5ee10c5e Git tree, blob hashes and JSON rows for replay_entries and migration_blob.
     fn migration_inputs(
         &self,
         r: &mut Runner,
@@ -214,28 +474,30 @@ impl Manager {
         phase: &str,
     ) -> Result<Vec<Value>, String> {
         let tree = r.tree(target, &binding.head)?;
-        let mut retained = vec![];
-        for (path, expected) in &binding.inputs {
-            relative_path(path)?;
-            let bytes = if tree.contains_key(path) {
-                Some(r.blob(target, &binding.head, path)?)
-            } else {
-                None
-            };
-            if bytes.as_ref().map(|b| sha256(b)) != *expected {
-                return Err("migration source does not match retained policy inputs".into());
-            }
-            let mut row = value!({"phase":phase,"path":path,"head":binding.head,
+        let (mut retained, _, _) = crate::verified_lifecycle::replay_entries(
+            (Vec::new(), binding.inputs.iter(), &mut *r),
+            binding.inputs.len(),
+            |(mut retained, mut iter, r), _| {
+                let (path, expected) = iter.next().expect("fixed policy inputs");
+                let bytes = migration_blob(
+                    relative_path(path),
+                    tree.contains_key(path),
+                    || r.blob(target, &binding.head, path),
+                    |b| b.as_ref().map(|data| sha256(data)) == *expected,
+                )?;
+                let mut row = value!({"phase":phase,"path":path,"head":binding.head,
                 "presence":if bytes.is_some() {"present"} else {"absent"}});
-            if let Some(bytes) = bytes {
-                // The exact committed blob is already the durable input owner.
-                // A second temporary copy would either renew old evidence or
-                // prevent the next migration once its creation window closes.
-                row["sha256"] = value!(sha256(&bytes));
-                row["byte_length"] = value!(bytes.len());
-            }
-            retained.push(row);
-        }
+                if let Some(bytes) = bytes {
+                    // The exact committed blob is already the durable input owner.
+                    // A second temporary copy would either renew old evidence or
+                    // prevent the next migration once its creation window closes.
+                    row["sha256"] = value!(sha256(&bytes));
+                    row["byte_length"] = value!(bytes.len());
+                }
+                retained.push(row);
+                Ok::<_, String>((retained, iter, r))
+            },
+        )?;
         if let Some(source) = &binding.policy_source {
             retained.extend(self.migration_inputs(
                 r,
@@ -252,6 +514,7 @@ impl Manager {
         Ok(retained)
     }
 
+    // verus-boundary f6e97b2e2c5e47b7f75c08244a783d220a56e65f6cd8a379821b09e2fa6b9bfa Git, registration, leases and ledger IO for checkout_change, settle_migration, publish_adoption and record_recovery.
     pub(super) fn migrate(
         &mut self,
         r: &mut Runner,
@@ -264,7 +527,7 @@ impl Manager {
             .current_entry(&target)
             .ok_or("policy migration requires an existing enrollment")?;
         let e = self.ledger.entries[i].clone();
-        if !matches!(e.status.as_str(), "active" | "retained") {
+        if !migration_enrollment(&e.status) {
             return Err(
                 "policy migration preserves pending terminal disposal; reconcile it first".into(),
             );
@@ -276,37 +539,26 @@ impl Manager {
         let mut current = e.clone();
         if !e.cache_only {
             let observed = r.checkout_identity(&target)?;
-            let branch = if observed.branch == "HEAD" {
-                "HEAD"
-            } else {
-                observed.branch.strip_prefix("refs/heads/").ok_or(
-                    "checkout migration requires a local branch or explicit imported checkout",
-                )?
+            let branch = migration_branch(
+                &observed.branch,
+                observed.branch.strip_prefix("refs/heads/"),
+            )?;
+            let registered = |key: &str| {
+                self.inputs.registrations.workflow()[key]
+                    .as_str()
+                    .is_some_and(|prefix| branch.starts_with(prefix))
             };
-            if branch != e.current_branch() {
-                if !crate::verified_lifecycle::checkout_migration_ready(
-                    &e.status,
-                    e.terminal.is_some(),
-                    // Defer interrupted uses and completed-result handoff until
-                    // the candidate's own inputs and attachment are qualified.
-                    false,
-                    false,
-                ) {
-                    return Err("checkout migration preserves pending work; reconcile its use, result or terminal handoff first".into());
-                }
-                if (branch == "HEAD" && e.enrollment["kind"] != "import")
-                    || !crate::verified_lifecycle::accepts_enrollment_branch(
-                        e.enrollment["kind"].as_str().unwrap_or(""),
-                        ["feature_prefix", "integration_prefix"].iter().any(|key| {
-                            self.inputs.registrations.workflow()[key]
-                                .as_str()
-                                .is_some_and(|prefix| branch.starts_with(prefix))
-                        }),
-                    )
-                {
-                    return Err("checkout migration requires a registered local work branch or explicit imported checkout".into());
-                }
-                current.checkout_branch = (branch != e.branch).then(|| branch.to_owned());
+            if let Some(change) = checkout_change(
+                branch,
+                e.current_branch(),
+                &e.branch,
+                &e.status,
+                e.terminal.is_some(),
+                e.enrollment["kind"].as_str().unwrap_or_default(),
+                registered("feature_prefix"),
+                registered("integration_prefix"),
+            )? {
+                current.checkout_branch = change.map(str::to_owned);
             }
         }
         let checkout_changed = current.current_branch() != e.current_branch();
@@ -345,16 +597,11 @@ impl Manager {
                 None
             },
         };
-        if !adopt_cleanup_policy && next.inputs != adopted {
-            return Err(
-                "migration target must adopt its own committed policy/configuration".into(),
-            );
-        }
-        if previous.inputs.keys().ne(next.inputs.keys()) {
-            return Err(
-                "policy input address relocation requires a separate explicit migration".into(),
-            );
-        }
+        policy_admission(
+            adopt_cleanup_policy,
+            next.inputs == adopted,
+            previous.inputs.keys().eq(next.inputs.keys()),
+        )?;
         let host_config = decode::<crate::Config>(&self.inputs.config_bytes)?.host_config;
         // Ordinary migration has already admitted the target's executable policy.
         // Explicit adoption executes the caller's policy. Its target supplies
@@ -377,17 +624,24 @@ impl Manager {
                 .collect::<Vec<_>>(),
             &[self.inputs.registrations.config(), &target_config],
         )?;
-        for path in next.inputs.keys() {
-            start::registered_policy_inputs(
-                &target_config,
-                &target_filemap,
-                path,
-                &self.inputs.policy.state_directory,
-            )?;
-        }
-        let policy_changed = previous.policy_sha256 != next.policy_sha256
-            || previous.inputs != next.inputs
-            || previous.policy_source != next.policy_source;
+        crate::verified_lifecycle::replay_entries(
+            next.inputs.keys(),
+            next.inputs.len(),
+            |mut paths, _| {
+                start::registered_policy_inputs(
+                    &target_config,
+                    &target_filemap,
+                    paths.next().expect("fixed policy paths"),
+                    &self.inputs.policy.state_directory,
+                )?;
+                Ok::<_, String>(paths)
+            },
+        )?;
+        let policy_changed = changed_policy(
+            previous.policy_sha256 == next.policy_sha256,
+            previous.inputs == next.inputs,
+            previous.policy_source == next.policy_source,
+        );
         let decision = policy_migration_decision(
             e.adopted_policy.is_some(),
             !e.policy_migrations.is_empty(),
@@ -395,12 +649,27 @@ impl Manager {
             checkout_changed,
         );
         if !decision.proceed {
-            self.check_entry(r, &e, &head, None)?;
-            lease.stable()?;
-            if e.adopted_birth.is_none() && adopted_birth.is_some() {
-                self.ledger.entries[i].adopted_birth = adopted_birth;
-                self.save()?;
-                self.release_birth_recovery(i, &lease)?;
+            super::cache_adoption::qualified_adoption(
+                self.check_entry(r, &e, &head, None),
+                || lease.stable(),
+            )?;
+            if let Some(birth) = transfer_birth(e.adopted_birth.is_some(), adopted_birth) {
+                crate::verified_lifecycle::record_recovery(
+                    &mut *self,
+                    birth,
+                    |m, birth| {
+                        m.ledger.entries[i].adopted_birth = Some(birth);
+                        Ok(m)
+                    },
+                    |m| {
+                        m.save()?;
+                        Ok(m)
+                    },
+                    |m| {
+                        m.release_birth_recovery(i, &lease)?;
+                        Ok::<_, String>(m)
+                    },
+                )?;
                 report["birth_state_handoff"] = value!({"status":"adopted",
                     "owner":"worktree-enrollment","state":self.ledger.entries[i].adopted_birth,
                     "terminal_handoff":"not-claimed","disposal":"not-performed"});
@@ -414,8 +683,10 @@ impl Manager {
         }
         let receipt = if policy_changed {
             // Both snapshots supply fixed data, never historical programs.
-            let mut inputs = self.migration_inputs(r, &target, &previous, "previous")?;
-            inputs.extend(self.migration_inputs(r, &target, &next, "next")?);
+            let inputs = policy_snapshots(
+                self.migration_inputs(r, &target, &previous, "previous"),
+                || self.migration_inputs(r, &target, &next, "next"),
+            )?;
             let record = value!({"schema":"chrono-worktree-policy-migration/v1",
                 "binding":Self::birth_binding(&e),"previous":previous,"next":next,
                 "coordinator_commit":self.inputs.anchor_head,
@@ -439,38 +710,43 @@ impl Manager {
         // A published receipt alone is not adoption. Admission and the original
         // lease remain held until the ledger references the complete transition.
         self.check_attachment(r, &current, &head, None)?;
-        if self.target_policy_inputs(r, &target, &head)? != next.inputs {
-            return Err("migration target policy changed before adoption".into());
-        }
-        if let Some(source) = &next.policy_source {
-            if self.committed_policy_source(r)? != *source {
-                return Err("cleanup policy source changed before adoption".into());
-            }
-        }
+        recheck_policy(
+            self.target_policy_inputs(r, &target, &head)
+                .map(|inputs| inputs == next.inputs),
+            next.policy_source.as_ref(),
+            |source| Ok(self.committed_policy_source(r)? == *source),
+        )?;
         lease.stable()?;
-        if checkout_changed && e.report_handoff_pending() {
-            self.reconcile_published_results().map_err(|error| {
-                format!("checkout migration preserves pending work; result handoff is not established: {error}")
+        let reconciled = settle_migration(
+            &mut *self,
+            checkout_changed,
+            checkout_changed && e.report_handoff_pending(),
+            |m| {
+                m.reconcile_published_results()?;
+                Ok(m)
+            },
+            |m| {
+                m.reconcile_uses(i, &lease)?;
+                Ok::<_, String>(m)
+            },
+            |m| {
+                let enrolled = &m.ledger.entries[i];
+                checkout_migration_ready(
+                    &enrolled.status,
+                    enrolled.terminal.is_some(),
+                    !enrolled.uses.is_empty(),
+                    enrolled.report_handoff_pending(),
+                )
+            },
+        );
+        reconciled.map_err(|failure| match failure {
+                MigrationFailure::ResultHandoff(error) =>
+                    format!("checkout migration preserves pending work; result handoff is not established: {error}"),
+                MigrationFailure::Interrupted(error) =>
+                    format!("checkout migration preserves pending work; interrupted use is not reconciled: {error}"),
+                MigrationFailure::Unchanged(error) => error,
+                MigrationFailure::Pending => "checkout migration preserves pending work; reconcile its use, result or terminal handoff first".into(),
             })?;
-        }
-        self.reconcile_uses(i, &lease).map_err(|error| {
-            if checkout_changed {
-                format!("checkout migration preserves pending work; interrupted use is not reconciled: {error}")
-            } else {
-                error
-            }
-        })?;
-        if checkout_changed {
-            let enrolled = &self.ledger.entries[i];
-            if !crate::verified_lifecycle::checkout_migration_ready(
-                &enrolled.status,
-                enrolled.terminal.is_some(),
-                !enrolled.uses.is_empty(),
-                enrolled.report_handoff_pending(),
-            ) {
-                return Err("checkout migration preserves pending work; reconcile its use, result or terminal handoff first".into());
-            }
-        }
         let mut updated = self.ledger.entries[i].clone();
         updated.checkout_branch = current.checkout_branch;
         updated.adopted_birth = adopted_birth;
@@ -481,36 +757,54 @@ impl Manager {
             store_current_policy(
                 &mut updated.adopted_policy,
                 &mut updated.policy_migrations,
-                if policy_changed {
-                    next.clone()
-                } else {
-                    previous
-                },
+                current_binding(policy_changed, previous, next),
             );
         }
-        let owner = updated
-            .ownership
-            .as_mut()
-            .ok_or("migration lost kernel ownership")?;
-        owner.generation = owner
-            .generation
-            .checked_add(1)
-            .ok_or("ownership generation overflow")?;
-        owner.cache_pending = updated.status == "active";
-        self.check_entry(r, &updated, &head, None)?;
-        lease.stable()?;
-        report["policy_migration"] = value!({
-            "status":"pending","path":target,
-            "terminal_handoff":"not-claimed","disposal":"not-performed"});
-        if let Some(receipt) = &receipt {
-            report["policy_migration"]["receipt"] = value!(receipt);
-            // Protect the exact audit original through the actual report before
-            // the smaller durable enrollment relinquishes its temporary role.
-            crate::recovery::bind_report_inputs(&self.inputs.policy.coordinator_root, report)?;
-        }
-        self.ledger.entries[i] = updated;
-        self.save()?;
-        self.release_birth_recovery(i, &lease)?;
+        let (owner, generation, pending) = super::cache_adoption::advance_owner(
+            updated.ownership.as_mut().map(|o| (o.generation, o)),
+            updated.status == "active",
+            "migration lost kernel ownership",
+        )?;
+        owner.generation = generation;
+        owner.cache_pending = pending;
+        let root = self.inputs.policy.coordinator_root.clone();
+        super::cache_adoption::publish_adoption(
+            super::cache_adoption::qualified_adoption(
+                self.check_entry(r, &updated, &head, None),
+                || lease.stable(),
+            ),
+            updated,
+            || {
+                report["policy_migration"] = value!({
+                    "status":"pending","path":target,
+                    "terminal_handoff":"not-claimed","disposal":"not-performed"});
+                protect_migration(receipt.as_ref(), |receipt| {
+                    report["policy_migration"]["receipt"] = value!(receipt);
+                    // Protect the exact audit original through the actual report before
+                    // the smaller durable enrollment relinquishes its temporary role.
+                    crate::recovery::bind_report_inputs(&root, report)
+                })
+            },
+            |updated| {
+                crate::verified_lifecycle::record_recovery(
+                    &mut *self,
+                    updated,
+                    |m, updated| {
+                        m.ledger.entries[i] = updated;
+                        Ok(m)
+                    },
+                    |m| {
+                        m.save()?;
+                        Ok(m)
+                    },
+                    |m| {
+                        m.release_birth_recovery(i, &lease)?;
+                        Ok::<_, String>(m)
+                    },
+                )?;
+                Ok::<_, String>(())
+            },
+        )?;
         if let Some(checkout_report) = checkout_report {
             report["checkout_migration"] = checkout_report;
         }

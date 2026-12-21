@@ -178,9 +178,24 @@ pub use automatic_verification::age::{
     admits_age_policy, age_preservation_required, age_window_passed, idle_due, reusable_release,
 };
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::cache_adoption::{
+    advance_owner, already_managed, cache_receipt, cache_release, custody_delta,
+    disposable_selection, extend_custody, protected_history, publish_adoption, qualified_adoption,
+    recheck_custody,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::cache_adoption::{
     current_main_custody, custody_declaration, custody_generation, custody_paths, main_cache_target,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::migration::{
+    MigrationFailure, binding_source, changed_policy, checkout_change, current_binding,
+    historical_source, migration_blob, migration_branch, migration_enrollment, migration_receipt,
+    migration_source, policy_admission, policy_snapshots, protect_migration, recheck_policy,
+    settle_migration, transfer_birth,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::cache_adoption::{
@@ -477,6 +492,22 @@ pub fn recover_entries<S,E,F: Fn(S, usize) -> Result<S,E>>(
             visit.ensures((states[i as int], i), Err(e)),
     },
 {
+    replay_entries(initial,count,visit)?;
+    Ok(())
+}
+
+/// Consumers replaying migration and custody receipts also need the final state.
+pub fn replay_entries<S,E,F: Fn(S, usize) -> Result<S,E>>(
+    initial: S, count: usize, visit: F,
+) -> (out: Result<S, E>)
+    requires forall|s:S, i:usize| i < count ==> visit.requires((s, i)),
+    ensures match out {
+        Ok(s) => exists|states:Seq<S>| #[trigger] visited_prefix(initial,visit,states,count) && states[count as int] == s,
+        Err(e) => exists|states:Seq<S>, i:usize| i < count &&
+            #[trigger] visited_prefix(initial,visit,states,i) &&
+            visit.ensures((states[i as int], i), Err(e)),
+    },
+{
     let mut i = 0;
     let ghost mut states = seq![initial];
     let mut state = initial;
@@ -507,7 +538,7 @@ pub fn recover_entries<S,E,F: Fn(S, usize) -> Result<S,E>>(
         i += 1;
     }
     assert(visited_prefix(initial,visit,states,count));
-    Ok(())
+    Ok(state)
 }
 
 pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, terminal: Option<T>)

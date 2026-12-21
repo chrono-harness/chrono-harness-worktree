@@ -146,6 +146,353 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn custody_replay_preserves_invalid_history_and_stops_on_the_first_broken_link() {
+    assert_eq!(
+        policy::cache_release(None::<u8>, |_| panic!("no receipt")),
+        Ok(None)
+    );
+    assert_eq!(policy::cache_release(Some(7), |n| Ok(n)), Ok(Some(7)));
+    assert_eq!(
+        policy::cache_release(Some(7), |_| Err("read".into())),
+        Err("read".into())
+    );
+    let chain = |previous, distinct, disjoint| {
+        policy::cache_receipt(
+            "chrono-main-cache-adoption/v1",
+            true,
+            previous,
+            "unknown",
+            "not-performed",
+            "not-claimed",
+            true,
+            2,
+            distinct,
+            disjoint,
+        )
+    };
+    assert!(chain(true, 2, true));
+    assert!(!chain(true, 1, true));
+    assert!(!chain(true, 2, false));
+    let result = policy::replay_entries(1, 3, |owned, i| {
+        assert!(i < 2);
+        policy::extend_custody(
+            owned,
+            chain(i == 0, 2, true),
+            if i == 1 {
+                Err("bad head".into())
+            } else {
+                Ok(())
+            },
+            |n| {
+                assert_eq!((n, i), (1, 0));
+                (n + 2, true)
+            },
+        )
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        "main cache adoption chain does not bind current custody"
+    );
+    assert_eq!(
+        policy::extend_custody(1, true, Err("bad head".into()), |_| panic!("union")),
+        Err("bad head".into())
+    );
+    assert_eq!(
+        policy::extend_custody(1, true, Ok(()), |n| (n + 1, false)).unwrap_err(),
+        "main cache adoption has an invalid ownership transition"
+    );
+    let kept = policy::inventory_pass(Vec::new(), 4, |rows, i| {
+        policy::protected_history(rows, i, [None, Some(true), Some(false), None][i])
+    });
+    assert_eq!(kept, [0, 2, 3]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn custody_requires_distinct_declared_paths_and_only_transfers_the_difference() {
+    assert!(!policy::disposable_selection(2, 1, 2, |_, _| panic!(
+        "duplicate"
+    )));
+    assert!(!policy::disposable_selection(1, 1, 0, |_, _| panic!(
+        "empty"
+    )));
+    assert!(!policy::disposable_selection(3, 3, 2, |i, j| {
+        assert!(i < 2);
+        i == 0 && j == 1
+    }));
+    assert!(policy::disposable_selection(2, 2, 2, |i, j| {
+        assert!(i == 0 || j == 0);
+        i != j
+    }));
+    let held = policy::custody_delta(Vec::new(), "old", true);
+    assert!(policy::already_managed(held.len()));
+    assert_eq!(policy::custody_delta(held, "new", false), ["new"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn custody_rechecks_identity_paths_bytes_and_lease_before_advancing() {
+    use std::cell::Cell;
+    for stop in ["entry", "paths", "read", "changed", "lease", "ok"] {
+        let last = Cell::new("start");
+        let step = |from, to| {
+            assert_eq!(last.replace(to), from);
+            if stop == to {
+                Err(to.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let out = policy::recheck_custody(
+            step("start", "entry"),
+            || step("entry", "paths"),
+            || {
+                step("paths", "read")?;
+                Ok(stop != "changed")
+            },
+            || step("read", "lease"),
+        );
+        match stop {
+            "changed" => assert_eq!(
+                (out.unwrap_err().as_str(), last.get()),
+                (
+                    "current custody declaration changed before adoption",
+                    "read"
+                )
+            ),
+            "ok" => assert_eq!((out, last.get()), (Ok(()), "lease")),
+            _ => assert_eq!((out.unwrap_err().as_str(), last.get()), (stop, stop)),
+        }
+    }
+    assert_eq!(
+        policy::advance_owner(None::<(u64, ())>, true, "missing").unwrap_err(),
+        "missing"
+    );
+    assert_eq!(
+        policy::advance_owner(Some((u64::MAX, ())), true, "missing").unwrap_err(),
+        "ownership generation overflow"
+    );
+    assert_eq!(
+        policy::advance_owner(Some((u64::MAX - 1, 17)), false, "missing"),
+        Ok((17, u64::MAX, false))
+    );
+    assert_eq!(
+        policy::qualified_adoption(Err("attachment"), || panic!("lease")),
+        Err("attachment")
+    );
+    assert_eq!(
+        policy::qualified_adoption(Ok(()), || Err("lease")),
+        Err("lease")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn checkout_adoption_keeps_same_branch_and_requires_explicit_detached_import() {
+    assert!(policy::migration_enrollment("retained"));
+    assert!(!policy::migration_enrollment("pending"));
+    assert_eq!(policy::migration_branch("HEAD", None), Ok("HEAD"));
+    assert!(policy::migration_branch("refs/tags/x", None).is_err());
+    assert_eq!(policy::migration_branch("refs/heads/x", Some("x")), Ok("x"));
+    let change = |branch, kind, status, terminal, registered| {
+        policy::checkout_change(
+            branch, "old", "initial", status, terminal, kind, false, registered,
+        )
+    };
+    assert_eq!(change("old", "birth", "retained", true, false), Ok(None));
+    assert!(change("HEAD", "birth", "active", false, true).is_err());
+    assert_eq!(
+        change("HEAD", "import", "active", false, false),
+        Ok(Some(Some("HEAD")))
+    );
+    assert_eq!(
+        change("initial", "birth", "active", false, true),
+        Ok(Some(None))
+    );
+    assert!(change("new", "birth", "active", false, false).is_err());
+    assert!(change("new", "birth", "retained", false, true).is_err());
+    assert!(change("new", "import", "active", true, true).is_err());
+    assert_eq!(policy::transfer_birth(true, Some(7)), None);
+    assert_eq!(policy::transfer_birth(false, Some(7)), Some(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn policy_source_and_replay_do_not_replace_an_invalid_fixed_input() {
+    assert_eq!(
+        policy::migration_source(false, || panic!("wrong HEAD")).unwrap_err(),
+        "cleanup policy source changed before adoption"
+    );
+    assert_eq!(
+        policy::migration_source(true, || Err("tree".into())),
+        Err("tree".into())
+    );
+    assert!(policy::migration_receipt(
+        "chrono-worktree-policy-migration/v1",
+        true,
+        true,
+        "not-claimed",
+        "not-performed"
+    ));
+    assert!(!policy::migration_receipt(
+        "chrono-worktree-policy-migration/v1",
+        true,
+        false,
+        "not-claimed",
+        "not-performed"
+    ));
+    assert_eq!(
+        policy::historical_source(Err("head".into()), false, false),
+        Err("head".into())
+    );
+    assert!(policy::historical_source(Ok(()), false, true).is_err());
+    assert_eq!(
+        policy::binding_source(1, Some((Err("oid"), 2, false, false))),
+        Err("oid")
+    );
+    assert_eq!(
+        policy::binding_source(1, Some((Ok::<_, ()>(()), 2, true, false))),
+        Ok((2, true, false))
+    );
+    assert_eq!(
+        policy::binding_source::<_, ()>(1, None),
+        Ok((1, true, true))
+    );
+    assert_eq!(
+        policy::migration_blob::<u8, _, _>(
+            Err("path".into()),
+            true,
+            || panic!("blob"),
+            |_| panic!("digest")
+        ),
+        Err("path".into())
+    );
+    assert_eq!(
+        policy::migration_blob::<u8, _, _>(Ok(()), false, || panic!("absent"), Option::is_none),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::migration_blob(Ok(()), true, || Ok(5), |n| *n == Some(6)).unwrap_err(),
+        "migration source does not match retained policy inputs"
+    );
+    assert_eq!(
+        policy::policy_snapshots::<u8, _, _>(Err("previous"), || panic!("next")),
+        Err("previous")
+    );
+    assert_eq!(
+        policy::policy_snapshots(Ok::<_, ()>(vec![1, 2]), || Ok(vec![3])),
+        Ok(vec![1, 2, 3])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn policy_requalification_keeps_error_priority_and_protects_the_original() {
+    assert_eq!(
+        policy::policy_admission(false, false, false),
+        Err("migration target must adopt its own committed policy/configuration")
+    );
+    assert!(policy::policy_admission(true, false, false).is_err());
+    assert!(policy::policy_admission(true, false, true).is_ok());
+    assert!(!policy::changed_policy(true, true, true));
+    assert!(policy::changed_policy(true, true, false));
+    assert_eq!(policy::current_binding(false, 1, 2), 1);
+    assert_eq!(policy::current_binding(true, 1, 2), 2);
+    assert_eq!(
+        policy::recheck_policy(Ok(false), Some(7), |_| panic!("source")).unwrap_err(),
+        "migration target policy changed before adoption"
+    );
+    assert_eq!(
+        policy::recheck_policy(Ok(true), Some(7), |s| Ok(s == 8)).unwrap_err(),
+        "cleanup policy source changed before adoption"
+    );
+    assert_eq!(
+        policy::recheck_policy(Ok(true), None::<u8>, |_| panic!("source")),
+        Ok(())
+    );
+    assert_eq!(
+        policy::protect_migration(None::<u8>, |_| panic!("no receipt")),
+        Ok(())
+    );
+    assert_eq!(
+        policy::publish_adoption(
+            Ok(()),
+            17,
+            || policy::protect_migration(Some("original"), |r| Err(r.to_string())),
+            |_| panic!("unprotected save")
+        ),
+        Err("original".into())
+    );
+    assert_eq!(
+        policy::publish_adoption(Err("lease"), 17, || panic!("report"), |_| panic!("save")),
+        Err("lease")
+    );
+    assert_eq!(
+        policy::publish_adoption(Ok(()), 17, || Ok(()), |received| Err(received)),
+        Err(17)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn migration_reconciles_results_before_uses_and_checks_the_updated_entry() {
+    use policy::MigrationFailure::*;
+    for stop in ["handoff", "uses", "pending", "ok"] {
+        let out = policy::settle_migration(
+            1,
+            true,
+            true,
+            |s| {
+                assert_eq!(s, 1);
+                if stop == "handoff" {
+                    Err("result")
+                } else {
+                    Ok(2)
+                }
+            },
+            |s| {
+                assert_eq!(s, 2);
+                if stop == "uses" { Err("use") } else { Ok(3) }
+            },
+            |s| {
+                assert_eq!(*s, 3);
+                stop != "pending"
+            },
+        );
+        assert!(matches!(
+            (stop, out),
+            ("handoff", Err(ResultHandoff("result")))
+                | ("uses", Err(Interrupted("use")))
+                | ("pending", Err(Pending))
+                | ("ok", Ok(3))
+        ));
+    }
+    assert!(matches!(
+        policy::settle_migration(
+            1,
+            false,
+            true,
+            |_| panic!("result"),
+            |s| Err(s),
+            |_| panic!("check")
+        ),
+        Err(Unchanged(1))
+    ));
+    assert!(matches!(
+        policy::settle_migration(
+            1,
+            true,
+            false,
+            |_| panic!("result"),
+            |s| Ok::<_, ()>(s + 1),
+            |s| *s == 2
+        ),
+        Ok(2)
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn retiring_address_rechecks_original_members_and_stops_before_the_first_effect() {
     use policy::{checked_member, member_read, retire_members, retirement_snapshot};
     use std::cell::{Cell, RefCell};
