@@ -5174,6 +5174,23 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
                 at_target(&["--no-replace-objects", "ls-files", "-z"], "", ""),
             ]);
+            let inventory = [
+                "--no-replace-objects",
+                "worktree",
+                "list",
+                "--porcelain",
+                "-z",
+            ];
+            let ghost = format!("worktree {}\0locked\0\0", home.join("gone").display());
+            plan.extend([
+                step(&inventory, "", &ghost),
+                step(&inventory, "", &ghost),
+                step(&inventory, "", &ghost),
+            ]);
+            let mut unavailable = step(&inventory, "", "");
+            unavailable["stderr"] = json!("inventory unavailable");
+            unavailable["exit"] = json!(128);
+            plan.push(unavailable);
         }
         fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
         fs::write(root.join("git-trace"), []).unwrap();
@@ -5227,6 +5244,7 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     assert!(attempt.get("recovery_intent").is_none());
                     assert_eq!(cleanup().disposal_paths(runner,&target)?,[target.join("reports")]);
                     assert_eq!(fs::read(target.join("reports/keep")).unwrap(),b"original");
+                    observe_fixed_registration(runner, snapshot, digest, &root, &target)?;
                 }
                 Ok(())
             }).unwrap();
@@ -5239,6 +5257,247 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
             plan.len()
         );
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn observe_fixed_registration(
+    runner: &mut policy::Runner,
+    snapshot: policy::Registrations,
+    digest: String,
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    use policy::{DirectoryLease, EnrollmentAccess, Lease, Manager};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    let state = ".chrono-harness/state/automatic/";
+    let directory = root.join(state);
+    let common = root.join(".git");
+    let config = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":root,
+        "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
+        "remove_branch":false,"allow_evidence_disposal":false,"artifacts":[]});
+    let policy: policy::Policy = serde_json::from_value(config.clone()).unwrap();
+    let namespace = policy::policy_namespace(&policy);
+    assert_eq!(namespace.schema, "chrono-worktree-automatic-cleanup/v2");
+    assert_eq!(namespace.coordinator, root.as_os_str().as_encoded_bytes());
+    assert_eq!(namespace.state_directory, state);
+    let compare = |field: &str, value: Value| {
+        let mut changed = config.clone();
+        changed[field] = value;
+        let other = policy::policy_namespace(&serde_json::from_value(changed).unwrap());
+        chrono_worktree::verified_owner_publication::coordinator_history(false, &namespace, &other)
+    };
+    assert_eq!(
+        compare("retained_ref", json!("refs/heads/topic")),
+        Some(true)
+    );
+    assert_eq!(
+        compare("schema", json!("chrono-worktree-automatic-cleanup/v1")),
+        None
+    );
+    assert_eq!(compare("coordinator_root", json!(target)), None);
+    assert_eq!(compare("state_directory", json!("different/")), None);
+
+    let registrations = Arc::new(snapshot);
+    let inputs = policy::PolicyInputs {
+        policy: policy.clone(),
+        policy_path: "policy".into(),
+        policy_bytes: config.to_string().into_bytes(),
+        config_path: "config".into(),
+        config_bytes: b"source".to_vec(),
+        source_root: target.into(),
+        source_head: "a".repeat(64),
+        anchor_head: "b".repeat(64),
+        anchor_config_bytes: b"anchor".to_vec(),
+        anchor_policy_path: "policy".into(),
+        anchor_policy_bytes: config.to_string().into_bytes(),
+        anchor_policy: policy,
+        anchor_filemap_digest: policy::digest(registrations.filemap())?,
+        registrations: Arc::clone(&registrations),
+        registry_digest: digest.clone(),
+        common: common.clone(),
+    };
+    let mut report = json!({"keep":true,"source_root":"obsolete"});
+    inputs.report_source(&mut report);
+    assert_eq!(
+        report,
+        json!({"keep":true,"source_root":root,"policy_source_root":target,
+        "policy_source_commit":"a".repeat(64),"source_commit":"b".repeat(64),
+        "lifecycle_coordinator_root":root})
+    );
+    let manager = Manager::from_inputs(
+        runner,
+        inputs,
+        "observer",
+        target,
+        EnrollmentAccess::Shared,
+        false,
+        false,
+        false,
+    )?;
+    let record = |path: &std::path::Path| {
+        directory
+            .join("enrollments")
+            .join(hex::encode(Sha256::digest(
+                path.to_str().unwrap().as_bytes(),
+            )))
+    };
+    let primary = record(target);
+    let ledger = primary.join("ledger.json");
+    let owner = primary.join("owner.json");
+    let before = [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()];
+    let missing = directory.join("enrollments/retiring");
+    fs::create_dir(&missing).unwrap();
+    assert_eq!(manager.enrollment_paths()?, [target]);
+    manager.observe_attention(runner, &mut report, false)?;
+    let status = &report["worktree_status"];
+    assert_eq!(status["scope"], "target");
+    assert_eq!(status["namespace_issues"], json!([]));
+    assert_eq!(status["worktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(status["worktrees"][0]["path"], json!(target));
+    assert_eq!(status["worktrees"][0]["ledger_path"], json!(ledger));
+
+    let extra = root.parent().unwrap().join("another");
+    let second = record(&extra);
+    fs::create_dir(&second).unwrap();
+    fs::write(
+        second.join("owner.json"),
+        json!({"schema":"chrono-worktree-enrollment-owner/v1",
+        "coordinator_root":root,"common":common,"path":extra})
+        .to_string(),
+    )
+    .unwrap();
+    let agent = json!({"id":"observer","environment":"AGENT"});
+    let mut last = lifecycle_row();
+    last["path"] = json!(extra);
+    last["status"] = json!("disposed");
+    last["branch"] = json!("last");
+    let mut active = last.clone();
+    active["status"] = json!("active");
+    active["branch"] = json!("first-live");
+    active["creator_agent"] = agent.clone();
+    active["enrollment"]["receipt"]["creator_agent"] = agent.clone();
+    let mut other = json!({"schema":"chrono-worktree-enrollment-state/v1",
+        "coordinator_root":root,"common":common,"entries":[last,active,last]});
+    fs::write(second.join("ledger.json"), other.to_string()).unwrap();
+    assert_eq!(manager.enrollment_paths()?, [extra.as_path(), target]);
+    report["agent"] = json!({"status":"known","identity":agent});
+    manager.observe_attention(runner, &mut report, false)?;
+    let status = &report["worktree_status"];
+    assert_eq!(status["scope"], "target-and-current-agent");
+    assert_eq!(status["namespace_issues"][0]["owner_missing"], true);
+    assert_eq!(status["agent_observation_complete"], false);
+    let rows = status["worktrees"].as_array().unwrap();
+    let found = rows.iter().find(|r| r["path"] == json!(extra)).unwrap();
+    assert_eq!(found["branch"], "first-live");
+    assert_eq!(found["agent_attention_required"], true);
+    assert_eq!(status["unreadable_records"], 0);
+
+    other["entries"] = json!([last]);
+    other["retired_leases"] = json!([{"ownership":{"path":"old","id":"id","cache_pending":false,
+        "generation":1},"branch":"pending","creator_agent":agent}]);
+    fs::write(second.join("ledger.json"), other.to_string()).unwrap();
+    let damaged = root.parent().unwrap().join("gone");
+    fs::create_dir(record(&damaged)).unwrap();
+    fs::write(
+        record(&damaged).join("owner.json"),
+        json!({"path":damaged}).to_string(),
+    )
+    .unwrap();
+    fs::write(record(&damaged).join("ledger.json"), b"{").unwrap();
+    fs::write(
+        missing.join("owner.json"),
+        json!({"path":target}).to_string(),
+    )
+    .unwrap();
+    fs::write(directory.join("enrollments/unknown"), b"preserve").unwrap();
+    let rejected = manager.enrollment_paths().unwrap_err();
+    assert!(rejected.contains("enrollment declaration address differs from its namespace"));
+    assert!(rejected.contains("enrollment namespace contains an unknown member"));
+    manager.observe_attention(runner, &mut report, true)?;
+    let status = &report["worktree_status"];
+    assert_eq!(status["scope"], "coordinator");
+    assert_eq!(status["namespace_issues"].as_array().unwrap().len(), 2);
+    assert_eq!(status["unreadable_records"], 1);
+    let rows = status["worktrees"].as_array().unwrap();
+    let failed = rows
+        .iter()
+        .find(|row| row["path"] == json!(damaged))
+        .unwrap();
+    assert_eq!(failed["work_state"], "unknown");
+    assert_eq!(failed["git_observation"]["status"], "blocked");
+    assert_eq!(
+        failed["git_observation"]["preserved_reason"],
+        "Git-registered worktree has no current enrollment; explicit import required"
+    );
+    assert_eq!(
+        fs::read(record(&damaged).join("ledger.json")).unwrap(),
+        b"{"
+    );
+    let expected = "Git worktree exited 128: inventory unavailable";
+    assert_eq!(
+        manager.observe_attention(runner, &mut report, false),
+        Err(expected.into())
+    );
+    let status = &report["worktree_status"];
+    assert_eq!(status["inventory_error"], expected);
+    let rows = status["worktrees"].as_array().unwrap();
+    assert_eq!(rows[0]["next_action"], "inspect-git-inventory");
+    assert!(
+        rows.iter()
+            .any(|r| r["path"] == json!(extra) && r["branch"] == "last")
+    );
+    assert!(rows.iter().any(|r| r["path"] == json!(extra)
+        && r["branch"] == "pending"
+        && r["agent_attention_required"] == true));
+    assert_eq!(
+        [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
+        before
+    );
+    let released = |expected: bool| -> Result<(), String> {
+        for path in [
+            directory.join("deployment.lease"),
+            primary.join("metadata.lease"),
+        ] {
+            assert_eq!(
+                Lease::acquire(&path, None, false, true, None)?.is_some(),
+                expected
+            );
+        }
+        assert_eq!(
+            DirectoryLease::acquire(&primary, true, None)?.is_some(),
+            expected
+        );
+        Ok(())
+    };
+    released(false)?;
+    let fixed = manager.into_inputs();
+    released(true)?;
+    assert!(Arc::ptr_eq(&fixed.registrations, &registrations));
+    assert_eq!(fixed.registry_digest, digest);
+    assert_eq!(fixed.config_bytes, b"source");
+    assert_eq!(fixed.anchor_config_bytes, b"anchor");
+    let reopened = Manager::from_inputs(
+        runner,
+        fixed,
+        "resume",
+        target,
+        EnrollmentAccess::Existing,
+        false,
+        false,
+        false,
+    )?;
+    released(false)?;
+    assert!(Arc::ptr_eq(
+        &reopened.into_inputs().registrations,
+        &registrations
+    ));
+    released(true)?;
+    assert_eq!(
+        [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
+        before
+    );
+    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]

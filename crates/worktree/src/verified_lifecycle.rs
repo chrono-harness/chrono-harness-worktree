@@ -220,17 +220,21 @@ mod automatic_verification;
 #[doc(hidden)]
 pub use crate::automatic::{
     Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
-    LifecycleOriginals, ManagedProcessOriginals, Receipt, RemovalAction, adopted_original,
-    adoption_matches, anchor_files, bind_process, bootstrap_allowed, complete_status, drain_action,
-    exceeds_history, expiry_check, explicit_generation, finish_process, gate_retry,
-    generation_valid, inventory_entry, live_policy, main_admission, namespace_write, open_records,
-    pending_action, persist_record, policy_format, probe_evidence, process_stream,
-    registered_operation, reminder, removal_action, removal_trace, replace_prepared, row_status,
-    scope_allowed, selected_owner, settle_adoption, status_pass, write_json,
+    LifecycleOriginals, ManagedProcessOriginals, Manager, Policy, PolicyInputs, Receipt,
+    RemovalAction, adopted_original, adoption_matches, anchor_files, bind_process,
+    bootstrap_allowed, complete_status, drain_action, exceeds_history, expiry_check,
+    explicit_generation, finish_process, gate_retry, generation_valid, inventory_entry,
+    live_policy, main_admission, namespace_write, open_records, pending_action, persist_record,
+    policy_format, policy_namespace, probe_evidence, process_stream, registered_operation,
+    reminder, removal_action, removal_trace, replace_prepared, row_status, scope_allowed,
+    selected_owner, settle_adoption, status_pass, write_json,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::child_io::{capture, release_on_drop};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::{registration::Registrations, start::Runner};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use libc::{ECHILD, WNOHANG, waitpid};
