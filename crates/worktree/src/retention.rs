@@ -88,15 +88,15 @@ pub(crate) fn forward_scope() -> Result<crate::process_fds::Scope, String> {
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone)]
-pub(crate) struct Inventory {
+pub struct Inventory {
     root: PathBuf,
     session: Rc<RefCell<Session>>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Inventory {
-    // verus-boundary 5c94865b9d9dd8a31574002b1f4555a599fc2e50d96d092e926911229fc77088 Provide filesystem metadata, canonical root, maintenance mode, weak handles and session operations to retention_inventory and retention_session.
-    pub(crate) fn adopted(root: &Path) -> Result<Option<Self>, String> {
+    // verus-boundary 269e2d57ad654252341c1e8ab39791df875c9be535135c5dfeb89cc49988d524 Provide filesystem metadata, canonical root, maintenance mode, weak handles and session operations to retention_inventory and retention_session.
+    pub fn adopted(root: &Path) -> Result<Option<Self>, String> {
         policy::retention_inventory(
             fs::symlink_metadata(root.join(POLICY_PATH))
                 .map(|_| ())
@@ -143,24 +143,20 @@ impl Inventory {
     fn publication<T: DeserializeOwned>(&self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
     }
-    // verus-boundary f043c4edf6bdf7e3422cd55d2fbc2ed6a20f2884cbcffd10a28cb4ffc38af73e Send the exact native path and original paths in the dependencies request.
-    pub(crate) fn dependencies_paths(
-        &self,
-        path: &str,
-        originals: &[String],
-    ) -> Result<(), String> {
+    // verus-boundary 8786906db76dd35adfbdbef76b0b517c60a5ee6a05129fc65b6a2b26306819d5 Send the exact native path and original paths in the dependencies request.
+    pub fn dependencies_paths(&self, path: &str, originals: &[String]) -> Result<(), String> {
         self.call(json!({"operation":"dependencies","path":path,"originals":originals}))
     }
-    // verus-boundary 6fb1bfe91ec509e434b49962d441004536d685e3408a7c4ab2c57593acd4cce5 Serialize the role and native path array in the inventory references request.
-    pub(crate) fn reference_paths(&self, role: &str, paths: &[String]) -> Result<(), String> {
+    // verus-boundary f6c3ab1b3550218e93ac294c547d164196d8b93c76be910524b2190f9180d3df Serialize the role and native path array in the inventory references request.
+    pub fn reference_paths(&self, role: &str, paths: &[String]) -> Result<(), String> {
         self.fact(json!({"action":"references","role":role,"paths":paths}))
     }
-    // verus-boundary a023e7b73fcc1e4130d52f6db32c85b0c7cf5bff8f557b6a883fa72ec939df18 Encode the prune flag on the role and remaining paths in the inventory references request.
-    pub(crate) fn prune_reference_paths(&self, role: &str, paths: &[String]) -> Result<(), String> {
+    // verus-boundary 2bd203090b03fa746b02d8b16b3171200accb07002ba2d4aae3938ccf0e40078 Encode the prune flag on the role and remaining paths in the inventory references request.
+    pub fn prune_reference_paths(&self, role: &str, paths: &[String]) -> Result<(), String> {
         self.fact(json!({"action":"references","role":role,"paths":paths,"prune":true}))
     }
-    // verus-boundary 0a9ba200abb9552c5d9f703eacd82c3a3ceedc595dbb34277a7a22331bce9a18 Query the inventory with path, SHA-256 and length and return its decoded publication fact.
-    pub(crate) fn published_original(
+    // verus-boundary f57c1bd99a2847f33857b0ae8028dfaa054b8648c81196f819061aee38e21bcb Query the inventory with path, SHA-256 and length and return its decoded publication fact.
+    pub fn published_original(
         &self,
         path: &str,
         sha256: &str,
@@ -168,28 +164,30 @@ impl Inventory {
     ) -> Result<bool, String> {
         self.fact(json!({"action":"published","path":path,"sha256":sha256,"length":length}))
     }
-    // verus-boundary 13116e2a0d3d011d9cb19aea3e7dae6b80c6cdbd9525803fbc7b87a2da585c8a Send the producer and path in the status request and return the native JSON reply.
-    pub(crate) fn producer_status(&self, producer: &str, path: &str) -> Result<Value, String> {
+    // verus-boundary 2ece822328d89b3a72c31382b552f2b6485d07f3e92b1be0bfd899e2246f804f Send the producer and path in the status request and return the native JSON reply.
+    pub fn producer_status(&self, producer: &str, path: &str) -> Result<Value, String> {
         self.fact(json!({"action":"status","producer":producer,"path":path}))
     }
-    // verus-boundary ce4e9b1e624b2682fceb11632c117fd4f9b86bb7e603955a7adaa7fad73cb2c4 Send producer and path to the host and return its acceptance reply.
-    pub(crate) fn accepts(&self, producer: &str, path: &str) -> Result<bool, String> {
+    // verus-boundary ee2d39e464906d1ba419bd6feff5ce9d6d81092b751cb83d69aa30764ec50a90 Send producer and path to the host and return its acceptance reply.
+    pub fn accepts(&self, producer: &str, path: &str) -> Result<bool, String> {
         self.call(json!({"operation":"accepts","producer":producer,"path":path}))
     }
-    // verus-boundary d5661d85483000636e561e1c561c299998fdc2a20920d23619e81555a4a8fc1f Encode a retain-diagnostic publication request for the native path.
-    pub(crate) fn retain_diagnostic_path(&self, path: &str) -> Result<(), String> {
+    // verus-boundary 2ef2a49987d3fe1f1d701234a998c70ff448bd504a8cd9a4eee55bad0c1b19d9 Encode a retain-diagnostic publication request for the native path.
+    pub fn retain_diagnostic_path(&self, path: &str) -> Result<(), String> {
         self.publication(json!({"kind":"retain-diagnostic","path":path}))
     }
-    // verus-boundary 77ba18882428e5cdb1d9900a6336e2e8a1a3b6aa9a4f8eb4760d8b74d04bac04 Submit the host create-referenced action and wrap the acknowledged path in a native Publication.
-    pub(crate) fn create_referenced(
+    // verus-boundary 019e487ec07a8fba51aadddeb2be3dff24561f5c5abd340f01c0d5a4a0794c4c Pass the create-referenced acknowledgement to after_check before constructing the native Publication.
+    pub fn create_referenced(
         &self,
         producer: &str,
         path: &str,
         role: &str,
         outcome: Value,
     ) -> Result<Publication, String> {
-        self.publication::<()>(json!({"kind":"create-referenced","path":path,"producer":producer,"reference":role,"outcome":outcome}))?;
-        Ok(Publication::new(self.clone(), path))
+        policy::after_check(
+            self.publication(json!({"kind":"create-referenced","path":path,"producer":producer,"reference":role,"outcome":outcome})),
+            || Ok(Publication::new(self.clone(), path)),
+        )
     }
     // verus-boundary 1d36eb2b79cde594be65278aa2515bb60652f583d47cbe5bb60c45d8dcd37a44 Send the resume-directory request and construct the native handle through selected_publication.
     pub(crate) fn resume_unfinished_directory(
@@ -215,7 +213,7 @@ impl Inventory {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Guard {
+pub struct Guard {
     owner: Inventory,
     close: Option<Value>,
 }
@@ -243,7 +241,7 @@ impl Drop for Guard {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) type ReadScope = Option<Guard>;
+pub type ReadScope = Option<Guard>;
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary e26ea1408162360cd5856b2d0583e1947f459f3f763a6eea206be6b71b94a8d2 Request scope_fields from the host and store its exact token in the end-scope request.
@@ -260,13 +258,13 @@ pub(crate) fn read_scope(root: &Path) -> Result<ReadScope, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a2277c215a6d205723f5f52d28d3d3a619a89264fa3ece05fa33b0bab10ad81e Supply the native publication path for the Output scope.
-pub(crate) fn published_output_scope(p: &Publication) -> Result<ReadScope, String> {
+// verus-boundary 0cd5e8d28ce254bd22cb41577e623d2f1103c4619941de64faf6ced5cc88dc6b Supply the native publication path for the Output scope.
+pub fn published_output_scope(p: &Publication) -> Result<ReadScope, String> {
     scope(p.owner.clone(), policy::RetentionScope::Output(&p.path)).map(Some)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 28c09fe8cc109b3d566b8c593e26ee15afb5888bf2e1c0da4e0150e4ee5a42ca Supply the native publication path for the Publication scope with its inputs.
-pub(crate) fn publication_read_scope(p: &Publication) -> Result<ReadScope, String> {
+// verus-boundary 1546e269ca8dfad8f70b1a3fb6c61ab97307456ee26abb9d2f1ba93a1c7a3953 Supply the native publication path for the Publication scope with its inputs.
+pub fn publication_read_scope(p: &Publication) -> Result<ReadScope, String> {
     scope(
         p.owner.clone(),
         policy::RetentionScope::Publication(&p.path),
@@ -303,8 +301,8 @@ pub(crate) fn current_report_role(slot: &str) -> String {
     policy::report_role(slot, |s| crate::document::sha256(s.as_bytes()))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 355d78d887c99cdefd19c8ef1d004c05a3b0ede4df2a1b2a04af284be995ca55 Encode reference-held with slot, report and inputs and bind its release-read guard through held_original.
-pub(crate) fn reference_report(
+// verus-boundary 3e25ada2da56802502590434936284737ce5e50bc75e1c659d0073bd77ee6e6e Encode reference-held with slot, report and inputs and bind its release-read guard through held_original.
+pub fn reference_report(
     root: &Path,
     slot: &str,
     path: &str,
@@ -329,7 +327,7 @@ pub(crate) fn settle_report(root: &Path, slot: &str, path: &str) -> Result<(), S
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct Publication {
+pub struct Publication {
     owner: Inventory,
     path: String,
     open: bool,
@@ -349,13 +347,13 @@ impl Publication {
         let relative = self.owner.relative(path)?;
         policy::publication_member(relative.strip_prefix(&policy::publication_prefix(&self.path)))
     }
-    // verus-boundary d47fbdd5f78138dd6ab030c8b34961d7cf80a63b8a0b6066b30a7e291c152b77 Submit the native publication path and length to the host admission check.
-    pub(crate) fn check_length(&self, length: u64) -> Result<(), String> {
+    // verus-boundary 1bb6acef5d020a07f6d41c9cd29ee46adf7b6a92de93dfc6048fa843468c7d54 Submit the native publication path and length to the host admission check.
+    pub fn check_length(&self, length: u64) -> Result<(), String> {
         self.owner
             .publication(json!({"kind":"check-length","path":self.path,"length":length}))
     }
-    // verus-boundary f17395d89abbc64e820c25ad03bde82f4a8ace1ee2691946794c9fe178bb1926 Send the native consumer and path to the owner and return its original descriptor.
-    pub(crate) fn protect_consumer(&self, consumer: &str) -> Result<Value, String> {
+    // verus-boundary cd142f5a348c122c4f04235ff88ab47dd579eb3a625c10407ff95da2d64c520b Send the native consumer and path to the owner and return its original descriptor.
+    pub fn protect_consumer(&self, consumer: &str) -> Result<Value, String> {
         self.owner
             .publication(json!({"kind":"protect-consumer","path":self.path,"consumer":consumer}))
     }
@@ -416,8 +414,8 @@ impl Publication {
             |file| file.sync_all().map_err(|e| e.to_string()),
         )
     }
-    // verus-boundary 02f6a191f5af36e837c4b85027d0243cb48ed991abfad084c4348843f7b1f971 Supply the native open flag and JSON completion request to finish_publication.
-    pub(crate) fn complete(mut self, outcome: Value) -> Result<(), String> {
+    // verus-boundary 6521791644a5b2157f4c9943cf67e8755d966aee56feed04c243910aba5cac3f Supply the native open flag and JSON completion request to finish_publication.
+    pub fn complete(mut self, outcome: Value) -> Result<(), String> {
         policy::finish_publication(&mut self.open, || {
             self.owner
                 .publication(json!({"kind":"complete","path":self.path,"outcome":outcome}))

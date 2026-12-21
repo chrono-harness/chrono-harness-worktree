@@ -177,6 +177,18 @@ pub use crate::host_config::read_policy;
 pub use crate::ownership::{DirectoryLease, Lease};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::recovery::{
+    ExpectedResult, bind_report_inputs, observe_rebind_result, observe_result, retained_bytes,
+    retained_input, state_bytes, state_bytes_for_consumer, verify_inputs,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::retention::{
+    Inventory as RetentionInventory, publication_read_scope, published_output_scope,
+    reference_report,
+};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::start::{
     GitRead, admit_gitlink, cached_input, check_identity_fields, check_untracked, checkout_lock,
     git_environment, live_checkout, module_source, parse_inventory, paths as git_paths,
@@ -805,6 +817,30 @@ pub fn retained_content<F>(bytes: Vec<u8>, length: usize, matches_hash: F)
         return Err("original lifecycle receipt changed: retained input mismatch".to_string());
     }
     Ok(bytes)
+}
+
+/// Reject a foreign binding before asking the owner for access. Preserve the
+/// original read error, and compare the digest only for the declared length.
+pub(crate) fn read_retained<R,H>(binding: Result<(),String>, read:R, length:usize, matches_hash:H)
+    -> (out:Result<Vec<u8>,String>)
+    where R: FnOnce() -> Result<Vec<u8>,String>, H: FnOnce(&Vec<u8>) -> bool,
+    requires binding.is_ok() ==> read.requires(()),
+        forall|b:Vec<u8>| b.len() == length ==> matches_hash.requires((&b,)),
+    ensures match binding {
+        Err(e) => out == Err(e),
+        Ok(()) => (out.is_err() && read.ensures((),Err(out->Err_0))) ||
+            (exists|b:Vec<u8>| #[trigger] read.ensures((),Ok(b)) &&
+                match out {
+                    Ok(v) => v == b && b.len() == length && matches_hash.ensures((&b,),true),
+                    Err(e) => e@ == "original lifecycle receipt changed: retained input mismatch"@
+                        && (b.len() != length || matches_hash.ensures((&b,),false)),
+                }),
+    },
+{
+    binding?;
+    let bytes = read()?;
+    assert(read.ensures((),Ok(bytes)));
+    retained_content(bytes,length,matches_hash)
 }
 
 /// A role-bound reader may not retry a failed acquisition as an ordinary reader.

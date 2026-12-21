@@ -5288,6 +5288,434 @@ impl<E, A> policy::WaitSource<E, A> for Feed<E, A> {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn retained_receipts_bind_original_bytes_and_reject_the_first_invalid_input() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = ".chrono-harness/state/source";
+    let receipt = ".chrono-harness/state/receipt";
+    let bytes = b"a\0b\xff";
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    fs::write(root.join(path), bytes).unwrap();
+    let input = policy::retained_input(root, path, bytes, "bytes");
+    assert_eq!(
+        input,
+        json!({
+            "schema":"chrono-worktree-retained-input/v1","source_root":root,"path":path,
+            "format":"bytes","byte_length":4,"sha256":hex::encode(Sha256::digest(bytes))
+        })
+    );
+    assert_eq!(policy::state_bytes(root, path).unwrap(), bytes);
+    assert_eq!(policy::retained_bytes(root, &input).unwrap(), bytes);
+    let nested = serde_json::to_vec(&json!({"terminal_input":input})).unwrap();
+    fs::write(root.join(receipt), &nested).unwrap();
+    let reference = policy::retained_input(root, receipt, &nested, "receipt");
+    let report = json!({"prior_report":{"input":reference},"drain":[{"input":reference}]});
+    policy::verify_inputs(root, &report).unwrap();
+    let mismatch = "original lifecycle receipt changed: retained input mismatch";
+    for changed in [&b"a\0c\xff"[..], &b"a"[..]] {
+        fs::write(root.join(path), changed).unwrap();
+        assert_eq!(policy::verify_inputs(root, &report).unwrap_err(), mismatch);
+        assert_eq!(fs::read(root.join(path)).unwrap(), changed);
+    }
+    fs::remove_file(root.join(path)).unwrap();
+    let missing = fs::read(root.join(path)).unwrap_err().to_string();
+    assert_eq!(policy::verify_inputs(root, &report).unwrap_err(), missing);
+    for key in ["schema", "source_root", "format"] {
+        let mut bad = input.clone();
+        bad[key] = json!("foreign");
+        assert_eq!(
+            policy::retained_bytes(root, &bad).unwrap_err(),
+            "invalid retained lifecycle input binding"
+        );
+    }
+    let mut extra = input.clone();
+    extra["unexpected"] = json!(true);
+    assert!(
+        policy::retained_bytes(root, &extra)
+            .unwrap_err()
+            .starts_with("invalid retained lifecycle input:")
+    );
+    let malformed = json!({"terminal_input":extra,"migration_inputs":[{"input":false}],"drain":[{"input":false}]});
+    assert!(
+        policy::verify_inputs(root, &malformed)
+            .unwrap_err()
+            .starts_with("invalid retained lifecycle input at /terminal_input:")
+    );
+    symlink(root.join(receipt), root.join(path)).unwrap();
+    assert!(
+        policy::state_bytes(root, path)
+            .unwrap_err()
+            .starts_with("symlink path is not allowed:")
+    );
+    assert_eq!(fs::read(root.join(receipt)).unwrap(), nested);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
+    use policy::{ExpectedResult, observe_rebind_result, observe_result};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let intent = ".chrono-harness/state/intent";
+    let result = ".chrono-harness/state/result";
+    let descriptor = json!({
+        "source_root":root,"source_commit":"commit","config_path":"config","config_sha256":"hash",
+        "registry_digest":"registry","report_path":result,"lock_reason":"lock","destination":"destination",
+        "branch_ref":"branch","head":"head","index_tree":"tree"
+    });
+    let bytes = serde_json::to_vec(&descriptor).unwrap();
+    fs::write(root.join(intent), &bytes).unwrap();
+    let absent = ExpectedResult::Absent {};
+    let mut report = json!({});
+    let initial = observe_result(
+        root,
+        intent,
+        bytes.clone(),
+        descriptor.clone(),
+        result,
+        &absent,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(
+        report,
+        json!({"original_outcome":"unknown","prior_result":{"path":result,"presence":"absent"}})
+    );
+    initial.stable().unwrap();
+    let mut prior = descriptor.clone();
+    prior["schema"] = json!("chrono-worktree-report/v1");
+    prior["operation"] = json!("rebind");
+    prior["status"] = json!("failed");
+    let raw = serde_json::to_vec(&prior).unwrap();
+    fs::write(root.join(result), &raw).unwrap();
+    assert!(initial.stable().is_err());
+    for bad in [
+        absent,
+        ExpectedResult::Present {
+            sha256: "wrong".into(),
+        },
+    ] {
+        let mut untouched = json!({});
+        assert_eq!(
+            observe_rebind_result(
+                root,
+                intent,
+                bytes.clone(),
+                descriptor.clone(),
+                result,
+                &bad,
+                &mut untouched
+            )
+            .err()
+            .unwrap(),
+            "original result presence or digest mismatch"
+        );
+        assert_eq!(untouched, json!({}));
+    }
+    let expected = ExpectedResult::Present {
+        sha256: hex::encode(Sha256::digest(&raw)),
+    };
+    let mut ordinary = json!({});
+    assert_eq!(
+        observe_result(
+            root,
+            intent,
+            bytes.clone(),
+            descriptor.clone(),
+            result,
+            &expected,
+            &mut ordinary
+        )
+        .err()
+        .unwrap(),
+        "original result declares a terminal outcome; use its ordinary maintenance contract"
+    );
+    assert_eq!(ordinary["prior_result"]["input_bytes"], json!(raw));
+    assert!(ordinary.get("original_outcome").is_none());
+    for key in descriptor.as_object().unwrap().keys() {
+        let mut wrong = descriptor.clone();
+        wrong[key.as_str()] = json!("changed");
+        let mut rejected = json!({});
+        assert_eq!(
+            observe_rebind_result(
+                root,
+                intent,
+                bytes.clone(),
+                wrong,
+                result,
+                &expected,
+                &mut rejected
+            )
+            .err()
+            .unwrap(),
+            "original failed rebind differs from retained intent"
+        );
+        assert!(rejected.get("original_outcome").is_none());
+    }
+    let evidence = observe_rebind_result(
+        root,
+        intent,
+        bytes.clone(),
+        descriptor,
+        result,
+        &expected,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(report["original_outcome"], "failed");
+    evidence.stable().unwrap();
+    fs::write(root.join(result), b"changed").unwrap();
+    assert_eq!(
+        evidence.stable().unwrap_err(),
+        "interrupted-operation evidence changed during recovery"
+    );
+    assert_eq!(fs::read(root.join(intent)).unwrap(), bytes);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs() {
+    use serde_json::{Value, json};
+    use std::{env, path::Path, process::Command};
+    const CHILD: &str =
+        "retention_session_binds_publication_and_stops_before_unacknowledged_handoffs";
+    let Some(home) = env::var_os("CHRONO_RETENTION_TEST_HOME") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        symlink(
+            env!("CARGO_BIN_EXE_mock-worktree-child"),
+            bin.join("chrono-harness"),
+        )
+        .unwrap();
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--nocapture"])
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .env("CHRONO_RETENTION_TEST_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+            "{}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(home.join("exchanges-complete")).unwrap(),
+            b"joined"
+        );
+        return;
+    };
+    let root = Path::new(&home);
+    assert_eq!(Path::new(&env::var_os("PATH").unwrap()), root.join("bin"));
+    assert_eq!(
+        fs::read_link(root.join("bin/chrono-harness")).unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_mock-worktree-child"))
+    );
+    let producer = "lifecycle-original";
+    let path = ".chrono-harness/state/report";
+    let role = "recovery:report";
+    let used = ".chrono-harness/state/used";
+    let cache = ".chrono-harness/state/cache";
+    let input = ".chrono-harness/state/input";
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let usage = serde_json::to_vec(
+        &json!({"schema":"chrono-worktree-managed-use-result/v1","report_path":path}),
+    )
+    .unwrap();
+    let release =
+        serde_json::to_vec(&json!({"schema":"chrono-main-cache-release/v1","report_path":path}))
+            .unwrap();
+    fs::write(root.join(used), &usage).unwrap();
+    fs::write(root.join(cache), &release).unwrap();
+    fs::write(root.join(input), b"abc").unwrap();
+    let report = json!({"report_path":path,
+        "managed_use_receipt":{"path":used,"sha256":hex::encode(Sha256::digest(&usage))},
+        "main_cache_release":{"path":cache,"sha256":hex::encode(Sha256::digest(&release))}
+    });
+    policy::bind_report_inputs(root, &report).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let ok = json!({"Ok":null});
+    let fact = |f: Value| json!({"operation":"inventory","fact":f});
+    let publish = |action: Value| json!({"operation":"publication","action":action});
+    let create = publish(
+        json!({"kind":"create-referenced","path":path,"producer":producer,
+        "reference":role,"outcome":{"status":"pending"}}),
+    );
+    let accept = json!({"operation":"accepts","producer":producer,"path":path});
+    let read = |p: &str| publish(json!({"kind":"read","path":p,"consumer":null}));
+    let release_read = |n: u64| publish(json!({"kind":"release-read","token":n}));
+    let forward = json!({"operation":"dependencies","path":path,"originals":[cache,used]});
+    let reverse = |p: &str| json!({"operation":"dependencies","path":p,"originals":[path]});
+    let exchanges = vec![
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (
+            fact(json!({"action":"references","role":role,"paths":[used,cache]})),
+            ok.clone(),
+        ),
+        (
+            fact(json!({"action":"references","role":role,"paths":[used],"prune":true})),
+            json!({"Err":"cannot prune"}),
+        ),
+        (
+            fact(json!({"action":"published","path":input,"sha256":"digest","length":3})),
+            json!({"Ok":false}),
+        ),
+        (
+            fact(json!({"action":"status","producer":producer,"path":path})),
+            json!({"Ok":{"status":"saved"}}),
+        ),
+        (accept.clone(), json!({"Ok":true})),
+        (accept.clone(), json!({"Ok":false})),
+        (accept, json!({"Ok":"not a boolean"})),
+        (
+            publish(json!({"kind":"retain-diagnostic","path":path})),
+            ok.clone(),
+        ),
+        (create.clone(), json!({"Err":"creation denied"})),
+        (create.clone(), ok.clone()),
+        (
+            publish(json!({"kind":"scope","path":path,"inputs":false})),
+            json!({"Ok":4}),
+        ),
+        (publish(json!({"kind":"end-scope","token":4})), ok.clone()),
+        (
+            publish(json!({"kind":"scope","path":path,"inputs":true})),
+            json!({"Ok":5}),
+        ),
+        (publish(json!({"kind":"end-scope","token":5})), ok.clone()),
+        (
+            publish(json!({"kind":"check-length","path":path,"length":17})),
+            json!({"Err":"limit"}),
+        ),
+        (
+            publish(json!({"kind":"protect-consumer","path":path,"consumer":role})),
+            json!({"Ok":{"reader":6}}),
+        ),
+        (
+            publish(json!({"kind":"complete","path":path,"outcome":{"status":"failed"}})),
+            json!({"Err":"complete failed"}),
+        ),
+        (create, ok.clone()),
+        (publish(json!({"kind":"close","path":path})), ok.clone()),
+        (
+            publish(json!({"kind":"reference-held","slot":"current","path":path,"inputs":[input]})),
+            json!({"Ok":7}),
+        ),
+        (release_read(7), ok.clone()),
+        (
+            publish(json!({"kind":"read","path":input,"consumer":role})),
+            json!({"Err":"reader refused"}),
+        ),
+        (
+            publish(json!({"kind":"read","path":input,"consumer":role})),
+            json!({"Ok":8}),
+        ),
+        (release_read(8), ok.clone()),
+        (forward.clone(), json!({"Err":"forward denied"})),
+        (forward.clone(), ok.clone()),
+        (read(used), json!({"Ok":9})),
+        (release_read(9), ok.clone()),
+        (forward.clone(), ok.clone()),
+        (read(used), ok.clone()),
+        (reverse(used), json!({"Err":"reverse denied"})),
+        (forward, ok.clone()),
+        (read(used), ok.clone()),
+        (reverse(used), ok.clone()),
+        (read(cache), ok.clone()),
+        (reverse(cache), ok),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    let owner = policy::RetentionInventory::adopted(root).unwrap().unwrap();
+    owner
+        .reference_paths(role, &[used.into(), cache.into()])
+        .unwrap();
+    assert_eq!(
+        owner
+            .prune_reference_paths(role, &[used.into()])
+            .unwrap_err(),
+        "cannot prune"
+    );
+    assert!(!owner.published_original(input, "digest", 3).unwrap());
+    assert_eq!(
+        owner.producer_status(producer, path).unwrap(),
+        json!({"status":"saved"})
+    );
+    assert!(owner.accepts(producer, path).unwrap());
+    assert!(!owner.accepts(producer, path).unwrap());
+    assert!(owner.accepts(producer, path).is_err());
+    owner.retain_diagnostic_path(path).unwrap();
+    let begin = || owner.create_referenced(producer, path, role, json!({"status":"pending"}));
+    assert_eq!(begin().err().unwrap(), "creation denied");
+    let publication = begin().unwrap();
+    drop(
+        policy::published_output_scope(&publication)
+            .unwrap()
+            .unwrap(),
+    );
+    drop(
+        policy::publication_read_scope(&publication)
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(publication.check_length(17).unwrap_err(), "limit");
+    assert_eq!(
+        publication.protect_consumer(role).unwrap(),
+        json!({"reader":6})
+    );
+    assert_eq!(
+        publication
+            .complete(json!({"status":"failed"}))
+            .unwrap_err(),
+        "complete failed"
+    );
+    drop(begin().unwrap());
+    drop(
+        policy::reference_report(root, "current", path, &[input.into()])
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        policy::state_bytes_for_consumer(root, input, Some(role)).unwrap_err(),
+        "reader refused"
+    );
+    assert_eq!(
+        policy::state_bytes_for_consumer(root, input, Some(role)).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        policy::bind_report_inputs(root, &report).unwrap_err(),
+        "forward denied"
+    );
+    let mut bad = report.clone();
+    bad["managed_use_receipt"]["sha256"] = json!("changed");
+    assert_eq!(
+        policy::bind_report_inputs(root, &bad).unwrap_err(),
+        "pending report handoff original changed"
+    );
+    assert_eq!(
+        policy::bind_report_inputs(root, &report).unwrap_err(),
+        "reverse denied"
+    );
+    policy::bind_report_inputs(root, &report).unwrap();
+    drop(owner);
+    assert_eq!(fs::read(root.join(used)).unwrap(), usage);
+    assert_eq!(fs::read(root.join(cache)).unwrap(), release);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn checkout_leases_bind_raw_paths_and_release_the_coordinator_on_error() {
     use policy::{AllocationPolicy, Lease};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
