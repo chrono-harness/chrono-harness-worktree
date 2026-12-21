@@ -7144,6 +7144,232 @@ fn idle_observes_in_place_writes_below_an_old_directory_without_following_links(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn request_acknowledgement_requires_complete_verification_and_deletion() {
+    use policy::{event_candidate, event_identity, event_name, event_pass, finish_events};
+    use std::cell::RefCell;
+    assert!(event_name(b"ABCDEF1234567890abcdef0123456789"));
+    for bytes in [&[b'0'; 31][..], &[b'0'; 33], &[b'G'; 32], &[0xff; 32]] {
+        assert!(!event_name(bytes));
+    }
+    assert!(event_candidate(true, 0, 1));
+    assert!(!event_candidate(false, 0, 1));
+    assert!(!event_candidate(true, 1, 1));
+    assert!(!event_candidate(true, 0, 2));
+    for (dev, ino, file, len) in [
+        (2, 7, true, 0),
+        (1, 8, true, 0),
+        (1, 7, false, 0),
+        (1, 7, true, 1),
+    ] {
+        assert_eq!(
+            event_identity(1, 7, dev, ino, file, len),
+            Err("queued event identity changed".into())
+        );
+    }
+    let attempt = |fail: &str| {
+        let log = RefCell::new(Vec::new());
+        let entries = [1u64, 2, 3];
+        let result = finish_events(
+            fail != "round",
+            entries.len(),
+            |count| {
+                log.borrow_mut().push(count as i32);
+                if (count == 0 && fail == "start") || (count > 0 && fail == "end") {
+                    Err("status".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                event_pass(&entries, |&i| {
+                    log.borrow_mut().push(10 + i as i32);
+                    let observed = if fail == "identity" && i == 2 { 4 } else { i };
+                    event_identity(1, i, 1, observed, true, 0)
+                })
+            },
+            || {
+                event_pass(&entries, |&i| {
+                    log.borrow_mut().push(20 + i as i32);
+                    if fail == "unlink" && i == 2 {
+                        Err("unlink".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        );
+        (result, log.into_inner())
+    };
+    assert_eq!(attempt("round"), (Ok(0), vec![0]));
+    assert_eq!(attempt("start"), (Err("status".into()), vec![0]));
+    assert_eq!(
+        attempt("identity"),
+        (Err("queued event identity changed".into()), vec![0, 11, 12])
+    );
+    assert_eq!(
+        attempt("unlink"),
+        (Err("unlink".into()), vec![0, 11, 12, 13, 21, 22])
+    );
+    assert_eq!(
+        attempt("end"),
+        (Err("status".into()), vec![0, 11, 12, 13, 21, 22, 23, 3])
+    );
+    assert_eq!(attempt("none"), (Ok(3), vec![0, 11, 12, 13, 21, 22, 23, 3]));
+    assert_eq!(
+        finish_events(
+            true,
+            0,
+            |n| {
+                assert_eq!(n, 0);
+                Ok(())
+            },
+            || panic!(),
+            || panic!()
+        ),
+        Ok(0)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_workers_consume_requests_after_a_stable_round() {
+    use policy::{
+        Selection, cleanup_modes, cleanup_request, complete_round, open_queue, round_items,
+    };
+    let args = ["host-maintenance", "--host-root", "/primary"].map(String::from);
+    let (op, root, selection, base) = cleanup_request(&args).unwrap();
+    assert_eq!((root, base), ("/primary", Some("HEAD")));
+    assert_eq!(cleanup_modes(op, selection, 21600), (true, false, false, 0));
+    assert_eq!(
+        cleanup_modes("clean-lanes", Selection::Expired, 21600),
+        (false, false, false, 21600)
+    );
+    assert_eq!(
+        cleanup_modes("preview-expired", Selection::Expired, 21600),
+        (false, false, true, 0)
+    );
+    assert_eq!(
+        cleanup_modes("remove-named", Selection::Names("x"), 21600),
+        (false, true, false, 0)
+    );
+    assert!(cleanup_request(&args[..2]).is_err());
+    assert_eq!(open_queue(false, || panic!()), Ok(None::<u8>));
+    let queue = open_queue(true, || Ok(5)).unwrap();
+    assert_eq!(
+        complete_round(None::<u8>, 0, || panic!(), |_, _| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        complete_round(queue, 0, || Err("lease".into()), |_, _| panic!()),
+        Err("lease".into())
+    );
+    for (explicit, fail, expected) in [(true, true, 74), (true, false, 73), (false, false, 0)] {
+        let (items, code) = round_items(10, 3, explicit, |state, i| {
+            (state + i, (state, i), i != 1, fail && i == 1)
+        });
+        assert_eq!(items, [(10, 0), (10, 1), (11, 2)]);
+        assert_eq!(code, expected);
+        assert_eq!(
+            complete_round(
+                queue,
+                code,
+                || Ok(()),
+                |n, success| {
+                    assert_eq!(success, expected == 0);
+                    Ok(if success { n } else { 0 })
+                }
+            ),
+            Ok(Some(if expected == 0 { 5 } else { 0 }))
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn named_batch_keeps_the_first_refusal_and_all_observations() {
+    use policy::{name_batch, name_outcome};
+    assert_eq!(
+        name_batch(0, |_| panic!()),
+        (Err::<Vec<usize>, _>(64), Vec::<usize>::new())
+    );
+    assert_eq!(
+        name_batch(2, |i| (Ok(i + 1), i)),
+        (Ok(vec![1, 2]), vec![0, 1])
+    );
+    let observed = [
+        (1, false, false),
+        (2, false, false),
+        (0, false, false),
+        (1, true, true),
+        (1, false, true),
+    ];
+    let (targets, items) = name_batch(observed.len(), |i| {
+        let (count, main, caller) = observed[i];
+        let (code, _, reason) = name_outcome(count, main, caller);
+        ((code == 0).then_some(i).ok_or(code), (code, reason))
+    });
+    assert_eq!(targets, Err(66));
+    assert_eq!(
+        items.iter().map(|item| item.0).collect::<Vec<_>>(),
+        [0, 66, 65, 67, 67]
+    );
+    assert_eq!(items[3].1, "the main checkout cannot be removed");
+    assert_eq!(items[4].1, "the invoking checkout cannot be removed");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cleanup_rechecks_identity_before_resolving_or_writing() {
+    use policy::{
+        bare_directories, bare_fields, check_retained, cleanup_policy, physical_directory,
+        prepare_retained, saved_ancestry,
+    };
+    assert_eq!(
+        bare_fields(&["true", "/main", "/metadata"]),
+        Ok(("/main", "/metadata"))
+    );
+    assert!(bare_fields(&["true", "/main"]).is_err());
+    assert!(bare_fields(&["false", "/main", "/metadata"]).is_err());
+    assert!(bare_directories::<u8, _>(false, true, || panic!()).is_err());
+    assert!(bare_directories(true, true, || Ok((1, false))).is_err());
+    assert_eq!(
+        cleanup_policy(b"v2", b"v1", Some("main"), |_| panic!()),
+        Err("cleanup checkout or committed policy changed".into())
+    );
+    assert_eq!(cleanup_policy(b"v1", b"v1", None, |_| panic!()), Ok(()));
+    assert_eq!(
+        cleanup_policy(b"v1", b"v1", Some("main"), |b| Err(b.into())),
+        Err("main".into())
+    );
+    assert_eq!(saved_ancestry(Some("old"), "head", || panic!()), Ok(false));
+    for (code, expected) in [
+        (0, Ok(true)),
+        (1, Ok(false)),
+        (
+            128,
+            Err("cannot verify saved allocation ancestry: bad".into()),
+        ),
+    ] {
+        assert_eq!(
+            saved_ancestry(Some("head"), "head", || Ok((code, "bad".into()))),
+            expected
+        );
+    }
+    assert_eq!(physical_directory(true, 3, 7), Ok((3, 7)));
+    assert!(physical_directory(false, 3, 7).is_err());
+    assert_eq!(prepare_retained(0, || panic!()), Ok(()));
+    assert_eq!(
+        prepare_retained(1, || Err("conflict".into())),
+        Err("conflict".into())
+    );
+    assert!(prepare_retained(128, || panic!()).is_err());
+    assert!(check_retained(0, "head", || panic!()).is_err());
+    assert!(check_retained(1, "head", || Ok("other".into())).is_err());
+    assert_eq!(check_retained(1, "head", || Ok("head".into())), Ok(()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn exact_removal_never_falls_back_to_another_directory_or_commit() {
     use chrono_worktree::select_exact;
     use std::collections::BTreeMap;
@@ -10795,6 +11021,14 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     );
     assert_eq!(observed(&old)["pending"], 4);
     fs::remove_file(mismatch).unwrap();
+    let nonempty = requests.join("1".repeat(32));
+    let linked = requests.join("2".repeat(32));
+    let alias = requests.join("3".repeat(32));
+    let link_source = root.join("request-link-source");
+    fs::write(&nonempty, b"keep").unwrap();
+    fs::write(&link_source, []).unwrap();
+    fs::hard_link(&link_source, &linked).unwrap();
+    std::os::unix::fs::symlink(&link_source, &alias).unwrap();
     let sweep = summary(&old);
     assert_eq!(sweep["status"], "succeeded");
     assert_eq!(sweep["requests_consumed"], 3);
@@ -10802,6 +11036,13 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     let status: Value =
         serde_json::from_slice(&fs::read(main.join(".git/host/status.json")).unwrap()).unwrap();
     assert_eq!(status["requests_consumed"], 3);
+    assert_eq!(fs::read(&nonempty).unwrap(), b"keep");
+    assert_eq!(fs::read_link(&alias).unwrap(), link_source);
+    assert!(linked.is_file());
+    assert_eq!(observed(&main)["pending"], 4);
+    for entry in [nonempty, alias, linked, link_source] {
+        fs::remove_file(entry).unwrap();
+    }
     let snapshot = observed(&main);
     assert_eq!(snapshot["last_run"], status);
     assert_eq!(snapshot["pending"], 1);

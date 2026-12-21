@@ -479,7 +479,12 @@ pub use publication::{
 mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::host_cleanup::{allocation_queue, host_argument, request_id, submit_request};
+pub use crate::host_cleanup::{
+    Selection, allocation_queue, bare_directories, bare_fields, check_retained, cleanup_modes,
+    cleanup_policy, cleanup_request, complete_round, event_candidate, event_identity, event_name,
+    event_pass, finish_events, host_argument, name_batch, name_outcome, open_queue,
+    physical_directory, prepare_retained, request_id, round_items, saved_ancestry, submit_request,
+};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_service::enroll;
