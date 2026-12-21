@@ -10263,6 +10263,180 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn start_registration_requires_both_owners_and_keeps_the_first_failure() {
+    use serde_json::json;
+    let config = json!({"artifacts":[{"tracked":true,"path":"tracked/"},{"tracked":false,"path":"reports/"}]});
+    let map = json!({"files":[{"path":"policy"}]});
+    let check = |name, dir| policy::registered_policy_inputs(&config, &map, name, dir);
+    check("policy", "reports/start/").unwrap();
+    assert_eq!(
+        check("different", "tracked/").unwrap_err(),
+        "worktree configuration is not explicitly registered in FILEMAP"
+    );
+    for path in ["tracked/", "reports-other/"] {
+        assert_eq!(
+            check("policy", path).unwrap_err(),
+            "worktree report directory lacks a registered untracked artifact owner"
+        );
+    }
+    let malformed = json!({"artifacts":[{"path":"reports/"},{"tracked":false}]});
+    assert!(policy::registered_policy_inputs(&malformed, &map, "policy", "reports/").is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn initialization_rejects_bad_arguments_before_reading_the_host() {
+    for tail in [
+        vec!["--path", "p", "--", ""],
+        vec!["--path", "", "--", "child"],
+        vec!["--path", "p", "--refusal-file", "", "--", "child"],
+        vec!["--path", "p", "--refusal-file", "r", "--"],
+        vec!["--path", "p", "child"],
+    ] {
+        let mut args = vec!["with-initialization-lease", "--host-root", "unavailable"];
+        args.extend(tail);
+        let result = chrono_worktree::run(&args.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(result.exit_code, 64);
+        assert!(result.stdout.is_empty());
+        assert!(
+            result
+                .stderr
+                .starts_with("expected with-initialization-lease")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn creation_keeps_the_first_error_and_only_recovers_inventory_publication() {
+    assert_eq!(
+        policy::write_report(Ok(1), Ok, |_| Err("sync".into()), |_| panic!()),
+        Err("sync".into())
+    );
+    assert_eq!(
+        policy::prepare_report::<(), _, _>(Some("spawn".into()), 1, |_| panic!(), || panic!()),
+        Err("spawn".into())
+    );
+    assert_eq!(
+        policy::prepare_report::<(), _, _>(None, 7, |n| n.to_string(), || panic!()),
+        Err("7".into())
+    );
+    assert_eq!(
+        policy::publication_result("maintain", true, "save".into(), Some),
+        Ok(Some("save".into()))
+    );
+    assert_eq!(
+        policy::publication_result::<(), _>("start", true, "save".into(), |_| panic!()),
+        Err("save".into())
+    );
+    assert_eq!(
+        policy::after_intent::<(), _>(Err("intent".into()), || panic!()),
+        Err("intent".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn allocation_checks_source_before_loading_config_and_lease_before_launch() {
+    assert!(policy::allocation_source(false, || panic!()).is_err());
+    assert!(policy::allocation_source(true, || Ok(false)).is_err());
+    assert_eq!(
+        policy::allocation_source(true, || Err("read".into())),
+        Err("read".into())
+    );
+    assert_eq!(
+        policy::request_mode("resume-registered", "first-registered"),
+        (true, false, false, true)
+    );
+    assert_eq!(
+        policy::request_mode("resume-prepared", "first-registered"),
+        (true, true, false, false)
+    );
+    assert_eq!(
+        policy::contributor_command(true, true, false),
+        Some(("--preparation", 1800))
+    );
+    assert_eq!(
+        policy::contributor_command(true, false, false),
+        Some(("--resume-check", 120))
+    );
+    assert_eq!(policy::contributor_command(false, false, false), None);
+    for key in ["", "abc.", "a_b", "\u{e9}", "/"] {
+        assert!(!policy::valid_stale_key(key.as_bytes()));
+    }
+    assert!(policy::valid_stale_key(b"Az-09"));
+    assert_eq!(
+        policy::acquire_pair(false, || panic!(), || Ok(None::<u8>), || panic!()),
+        Err("host maintenance is busy".into())
+    );
+    assert_eq!(
+        policy::acquire_pair(true, || Ok(1), || panic!(), || Ok(None)),
+        Err("checkout initialization is busy".into())
+    );
+    assert_eq!(
+        policy::acquire_pair(true, || Ok(1), || panic!(), || Ok(Some(2))),
+        Ok((1, 2))
+    );
+    assert!(policy::initialized::<(), _>(false, || panic!()).is_err());
+    assert_eq!(
+        policy::lease_result(Ok(73), Some("file"), |_, _| panic!()),
+        (73, None)
+    );
+    assert_eq!(
+        policy::lease_result(Err("busy".into()), Some("file"), |f, e| {
+            assert_eq!((f, e.as_str()), ("file", "busy"));
+            Err("exists".into())
+        }),
+        (73, Some(("busy".into(), Some("exists".into()))))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn preparation_keeps_pending_state_on_failures_and_refuses_a_changed_attachment() {
+    assert_eq!(policy::preparation_result(false, 78, false), Ok(false));
+    assert!(policy::preparation_result(true, 78, true).is_err());
+    assert!(policy::preparation_result(false, 0, false).is_err());
+    assert_eq!(policy::preparation_result(false, 0, true), Ok(true));
+    assert_eq!(
+        policy::validate_preparation::<()>(None, false, "declined"),
+        Ok(None)
+    );
+    assert_eq!(
+        policy::validate_preparation::<()>(None, true, "declined"),
+        Err("declined")
+    );
+    assert_eq!(policy::owned_resume(false, true, || panic!()), Ok(false));
+    assert!(policy::pending_retry(Ok(false), || panic!()).is_err());
+    assert!(policy::pending_retry(Ok(true), || Ok(false)).is_err());
+    assert_eq!(policy::pending_retry(Ok(true), || Ok(true)), Ok(true));
+    assert_eq!(
+        policy::pending_retry(Err((true, "missing".into())), || panic!()),
+        Ok(false)
+    );
+    policy::prepare_step(false, false, || panic!()).unwrap();
+    let failed = policy::prepare_step(true, false, || Err("prepare".into()));
+    assert_eq!(
+        policy::complete_preparation(failed, true, || panic!()),
+        Err("prepare".into())
+    );
+    assert_eq!(
+        policy::complete_preparation(Ok(()), true, || Err("unlink".into())),
+        Err("unlink".into())
+    );
+    assert!(!policy::prepared_identity(true, true, false, true, true));
+    assert_eq!(
+        policy::release_reservation(|| Ok(()), || Err("lost".into()), || panic!(), || panic!()),
+        Err("lost".into())
+    );
+    assert_eq!(
+        policy::release_reservation(|| Ok(()), || Ok(()), || Err("changed".into()), || panic!()),
+        Err("changed".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn initialization_child_shares_the_physical_checkout_lease() {
     use allocation_fixture::Host;
     use serde_json::json;

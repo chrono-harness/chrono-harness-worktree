@@ -4,6 +4,388 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+pub fn owned_resume<F>(prepared:bool,file:bool,read:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires prepared && file ==> read.requires(()),
+    ensures if prepared && file {read.ensures((),out)} else {out==Ok::<bool,String>(false)},
+{ if prepared && file {read()} else {Ok(false)} }
+
+pub fn validate_preparation<T>(fields:Option<T>,retained:bool,reason:&'static str)
+    -> (out:Result<Option<T>,&'static str>)
+    ensures if fields.is_none() && retained {out==Err::<Option<T>,&str>(reason)}
+        else {out==Ok::<Option<T>,&str>(fields)},
+{
+    if fields.is_none() && retained { Err(reason) } else { Ok(fields) }
+}
+
+
+fn preparation_source<'a,T>(prepared_resume:bool,resume:Option<T>,fresh:Option<T>,base:&'a str,reference:&'a str)
+    -> (out:(Option<T>,&'a str))
+    ensures out.0==if prepared_resume {resume} else {fresh},
+        out.1==if reference@==""@ {base} else {reference},
+{
+    (if prepared_resume {resume} else {fresh},if reference=="" {base} else {reference})
+}
+
+fn reserve_retry(fresh:bool,coordinator:bool) -> (ok:bool)
+    ensures ok==(fresh && coordinator),
+{ fresh && coordinator }
+
+fn create_pending<F>(outcome:&str,write:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires outcome@!="reused"@ ==> write.requires(()),
+    ensures if outcome@=="reused"@ {out.is_ok()} else {write.ensures((),out)},
+{
+    if outcome=="reused" {Ok(())} else {write()}
+}
+
+pub fn complete_preparation<F>(prepared:Result<(),String>,retry:bool,remove:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires prepared.is_ok() && retry ==> remove.requires(()),
+    ensures match prepared {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>if retry {remove.ensures((),out)} else {out.is_ok()},
+    },
+{
+    prepared?;
+    if retry { remove() } else { Ok(()) }
+}
+
+
+fn local_setting<T,F>(code:i32,stderr:String, read:F) -> (out:Result<Option<T>,String>)
+    where F:FnOnce()->T,
+    requires code==0 ==> read.requires(()),
+    ensures if code==0 {out.is_ok() && out->Ok_0.is_some() && read.ensures((),out->Ok_0->Some_0)}
+        else if code==1 {out==Ok::<Option<T>,String>(None)}
+        else {out==Err::<Option<T>,String>(stderr)},
+{
+    match code {0=>Ok(Some(read())),1=>Ok(None),_=>Err(stderr)}
+}
+
+fn registered_candidate<F>(locked:bool,prunable:bool,physical:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires !locked && !prunable ==> physical.requires(()),
+    ensures if locked || prunable { out==Ok::<bool,String>(false) } else {physical.ensures((),out)},
+{ if locked || prunable {Ok(false)} else {physical()} }
+
+fn registered_identity(common:bool,top:bool,head:bool,branch:bool) -> (ok:bool)
+    ensures ok==(common && top && head && branch),
+{ common && top && head && branch }
+
+fn may_reassign<F>(same:bool,pending:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires !same ==> pending.requires(()),
+    ensures if same {out.is_ok()} else {
+        (out.is_ok() && pending.ensures((),Ok(false))) ||
+        (out.is_err() && (pending.ensures((),Err(out->Err_0)) ||
+            (pending.ensures((),Ok(true)) && out->Err_0@=="previous lane initialization is incomplete"@)))
+    },
+{
+    if !same && pending()? {return Err("previous lane initialization is incomplete".to_string());}
+    Ok(())
+}
+
+fn registered_ancestry(selected:bool, status:i32) -> (out:Result<bool,bool>)
+    ensures if status==0 {out==Ok::<bool,bool>(true)}
+        else if selected && status==1 {out==Ok::<bool,bool>(false)}
+        else {out==Err::<bool,bool>(status==1)},
+{
+    if incompatible_resume(selected,status) {return Ok(false);}
+    if status==0 { Ok(true) } else { Err(status==1) }
+}
+
+pub fn preparation_result(failure:bool,code:i32,complete:bool) -> (out:Result<bool,()>)
+    ensures out==Ok::<bool,()>(false) <==> !failure && code==78,
+        out==Ok::<bool,()>(true) <==> !failure && code==0 && complete,
+        out.is_err() <==> failure || (code!=78 && (code!=0 || !complete)),
+{
+    if !failure && code==78 {return Ok(false);}
+    if failure || code!=0 || !complete {return Err(());}
+    Ok(true)
+}
+
+fn enabled_file(meta:Result<bool,(bool,String)>) -> (out:Result<bool,Option<String>>)
+    ensures match meta {
+        Ok(true)=>out==Ok::<bool,Option<String>>(true),
+        Ok(false)=>out==Err::<bool,Option<String>>(None),
+        Err((true,_))=>out==Ok::<bool,Option<String>>(false),
+        Err((false,e))=>out==Err::<bool,Option<String>>(Some(e)),
+    },
+{
+    match meta {Ok(true)=>Ok(true),Ok(false)=>Err(None),Err((true,_))=>Ok(false),Err((false,e))=>Err(Some(e))}
+}
+
+fn argument<T>(arg:&str,source:T,path:T,branch:T,literal:T) -> (out:T)
+    ensures out==if arg@=="{source}"@ {source} else if arg@=="{path}"@ {path}
+        else if arg@=="{branch}"@ {branch} else {literal},
+{
+    if arg=="{source}" {source} else if arg=="{path}" {path}
+    else if arg=="{branch}" {branch} else {literal}
+}
+
+fn executed(code:i32, failure:bool) -> (ok:bool)
+    ensures ok==(code==0 && !failure),
+{ code==0 && !failure }
+
+pub fn pending_retry<F>(meta:Result<bool,(bool,String)>,read:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires meta==Ok::<bool,(bool,String)>(true) ==> read.requires(()),
+    ensures match meta {
+        Err((missing,e))=>out==if missing {Ok(false)} else {Err(e)},
+        Ok(file)=>(file && out==Ok::<bool,String>(true) && read.ensures((),Ok(true))) ||
+            (out.is_err() && ((file && read.ensures((),Err(out->Err_0))) ||
+                ((!file || read.ensures((),Ok(false))) &&
+                    out->Err_0@=="incomplete initialization belongs to a different HEAD"@))),
+    },
+{
+    match meta {
+        Err((true,_))=>Ok(false), Err((false,e))=>Err(e),
+        Ok(file)=>{
+            if !file || !read()? {return Err("incomplete initialization belongs to a different HEAD".to_string());}
+            Ok(true)
+        },
+    }
+}
+
+pub fn prepare_step<F>(retry:bool,on_resume:bool,run:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires retry || on_resume ==> run.requires(()),
+    ensures if retry || on_resume {run.ensures((),out)} else {out.is_ok()},
+{ if retry || on_resume {run()} else {Ok(())} }
+
+pub fn prepared_identity(branch:bool,base:bool,metadata:bool,common:bool,top:bool) -> (ok:bool)
+    ensures ok==(branch && base && metadata && common && top),
+{ metadata && registered_identity(common,top,base,branch) }
+
+pub fn release_reservation<C,I,A,R>(coordinator:C,initialization:I,attachment:A,remove:R) -> (out:Result<(),String>)
+    where C:FnOnce()->Result<(),String>, I:FnOnce()->Result<(),String>,
+        A:FnOnce()->Result<(),String>, R:FnOnce()->Result<(),String>,
+    requires coordinator.requires(()), initialization.requires(()), attachment.requires(()), remove.requires(()),
+    ensures coordinator.ensures((),out) && out.is_err() ||
+        (coordinator.ensures((),Ok(())) && ((initialization.ensures((),out) && out.is_err()) ||
+            (initialization.ensures((),Ok(())) && ((attachment.ensures((),out) && out.is_err()) ||
+                (attachment.ensures((),Ok(())) && remove.ensures((),out)))))),
+{
+    coordinator()?;
+    initialization()?;
+    attachment()?;
+    remove()
+}
+
+
+
+pub fn request_mode(mode:&str, selection:&str) -> (out:(bool,bool,bool,bool))
+    ensures out.0==(mode@=="resume-registered"@ || mode@=="resume-prepared"@),
+        out.1==(mode@=="resume-prepared"@), out.2==(mode@=="create-prepared"@),
+        out.3==(mode@=="resume-registered"@ && selection@=="first-registered"@),
+{
+    let registered=mode=="resume-registered";
+    let prepared=mode=="resume-prepared";
+    (registered || prepared,prepared,mode=="create-prepared",registered && selection=="first-registered")
+}
+
+fn request_options(keys:bool, selection:&str, first:bool, disk:&str, name:&str, slash:bool, base:&str, dash:bool)
+    -> (ok:bool)
+    ensures ok==(keys && (selection@=="any"@ || selection@=="exact"@ || first) &&
+        (disk@=="0"@ || disk@=="1"@) && name@!=""@ && !slash && base@!=""@ && !dash),
+{
+    keys && (selection=="any" || selection=="exact" || first) &&
+        (disk=="0" || disk=="1") && name!="" && !slash && base!="" && !dash
+}
+
+pub fn contributor_command(resume:bool, prepared:bool, fresh:bool) -> (cmd:Option<(&'static str,u64)>)
+    ensures if resume || fresh {
+        cmd.is_some() && if prepared || fresh { cmd->Some_0==("--preparation",1800u64) }
+            else { cmd->Some_0==("--resume-check",120u64) }
+    } else { cmd.is_none() },
+{
+    if !resume && !fresh { None }
+    else if prepared || fresh { Some(("--preparation",1800)) }
+    else { Some(("--resume-check",120)) }
+}
+
+fn allow_policy(auto:bool, listed:bool, nested:bool, namespace:&str, compound:bool,
+    key:bool, reuse:u64, limit:u64, percent:u64) -> (ok:bool)
+    ensures ok==(!auto && listed && !nested && namespace@!=""@ && !compound &&
+        key && reuse<limit && percent<=100),
+{ !auto && listed && !nested && namespace!="" && !compound && key && reuse<limit && percent<=100 }
+
+fn unsupported_resume<F>(resume:bool,selection:&str,regular:F) -> (skip:bool)
+    where F:FnOnce()->bool,
+    requires resume && selection@=="exact"@ ==> regular.requires(()),
+    ensures if resume && selection@=="exact"@ { regular.ensures((),!skip) } else { !skip },
+{ resume && selection=="exact" && !regular() }
+
+pub fn allocation_source<F>(same:bool, config:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires same ==> config.requires(()),
+    ensures out.is_ok() ==> same && config.ensures((),Ok(true)),
+        out.is_err() ==> (same && config.ensures((),Err(out->Err_0))) ||
+            ((!same || config.ensures((),Ok(false))) &&
+                out->Err_0@=="allocation inputs differ from the invoking checkout"@),
+{
+    if !same || !config()? { return Err("allocation inputs differ from the invoking checkout".to_string()); }
+    Ok(())
+}
+
+fn maintenance_route<T>(resume:bool,fresh:bool,started:bool,notification:Option<T>) -> (route:(bool,Option<T>))
+    ensures route.0==((resume || fresh) && started),
+        route.1==if resume || fresh {None} else {notification},
+{
+    if resume || fresh { (started,None) } else { (false,notification) }
+}
+
+fn preflight(joined:bool, stderr:bool, stdout:bool, exit:i32) -> (out:Result<bool,&'static str>)
+    ensures if joined && stderr && stdout { out==Ok::<bool,&str>(exit==0) }
+        else {out==Err::<bool,&str>("incomplete Git observation during base preflight")},
+{
+    if !joined || !stderr || !stdout { return Err("incomplete Git observation during base preflight"); }
+    Ok(exit==0)
+}
+
+fn fetch_target<'a>(remote:&str, configured:&str, branch:&'a str) -> (out:Option<&'a str>)
+    ensures out==if remote@==configured@ {Some(branch)} else {None},
+{ if remote==configured {Some(branch)} else {None} }
+
+fn base_route(observe:bool, listed:bool) -> (route:(bool,bool))
+    ensures route.0==(listed && observe), route.1==(listed && !observe),
+{ (listed && observe,listed && !observe) }
+
+fn advertised_base(actual:&str, expected:&str) -> (out:Result<(),&'static str>)
+    ensures if actual@==expected@ {out.is_ok()} else {out==Err::<(),&str>("remote base requires refresh")},
+{ if actual==expected {Ok(())} else {Err("remote base requires refresh")} }
+
+
+fn maintenance_args(flag:&str, root:&str) -> (ok:bool)
+    ensures ok==(flag@=="--host-root"@ && root@!=""@),
+{ flag=="--host-root" && root!="" }
+
+fn refusal_arg(flag:&str, file:&str) -> (ok:bool)
+    ensures ok==(flag@=="--refusal-file"@ && file@!=""@),
+{ flag=="--refusal-file" && file!="" }
+
+fn initialization_args(host:&str, root:&str, key:&str, path:&str, separator:&str, program:&str) -> (ok:bool)
+    ensures ok==(host@=="--host-root"@ && root@!=""@ && key@=="--path"@ && path@!=""@ &&
+        separator@=="--"@ && program@!=""@),
+{ maintenance_args(host,root) && key=="--path" && path!="" && separator=="--" && program!="" }
+
+fn send_descriptor<F>(fits:bool, stable:F) -> (out:Result<u8,String>)
+    where F:FnOnce()->Result<usize,String>,
+    requires fits ==> stable.requires(()),
+    ensures if !fits { out.is_err() && out->Err_0@=="maintenance lease descriptor does not fit"@ }
+        else { (out==Ok::<u8,String>(0) && stable.ensures((),Ok(1))) ||
+            (out.is_err() && (stable.ensures((),Err(out->Err_0)) ||
+                (out->Err_0@=="incomplete maintenance lease transfer"@ &&
+                    exists|n:usize| n!=1 && stable.ensures((),Ok(n))))) },
+{
+    if !fits { return Err("maintenance lease descriptor does not fit".to_string()); }
+    if stable()? != 1 { return Err("incomplete maintenance lease transfer".to_string()); }
+    Ok(0)
+}
+
+pub fn lease_result<T,F>(result:Result<u8,String>, target:Option<T>, record:F)
+    -> (out:(u8,Option<(String,Option<String>)>))
+    where F:FnOnce(T,&String)->Result<(),String>,
+    requires result.is_err() && target.is_some() ==> record.requires((target->Some_0,&result->Err_0)),
+    ensures match result {
+        Ok(code)=>out==(code,None::<(String,Option<String>)>),
+        Err(e)=>out.0==73 && match target {
+            None=>out.1==Some((e,None::<String>)),
+            Some(t)=>exists|r:Result<(),String>| #[trigger] record.ensures((t,&e),r) &&
+                match r { Ok(())=>out.1.is_none(), Err(w)=>out.1==Some((e,Some(w))) },
+        },
+    },
+{
+    match result {
+        Ok(code)=>(code,None),
+        Err(e)=>match target {
+            None=>(73,Some((e,None))),
+            Some(t)=>{
+                let saved=record(t,&e);
+                assert(record.ensures((t,&e),saved));
+                match saved {
+                    Ok(())=>(73,None),
+                    Err(write)=>(73,Some((e,Some(write)))),
+                }
+            },
+        },
+    }
+}
+
+pub fn initialized<T,F>(valid:bool, child:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires valid ==> child.requires(()),
+    ensures if valid { child.ensures((),out) }
+        else { out.is_err() && out->Err_0@=="invalid checkout initialization lock owner or link count"@ },
+{
+    if !valid { return Err("invalid checkout initialization lock owner or link count".to_string()); }
+    child()
+}
+
+pub fn acquire_pair<T,W,C,I>(wait:bool, blocking:W, attempt:C, initialize:I) -> (out:Result<(T,T),String>)
+    where W:FnOnce()->Result<T,String>, C:FnOnce()->Result<Option<T>,String>, I:FnOnce()->Result<Option<T>,String>,
+    requires wait ==> blocking.requires(()), !wait ==> attempt.requires(()), initialize.requires(()),
+    ensures match out {
+        Ok((a,b))=>(if wait { blocking.ensures((),Ok(a)) } else { attempt.ensures((),Ok(Some(a))) }) &&
+            initialize.ensures((),Ok(Some(b))),
+        Err(e)=>(if wait { blocking.ensures((),Err(e)) } else { attempt.ensures((),Err(e)) ||
+                (attempt.ensures((),Ok(None)) && e@=="host maintenance is busy"@) }) ||
+            ((exists|a:T| if wait {blocking.ensures((),Ok(a))} else {attempt.ensures((),Ok(Some(a)))}) &&
+                (initialize.ensures((),Err(e)) || (initialize.ensures((),Ok(None)) && e@=="checkout initialization is busy"@))),
+    },
+{
+    let coordinator=if wait { blocking()? } else {
+        match attempt()? { Some(a)=>a, None=>return Err("host maintenance is busy".to_string()) }
+    };
+    proof {
+        assert(exists|a:T| if wait {blocking.ensures((),Ok(a))} else {attempt.ensures((),Ok(Some(a)))}) by {
+            assert(if wait {blocking.ensures((),Ok(coordinator))} else {attempt.ensures((),Ok(Some(coordinator)))});
+        }
+    }
+    match initialize()? {
+        Some(b)=>Ok((coordinator,b)),
+        None=>Err("checkout initialization is busy".to_string()),
+    }
+}
+
+fn dedicated_directory<T,F>(directory:Option<T>, common:T, equal:F) -> (out:Result<T,&'static str>)
+    where F:FnOnce(&T,&T)->bool,
+    requires directory.is_some() ==> equal.requires((&directory->Some_0,&common)),
+    ensures match directory {
+        None=>out==Err::<T,&str>("missing maintenance directory"),
+        Some(d)=>(out==Ok::<T,&str>(d) && equal.ensures((&d,&common),false)) ||
+            (out==Err::<T,&str>("host maintenance requires a dedicated state directory") && equal.ensures((&d,&common),true)),
+    },
+{
+    let Some(d)=directory else { return Err("missing maintenance directory"); };
+    if equal(&d,&common) { return Err("host maintenance requires a dedicated state directory"); }
+    Ok(d)
+}
+
+fn attribution<T,F>(count:usize, record:F) -> (out:Option<T>)
+    where F:FnOnce()->T,
+    requires count>0 ==> record.requires(()),
+    ensures if count==0 { out.is_none() } else { out.is_some() && record.ensures((),out->Some_0) },
+{ if count==0 { None } else { Some(record()) } }
+
+pub fn valid_stale_key(key:&[u8]) -> (valid:bool)
+    ensures valid==(key@.len()>0 && forall|i:int| 0<=i<key@.len()==>
+        (48<=key@[i]<=57 || 65<=key@[i]<=90 || 97<=key@[i]<=122 || key@[i]==45)),
+{
+    let mut i=0;
+    while i<key.len()
+        invariant i<=key.len(), forall|j:int| 0<=j<i==>
+            (48<=key@[j]<=57 || 65<=key@[j]<=90 || 97<=key@[j]<=122 || key@[j]==45),
+        decreases key.len()-i,
+    {
+        let b=key[i];
+        if !((48<=b && b<=57) || (65<=b && b<=90) || (97<=b && b<=122) || b==45) { return false; }
+        i+=1;
+    }
+    i>0
+}
+
 /// Allocation takes a live observation of HEAD age and a marker bound to the same HEAD.
 pub fn allocatable_head(same: bool, marked: bool, age: u64, reuse: u64, limit: u64) -> (accept: bool)
     ensures accept == ((reuse < limit) && (age <= limit) && (same || marked || (age > reuse))),
@@ -200,9 +582,10 @@ mod native {
     }
 
     /// Hand the kernel lease to the process that will select and prepare the checkout.
+    // verus-boundary 7e049f510f04b1f0eae99f1ff3fc6b2f243c1ce7617957dffa1f42fecc59fb0f Parse CLI fields with maintenance_args and render send_maintenance results as CLI exits.
     pub(crate) fn acquire_maintenance(args: &[String]) -> crate::CliOutput {
         let result = match args {
-            [option, root] if option == "--host-root" && !root.is_empty() => {
+            [option, root] if super::maintenance_args(option, root) => {
                 send_maintenance(Path::new(root))
             }
             _ => {
@@ -227,6 +610,7 @@ mod native {
         }
     }
 
+    // verus-boundary 5c1c84816beee35a4e802b070c275aab1034dbc180cf80a0247835c32dd8e795 Bind private lease metadata to transferable_maintenance_lock and send_descriptor to stable SCM_RIGHTS transmission.
     fn send_maintenance(root: &Path) -> Result<u8, String> {
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
         use std::{
@@ -255,23 +639,22 @@ mod native {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         let descriptors = [file.as_fd()];
-        if !control.push(SendAncillaryMessage::ScmRights(&descriptors)) {
-            return Err("maintenance lease descriptor does not fit".into());
-        }
-        lease.stable()?;
-        let count = sendmsg(
-            std::io::stdout(),
-            &[IoSlice::new(b"L")],
-            &mut control,
-            SendFlags::empty(),
+        super::send_descriptor(
+            control.push(SendAncillaryMessage::ScmRights(&descriptors)),
+            || {
+                lease.stable()?;
+                sendmsg(
+                    std::io::stdout(),
+                    &[IoSlice::new(b"L")],
+                    &mut control,
+                    SendFlags::empty(),
+                )
+                .map_err(|e| e.to_string())
+            },
         )
-        .map_err(|e| e.to_string())?;
-        if count != 1 {
-            return Err("incomplete maintenance lease transfer".into());
-        }
-        Ok(0)
     }
 
+    // verus-boundary 8580701d1c7d15d00d9bb0ea8a3f170bb49fc5743a10f7ec1d74db84ee39b824 Route parsed fields through refusal_arg and initialization_args. Use lease_result for the child status and exclusive refusal file write.
     pub(crate) fn initialization_command(args: &[String]) -> crate::CliOutput {
         let usage = "expected with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]";
         let failure = |exit_code, message: &str| crate::CliOutput {
@@ -283,52 +666,41 @@ mod native {
             return failure(64, usage);
         };
         let (refusal_file, child) = match rest {
-            [key, file, rest @ ..] if key == "--refusal-file" && !file.is_empty() => {
-                (Some(file), rest)
-            }
+            [key, file, rest @ ..] if super::refusal_arg(key, file) => (Some(file), rest),
             _ => (None, rest),
         };
         let [separator, program, child_args @ ..] = child else {
             return failure(64, usage);
         };
-        if host_key != "--host-root"
-            || path_key != "--path"
-            || separator != "--"
-            || root.is_empty()
-            || path.is_empty()
-            || program.is_empty()
-        {
+        if !super::initialization_args(host_key, root, path_key, path, separator, program) {
             return failure(64, usage);
         }
-        match run_initialization(Path::new(root), Path::new(path), program, child_args) {
-            Ok(exit_code) => crate::CliOutput {
+        // Only lease errors write a new refusal. Child exit 73 is passed through.
+        let (exit_code, diagnostic) = super::lease_result(
+            run_initialization(Path::new(root), Path::new(path), program, child_args),
+            refusal_file,
+            |file, reason| {
+                use std::io::Write;
+                std::fs::File::create_new(file)
+                    .and_then(|mut output| output.write_all(reason.as_bytes()))
+                    .map_err(|e| e.to_string())
+            },
+        );
+        match diagnostic {
+            None => crate::CliOutput {
                 exit_code,
                 stdout: String::new(),
                 stderr: String::new(),
             },
-            Err(reason) => {
-                let Some(file) = refusal_file else {
-                    return failure(73, &reason);
-                };
-                // Only the lease owner can distinguish a refusal from a child that exits 73.
-                // A new file inside the caller's private directory belongs to this invocation.
-                use std::io::Write;
-                match std::fs::File::create_new(file)
-                    .and_then(|mut output| output.write_all(reason.as_bytes()))
-                {
-                    Ok(()) => crate::CliOutput {
-                        exit_code: 73,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    },
-                    Err(error) => {
-                        failure(73, &format!("{reason}\ncould not record refusal: {error}"))
-                    }
-                }
-            }
+            Some((reason, None)) => failure(exit_code, &reason),
+            Some((reason, Some(error))) => failure(
+                exit_code,
+                &format!("{reason}\ncould not record refusal: {error}"),
+            ),
         }
     }
 
+    // verus-boundary 6c69524b70173b6b9c2b85a709c7b1b2af5e581d7f7c34598e3699e8322cf6c2 Pass physical lease metadata through transferable_maintenance_lock and initialized before invoking the OS child. Recheck stability before converting Unix status.
     fn run_initialization(
         root: &Path,
         path: &Path,
@@ -347,18 +719,26 @@ mod native {
             .initialization_lease(&common, &checkout)?
             .ok_or("checkout initialization is busy")?;
         let metadata = lease.capability()?.metadata().map_err(|e| e.to_string())?;
-        if metadata.uid() != unsafe { libc::getuid() } || metadata.nlink() != 1 {
-            return Err("invalid checkout initialization lock owner or link count".into());
-        }
-        // The historical allocator holds the lease in its waiting parent.
-        let status = std::process::Command::new(program)
-            .args(args)
-            .status()
-            .map_err(|e| format!("could not start initialization command {program}: {e}"))?;
-        lease.stable()?;
-        // Python's subprocess returncode is negative for a signal, then SystemExit
-        // exposes its low byte to the calling .NET process.
-        Ok(status.code().unwrap_or_else(|| -status.signal().unwrap()) as u8)
+        super::initialized(
+            super::transferable_maintenance_lock(
+                metadata.uid(),
+                unsafe { libc::getuid() },
+                metadata.nlink(),
+            ),
+            || {
+                // The historical allocator holds the lease in its waiting parent.
+                let status = std::process::Command::new(program)
+                    .args(args)
+                    .status()
+                    .map_err(|e| {
+                        format!("could not start initialization command {program}: {e}")
+                    })?;
+                lease.stable()?;
+                // Python's subprocess returncode is negative for a signal, then SystemExit
+                // exposes its low byte to the calling .NET process.
+                Ok(status.code().unwrap_or_else(|| -status.signal().unwrap()) as u8)
+            },
+        )
     }
 
     /// The existing allocator owns successful and deferred requests and emits their receipts.
@@ -713,6 +1093,7 @@ mod native {
         crate::verified_lifecycle::sample_lines(samples.len(), |i| samples[i].to_string())
     }
 
+    // verus-boundary ee467f95c2c74236d6b854e27a5d77dc2c1c222817dc08cbc9f10ecfe3ee1b07 Use request_mode, request_options, contributor_command, allow_policy, unsupported_resume, allocation_source and maintenance_route. Replay native selectors and paths before dispatch.
     pub(crate) fn run(args: &[String]) -> Result<Value, String> {
         let [
             mode,
@@ -735,8 +1116,9 @@ mod native {
         else {
             return Err("expected allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1".into());
         };
-        let first_registered = mode == "resume-registered" && selection == "first-registered";
-        if [
+        let (resume, prepared_resume, fresh, first_registered) =
+            super::request_mode(mode, selection);
+        let keys = [
             root_key,
             kind_key,
             name_key,
@@ -746,7 +1128,7 @@ mod native {
             disk_key,
         ]
         .map(String::as_str)
-            != [
+            == [
                 "--host-root",
                 "--kind",
                 "--name",
@@ -754,14 +1136,17 @@ mod native {
                 "--base",
                 "--selection",
                 "--allow-low-disk",
-            ]
-            || !(matches!(selection.as_str(), "any" | "exact") || first_registered)
-            || !matches!(override_disk.as_str(), "0" | "1")
-            || name.is_empty()
-            || name.contains('/')
-            || base.is_empty()
-            || base.starts_with('-')
-        {
+            ];
+        if !super::request_options(
+            keys,
+            selection,
+            first_registered,
+            override_disk,
+            name,
+            name.contains('/'),
+            base,
+            base.starts_with('-'),
+        ) {
             return Err("invalid allocation arguments".into());
         }
         let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
@@ -771,15 +1156,9 @@ mod native {
             .allocation
             .clone()
             .ok_or("host allocation policy is missing")?;
-        let prepared_resume = mode == "resume-prepared";
-        let resume = mode == "resume-registered" || prepared_resume;
-        let fresh = mode == "create-prepared";
-        let (identity_options, mut check) = if resume || fresh {
-            let command_flag = if fresh || prepared_resume {
-                "--preparation"
-            } else {
-                "--resume-check"
-            };
+        let (identity_options, mut check) = if let Some((command_flag, timeout_seconds)) =
+            super::contributor_command(resume, prepared_resume, fresh)
+        {
             let split = identity_options
                 .iter()
                 .position(|s| s == command_flag)
@@ -796,7 +1175,7 @@ mod native {
                 Some(Command {
                     program: program.clone(),
                     args: arguments.to_vec(),
-                    timeout_seconds: if fresh || prepared_resume { 1800 } else { 120 },
+                    timeout_seconds,
                     on_resume: false,
                     when_file: None,
                 }),
@@ -810,41 +1189,52 @@ mod native {
             {
                 return Err("allocation identity specified in both policy and arguments".into());
             }
-            for pair in identity_options.chunks(2) {
-                let [flag, selector] = pair else {
-                    return Err("missing allocation identity selector".into());
-                };
-                if flag != "--identity-env" || !agent_pending::valid_selector(selector.as_bytes()) {
-                    return Err("invalid allocation identity selector".into());
-                }
-                policy.attribution_identity_env.push(selector.clone());
-            }
+            crate::verified_lifecycle::recover_entries(
+                &mut policy.attribution_identity_env,
+                identity_options.chunks(2).len(),
+                |env, i| {
+                    let [flag, selector, ..] = &identity_options[i * 2..] else {
+                        return Err("missing allocation identity selector".to_string());
+                    };
+                    if flag != "--identity-env"
+                        || !agent_pending::valid_selector(selector.as_bytes())
+                    {
+                        return Err("invalid allocation identity selector".to_string());
+                    }
+                    env.push(selector.clone());
+                    Ok(env)
+                },
+            )?;
         }
-        if config.automatic_cleanup.is_some()
-            || !policy.kinds.contains(kind)
-            || kind.contains('/')
-            || policy.namespace.is_empty()
-            || policy.namespace.contains('/')
-            || policy.stale_config_key.is_empty()
-            || !policy
-                .stale_config_key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || policy.reuse_after_seconds >= policy.maximum_age_seconds
-            || policy.minimum_available_percent > 100
-        {
+        if !super::allow_policy(
+            config.automatic_cleanup.is_some(),
+            policy.kinds.contains(kind),
+            kind.contains('/'),
+            &policy.namespace,
+            policy.namespace.contains('/'),
+            super::valid_stale_key(policy.stale_config_key.as_bytes()),
+            policy.reuse_after_seconds,
+            policy.maximum_age_seconds,
+            policy.minimum_available_percent,
+        ) {
             return Err("invalid host allocation policy or branch kind".into());
         }
-        for path in policy
+        let paths = policy
             .pins
             .iter()
-            .chain([&policy.maintenance_lock, &policy.initialization_locks])
-        {
-            relative_path(path)?;
-        }
+            .chain([&policy.maintenance_lock, &policy.initialization_locks]);
+        crate::verified_lifecycle::recover_entries(
+            paths,
+            policy.pins.len() + 2,
+            |mut paths, _| {
+                relative_path(paths.next().ok_or("missing allocation path")?)?;
+                Ok::<_, String>(paths)
+            },
+        )?;
         let target = root.join(path);
-        if resume && selection == "exact" && (!target.join(".git").is_file() || target.is_symlink())
-        {
+        if super::unsupported_resume(resume, selection, || {
+            target.join(".git").is_file() && !target.is_symlink()
+        }) {
             return Ok(json!({"contributor_started":false}));
         }
         let parent = fs::canonicalize(target.parent().ok_or("missing destination parent")?)
@@ -873,11 +1263,10 @@ mod native {
             "created",
             |r, _, report| {
                 let source = r.checkout_identity(&req.root)?;
-                if source.top.canonicalize().map_err(|e| e.to_string())? != req.root
-                    || r.blob(&req.root, &source.head, config_path)? != bytes
-                {
-                    return Err("allocation inputs differ from the invoking checkout".into());
-                }
+                super::allocation_source(
+                    source.top.canonicalize().map_err(|e| e.to_string())? == req.root,
+                    || Ok(r.blob(&req.root, &source.head, config_path)? == bytes),
+                )?;
                 let rows = r.inventory(&req.root)?;
                 let main = PathBuf::from(
                     rows.first()
@@ -885,16 +1274,20 @@ mod native {
                         .ok_or("empty worktree inventory")?,
                 );
                 let result = allocate(r, &req, &policy, &main, &source.common, report);
-                if req.resume_check.is_some() || req.fresh_prepare.is_some() {
-                    if report["contributor_started"] == true {
-                        report["maintenance"] = match crate::host_cleanup::enqueue(&main) {
-                            Ok(installed) => {
-                                json!({"status":"queued","service_installed":installed})
-                            }
-                            Err(reason) => json!({"status":"unavailable","reason":reason}),
-                        };
-                    }
-                } else if let Some(command) = &policy.notification {
+                let (enqueue, notify) = super::maintenance_route(
+                    req.resume_check.is_some(),
+                    req.fresh_prepare.is_some(),
+                    report["contributor_started"] == true,
+                    policy.notification.as_ref(),
+                );
+                if enqueue {
+                    report["maintenance"] = match crate::host_cleanup::enqueue(&main) {
+                        Ok(installed) => {
+                            json!({"status":"queued","service_installed":installed})
+                        }
+                        Err(reason) => json!({"status":"unavailable","reason":reason}),
+                    };
+                } else if let Some(command) = notify {
                     report["maintenance"] = match command.execute(r, &main, &main, &req.branch) {
                         Ok(()) => json!({"status":"queued"}),
                         Err(reason) => json!({"status":"unavailable","reason":reason}),
@@ -905,6 +1298,7 @@ mod native {
         )
     }
 
+    // verus-boundary 9eca61b11dea53cf01b63011c9b35c735008b0b811a493707b504f5866dccdfe Create the parent of the no_symlink_parents result using the native filesystem.
     pub(crate) fn lock_path(common: &Path, relative: &str) -> Result<PathBuf, String> {
         let path = no_symlink_parents(common, relative)?;
         fs::create_dir_all(path.parent().ok_or("invalid lock parent")?)
@@ -912,14 +1306,17 @@ mod native {
         Ok(path)
     }
 
+    // verus-boundary d49d0b24f411eda9facdc6edd5c53b66a1e3423f5bc7f867149d65fe18ffc2b0 Pass the validated lock path to the existing nonblocking Lease acquisition.
     fn lock(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
         Lease::acquire(&lock_path(common, relative)?, None, true, true, None)
     }
 
+    // verus-boundary 4c31a8dc3098e3193f85ae704f781c2d8dc03d4dc286715d5dadf4c2c8b36cc2 Encode SHA256 of the native path bytes in the declared lock directory.
     fn initialization_relative(directory: &str, path: &Path) -> String {
         format!("{}/{}.lock", directory, sha256(path.as_os_str().as_bytes()))
     }
 
+    // verus-boundary 3c69fab388b8d5224416f2047923c954bcf36a207f7f9eec168dc3b6a048dedc Resolve the per-path lock with initialization_relative and private_lease.
     pub(crate) fn initialization_lock(
         common: &Path,
         directory: &str,
@@ -928,6 +1325,7 @@ mod native {
         private_lease(common, &initialization_relative(directory, path))
     }
 
+    // verus-boundary 19c99228479d50afee26b3244256627a1aea69804b1b89bb30a6cae97c1cdbc4 Create the private parent with mode 0700 below no_symlink_parents and acquire the native private file lease.
     fn private_lease(common: &Path, relative: &str) -> Result<Option<Lease>, String> {
         use std::os::unix::fs::DirBuilderExt;
         let lock = no_symlink_parents(common, relative)?;
@@ -940,13 +1338,16 @@ mod native {
     }
 
     impl Policy {
+        // verus-boundary ce9315acccb8a0b733950d144a0f12597e50085eb9af7011338d219fbbd72864 Perform the blocking Lease acquisition on the configured maintenance lock path.
         pub(crate) fn wait_for_coordinator(&self, common: &Path) -> Result<Lease, String> {
             Lease::exclusive_blocking(&lock_path(common, &self.maintenance_lock)?)
         }
 
+        // verus-boundary 4c8f6013feb8a167c29845060571af16d95a6b01213b20a3702c3ff9fcd54149 Forward the configured maintenance lock to nonblocking lock.
         pub(crate) fn coordinator_lease(&self, common: &Path) -> Result<Option<Lease>, String> {
             lock(common, &self.maintenance_lock)
         }
+        // verus-boundary c844041060ed62e6342f87eb569ac539606a61524ffeb3709f5682187959da61 Bind the checkout path and configured initialization directory to initialization_lock.
         pub(crate) fn initialization_lease(
             &self,
             common: &Path,
@@ -954,31 +1355,26 @@ mod native {
         ) -> Result<Option<Lease>, String> {
             initialization_lock(common, &self.initialization_locks, path)
         }
+        // verus-boundary 385efca531372c0ed63b71bae1074cef03b0ce3cfbb71bb3d7ed1e998287e1dc Supply blocking, nonblocking and physical checkout lease calls to acquire_pair.
         pub(crate) fn checkout_leases(
             &self,
             common: &Path,
             path: &Path,
             wait_for_maintenance: bool,
         ) -> Result<(Lease, Lease), String> {
-            let coordinator = if wait_for_maintenance {
-                self.wait_for_coordinator(common)?
-            } else {
-                self.coordinator_lease(common)?
-                    .ok_or("host maintenance is busy")?
-            };
-            let checkout = self
-                .initialization_lease(common, path)?
-                .ok_or("checkout initialization is busy")?;
-            Ok((coordinator, checkout))
+            super::acquire_pair(
+                wait_for_maintenance,
+                || self.wait_for_coordinator(common),
+                || self.coordinator_lease(common),
+                || self.initialization_lease(common, path),
+            )
         }
+        // verus-boundary 26cc0294cf0d38eb94f442bc62757cba1d47ce661672f797fa8b15f949fb8fdf Require dedicated_directory on the native parent of the resolved maintenance lock.
         pub(crate) fn queue_directory(&self, common: &Path) -> Result<PathBuf, String> {
             let lock = no_symlink_parents(common, &self.maintenance_lock)?;
-            let directory = lock.parent().ok_or("missing maintenance directory")?;
-            if directory == common {
-                return Err("host maintenance requires a dedicated state directory".into());
-            }
-            Ok(directory.to_owned())
+            Ok(super::dedicated_directory(lock.parent(), common, |d, c| d == c)?.to_owned())
         }
+        // verus-boundary 604a7be3f067a22eb68982ffeb6d5f2813578793cc38c20ac9fce15bddc479b8 Use attribution to gate native identity recording and render the returned observation or failure.
         fn attribute(
             &self,
             path: &Path,
@@ -987,35 +1383,32 @@ mod native {
             created: bool,
             report: &mut Value,
         ) {
-            if self.attribution_identity_env.is_empty() {
-                return;
+            if let Some(result) = super::attribution(self.attribution_identity_env.len(), || {
+                crate::verified_attention::agent_pending::record_allocation(
+                    path,
+                    common,
+                    branch,
+                    created,
+                    &self.attribution_identity_env,
+                )
+            }) {
+                report["attribution"] = match result {
+                    Ok(observation) => observation,
+                    Err(error) => json!({"recorded":false,"reason":error.to_string()}),
+                };
             }
-            let result = crate::verified_attention::agent_pending::record_allocation(
-                path,
-                common,
-                branch,
-                created,
-                &self.attribution_identity_env,
-            );
-            report["attribution"] = match result {
-                Ok(observation) => observation,
-                Err(error) => json!({"recorded":false,"reason":error.to_string()}),
-            };
         }
 
+        // verus-boundary a2118e0e749d2154ed94ea2142f7eb6cdaaedad0f31e02a69b0ee044b43b8774 Use valid_stale_key on the raw configured bytes before formatting the Git branch key.
         pub(crate) fn stale_key(&self, branch: &str) -> Result<String, String> {
-            if self.stale_config_key.is_empty()
-                || !self
-                    .stale_config_key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !super::valid_stale_key(self.stale_config_key.as_bytes()) {
                 return Err("invalid host stale marker setting".into());
             }
             Ok(format!("branch.{branch}.{}", self.stale_config_key))
         }
     }
 
+    // verus-boundary 29bf774b5cda908edd0765b9e1545799f48184474c982e791a81344e0c61d8fd Apply base_route, advertised_base and fetch_target to native Git remote inventory, tracking OID and fetch results.
     fn resolve_base<'a>(
         r: &mut Runner,
         main: &Path,
@@ -1025,13 +1418,16 @@ mod native {
         let mut fetched_branch = None;
         // A named remote may be configured before its first fetch.
         if let Some((remote, branch)) = requested.split_once('/') {
-            if r.text(main, &["remote"])?
-                .lines()
-                .any(|name| name == remote)
-            {
+            let (inspect, fetch) = super::base_route(
+                observe_only,
+                r.text(main, &["remote"])?
+                    .lines()
+                    .any(|name| name == remote),
+            );
+            if inspect || fetch {
                 let remote_ref = format!("refs/heads/{branch}");
                 r.git(main, &["check-ref-format", &remote_ref])?;
-                if observe_only {
+                if inspect {
                     let advertised = r.text(
                         main,
                         &[
@@ -1044,9 +1440,10 @@ mod native {
                         ],
                     )?;
                     let tracking = format!("refs/remotes/{remote}/{branch}");
-                    if advertised.trim() != format!("{}\t{}", r.oid(main, &tracking)?, remote_ref) {
-                        return Err("remote base requires refresh".into());
-                    }
+                    super::advertised_base(
+                        advertised.trim(),
+                        &format!("{}\t{}", r.oid(main, &tracking)?, remote_ref),
+                    )?;
                 } else {
                     let mapping = format!("+{remote_ref}:refs/remotes/{remote}/{branch}");
                     r.git(
@@ -1061,9 +1458,7 @@ mod native {
                         ],
                     )?;
                 }
-                if remote == r.config.remote {
-                    fetched_branch = Some(branch);
-                }
+                fetched_branch = super::fetch_target(remote, &r.config.remote, branch);
             }
         }
         let reference = r
@@ -1085,6 +1480,7 @@ mod native {
 
     // A selected host may supply its recovery instruction for a Git preflight refusal.
     // Recheck an unresolved base using Git's actual fetch and revision diagnostics.
+    // verus-boundary 9d1ac8cdb443c1339e98ba8ef6126c5a8f79bbba1ec44724b690300d6ad38b2d Use preflight for complete Git observations before reporting a refusal and base_route and fetch_target for configured remote fetches.
     fn contributor_base<'a>(
         r: &mut Runner,
         req: &Request<'a>,
@@ -1094,10 +1490,12 @@ mod native {
     ) -> Result<(String, String, Option<&'a str>), String> {
         let mut command = |r: &mut Runner, argv: &[&str]| -> Result<String, String> {
             let result = r.command(&req.root, argv)?;
-            if !result.owned_work_joined || !result.stderr_complete || !result.stdout_complete {
-                return Err("incomplete Git observation during base preflight".into());
-            }
-            if result.exit_code == 0 {
+            if super::preflight(
+                result.owned_work_joined,
+                result.stderr_complete,
+                result.stdout_complete,
+                result.exit_code,
+            )? {
                 return Ok(result.stdout.trim().to_owned());
             }
             let reason = result.stderr.trim();
@@ -1122,14 +1520,17 @@ mod native {
         };
         let mut fetched = None;
         if let Some((remote, branch)) = req.base.split_once('/') {
-            if command(r, &["remote"])?.lines().any(|name| name == remote) {
+            if super::base_route(
+                false,
+                command(r, &["remote"])?.lines().any(|name| name == remote),
+            )
+            .1
+            {
                 command(
                     r,
                     &["fetch", "--prune", "--no-write-fetch-head", "--", remote],
                 )?;
-                if remote == r.config.remote {
-                    fetched = Some(branch);
-                }
+                fetched = super::fetch_target(remote, &r.config.remote, branch);
             }
         }
         let oid = command(
@@ -1224,7 +1625,7 @@ mod native {
             return Err("destination initialization is busy".into());
         };
         if recovering {
-            if req.fresh_prepare.is_none() || maintenance.is_none() {
+            if !super::reserve_retry(req.fresh_prepare.is_some(), maintenance.is_some()) {
                 report["fresh_conflict"] = json!(true);
                 return Err("retry the reserved host preparation for this destination".into());
             }
@@ -1495,14 +1896,18 @@ mod native {
             };
             let pending = identity.metadata.join("chrono-worktree-allocation-pending");
             let metadata = fs::symlink_metadata(&pending);
-            let ours = req.prepared_resume
-                && metadata.as_ref().is_ok_and(|m| m.is_file())
-                && fs::read(&pending).map_err(|e| e.to_string())?
-                    == format!(
-                        "resume-prepared\n{}\n{}\n{}\n",
-                        identity.branch, identity.head, base
-                    )
-                    .as_bytes();
+            let ours = super::owned_resume(
+                req.prepared_resume,
+                metadata.as_ref().is_ok_and(|m| m.is_file()),
+                || {
+                    Ok(fs::read(&pending).map_err(|e| e.to_string())?
+                        == format!(
+                            "resume-prepared\n{}\n{}\n{}\n",
+                            identity.branch, identity.head, base
+                        )
+                        .as_bytes())
+                },
+            )?;
             let occupied = !matches!(metadata,Err(e) if e.kind()==std::io::ErrorKind::NotFound);
             if !super::registered_resume(
                 selected_registration,
@@ -1521,11 +1926,15 @@ mod native {
                 } else {
                     &base_ref
                 };
-                match check.preparation(r, main, path, "check", &base, reference)? {
-                    Some(fields) => report["validation"] = fields,
-                    None if !ours => return Ok(()),
-                    None => return Err("host declined its unfinished resume preparation".into()),
-                }
+                let Some(fields) = super::validate_preparation(
+                    check.preparation(r, main, path, "check", &base, reference)?,
+                    ours,
+                    "host declined its unfinished resume preparation",
+                )?
+                else {
+                    return Ok(());
+                };
+                report["validation"] = fields;
                 if !ours {
                     use std::io::Write;
                     let mut marker = fs::File::create_new(&pending).map_err(|e| e.to_string())?;
@@ -1581,11 +1990,15 @@ mod native {
                 .as_ref()
                 .map(|(p, _, _, _)| p.as_path())
                 .unwrap_or(&req.target);
-            match command.preparation(r, main, destination, "check", &base, reference)? {
-                Some(fields) => report["validation"] = fields,
-                None if !recovering => return Ok(()),
-                None => return Err("host declined a reserved preparation".into()),
-            }
+            let Some(fields) = super::validate_preparation(
+                command.preparation(r, main, destination, "check", &base, reference)?,
+                recovering,
+                "host declined a reserved preparation",
+            )?
+            else {
+                return Ok(());
+            };
+            report["validation"] = fields;
             report["requested_base"] = json!(req.base);
             if !recovering {
                 use std::io::Write;
@@ -1782,52 +2195,50 @@ mod native {
         } else {
             format!("{}\n{}\n", current.branch, current.head)
         };
-        if outcome != "reused" {
+        super::create_pending(outcome, || {
             use std::io::Write;
             let mut marker = fs::File::create_new(&pending).map_err(|e| e.to_string())?;
             marker
                 .write_all(identity.as_bytes())
                 .and_then(|()| marker.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        let retry = match fs::symlink_metadata(&pending) {
-            Ok(meta) => {
-                if !meta.is_file()
-                    || fs::read(&pending).map_err(|e| e.to_string())? != identity.as_bytes()
-                {
-                    return Err("incomplete initialization belongs to a different HEAD".into());
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.to_string()),
-        };
-        let preparation = if req.prepared_resume {
-            req.resume_check.as_ref()
-        } else {
-            req.fresh_prepare.as_ref()
-        };
-        if let Some(command) = preparation {
-            let reference = if base_ref.is_empty() {
-                &base
-            } else {
-                &base_ref
-            };
+                .map_err(|e| e.to_string())
+        })?;
+        let retry = super::pending_retry(
+            fs::symlink_metadata(&pending)
+                .map(|m| m.is_file())
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+            || Ok(fs::read(&pending).map_err(|e| e.to_string())? == identity.as_bytes()),
+        )?;
+        let (preparation, reference) = super::preparation_source(
+            req.prepared_resume,
+            req.resume_check.as_ref(),
+            req.fresh_prepare.as_ref(),
+            &base,
+            &base_ref,
+        );
+        let prepared = if let Some(command) = preparation {
             let prepared = command
                 .preparation(r, main, &path, "prepare", &base, reference)?
                 .ok_or("host declined an active preparation")?;
             check_pins(&path, &expected)?;
             report["prepared"] = prepared;
+            Ok(())
         } else {
-            for cmd in &policy.preparation {
-                if retry || cmd.on_resume {
-                    cmd.execute(r, &path, main, &req.branch)?;
-                }
-            }
-        }
-        if retry {
-            fs::remove_file(pending).map_err(|e| e.to_string())?;
-        }
+            crate::verified_lifecycle::recover_entries(
+                &mut *r,
+                policy.preparation.len(),
+                |runner, i| {
+                    let cmd = &policy.preparation[i];
+                    super::prepare_step(retry, cmd.on_resume, || {
+                        cmd.execute(runner, &path, main, &req.branch)
+                    })?;
+                    Ok(runner)
+                },
+            )
+        };
+        super::complete_preparation(prepared, retry, || {
+            fs::remove_file(pending).map_err(|e| e.to_string())
+        })?;
         if let Some(lease) = &held {
             lease.stable()?;
         }
@@ -1840,23 +2251,31 @@ mod native {
         }
         if req.fresh_prepare.is_some() {
             let end = r.checkout_identity(&path)?;
-            if end.branch != branch_ref
-                || end.head != base
-                || end.metadata != current.metadata
-                || end.common != current.common
-                || end.top != current.top
-            {
+            if !super::prepared_identity(
+                end.branch == branch_ref,
+                end.head == base,
+                end.metadata == current.metadata,
+                end.common == current.common,
+                end.top == current.top,
+            ) {
                 return Err("prepared checkout identity changed".into());
             }
-            maintenance
-                .as_ref()
-                .ok_or("missing coordinator lease")?
-                .stable()?;
-            initialization.stable()?;
-            if let Some(record) = &claim {
-                record.attachment(&end.top, &end.metadata, &end.branch, &end.head)?;
-            }
-            fs::remove_file(reservation).map_err(|e| e.to_string())?;
+            super::release_reservation(
+                || {
+                    maintenance
+                        .as_ref()
+                        .ok_or("missing coordinator lease")?
+                        .stable()
+                },
+                || initialization.stable(),
+                || {
+                    if let Some(record) = &claim {
+                        record.attachment(&end.top, &end.metadata, &end.branch, &end.head)?;
+                    }
+                    Ok(())
+                },
+                || fs::remove_file(reservation).map_err(|e| e.to_string()),
+            )?;
             report["allocation"] = json!(if claim.is_some() {
                 "claimed"
             } else {
@@ -1923,29 +2342,33 @@ mod native {
         })
     }
 
+    // verus-boundary b062c4df72b9dcef1e410863fee1372dddeb6b7cafe4fa34dc0769005002b8f3 Feed Git config exit and stderr to local_setting. Trim native stdout only on success.
     pub(crate) fn config_value(
         r: &mut Runner,
         root: &Path,
         key: &str,
     ) -> Result<Option<String>, String> {
         let cmd = r.command(root, &["config", "--local", "--get", key])?;
-        match cmd.exit_code {
-            0 => Ok(Some(cmd.stdout.trim().into())),
-            1 => Ok(None),
-            _ => Err(cmd.stderr),
-        }
+        super::local_setting(cmd.exit_code, cmd.stderr, || cmd.stdout.trim().to_owned())
     }
 
+    // verus-boundary 8465254bfaf7676092f4a68575bb52cce02d812edc8bacca0b743de1ccd9a14d Use recover_entries over the ordered pin map. Resolve each path and compare file bytes with the requested blob.
     fn check_pins(path: &Path, expected: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
-        for (name, bytes) in expected {
-            let file = no_symlink_parents(path, name)?;
-            if fs::read(file).map_err(|e| e.to_string())? != *bytes {
-                return Err(format!("incompatible pin {name}"));
-            }
-        }
-        Ok(())
+        crate::verified_lifecycle::recover_entries(
+            expected.iter(),
+            expected.len(),
+            |mut pins, _| {
+                let (name, bytes) = pins.next().ok_or("missing pin")?;
+                let file = no_symlink_parents(path, name)?;
+                if fs::read(file).map_err(|e| e.to_string())? != *bytes {
+                    return Err(format!("incompatible pin {name}"));
+                }
+                Ok(pins)
+            },
+        )
     }
 
+    // verus-boundary f3afbf722b00ca98b366b12e838b6bbcb0408872442eb84a2c52881894051933 Parse the native Git HEAD committer timestamp as unsigned decimal seconds.
     fn head_timestamp(r: &mut Runner, path: &Path) -> Result<u64, String> {
         r.text(path, &["show", "-s", "--format=%ct", "HEAD"])?
             .trim()
@@ -1958,6 +2381,7 @@ mod native {
         IncompatibleBase,
     }
 
+    // verus-boundary 5d963265716bfa2a3ac2d978afd4f6a3f227457aff88cb86d8277d3a830abe6d Apply registered_candidate, registered_identity, recover_entries, may_reassign, allocatable_head and registered_ancestry to Git and physical checkout observations.
     fn inspect(
         r: &mut Runner,
         main: &Path,
@@ -1981,21 +2405,24 @@ mod native {
             } else {
                 "detached candidate"
             })?;
-        if row.contains_key("locked")
-            || row.contains_key("prunable")
-            || path.canonicalize().map_err(|e| e.to_string())? != path
-        {
+        if !super::registered_candidate(
+            row.contains_key("locked"),
+            row.contains_key("prunable"),
+            || Ok(path.canonicalize().map_err(|e| e.to_string())? == path),
+        )? {
             return Err("locked, prunable or linked candidate".into());
         }
         let id = r.checkout_identity(path)?;
-        if id.common.canonicalize().map_err(|e| e.to_string())? != common
-            || id.top.canonicalize().map_err(|e| e.to_string())? != path
-            || Some(&id.head) != row.get("HEAD")
-            || Some(&id.branch) != row.get("branch")
-        {
+        let same_common = id.common.canonicalize().map_err(|e| e.to_string())? == common;
+        if !super::registered_identity(
+            same_common,
+            same_common && id.top.canonicalize().map_err(|e| e.to_string())? == path,
+            Some(&id.head) == row.get("HEAD"),
+            Some(&id.branch) == row.get("branch"),
+        ) {
             return Err("registered worktree identity differs".into());
         }
-        for name in [
+        let operations = [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
@@ -2004,7 +2431,9 @@ mod native {
             "BISECT_START",
             "sequencer",
             "index.lock",
-        ] {
+        ];
+        crate::verified_lifecycle::recover_entries((), operations.len(), |(), i| {
+            let name = operations[i];
             if id
                 .metadata
                 .join(name)
@@ -2013,7 +2442,8 @@ mod native {
             {
                 return Err("worktree has an active Git operation".into());
             }
-        }
+            Ok::<(), String>(())
+        })?;
         let same = id.branch == branch_ref;
         if let Some(claim) = reserved {
             if claim.attachment(path, &id.metadata, &id.branch, &id.head)?
@@ -2024,15 +2454,12 @@ mod native {
             }
         }
         let timestamp = head_timestamp(r, path)?;
-        if !same
-            && id
-                .metadata
+        super::may_reassign(same, || {
+            id.metadata
                 .join("chrono-worktree-allocation-pending")
                 .try_exists()
-                .map_err(|e| e.to_string())?
-        {
-            return Err("previous lane initialization is incomplete".into());
-        }
+                .map_err(|e| e.to_string())
+        })?;
         let stale = config_value(
             r,
             main,
@@ -2064,13 +2491,11 @@ mod native {
         })?;
         if same {
             let ancestry = r.command(path, &["merge-base", "--is-ancestor", base, "HEAD"])?;
-            if super::incompatible_resume(selected_registration, ancestry.exit_code) {
-                return Ok(Inspection::IncompatibleBase);
-            }
-            match ancestry.exit_code {
-                0 => {}
-                1 => return Err("existing lane has an incompatible base".into()),
-                _ => {
+            match super::registered_ancestry(selected_registration, ancestry.exit_code) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Inspection::IncompatibleBase),
+                Err(true) => return Err("existing lane has an incompatible base".into()),
+                Err(false) => {
                     return Err(format!(
                         "cannot determine registered checkout ancestry: {}",
                         ancestry.stderr
@@ -2094,6 +2519,7 @@ mod native {
     }
 
     impl Command {
+        // verus-boundary 9ae7ccab0ad8a6679aca7bc6850337cfe885745b558586b3cf95f5e9794ee511 Use preparation_result to separate refusal, incomplete observations and process failure before decoding the native JSON object.
         fn preparation(
             &self,
             r: &Runner,
@@ -2121,14 +2547,19 @@ mod native {
                 output_limit_bytes: r.config.output_limit_bytes,
             };
             let result = process::observed(main, &spec, &[], None, spec.output_limit_bytes, None)?;
-            if result.failure.is_none() && result.exit_code == 78 {
-                return Ok(None);
-            }
-            if result.failure.is_some() || result.exit_code != 0 || !result.stdout_complete {
-                return Err(format!(
-                    "host {phase} failed ({}): {}",
-                    result.exit_code, result.stderr
-                ));
+            match super::preparation_result(
+                result.failure.is_some(),
+                result.exit_code,
+                result.stdout_complete,
+            ) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(()) => {
+                    return Err(format!(
+                        "host {phase} failed ({}): {}",
+                        result.exit_code, result.stderr
+                    ));
+                }
             }
             let fields: Value = serde_json::from_slice(&result.stdout_bytes)
                 .map_err(|e| format!("invalid host {phase} result: {e}"))?;
@@ -2137,6 +2568,7 @@ mod native {
             }
             Ok(Some(fields))
         }
+        // verus-boundary 9d181051c6d10717eecb558d4e4a6fea90b884651c8b7548d478364a97f469ab Bind enabled_file to native metadata and argument to OS strings. Check observed command status with executed.
         fn execute(
             &self,
             r: &Runner,
@@ -2146,25 +2578,29 @@ mod native {
         ) -> Result<(), String> {
             if let Some(relative) = &self.when_file {
                 let path = no_symlink_parents(target, relative)?;
-                match fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_file() => {}
-                    Ok(_) => {
+                let meta = fs::symlink_metadata(path)
+                    .map(|m| m.is_file())
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+                match super::enabled_file(meta) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(None) => {
                         return Err(format!("preparation condition is not a file: {relative}"));
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    Err(error) => return Err(error.to_string()),
+                    Err(Some(e)) => return Err(e),
                 }
             }
             let args = self
                 .args
                 .iter()
                 .map(|arg| {
-                    match arg.as_str() {
-                        "{source}" => source.as_os_str(),
-                        "{path}" => target.as_os_str(),
-                        "{branch}" => OsStr::new(branch),
-                        other => OsStr::new(other),
-                    }
+                    super::argument(
+                        arg,
+                        source.as_os_str(),
+                        target.as_os_str(),
+                        OsStr::new(branch),
+                        OsStr::new(arg),
+                    )
                     .to_str()
                     .map(str::to_owned)
                     .ok_or("non-UTF8 preparation argument")
@@ -2179,7 +2615,7 @@ mod native {
             };
             let result =
                 process::observed(target, &spec, &[], None, spec.output_limit_bytes, None)?;
-            if result.exit_code != 0 || result.failure.is_some() {
+            if !super::executed(result.exit_code, result.failure.is_some()) {
                 return Err(format!(
                     "host preparation {} failed: {} {}",
                     self.program, result.exit_code, result.stderr
