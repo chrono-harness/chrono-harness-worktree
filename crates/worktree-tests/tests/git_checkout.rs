@@ -146,6 +146,248 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn disposal_footprint_counts_links_blocks_and_observes_sockets_only_on_request() {
+    use chrono_worktree::artifact_footprint;
+    use std::{
+        fs,
+        os::unix::{
+            fs::{MetadataExt, symlink},
+            net::UnixListener,
+        },
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    assert_eq!(artifact_footprint(&root).unwrap().file_entries, 0);
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("nested/file"), b"abc").unwrap();
+    symlink("nested/file", root.join("alias")).unwrap();
+    let expected: u64 = ["", "nested", "nested/file", "alias"]
+        .iter()
+        .map(|name| fs::symlink_metadata(root.join(name)).unwrap().blocks() * 512)
+        .sum();
+    let observed = artifact_footprint(&root).unwrap();
+    assert_eq!(
+        (
+            observed.file_entries,
+            observed.logical_bytes,
+            observed.allocated_bytes
+        ),
+        (2, 14, Some(expected))
+    );
+    // Keep the Unix address below SUN_LEN even in deeply nested managed worktrees.
+    let socket = tempfile::tempdir_in(".").unwrap();
+    let address = std::path::Path::new(socket.path().file_name().unwrap()).join("s");
+    let _listener = UnixListener::bind(address).unwrap();
+    assert_eq!(
+        artifact_footprint(socket.path()).err().unwrap(),
+        "artifact contains a special file; preserve it"
+    );
+    let (measured, sockets) = policy::observed_artifact_footprint(socket.path()).unwrap();
+    assert_eq!((measured.file_entries, sockets), (1, 1));
+    assert_eq!(
+        policy::allocation_bytes(u64::MAX / 512).unwrap(),
+        u64::MAX - 511
+    );
+    assert!(policy::allocation_bytes(u64::MAX / 512 + 1).is_err());
+    assert_eq!(
+        policy::add_measure(u64::MAX, 1, "overflow"),
+        Err("overflow")
+    );
+    assert_eq!(
+        policy::measure_leaf(true, true, false, false, u64::MAX, 0, 0, 0),
+        Err("artifact socket count overflow")
+    );
+    assert_eq!(
+        policy::measure_leaf(false, false, true, false, 0, u64::MAX, 0, 1),
+        Err("artifact count overflow")
+    );
+    assert_eq!(
+        policy::measure_leaf(false, false, true, false, 0, 0, u64::MAX, 1),
+        Err("artifact byte count overflow")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disposal_skips_missing_paths_and_stops_at_the_first_callback_failure() {
+    use chrono_worktree::dispose_generations;
+    use serde_json::json;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let names: Vec<String> = ["gone", "changed", "stop", "later"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let paths: Vec<_> = names.iter().map(|s| root.join(s)).collect();
+    for p in &paths[1..] {
+        fs::create_dir(p).unwrap();
+    }
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let mut calls = 0;
+    let outcome = dispose_generations(&root, &names, &paths, &mut report, None, || {
+        calls += 1;
+        match calls {
+            1 => fs::remove_dir(&paths[1]).map_err(|e| e.to_string()),
+            2 => Err("lease".into()),
+            _ => panic!("continued past failure"),
+        }
+    });
+    assert_eq!(outcome, Err("lease".into()));
+    assert_eq!(calls, 2);
+    assert_eq!(report["artifact_disposals"].as_array().unwrap().len(), 2);
+    for i in [0usize, 1] {
+        assert_eq!(report["artifact_disposals"][i]["status"], "already-absent");
+        assert_eq!(report["artifact_disposals"][i]["bytes_after"], 0);
+    }
+    assert!(paths[2].is_dir() && paths[3].is_dir());
+    assert_eq!(
+        policy::remove_generation(Some(Some("old")), || Err("changed".into()), || panic!()),
+        Ok(Some("changed".into()))
+    );
+    for binding in [None, Some("old")] {
+        let preserved = policy::remove_generation(
+            Some(binding),
+            || {
+                assert!(binding.is_some());
+                Ok("new".to_string())
+            },
+            || panic!("removed without a matching generation"),
+        );
+        assert_eq!(
+            preserved,
+            Ok(Some(
+                "artifact absent at handoff or generation changed".into()
+            ))
+        );
+    }
+    assert_eq!(
+        policy::remove_generation(
+            Some(Some("same")),
+            || Ok("same".into()),
+            || Err("unlink".into())
+        ),
+        Err("unlink".into())
+    );
+    assert_eq!(
+        policy::verified_removal(Err("unlink"), || panic!(), || panic!()),
+        Err("unlink")
+    );
+    assert_eq!(
+        policy::verified_removal(Ok(()), || Ok(true), || "remains"),
+        Err("remains")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn artifact_registration_requires_each_name_at_both_endpoints() {
+    use serde_json::json;
+    let both = json!({"artifacts":[{"path":"a","tracked":false},{"path":"b","tracked":false}]});
+    let tracked = json!({"artifacts":[{"path":"a","tracked":false},{"path":"b","tracked":true}]});
+    let names = ["a".to_owned(), "b".to_owned()];
+    policy::registered_artifacts(&names, &[&both, &both]).unwrap();
+    assert!(policy::registered_artifacts(&names, &[&both, &tracked]).is_err());
+    assert_eq!(
+        policy::registered_artifacts(&names, &[&json!({}), &tracked]).unwrap_err(),
+        "missing artifact registrations"
+    );
+    assert_eq!(
+        policy::recheck_effect(Ok(false), || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::recheck_effect(Ok(true), || Ok(()), || Err("metadata".into())),
+        Err("metadata".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn expiry_keeps_shared_originals_across_cycles_and_restores_guard_on_error() {
+    use std::{cell::RefCell, collections::BTreeSet};
+    let graph: [Vec<String>; 3] = [
+        vec!["a".into(), "b".into()],
+        vec!["b".into()],
+        vec!["root".into()],
+    ];
+    let visited = RefCell::new(Vec::new());
+    let protected = policy::protect_dependencies(BTreeSet::from(["root".to_string()]), |path| {
+        visited.borrow_mut().push(path.to_string());
+        Some(
+            &graph[match path {
+                "root" => 0,
+                "a" => 1,
+                "b" => 2,
+                _ => panic!(),
+            }],
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        protected,
+        BTreeSet::from(["root".into(), "a".into(), "b".into()])
+    );
+    assert_eq!(*visited.borrow(), ["root", "b", "a"]);
+    let mut guard = None;
+    assert_eq!(
+        policy::restore_shared(Err::<(), _>("scan"), &mut guard, Ok(7)),
+        Err("scan")
+    );
+    assert_eq!(guard, Some(7));
+    assert_eq!(
+        policy::restore_shared(Err::<(), _>("scan"), &mut guard, Err("restore")),
+        Err("restore")
+    );
+    assert_eq!(guard, Some(7));
+    assert_eq!(
+        policy::directory_effect(Err("lease".into()), || panic!()),
+        Err("lease".into())
+    );
+    assert!(policy::directory_effect(Ok(()), || Ok(false)).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn expiry_rejects_unbound_reports_and_changed_inventory_receipts() {
+    use serde_json::json;
+    use std::fs;
+    assert_eq!(
+        policy::name_token("my-op-1-2-3.json.process"),
+        Some(("my-op-1-2-3", "my-op"))
+    );
+    for bad in ["-1-2-3.json", "op-x-2-3.json", "op-1--3.json", "op-1-2-3"] {
+        assert!(policy::name_token(bad).is_none());
+    }
+    assert!(!policy::report_member(".json", true));
+    assert!(!policy::report_member(".json.unrelated", false));
+    assert!(policy::report_member(".json.process", false));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let name = "op-1-2-3.json";
+    let path = "op-1-2-3.json.inventory.jsonl";
+    let digest = hex::encode(Sha256::digest(b"aaa"));
+    let report =
+        json!({"complete_inventory":{"path":path,"receipt":{"sha256":digest},"byte_length":3}});
+    let check = || policy::related_file(&root, name, &report, "state/", path).unwrap();
+    fs::write(root.join(path), b"aaa").unwrap();
+    assert!(check());
+    fs::write(root.join(path), b"bbb").unwrap();
+    assert!(!check());
+    let receipt = json!({"managed_use_receipt":{"path":"op-1-2-3.json.other","sha256":"bad"}});
+    fs::write(
+        root.join("op-1-2-3.json.other"),
+        serde_json::to_vec(
+            &json!({"schema":"chrono-worktree-report/v1","report_path":name,"source_root":root}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!policy::related_file(&root, name, &receipt, "state/", "op-1-2-3.json.other").unwrap());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn paged_activation_rechecks_prepared_bytes_after_archiving() {
     use chrono_worktree::TemporaryHost;
     use serde_json::{Value, json};
