@@ -16,11 +16,7 @@ use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
 #[cfg(not(verus_keep_ghost))]
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
@@ -48,6 +44,63 @@ fn reconstruction_schema(schema: &str) -> (ok: bool)
 fn same_revision(expected: &str, observed: &str) -> (ok: bool)
     ensures ok == (expected@ == observed@),
 { expected == observed }
+
+/// Query HEAD, then both peeled endpoints, before checking ancestry.
+#[verifier::prophetic]
+pub open spec fn revision_result<'a,S,Q>(s:S, revision:Option<&'a str>, expected:&str,
+    query:Q, mismatch:&str, out:Result<S,String>) -> bool
+    where Q:Fn(S,Option<&'a str>)->Result<(S,String),String>,
+{
+    (out.is_err() && query.ensures((s,revision),Err(out->Err_0))) ||
+    exists|next:S,observed:String| #[trigger] query.ensures((s,revision),Ok((next,observed))) &&
+        if observed@ == expected@ { out == Ok(next) }
+        else { out.is_err() && out->Err_0@ == mismatch@ }
+}
+
+fn check_revision<'a,S,Q>(s:S, revision:Option<&'a str>, expected:&str,
+    query:&Q, mismatch:&str) -> (out:Result<S,String>)
+    where Q:Fn(S,Option<&'a str>)->Result<(S,String),String>,
+    requires query.requires((s,revision)),
+    ensures revision_result(s,revision,expected,*query,mismatch,out),
+{
+    let (next,observed) = query(s,revision)?;
+    assert(query.ensures((s,revision),Ok((next,observed))));
+    if !same_revision(expected,observed.as_str()) { return Err(mismatch.to_string()); }
+    Ok(next)
+}
+
+pub fn reconstruction_source<'a,S,Q,A,D>(initial:S, base:&'a str, candidate:&'a str,
+    query:Q, ancestry:A, failure:D) -> (out:Result<S,String>)
+    where Q:Fn(S,Option<&'a str>)->Result<(S,String),String>,
+          A:FnOnce(S,&'a str,&'a str)->Result<(S,i32),String>, D:FnOnce(i32)->String,
+    requires forall|s:S,r:Option<&'a str>| query.requires((s,r)),
+        forall|s:S| ancestry.requires((s,base,candidate)),
+        forall|code:i32| failure.requires((code,)),
+    ensures ({
+        let drift = "reconstruction candidate differs from source HEAD";
+        let invalid = "reconstruction endpoint is not a commit";
+        (out.is_err() && revision_result(initial,None,candidate,query,drift,out)) ||
+        (exists|h:S| #[trigger] revision_result(initial,None,candidate,query,drift,Ok(h)) && (
+            (out.is_err() && revision_result(h,Some(base),base,query,invalid,out)) ||
+            (exists|b:S| #[trigger] revision_result(h,Some(base),base,query,invalid,Ok(b)) && (
+                (out.is_err() && revision_result(b,Some(candidate),candidate,query,invalid,out)) ||
+                (exists|c:S| #[trigger] revision_result(b,Some(candidate),candidate,query,invalid,Ok(c)) &&
+                    ((out.is_err() && ancestry.ensures((c,base,candidate),Err(out->Err_0))) ||
+                    (exists|last:S,code:i32| #[trigger] ancestry.ensures((c,base,candidate),Ok((last,code))) &&
+                        if code == 0 { out == Ok(last) }
+                        else { out.is_err() && failure.ensures((code,),out->Err_0) })))))
+        ))
+    }),
+{
+    let h = check_revision(initial,None,candidate,&query,"reconstruction candidate differs from source HEAD")?;
+    let invalid = "reconstruction endpoint is not a commit";
+    let b = check_revision(h,Some(base),base,&query,invalid)?;
+    let c = check_revision(b,Some(candidate),candidate,&query,invalid)?;
+    let (last,code) = ancestry(c,base,candidate)?;
+    assert(ancestry.ensures((c,base,candidate),Ok((last,code))));
+    if code != 0 { return Err(failure(code)); }
+    Ok(last)
+}
 
 fn patch_bytes<E,F: FnOnce() -> Result<Vec<u8>,E>>(count: usize, generate: F)
     -> (out: Result<Vec<u8>,E>)
@@ -96,7 +149,7 @@ pub fn complete_reconstruction<S,E,H,C,U>(state: S, subset: bool, extra: E, drif
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy, serde::Deserialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(rename_all = "lowercase"))]
-pub(crate) enum Action { Carry, Retire }
+pub enum Action { Carry, Retire }
 
 pub(crate) fn valid_choice(fresh: bool, action: &Action, trimmed_reason: Option<&str>)
     -> (valid: bool)
@@ -112,24 +165,24 @@ pub(crate) fn valid_choice(fresh: bool, action: &Action, trimmed_reason: Option<
     }
 }
 
-pub(crate) enum Selection { Done, Mismatch, Carry(String), Retire }
+pub(crate) enum Selection<'a> { Done, Mismatch, Carry(&'a str), Retire }
 
 /// Both iterators yield unique paths in the same string order.
-pub(crate) fn select_path(changed: Option<String>, declared: Option<(String, Action)>)
-    -> (selection: Selection)
+pub(crate) fn select_path<'a>(changed: Option<&'a str>, declared: Option<(&str, &Action)>)
+    -> (selection: Selection<'a>)
     ensures
         (selection is Done) == (changed is None && declared is None),
         (selection is Mismatch) == (changed.is_some() != declared.is_some()
             || (changed is Some && declared is Some && changed->Some_0@ != declared->Some_0.0@)),
         (selection is Retire) == (changed is Some && declared is Some
-            && changed->Some_0@ == declared->Some_0.0@ && declared->Some_0.1 is Retire),
+            && changed->Some_0@ == declared->Some_0.0@ && (*declared->Some_0.1) is Retire),
         (selection is Carry) == (changed is Some && declared is Some
-            && changed->Some_0@ == declared->Some_0.0@ && declared->Some_0.1 is Carry),
-        selection is Carry ==> selection->Carry_0@ == changed->Some_0@,
+            && changed->Some_0@ == declared->Some_0.0@ && (*declared->Some_0.1) is Carry),
+        selection is Carry ==> selection->Carry_0 == changed->Some_0,
 {
     match (changed, declared) {
         (None, None) => Selection::Done,
-        (Some(path), Some((choice, action))) if path.as_str() == choice.as_str() => {
+        (Some(path), Some((choice, action))) if path == choice => {
             match action {
                 Action::Carry => Selection::Carry(path),
                 Action::Retire => Selection::Retire,
@@ -137,6 +190,76 @@ pub(crate) fn select_path(changed: Option<String>, declared: Option<(String, Act
         },
         _ => Selection::Mismatch,
     }
+}
+
+pub open spec fn carried_prefix<'a>(paths:Seq<&'a str>, choices:Seq<(&str,&Action)>, n:nat)
+    -> Seq<&'a str>
+    decreases n,
+{
+    if n == 0 { Seq::empty() } else {
+        let prior = carried_prefix(paths,choices,(n-1) as nat);
+        if *choices[n-1].1 is Carry { prior.push(paths[n-1]) } else { prior }
+    }
+}
+
+/// The result is exactly the ordered Carry subsequence. On failure the
+/// index points at the first unequal pair or the first unmatched suffix.
+pub fn reconstruction_paths<'a>(paths:&[&'a str], choices:&[(&str,&Action)])
+    -> (out:Result<Vec<&'a str>,usize>)
+    ensures match out {
+        Ok(kept) => paths.len() == choices.len() &&
+            (forall|j:int| 0 <= j < paths.len() ==> #[trigger] paths@[j]@ == choices@[j].0@) &&
+            kept@ == carried_prefix(paths@,choices@,paths.len() as nat),
+        Err(i) => i <= paths.len() && i <= choices.len() &&
+            (forall|j:int| 0 <= j < i ==> #[trigger] paths@[j]@ == choices@[j].0@) &&
+            ((i == paths.len()) != (i == choices.len()) ||
+                (i < paths.len() && i < choices.len() && paths@[i as int]@ != choices@[i as int].0@)),
+    },
+{
+    let mut kept = Vec::new();
+    let mut i = 0usize;
+    loop
+        invariant
+            i <= paths.len(), i <= choices.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] paths@[j]@ == choices@[j].0@,
+            kept@ == carried_prefix(paths@,choices@,i as nat),
+        decreases paths.len()-i,
+    {
+        let path = if i < paths.len() { Some(paths[i]) } else { None };
+        let choice = if i < choices.len() { Some(choices[i]) } else { None };
+        match select_path(path,choice) {
+            Selection::Done => return Ok(kept),
+            Selection::Mismatch => return Err(i),
+            Selection::Carry(path) => kept.push(path),
+            Selection::Retire => (),
+        }
+        i += 1;
+    }
+}
+
+/// The lookup is against the sorted Carry projection used by the patch.
+pub fn staged_subset<'a,F:Fn(&'a str)->bool>(staged:&[&'a str], contains:F)
+    -> (ok:bool)
+    requires forall|path:&'a str| contains.requires((path,)),
+    ensures if ok {
+        forall|i:int| 0 <= i < staged.len() ==> #[trigger] contains.ensures((staged@[i],),true)
+    } else {
+        exists|i:int| 0 <= i < staged.len() && #[trigger] contains.ensures((staged@[i],),false) &&
+            forall|j:int| 0 <= j < i ==> #[trigger] contains.ensures((staged@[j],),true)
+    },
+{
+    let mut i = 0usize;
+    while i < staged.len()
+        invariant
+            i <= staged.len(),
+            forall|path:&'a str| contains.requires((path,)),
+            forall|j:int| 0 <= j < i ==> #[trigger] contains.ensures((staged@[j],),true),
+        decreases staged.len()-i,
+    {
+        if !contains(staged[i]) { return false; }
+        i += 1;
+    }
+    true
 }
 }
 
@@ -183,7 +306,7 @@ pub(crate) fn read(root: &Path, path: &str) -> Result<Input, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8a562569d81bc4d14ddfed05850e45bb07daae91d41193d7ce9a69d21d659e7b Use same_revision for the endpoints and HEAD, select_path on ordered inventory, patch_bytes and apply_patch for Git IO, and complete_reconstruction before releasing the creation lock.
+// verus-boundary 2d8a273a040a317932c34a3fa8ad31acafd7b3789f98f882e4b4c2ffdfb9aeac Use reconstruction_source for HEAD, endpoints and ancestry, reconstruction_paths on sorted Git and plan inventories, staged_subset with binary search, patch_bytes and apply_patch for Git IO, and complete_reconstruction before releasing the creation lock.
 pub(crate) fn execute(
     r: &mut Runner,
     o: &Start,
@@ -193,27 +316,24 @@ pub(crate) fn execute(
     input: Input,
 ) -> Result<(), String> {
     report["reconstruction"] = value!({"path":input.path,"sha256":sha256(&input.bytes),"input_bytes":input.bytes,"source_base":input.base,"source_candidate":input.candidate});
-    if !same_revision(&input.candidate, &r.oid(&o.root, "HEAD")?) {
-        return Err("reconstruction candidate differs from source HEAD".into());
-    }
-    for revision in [&input.base, &input.candidate] {
-        if !same_revision(
-            revision,
-            &r.oid(&o.root, &format!("{revision}^{{commit}}"))?,
-        ) {
-            return Err("reconstruction endpoint is not a commit".into());
-        }
-    }
-    let ancestry = r.command(
-        &o.root,
-        &["merge-base", "--is-ancestor", &input.base, &input.candidate],
+    let r = reconstruction_source(
+        r,
+        &input.base,
+        &input.candidate,
+        |runner, revision| {
+            let observed = match revision {
+                None => runner.oid(&o.root, "HEAD")?,
+                Some(oid) => runner.oid(&o.root, &format!("{oid}^{{commit}}"))?,
+            };
+            Ok((runner, observed))
+        },
+        |runner, base, candidate| {
+            let result =
+                runner.command(&o.root, &["merge-base", "--is-ancestor", base, candidate])?;
+            Ok((runner, result.exit_code))
+        },
+        |code| format!("reconstruction base ancestry check exited {code}"),
     )?;
-    if ancestry.exit_code != 0 {
-        return Err(format!(
-            "reconstruction base ancestry check exited {}",
-            ancestry.exit_code
-        ));
-    }
     let config_path = r.config.host_config.clone();
     let (registrations, _) = start::registrations(r, &o.root, &input.candidate, &config_path)?;
     if !registrations
@@ -238,23 +358,10 @@ pub(crate) fn execute(
             "--",
         ],
     )?)?;
-    let mut changed = changed.into_iter();
-    let mut declared = input.choices.into_iter();
-    let mut carried = BTreeSet::new();
-    loop {
-        match select_path(changed.next(), declared.next()) {
-            Selection::Done => break,
-            Selection::Mismatch => {
-                return Err(
-                    "reconstruction choices must cover exactly the original DELTA paths".into(),
-                );
-            }
-            Selection::Carry(path) => {
-                carried.insert(path);
-            }
-            Selection::Retire => {}
-        }
-    }
+    let paths_in_order: Vec<_> = changed.iter().map(String::as_str).collect();
+    let choices: Vec<_> = input.choices.iter().map(|(p, a)| (p.as_str(), a)).collect();
+    let carried = reconstruction_paths(&paths_in_order, &choices)
+        .map_err(|_| "reconstruction choices must cover exactly the original DELTA paths")?;
     let patch = patch_bytes(carried.len(), || {
         let mut argv = vec![
             "--literal-pathspecs",
@@ -270,7 +377,7 @@ pub(crate) fn execute(
             &input.candidate,
             "--",
         ];
-        argv.extend(carried.iter().map(String::as_str));
+        argv.extend(carried.iter().copied());
         r.git(&o.root, &argv)
     })?;
     report["reconstruction"]["patch_sha256"] = value!(sha256(&patch));
@@ -330,7 +437,10 @@ pub(crate) fn execute(
     )?)?;
     complete_reconstruction(
         r,
-        staged.is_subset(&carried),
+        staged_subset(
+            &staged.iter().map(String::as_str).collect::<Vec<_>>(),
+            |path| carried.binary_search(&path).is_ok(),
+        ),
         "reconstruction changed an undeclared path; preserve worktree and lock".to_string(),
         "source HEAD changed during reconstruction; preserve both worktrees".to_string(),
         |r| {

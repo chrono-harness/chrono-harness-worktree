@@ -1072,17 +1072,92 @@ pub fn visible_index(bytes:&[u8]) -> (ok:bool)
     true
 }
 
-pub fn preserve_tip<S,F>(state:S,relation:i32,retain:F) -> (out:Result<S,String>)
-    where F:FnOnce(S)->Result<S,String>,
-    requires relation==1 ==> retain.requires((state,)),
-    ensures if relation==0 { out==Ok(state) }
-        else if relation==1 { retain.ensures((state,),out) }
-        else { out.is_err() && out->Err_0@=="could not verify reflog retention"@ },
+/// Git supplies the relation for the exact tip and retained HEAD. Only a
+/// non-ancestor needs a new ref. Unknown ancestry must stop removal.
+#[verifier::prophetic]
+pub open spec fn tip_result<'a,S,V,Q,R>(s:S, oid:&'a str, head:&'a str,
+    validate:V, query:Q, retain:R, out:Result<S,String>) -> bool
+    where V:Fn(&'a str)->Result<(),String>,
+          Q:Fn(S,&'a str,&'a str)->Result<(S,i32),String>,
+          R:Fn(S,&'a str)->Result<S,String>,
 {
-    match relation {
-        0=>Ok(state), 1=>retain(state),
-        _=>Err("could not verify reflog retention".to_string()),
+    (out.is_err() && validate.ensures((oid,),Err(out->Err_0))) ||
+    (validate.ensures((oid,),Ok(())) && if oid@ == head@ { out == Ok(s) } else {
+        (out.is_err() && query.ensures((s,oid,head),Err(out->Err_0))) ||
+        exists|next:S,code:i32| #[trigger] query.ensures((s,oid,head),Ok((next,code))) &&
+            if code == 0 { out == Ok(next) }
+            else if code == 1 { retain.ensures((next,oid),out) }
+            else { out.is_err() && out->Err_0@ == "could not verify reflog retention"@ }
+    })
+}
+
+fn preserve_tip<'a,S,V,Q,R>(s:S, oid:&'a str, head:&'a str,
+    validate:&V, query:&Q, retain:&R) -> (out:Result<S,String>)
+    where V:Fn(&'a str)->Result<(),String>,
+          Q:Fn(S,&'a str,&'a str)->Result<(S,i32),String>,
+          R:Fn(S,&'a str)->Result<S,String>,
+    requires validate.requires((oid,)), query.requires((s,oid,head)),
+        forall|t:S| retain.requires((t,oid)),
+    ensures tip_result(s,oid,head,*validate,*query,*retain,out),
+{
+    validate(oid)?;
+    if oid == head { return Ok(s); }
+    let (next,code) = query(s,oid,head)?;
+    assert(query.ensures((s,oid,head),Ok((next,code))));
+    match code {
+        0 => Ok(next),
+        1 => retain(next,oid),
+        _ => Err("could not verify reflog retention".to_string()),
     }
+}
+
+/// Every earlier tip has succeeded before we inspect the next one.
+pub fn preserve_history<'a,S,V,Q,R>(initial:S, tips:&[&'a str], head:&'a str,
+    validate:V, query:Q, retain:R) -> (out:Result<S,String>)
+    where V:Fn(&'a str)->Result<(),String>,
+          Q:Fn(S,&'a str,&'a str)->Result<(S,i32),String>,
+          R:Fn(S,&'a str)->Result<S,String>,
+    requires forall|id:&'a str| validate.requires((id,)),
+        forall|s:S,id:&'a str| query.requires((s,id,head)),
+        forall|s:S,id:&'a str| retain.requires((s,id)),
+    ensures exists|states:Seq<S>| states.len() > 0 && states[0] == initial &&
+        states.len() <= tips.len()+1 &&
+        (forall|j:int| 0 <= j < states.len()-1 ==>
+            #[trigger] tip_result(states[j],tips@[j],head,validate,query,retain,Ok(states[j+1]))) &&
+        match out {
+            Ok(last) => states.len() == tips.len()+1 && states.last() == last,
+            Err(e) => states.len() <= tips.len() &&
+                tip_result(states.last(),tips@[states.len()-1],head,validate,query,retain,Err(e)),
+        },
+{
+    let mut s = initial;
+    let mut i = 0usize;
+    let ghost mut states = seq![initial];
+    while i < tips.len()
+        invariant
+            i <= tips.len(), states.len() == i+1, states[0] == initial, states[i as int] == s,
+            forall|id:&'a str| validate.requires((id,)),
+            forall|t:S,id:&'a str| query.requires((t,id,head)),
+            forall|t:S,id:&'a str| retain.requires((t,id)),
+            forall|j:int| 0 <= j < i ==>
+                #[trigger] tip_result(states[j],tips@[j],head,validate,query,retain,Ok(states[j+1])),
+        decreases tips.len()-i,
+    {
+        let next = preserve_tip(s,tips[i],head,&validate,&query,&retain)?;
+        proof {
+            let before = states;
+            states = states.push(next);
+            assert forall|j:int| 0 <= j <= i implies
+                #[trigger] tip_result(states[j],tips@[j],head,validate,query,retain,Ok(states[j+1])) by {
+                if j < i {
+                    assert(tip_result(before[j],tips@[j],head,validate,query,retain,Ok(before[j+1])));
+                }
+            }
+        }
+        s = next;
+        i += 1;
+    }
+    Ok(s)
 }
 
 /// Do not even attempt native removal unless persistence returned success.
@@ -2403,7 +2478,7 @@ mod native {
         )
     }
 
-    // verus-boundary ffb7400db6b5b0edaa86ff2360fd6895d2a721969164cdf4bcd80aae28684e1d Bind Git, leases and journal I/O to removal_route, unfinished, age_retention, source_status, preview_or_store, preserve_tip, unchanged_source, removal_gate, recorded_removal and confirm_removal.
+    // verus-boundary e36201a0e9a5603dcfbe0922aaf36473a7b218cb02bca8ad07049a61a07d39d0 Bind Git, leases and journal I/O to removal_route, unfinished, age_retention, source_status, preview_or_store, preserve_history, unchanged_source, removal_gate, recorded_removal and confirm_removal.
     fn remove(
         r: &mut Runner,
         root: &Path,
@@ -2557,22 +2632,26 @@ mod native {
         // locally unique past tips when the current retained head cannot reach them.
         let reflog = r.text(path, &["reflog", "show", "--format=%H", "HEAD"])?;
         let unique: BTreeSet<_> = reflog.lines().collect();
-        for oid in unique {
-            crate::facts::full_oid(oid)?;
-            if oid == id.head {
-                continue;
-            }
-            let relation = r.command(root, &["merge-base", "--is-ancestor", oid, &id.head])?;
-            super::preserve_tip(&mut *r, relation.exit_code, |r| {
+        let tips: Vec<_> = unique.into_iter().collect();
+        let r = super::preserve_history(
+            r,
+            &tips,
+            &id.head,
+            crate::facts::full_oid,
+            |runner, oid, head| {
+                let reply = runner.command(root, &["merge-base", "--is-ancestor", oid, head])?;
+                Ok((runner, reply.exit_code))
+            },
+            |runner, oid| {
                 retain_ref(
-                    r,
+                    runner,
                     root,
                     &format!("refs/chrono-worktree/retained-head/{oid}"),
                     oid,
                 )?;
-                Ok(r)
-            })?;
-        }
+                Ok(runner)
+            },
+        )?;
         let stable = r.checkout_identity(path)?;
         let files = ignored_files(r, path, &policy.retained_ignored_directories, limit)?;
         let current = store_ignored(r, path, &custody, files)?;

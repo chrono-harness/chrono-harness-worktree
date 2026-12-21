@@ -309,7 +309,10 @@ mod rebind_steps;
 mod reconstruct;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use reconstruct::{apply_patch as apply_reconstruction_patch, complete_reconstruction};
+pub use reconstruct::{
+    Action as ReconstructionAction, apply_patch as apply_reconstruction_patch,
+    complete_reconstruction, reconstruction_paths, reconstruction_source, staged_subset,
+};
 #[cfg(not(verus_keep_ghost))]
 mod recovery;
 #[cfg(not(verus_keep_ghost))]
