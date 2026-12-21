@@ -937,6 +937,31 @@ pub fn stable_allocation<'a,L,F:FnOnce(&'a L)->Result<(),String>>(lease:Option<&
     Ok(l)
 }
 
+fn bound_capture<T,E,F:FnOnce()->Result<T,E>>(bound:Result<(),E>, capture:F)
+    -> (out:Result<T,E>)
+    requires capture.requires(()),
+    ensures match bound {
+        Err(e) => out == Err::<T,E>(e),
+        Ok(()) => capture.ensures((),out),
+    },
+{
+    bound?;
+    capture()
+}
+
+pub fn capture_streams<T,E,F,G>(stdout:F,stderr:G) -> (out:Result<(T,T),E>)
+    where F:FnOnce()->Result<T,E>, G:FnOnce()->Result<T,E>,
+    requires stdout.requires(()), stderr.requires(()),
+    ensures match out {
+        Ok((a,b)) => stdout.ensures((),Ok(a)) && stderr.ensures((),Ok(b)),
+        Err(e) => stdout.ensures((),Err(e)) ||
+            (exists|a:T| #[trigger] stdout.ensures((),Ok(a)) && stderr.ensures((),Err(e))),
+    },
+{
+    let out = stdout()?;
+    Ok((out,stderr()?))
+}
+
 pub fn capture_stdin<T,E,F:FnOnce(&[u8])->Result<T,E>,N:FnOnce()->T>(
     bytes:Option<&[u8]>, write:F, null:N) -> (out:Result<T,E>)
     requires forall|b:&[u8]| write.requires((b,)), null.requires(()),
@@ -1044,6 +1069,19 @@ pub fn registered_namespace<F:FnOnce()->Result<bool,String>>(exists:bool, object
     ensures if exists { objects.ensures((),out) } else { out == Ok(false) },
 {
     if exists { objects() } else { Ok(false) }
+}
+
+pub fn drain_records<S,T,E,F,G>(state:S,selected:Option<&str>,one:F,all:G)
+    -> (out:Result<T,E>)
+    where F:FnOnce(S,&str)->Result<T,E>, G:FnOnce(S)->Result<T,E>,
+    requires forall|s:S, path:&str| one.requires((s,path)),
+        all.requires((state,)),
+    ensures match selected {
+        Some(path) => one.ensures((state,path),out),
+        None => all.ensures((state,),out),
+    },
+{
+    match selected { Some(path) => one(state,path), None => all(state) }
 }
 
 pub fn recover_before_open<F:FnOnce()->Result<(),String>>(selected:Option<&str>,recover:F)
@@ -2684,13 +2722,14 @@ impl TemporaryHost {
 
     /// Native fixture output is written before join, independently of Drop.
     /// Captures remain evidence; a missing result never establishes completion.
-    // verus-boundary abdaf8891c77a85695a37c15e13fe36ca14d9ea40e9f8f93ed1cfe586904c97c Bind the command before forwarding to the retained capture path.
+    // verus-boundary b02b3b43502efb4a80da003e8ba976148483ddd70580b819317f2f3a2f75a91f Use bound_capture to check the binding result before forwarding to the retained capture path.
     pub fn capture_output(
         &self,
         command: &mut std::process::Command,
     ) -> Result<std::process::Output, String> {
-        self.bind_command(command)?;
-        Self::capture_bound_output(&self.path, command)
+        bound_capture(self.bind_command(command), || {
+            Self::capture_bound_output(&self.path, command)
+        })
     }
 
     /// Capture an already bound native route in its explicit retained host.
@@ -2715,7 +2754,7 @@ impl TemporaryHost {
         Self::capture_native(root, command, Some(input))
     }
 
-    // verus-boundary 66f954a093f41127b3a6fa28d19b96227bf137544312f969a3f08c026bf95295 Bind capture_stdin and join_capture to synced request files, intent, spawn, PID record, actual wait and original streams.
+    // verus-boundary 3735db284a74b1f22b876b04d648fc0ef6479774ad0ee56b40ff41716a4d0a68 Bind capture_stdin, join_capture and capture_streams to synced request files, intent, spawn, PID record, actual wait and original streams.
     fn capture_native(
         root: &Path,
         command: &mut std::process::Command,
@@ -2800,10 +2839,14 @@ impl TemporaryHost {
             "task_completion":"not-claimed"}),
             true,
         )?;
+        let (stdout, stderr) = capture_streams(
+            || fs::read(stdout).map_err(|e| e.to_string()),
+            || fs::read(stderr).map_err(|e| e.to_string()),
+        )?;
         let result = std::process::Output {
             status,
-            stdout: fs::read(stdout).map_err(|e| e.to_string())?,
-            stderr: fs::read(stderr).map_err(|e| e.to_string())?,
+            stdout,
+            stderr,
         };
         tracing::info!(
             event_id = "fixture.native_return",
@@ -3002,8 +3045,8 @@ impl ProducerPolicy {
         }
     }
 
-    // verus-boundary e1a5c1b5d20b11db9bfc8b0cb0c9f262c552c6dd8afd8f5d7baae4838fe91101 Forward broad maintenance to drain_selected with no selected address.
-    pub(super) fn drain(
+    // verus-boundary 6123298aba0de879d4f18555d693439722402d6a5fbad23d744cf626ebad042c Forward broad maintenance to drain_selected with no selected address.
+    pub fn drain(
         &self,
         inputs: &PolicyInputs,
         r: &mut Runner,
@@ -3012,7 +3055,7 @@ impl ProducerPolicy {
         self.drain_selected(inputs, r, report, None)
     }
 
-    // verus-boundary caffbfd4082100b6c23bb262b0a4b4dfd48f3a6f45772bd6dc2439812a493f44 Bind replay_entries, admit_snapshot, snapshot_matches, ordinary_released, drain_route, outputs_absent, generated_identity and accept_attempt to leases, native IO, disposal and report publication.
+    // verus-boundary ea649489ff630521193b19b23d22644d09440a2e56f09ae718298345de7f9888 Bind drain_records, replay_entries, admit_snapshot, snapshot_matches, ordinary_released, drain_route, outputs_absent, generated_identity and accept_attempt to leases, native IO, disposal and report publication.
     fn drain_selected(
         &self,
         inputs: &PolicyInputs,
@@ -3033,14 +3076,15 @@ impl ProducerPolicy {
             rolling::recover(self, inputs, r, &directory, report)
         })?;
         let mut opened = Store::open(&directory, &self.id, false)?;
-        let (objects, registration_errors) = if let Some(selected) = selected {
-            // finish joins its exact allocation's existing bounded admission.
-            // Broad maintenance still skips unrelated busy addresses below.
-            opened.load(selected)?;
-            (opened.state.objects.clone(), vec![])
-        } else {
-            opened.records()?
-        };
+        let (objects, registration_errors) = drain_records(
+            &mut opened,
+            selected,
+            |store, path| {
+                store.load(path)?;
+                Ok((store.state.objects.clone(), vec![]))
+            },
+            |store| store.records(),
+        )?;
         let registry_id = opened.state.directory_id.clone();
         use crate::verified_lifecycle::{all_recovery_rows, replay_entries};
         let mut errors = registration_errors.into_iter();

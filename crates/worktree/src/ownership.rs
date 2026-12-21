@@ -105,14 +105,15 @@ pub struct Lease {
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct KernelAttempts<'a> {
-    file: &'a File,
-    exclusive: bool,
-    timed_from: Option<Instant>,
+pub struct KernelAttempts<'a, S> {
+    pub file: &'a File,
+    pub exclusive: bool,
+    pub timed_from: Option<Instant>,
+    pub sleep: S,
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl policy::WaitSource<policy::LeaseEvent, u64> for KernelAttempts<'_> {
+impl<S: FnMut(Duration)> policy::WaitSource<policy::LeaseEvent, u64> for KernelAttempts<'_, S> {
     // verus-boundary 2ea3eb218dcdd34246d22bfe856e89f2364c15390996418c455a7e9c171fb152 Read one native locking_mode result and sample elapsed nanoseconds only on timed contention.
     fn receive_event(&mut self) -> policy::LeaseEvent {
         use policy::LeaseEvent;
@@ -133,15 +134,15 @@ impl policy::WaitSource<policy::LeaseEvent, u64> for KernelAttempts<'_> {
         }
     }
 
-    // verus-boundary aa45e0276c7942aca978a7c526b88f4910db492d8e267df43c704c94c5345c5f Sleep for the nanoseconds supplied by wait_lease.
+    // verus-boundary fdac761c9ab4454b1407eb131f096111a9f1563b84ea260ed7976afa7842e142 Pass wait_lease nanoseconds to the bound sleep function as a Duration.
     fn apply_event(&mut self, nanos: u64) {
-        std::thread::sleep(Duration::from_nanos(nanos));
+        (self.sleep)(Duration::from_nanos(nanos));
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Lease {
-    // verus-boundary 4592d0e425b81f59e7243881834c862b7591ec7d942fc4cba4af61afa2165e42 Supply metadata to lease_kind and lease_binding, kernel attempts to wait_lease and post-lock scope registration and path formatting to finish_lease.
+    // verus-boundary 04e1597f0a0759d8cf17a1b565b380a78c34e8de43164948ba8d2687966b4659 Supply metadata to lease_kind and lease_binding, kernel attempts with std::thread::sleep to wait_lease and post-lock scope registration and path formatting to finish_lease.
     fn lock(
         file: File,
         path: &Path,
@@ -165,6 +166,7 @@ impl Lease {
                 file: &file,
                 exclusive,
                 timed_from: wait.map(|_| Instant::now()),
+                sleep: std::thread::sleep,
             },
             wait.map(|limit| limit.as_nanos()),
         );

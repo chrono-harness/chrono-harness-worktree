@@ -176,7 +176,7 @@ pub use crate::allocation::{
 pub use crate::host_config::read_policy;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::ownership::{DirectoryLease, Lease};
+pub use crate::ownership::{DirectoryLease, KernelAttempts, Lease};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::recovery::{
@@ -385,10 +385,10 @@ pub use crate::artifact_disposal::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::producer::rolling::{
-    allocation_report, allow_missing, before_unlink, disposal_intent, finish_retirement,
-    idle_seconds, physical_allocation, publish_retired, publish_terminal, retirement_ready,
-    rolling_deadline, stage_retirement, staged_binding, staged_rights, terminal_once, trash_entry,
-    trash_owner,
+    Policy as RollingPolicy, allocation_report, allow_missing, before_unlink, disposal_intent,
+    finish_retirement, idle_seconds, physical_allocation, physical_expiry, publish_retired,
+    publish_terminal, reached_deadline, retirement_ready, rolling_deadline, stage_retirement,
+    staged_binding, staged_rights, terminal_once, trash_entry, trash_owner,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
@@ -400,15 +400,16 @@ pub use crate::automatic::producer::{
     DirectoryAttempts, DirectoryGate, DrainRoute, GateEvent, ProducerPolicy,
     Reference as ProducerReference, Releases, SnapshotAdmission, Store as ProducerStore,
     accept_attempt, accept_owned, acquire_directory, activate_partition, admit_birth,
-    admit_snapshot, bind_coordinator, body_exclusion, capture_stdin, commit_reference,
-    consumer_publication, drain_reads_current, drain_result, drain_route, drop_binding,
-    exact_registration, generated_directory, generated_identity, join_capture, legacy_member,
-    load_if_held, metadata_gate, namespace_birth, object_address, object_exclusion, open_identity,
-    ordinary_released, outputs_absent, owner_unchanged, partition_entry, partition_source,
-    partition_write, physical_record, producer_intent, producer_ownership, published_bytes,
-    recover_before_open, reference_signal, reference_state, registered_namespace, retain_receipt,
-    retained_directory, save_object, sealed_publication, snapshot_matches, source_identity,
-    stable_allocation, store_resolution, temporary_outputs, unique_operation,
+    admit_snapshot, bind_coordinator, body_exclusion, capture_stdin, capture_streams,
+    commit_reference, consumer_publication, drain_reads_current, drain_records, drain_result,
+    drain_route, drop_binding, exact_registration, generated_directory, generated_identity,
+    join_capture, legacy_member, load_if_held, metadata_gate, namespace_birth, object_address,
+    object_exclusion, open_identity, ordinary_released, outputs_absent, owner_unchanged,
+    partition_entry, partition_source, partition_write, physical_record, producer_intent,
+    producer_ownership, published_bytes, recover_before_open, reference_signal, reference_state,
+    registered_namespace, retain_receipt, retained_directory, save_object, sealed_publication,
+    snapshot_matches, source_identity, stable_allocation, store_resolution, temporary_outputs,
+    unique_operation,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::{

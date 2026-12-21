@@ -62,6 +62,33 @@ pub fn rolling_deadline(since:u64, keep:u64, cap:Option<u64>, overflow:&'static 
     Ok(since+keep)
 }
 
+pub fn physical_expiry(born:u64, terminal:Option<(u64,bool)>, diagnostics:bool,
+    success:u64, failure:u64, interrupted:u64) -> (out:Result<u64,&'static str>)
+    ensures ({
+        let since = match terminal { Some((time,_)) => time, None => born };
+        let window = match terminal {
+            None => interrupted,
+            Some((_,failed)) => if failed || diagnostics { failure } else { success },
+        };
+        let deadline = since as int + if window < 21600 {21600int} else {window as int};
+        if deadline > u64::MAX as int { out == Err::<u64,&str>("temporary expiry overflow") }
+        else { out.is_ok() && out->Ok_0 as int == deadline }
+    }),
+{
+    let (since,failed) = match terminal { Some(t) => t, None => (born,false) };
+    let keep = rolling_keep(terminal.is_some(),failed,diagnostics,success,failure,interrupted);
+    rolling_deadline(since,if keep < 21600 {21600} else {keep},None,"temporary expiry overflow")
+}
+
+pub fn reached_deadline(clock:Result<u64,String>,expires:u64) -> (out:Result<bool,String>)
+    ensures match clock {
+        Ok(now) => out == Ok::<bool,String>(now >= expires),
+        Err(e) => out == Err::<bool,String>(e),
+    },
+{
+    Ok(clock? >= expires)
+}
+
 pub fn allocation_report<T>(allocated:bool,error:Option<&str>,host:Option<T>)
     -> (out:Result<T,String>)
     ensures if !allocated {
@@ -475,7 +502,7 @@ pub fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
 verus! {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, serde::Deserialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
-pub(super) struct Policy {
+pub struct Policy {
     success_keep_seconds: u64,
     failure_keep_seconds: u64,
     interrupted_keep_seconds: u64,
@@ -485,8 +512,8 @@ pub(super) struct Policy {
 
 #[cfg(not(verus_keep_ghost))]
 impl Policy {
-    // verus-boundary 2f1febb01959abb606828404e7a21e4ade03912934a107b99abfd8774b8d2244 Feed the wall clock and interruption policy to rolling_deadline without a cap.
-    pub(super) fn birth_window(&self) -> Result<(u64, u64), String> {
+    // verus-boundary 1997275ec6e919602f563c73a2e5ba5f0bcdca73d54ac34135ffd9dfd3ea17f5 Feed the wall clock and interruption policy to rolling_deadline without a cap.
+    pub fn birth_window(&self) -> Result<(u64, u64), String> {
         let born_at = now()?;
         let deadline = rolling_deadline(
             born_at,
@@ -850,7 +877,7 @@ impl TemporaryHost {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 26e2116f031f3771b55604412687a6fd5e19919112987ddefefcede1ee00b308 Apply rolling_keep, rolling_deadline, all_released, rolling_disposal, allow_missing and before_unlink to lease, clock, source and staged receipt IO.
+// verus-boundary 8d58d11c5b7e6bfe6902424bd74f5f8e7c0522b187236256c654ced05675aba1 Apply physical_expiry, reached_deadline, all_released, rolling_disposal, allow_missing and before_unlink to lease, clock, source and staged receipt IO.
 pub(super) fn drain(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -867,24 +894,19 @@ pub(super) fn drain(
     let Some(retention) = policy.rolling_directory.as_ref() else {
         return Ok(protected("whole-directory policy is no longer adopted"));
     };
-    let since = rolling
-        .terminal
-        .as_ref()
-        .map_or(rolling.born_at, |t| t.observed_at);
-    let keep = crate::verified_lifecycle::rolling_keep(
-        rolling.terminal.is_some(),
-        rolling.terminal.as_ref().is_some_and(|t| t.failed),
+    // An active task or diagnostic window must not be shortened by the birth cap.
+    let expires = physical_expiry(
+        rolling.born_at,
+        rolling.terminal.as_ref().map(|t| (t.observed_at, t.failed)),
         rolling.diagnostics,
         retention.success_keep_seconds,
         retention.failure_keep_seconds,
         retention.interrupted_keep_seconds,
-    );
-    // A birth deadline cannot shorten an active task or its diagnostic window.
-    let expires = rolling_deadline(since, keep.max(21600), None, "temporary expiry overflow")?;
+    )?;
     let released = all_released(object.consumers.values());
     if !crate::verified_lifecycle::rolling_disposal(
         true,
-        now()? >= expires,
+        reached_deadline(now(), expires)?,
         released,
         held.is_some(),
     ) {
@@ -1046,7 +1068,7 @@ fn empty_trash(store: &Store, inputs: &PolicyInputs, r: &mut Runner) -> Result<u
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1a7dae4f0cd05e1a7f4caf8777c748c391d1a71d4f59571bef81a53bc900fa93 Use retirement_ready, stage_retirement, publish_retired and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
+// verus-boundary ac9245aeeb3bd01f4fc1e87387e27a83186ae0745c8dc87155492b6c04737a6f Use reached_deadline, retirement_ready, stage_retirement, publish_retired and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
 fn retire(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -1067,7 +1089,7 @@ fn retire(
             .ok_or("physical disposal time missing")?,
         retention.metadata_keep_seconds,
     )?;
-    if now()? < expires {
+    if !reached_deadline(now(), expires)? {
         return Ok(value!({"status":"retained","expires":expires}));
     }
     if !retirement_ready(

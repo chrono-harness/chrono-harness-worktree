@@ -6,6 +6,25 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+fn copy_recipe(trimmed:&str) -> (out:Result<(),&'static str>)
+    ensures out == if trimmed@ == ""@ { Err("copy producer recipe is required") } else { Ok(()) },
+{
+    if trimmed == "" { Err("copy producer recipe is required") } else { Ok(()) }
+}
+
+fn copy_lease<T>(observed:Result<Option<T>,String>) -> (out:Result<T,String>)
+    ensures match observed {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(Some(lease)) => out == Ok::<T,String>(lease),
+        Ok(None) => out.is_err() && out->Err_0@ == "copy allocation is being recovered"@,
+    },
+{
+    match observed? {
+        Some(lease) => Ok(lease),
+        None => Err("copy allocation is being recovered".to_string()),
+    }
+}
+
 /// Admission uses the registered length and digest of the copy, including for equal-length replacements.
 pub(crate) fn copied_content_matches(digest: &str, length: u64, wanted: &str, wanted_length: u64) -> (matches: bool)
     ensures matches == (digest@ == wanted@ && length == wanted_length),
@@ -604,7 +623,7 @@ impl TemporaryHost {
         )
     }
 
-    // verus-boundary 372766a02faffc2649fc258347d637ecab8e9c6be1d88acbb5e0d185ba9a2ba1 Resolve the native allocation with loaded_index and check whole-directory source files with regular_input before lease release.
+    // verus-boundary f895e290c95750f53b3eb127bf3862a2db9287e2f18c5037e8efeca713fe5124 Use copy_recipe, loaded_index and copy_lease for the native allocation and check whole-directory source files with regular_input before lease release.
     fn register_copy_observed(
         directory: &Path,
         producer: &str,
@@ -614,9 +633,7 @@ impl TemporaryHost {
         recipe: &str,
         mut observer: impl FnMut(&str),
     ) -> Result<PathBuf, String> {
-        if recipe.trim().is_empty() {
-            return Err("copy producer recipe is required".into());
-        }
+        copy_recipe(recipe.trim())?;
         let relative = destination
             .strip_prefix(directory)
             .map_err(|e| e.to_string())?;
@@ -636,14 +653,13 @@ impl TemporaryHost {
             .cache_lease
             .as_ref()
             .ok_or("copy has no allocation lease")?;
-        let lease = Lease::acquire(
+        let lease = copy_lease(Lease::acquire(
             &no_symlink_parents(directory, &binding.path)?,
             Some(&binding.id),
             false,
             false,
             None,
-        )?
-        .ok_or("copy allocation is being recovered")?;
+        ))?;
         let allocation = directory.join(object);
         if store.state.objects[i].rolling.is_some() {
             store.stable(&store.state.objects[i])?;
