@@ -13,6 +13,9 @@ use vstd::vpanic as panic;
 mod local_input_boundaries;
 
 #[cfg(verus_keep_ghost)]
+mod observation_age;
+
+#[cfg(verus_keep_ghost)]
 #[path = "proof_support/worktree/automatic.rs"]
 mod automatic_boundaries;
 
@@ -675,19 +678,6 @@ fn selected_host_target(version: Option<u64>) {
 }
 
 #[cfg(verus_keep_ghost)]
-fn age_reply_result(message: &str, malformed: String) {
-    use policy::observation_age::{age_result, ObservationAgeReply};
-    let invalid = || -> (text: String) ensures text@ == malformed@, { malformed.clone() };
-    let fresh = age_result(ObservationAgeReply::Fresh, message, invalid);
-    let stale = age_result(ObservationAgeReply::Stale, message, invalid);
-    let diagnostic = age_result(ObservationAgeReply::Diagnostic, message, invalid);
-    let bad = age_result(ObservationAgeReply::Invalid, message, invalid);
-    assert(fresh == Ok::<bool, String>(true) && stale == Ok::<bool, String>(false));
-    assert(diagnostic is Err && diagnostic->Err_0@ == message@);
-    assert(bad is Err && bad->Err_0@ == malformed@);
-}
-
-#[cfg(verus_keep_ghost)]
 fn retained_original_publication(selected: Result<bool, u8>, response: Result<bool, u8>) {
     use policy::retention::publish_accepted;
     let accepts = |_owner: &u8| -> (out: Result<bool, u8>)
@@ -912,26 +902,6 @@ fn local_request_uses_the_declared_profile(initial: bool, all: bool) {
     assert(first == Ok::<&str, &str>(inventory));
     assert(invalid == Err::<&str, &str>("initial inventory requires a bare check"));
 }
-
-#[cfg(verus_keep_ghost)]
-fn observation_uses_the_owners_exit_and_both_original_times() {
-    use policy::ObservationAgeReply::*;
-    let fresh = policy::observation_age_reply(0, true, true, false);
-    let stale = policy::observation_age_reply(1, true, false, true);
-    let diagnostic = policy::observation_age_reply(2, true, false, false);
-    let extra = policy::observation_age_reply(0, false, true, false);
-    let unexplained = policy::observation_age_reply(1, true, true, false);
-    let empty = policy::observation_age_reply(2, true, true, false);
-    assert(matches!(fresh, Fresh) && matches!(stale, Stale) && matches!(diagnostic, Diagnostic));
-    assert(matches!(extra, Invalid) && matches!(unexplained, Invalid) && matches!(empty, Invalid));
-    let same = policy::reuse_cached_observation(true, true, true);
-    let expired = policy::reuse_cached_observation(false, true, true);
-    let late = policy::reuse_cached_observation(true, true, false);
-    let changed = policy::reuse_cached_observation(true, false, true);
-    assert(same && !expired && !late && !changed);
-}
-
-
 
 #[cfg(verus_keep_ghost)]
 fn log_report_uses_the_actual_error_list(exit: i32, report: Option<policy::log_retention::LogRetention>) {

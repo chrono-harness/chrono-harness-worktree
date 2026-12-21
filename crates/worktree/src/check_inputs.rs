@@ -7,6 +7,183 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+fn finish_preparation<S,E,C,I,V>(head: bool, changed: E, state: S, clean: C, input: I, validate: V)
+    -> (out: Result<(),E>)
+    where C: FnOnce(S) -> Result<S,E>, I: FnOnce() -> Result<(),E>, V: FnOnce(S) -> Result<(),E>,
+    requires clean.requires((state,)), input.requires(()), forall|s:S| validate.requires((s,)),
+    ensures if !head { out == Err::<(),E>(changed) } else {
+        (out.is_err() && clean.ensures((state,),Err(out->Err_0))) ||
+        (exists|s:S| #[trigger] clean.ensures((state,),Ok(s)) &&
+            ((out.is_err() && input.ensures((),out)) ||
+             ((exists|r:Result<(),E>| #[trigger] input.ensures((),r) && r.is_ok()) && validate.ensures((s,),out))))
+    },
+{
+    if !head { return Err(changed); }
+    let checked = clean(state)?;
+    assert(clean.ensures((state,),Ok(checked)));
+    let stable = input();
+    assert(input.ensures((),stable));
+    if stable.is_err() { return stable; }
+    validate(checked)
+}
+
+/// Remove only the fetched reference at the OID that was checked as a commit.
+fn release_fetch<S,T: Copy,E,C,D>(state: S, oid: T, commit: C, remove: D) -> (out: Result<(),E>)
+    where C: FnOnce(S,T) -> Result<S,E>, D: FnOnce(S,T) -> Result<(),E>,
+    requires commit.requires((state,oid)), forall|s:S| remove.requires((s,oid)),
+    ensures (out.is_err() && commit.ensures((state,oid),Err(out->Err_0))) ||
+        (exists|s:S| #[trigger] commit.ensures((state,oid),Ok(s)) && remove.ensures((s,oid),out)),
+{
+    let checked = commit(state,oid)?;
+    assert(commit.ensures((state,oid),Ok(checked)));
+    remove(checked,oid)
+}
+
+
+/// Only a missing optional artifact can be treated as absent.
+pub(crate) fn optional_read<T,E>(read: Result<T,(bool,E)>) -> (out: Result<Option<T>,E>)
+    ensures out == match read {
+        Ok(value) => Ok(Some(value)),
+        Err((missing,e)) => if missing { Ok(None) } else { Err(e) },
+    },
+{
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+    }
+}
+
+fn capture_program(program: Option<&[u8]>) -> (valid: bool)
+    ensures valid == match program {
+        None => true,
+        Some(bytes) => bytes.len() > 0 && forall|j:int| 0 <= j < bytes.len() ==> bytes@[j] != 0u8,
+    },
+{
+    let Some(bytes) = program else { return true; };
+    let mut i = 0;
+    while i < bytes.len()
+        invariant program == Some(bytes), i <= bytes.len(), forall|j:int| 0 <= j < i ==> bytes@[j] != 0u8,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == 0 {
+            assert(exists|j:int| 0 <= j < bytes@.len() && bytes@[j] == 0u8);
+            return false;
+        }
+        i += 1;
+    }
+    i > 0
+}
+
+fn input_roles(roles: &[(&str,&str)]) -> (valid: bool)
+    ensures valid == (roles.len() > 0 && forall|i:int| 0 <= i < roles.len() ==>
+        ((roles@[i].0@ == "feature"@ || roles@[i].0@ == "integration"@) &&
+         (roles@[i].1@ == "integration"@ || roles@[i].1@ == "delivery"@))),
+{
+    let mut i = 0;
+    while i < roles.len()
+        invariant i <= roles.len(),
+            forall|j:int| 0 <= j < i ==>
+                ((roles@[j].0@ == "feature"@ || roles@[j].0@ == "integration"@) &&
+                 (roles@[j].1@ == "integration"@ || roles@[j].1@ == "delivery"@)),
+        decreases roles.len() - i,
+    {
+        let (source,target) = roles[i];
+        if (source != "feature" && source != "integration")
+            || (target != "integration" && target != "delivery") { return false; }
+        i += 1;
+    }
+    i != 0
+}
+
+fn same_resumption(operation: Option<&str>, status: Option<&str>, receipt: bool,
+    destination: bool, source: bool, context: bool) -> (same: bool)
+    ensures same == (facts::names(operation,"resume-start"@) && facts::names(status,"created"@)
+        && receipt && destination && source && context),
+{
+    facts::identity_text(operation,"resume-start") && facts::identity_text(status,"created")
+        && receipt && destination && source && context
+}
+
+fn publish_association<E,W,A>(matches: bool, mismatch: E, write: W, associate: A)
+    -> (out: Result<(),E>)
+    where W: FnOnce() -> Result<(),E>, A: FnOnce() -> Result<(),E>,
+    requires write.requires(()), associate.requires(()),
+    ensures if !matches { out == Err::<(),E>(mismatch) } else {
+        (out.is_err() && write.ensures((),out)) ||
+        ((exists|r: Result<(),E>| #[trigger] write.ensures((),r) && r.is_ok()) && associate.ensures((),out))
+    },
+{
+    if !matches { return Err(mismatch); }
+    let result = write();
+    assert(write.ensures((),result));
+    if result.is_err() { return result; }
+    associate()
+}
+
+fn publish_output<E,R,W,C>(exists: bool, replace: bool, same: R, persist: W, collision: C)
+    -> (out: Result<(),E>)
+    where R: FnOnce() -> Result<bool,E>, W: FnOnce(bool) -> Result<(),E>, C: FnOnce() -> E,
+    requires same.requires(()), persist.requires((replace,)), collision.requires(()),
+    ensures if exists && !replace {
+        match out {
+            Ok(()) => same.ensures((),Ok(true)),
+            Err(e) => same.ensures((),Err(e)) || (same.ensures((),Ok(false)) && collision.ensures((),e)),
+        }
+    } else { persist.ensures((replace,),out) },
+{
+    if exists && !replace {
+        if same()? { return Ok(()); }
+        return Err(collision());
+    }
+    persist(replace)
+}
+
+fn committed_inputs<E,P>(policy: bool, profile: P) -> (out: Result<bool,E>)
+    where P: FnOnce() -> Result<bool,E>,
+    requires policy ==> profile.requires(()),
+    ensures if policy { profile.ensures((),out) } else { out == Ok::<bool,E>(false) },
+{ Ok(policy && profile()?) }
+
+fn physical_root(parents: usize) -> (initial: bool)
+    ensures initial == (parents == 0),
+{ parents == 0 }
+
+fn current_context(object: bool, version_two: bool) -> (valid: bool)
+    ensures valid == (object && version_two),
+{ object && version_two }
+
+/// A matching context still needs a current age verdict even if the cached one was stale.
+fn check_freshness<E,C,F>(cached: Result<bool,E>, compare: C, current: F)
+    -> (out: Result<(bool,bool,bool),E>)
+    where C: FnOnce() -> bool, F: FnOnce() -> Result<bool,E>,
+    requires compare.requires(()), current.requires(()),
+    ensures match cached {
+        Err(e) => out == Err::<(bool,bool,bool),E>(e),
+        Ok(old) => match out {
+            Err(e) => compare.ensures((),true) && current.ensures((),Err(e)),
+            Ok((first,same,last)) => first == old && compare.ensures((),same)
+                && if same {current.ensures((),Ok(last))} else {!last},
+        },
+    },
+{
+    let old = cached?;
+    let same = compare();
+    let last = same && current()?;
+    Ok((old,same,last))
+}
+
+fn input_arguments(args: &[String]) -> (valid: bool)
+    ensures valid == (args.len() == 3 && args@[0]@ == "check-inputs"@ && args@[1]@ == "--config"@),
+{
+    args.len() == 3 && args[0].as_str() == "check-inputs" && args[1].as_str() == "--config"
+}
+
+fn bounded_request(size: usize) -> (valid: bool)
+    ensures valid == (size <= 67108864),
+{ size <= 64 * 1024 * 1024 }
+
 pub(crate) fn scoped_check_profile(schema: Option<&str>) -> (scoped: bool)
     ensures scoped == (facts::names(schema, "chrono-ci-check/v1"@)
         || facts::names(schema, "chrono-ci-check/v2"@) || facts::names(schema, "chrono-ci-check/v3"@)),
@@ -160,12 +337,14 @@ pub struct FullPolicy {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8cdc92784d2c99e67afa696e2c844d4b268360678d6fc641915420e3b562b3ea Supply the serde default executable name for native workflow resolution.
 fn default_observation_age_program() -> String {
     "chrono-judge-workflow".into()
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Policy {
+    // verus-boundary abbeb47657d4b59ecac972a483762971b4a8bf9e4f5977612f5ab1a8ea660d3e Borrow the optional input filename from either decoded policy variant.
     fn optional_input_file(&self) -> Option<&str> {
         match self {
             Self::Full(policy) => policy.optional_input_file.as_deref(),
@@ -176,6 +355,7 @@ impl Policy {
         }
     }
 
+    // verus-boundary 06e477f73c16ea5089f4fa96bb2f59f12168e50e294aeef0a372e27773b05302 Borrow the collection manifest field of the decoded policy variant.
     fn collection_manifest(&self) -> &str {
         match self {
             Self::Full(full) => &full.collection_manifest,
@@ -188,6 +368,7 @@ impl Policy {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9160b1aaa3a666fa8c8294b16ca3ffe9c2fea4f70e8576c5e76a6a19d08be035 Apply dedicated_input_path, capture_program, full_paths_distinct and input_roles to the native path, bytes and ordered map entries.
 pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
     artifact_path(policy.collection_manifest())?;
     if let Some(path) = policy.optional_input_file() {
@@ -200,20 +381,18 @@ pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
     let Policy::Full(p) = policy else {
         return Ok(());
     };
-    if p.inputs_program
-        .as_deref()
-        .is_some_and(|program| program.is_empty() || program.contains('\0'))
-    {
+    if !capture_program(p.inputs_program.as_deref().map(str::as_bytes)) {
         return Err("full input capture requires a nonempty program".into());
     }
     artifact_path(&p.origin_path)?;
     artifact_path(&p.context_path)?;
     if !full_paths_distinct(&p.origin_path, &p.context_path, &p.collection_manifest)
-        || p.roles.is_empty()
-        || p.roles.iter().any(|(k, v)| {
-            !matches!(k.as_str(), "feature" | "integration")
-                || !matches!(v.as_str(), "integration" | "delivery")
-        })
+        || !input_roles(
+            &p.roles
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+        )
     {
         return Err("invalid local check origin/context/role binding".into());
     }
@@ -221,6 +400,7 @@ pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
 }
 /// A declared subdirectory in the existing state area may contain only its optional data file.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5b62331aab3bd02e480a968982ee19c61896bd7877c6151cff7b72dd79a329f5 Map native read errors through optional_read and reject each entry via accepts_input_entry before observing its file identity.
 fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u64)>, String> {
     let file = no_symlink_parents(root, path)?;
     let parent = file.parent().ok_or("missing declared input directory")?;
@@ -228,10 +408,12 @@ fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u6
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("invalid declared filename")?;
-    let entries = match fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("read {}: {e}", parent.display())),
+    let Some(entries) = optional_read(
+        fs::read_dir(parent).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
+    )
+    .map_err(|e| format!("read {}: {e}", parent.display()))?
+    else {
+        return Ok(None);
     };
     let mut observed = None;
     for item in entries {
@@ -251,6 +433,7 @@ fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u6
 
 /// Replaying a completed recovery reuses the first finalized producer report.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d319cdb46139b0ffadb454a62397618917416e1439be41beb4c7043c105e4443 Pass native NotFound to optional_read and decoded receipt, roots and context equality to same_resumption before replaying the original report.
 pub(crate) fn publish_resumed_origin(
     source: &Path,
     report: &Value,
@@ -262,12 +445,11 @@ pub(crate) fn publish_resumed_origin(
             .ok_or("origin destination missing")?,
     );
     let current = no_symlink_parents(root, &p.origin_path)?;
-    let bytes = match fs::read(current) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return publish_origin(source, report, p);
-        }
-        Err(e) => return Err(e.to_string()),
+    let Some(bytes) =
+        optional_read(fs::read(current).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)))
+            .map_err(|e| e.to_string())?
+    else {
+        return publish_origin(source, report, p);
     };
     let origin: Value = decode(&bytes)?;
     let path = origin["birth_report"]
@@ -276,13 +458,14 @@ pub(crate) fn publish_resumed_origin(
     artifact_path(path)?;
     let birth: Value =
         decode(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)?;
-    if birth["operation"] != "resume-start"
-        || birth["status"] != "created"
-        || birth["prior_report"]["receipt"] != report["prior_report"]["receipt"]
-        || birth["destination"] != report["destination"]
-        || birth["source_root"] != report["source_root"]
-        || birth["context"] != report["context"]
-    {
+    if !same_resumption(
+        birth["operation"].as_str(),
+        birth["status"].as_str(),
+        birth["prior_report"]["receipt"] == report["prior_report"]["receipt"],
+        birth["destination"] == report["destination"],
+        birth["source_root"] == report["source_root"],
+        birth["context"] == report["context"],
+    ) {
         return Err("existing origin belongs to a different start".into());
     }
     publish_origin(source, &birth, p)
@@ -290,6 +473,7 @@ pub(crate) fn publish_resumed_origin(
 
 /// Publish the final original producer report in the destination, then its exact association.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1d0e9d9495614d788940f0a46efd6aa47a442c6762afcabc1beb11057fe929d1 Supply finalized JSON equality and native report and association writes to publish_association.
 pub(crate) fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
     let root = Path::new(
         report["destination"]
@@ -308,40 +492,49 @@ pub(crate) fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> R
         .as_str()
         .ok_or("origin original report missing")?;
     let bytes = fs::read(no_symlink_parents(source, original)?).map_err(|e| e.to_string())?;
-    if decode::<Value>(&bytes)? != *report {
-        return Err("origin report differs from actual finalized producer output".into());
-    }
-    let path = format!(".chrono-harness/state/origins/{}.json", sha256(&bytes));
-    publish(root, &path, &bytes, false)?;
-    let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,"birth_report":path,"birth_sha256":sha256(&bytes),"run_kind":role,"integration_evidence":null,"retained_inputs":null});
-    publish(
-        root,
-        &p.origin_path,
-        &serde_json::to_vec(&origin).map_err(|e| e.to_string())?,
-        false,
+    let matches = decode::<Value>(&bytes)? == *report;
+    let hash = sha256(&bytes);
+    let path = format!(".chrono-harness/state/origins/{hash}.json");
+    publish_association(
+        matches,
+        "origin report differs from actual finalized producer output".into(),
+        || publish(root, &path, &bytes, false),
+        || {
+            let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,"birth_report":path,"birth_sha256":hash,"run_kind":role,"integration_evidence":null,"retained_inputs":null});
+            publish(
+                root,
+                &p.origin_path,
+                &serde_json::to_vec(&origin).map_err(|e| e.to_string())?,
+                false,
+            )
+        },
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f2000aba64589817c7ca87100b1a21c2444f413123dd207aa5294c296bacb6f7 Bind native existence, byte comparison and tempfile persistence modes to publish_output.
 pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
     let target = no_symlink_parents(root, path)?;
-    if target.exists() && !replace {
-        if fs::read(&target).map_err(|e| e.to_string())? == bytes {
-            return Ok(());
-        }
-        return Err(format!("producer output collision: {path}"));
-    }
-    let parent = target.parent().ok_or("output parent")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut f = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
-    if replace {
-        f.persist(&target).map_err(|e| e.to_string())?;
-    } else {
-        f.persist_noclobber(&target).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    publish_output(
+        target.exists(),
+        replace,
+        || Ok(fs::read(&target).map_err(|e| e.to_string())? == bytes),
+        |overwrite| {
+            let parent = target.parent().ok_or("output parent")?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let mut f = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            if overwrite {
+                f.persist(&target).map_err(|e| e.to_string())?;
+            } else {
+                f.persist_noclobber(&target).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        },
+        || format!("producer output collision: {path}"),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cc8bd57e4b34364619d6e1512f646b820d65be79dc90846e3c7cf3b792554a22 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation and finish_preparation. Native code owns JSON, locks and artifact paths.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -349,7 +542,7 @@ fn produce(
     bytes: &[u8],
 ) -> Result<PreparedCheck, String> {
     req.validate(&config)?;
-    if config.host_config != req.host_config {
+    if !facts::identity_text(Some(&config.host_config), &req.host_config) {
         return Err("local input source/host binding mismatch".into());
     }
     let _read_scope = crate::retention::read_scope(&req.host_root)?;
@@ -378,13 +571,17 @@ fn produce(
             if top != *root {
                 return Err("short check cwd must be the actual host root".into());
             }
-            if r.blob(root, &candidate, path)? != bytes
-                || sha256(&r.blob(root, &candidate, &req.profile)?) != req.profile_sha256
-            {
+            if !committed_inputs(r.blob(root, &candidate, path)? == bytes, || {
+                r.blob(root, &candidate, &req.profile)
+                    .map(|bytes| sha256(&bytes) == req.profile_sha256)
+            })? {
                 return Err("local input policy/profile differs from committed HEAD".into());
             }
             if let Some(p) = &req.initial_profile {
-                if sha256(&r.blob(root, &candidate, &p.path)?) != p.sha256 {
+                if !facts::identity_text(
+                    Some(&sha256(&r.blob(root, &candidate, &p.path)?)),
+                    &p.sha256,
+                ) {
                     return Err("local initial profile differs from committed HEAD".into());
                 }
             }
@@ -406,6 +603,7 @@ fn produce(
                 report["optional_input_file"] = json!({"path":path,"identity":initial_input});
             }
             let verify_input = || -> Result<(), String> {
+                // verus-boundary fa2c24e352d46d23b0ccb5ec575600390ff12e68baa239c71fec07426f19f753 Borrow the observed file digest and copy the byte count for unchanged_input.
                 fn identity((hash, bytes): &(String, u64)) -> (&str, u64) {
                     (hash.as_str(), *bytes)
                 }
@@ -420,20 +618,32 @@ fn produce(
             start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
             let parents =
                 facts::commit_parents(&r.git(root, &["cat-file", "commit", &candidate])?)?;
-            let initial = parents.is_empty();
+            let initial = physical_root(parents.len());
             let selected_profile = req.profile_for(initial)?.to_string();
             report["parents"] = json!(parents);
             report["initial"] = json!(initial);
             report["profile"] = json!(selected_profile);
+            let finish = |r: &mut start::Runner| {
+                finish_preparation(
+                    facts::identity_text(Some(&r.oid(root, "HEAD")?), &candidate),
+                    "HEAD advanced during local preparation".to_string(),
+                    r,
+                    |r| {
+                        start::check_input_cleanliness(
+                            r,
+                            root,
+                            &candidate,
+                            registrations.config(),
+                        )?;
+                        Ok(r)
+                    },
+                    verify_input,
+                    |r| req.validate(&r.config),
+                )
+            };
             if initial {
                 // A physical root needs no invented or missing remote base.
-                // The final HEAD/config checks still apply to this inventory path.
-                if r.oid(root, "HEAD")? != candidate {
-                    return Err("HEAD advanced during local preparation".into());
-                }
-                start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
-                verify_input()?;
-                req.validate(&r.config)?;
+                finish(r)?;
                 report["registry_digest"] = json!(digest);
                 report["base"] = Value::Null;
                 report["candidate"] = json!(candidate);
@@ -466,8 +676,18 @@ fn produce(
                 ],
             )?;
             let base = r.oid(root, &fetched)?;
-            r.oid(root, &format!("{base}^{{commit}}"))?;
-            r.git(root, &["update-ref", "-d", &fetched, &base])?;
+            release_fetch(
+                &mut *r,
+                base.as_str(),
+                |r, oid| {
+                    r.oid(root, &format!("{oid}^{{commit}}"))?;
+                    Ok(r)
+                },
+                |r, oid| {
+                    r.git(root, &["update-ref", "-d", &fetched, oid])
+                        .map(|_| ())
+                },
+            )?;
             report["fetch_ref_removed"] = json!(true);
             let profile: Value = decode(
                 &fs::read(no_symlink_parents(root, &req.profile)?).map_err(|e| e.to_string())?,
@@ -570,51 +790,49 @@ fn produce(
                 // Reuse only a matching current projection; endpoints/origin still come from this producer.
                 if scope.is_some() {
                     let current = no_symlink_parents(root, &p.context_path)?;
-                    match fs::read(current) {
-                        Ok(raw) => {
-                            let previous: Value = decode(&raw)?;
-                            if !previous.is_object() || previous["schema_version"] != 2 {
-                                return Err(
-                                    "E_LOCAL_CONTEXT: cached context must be a schema2 object"
-                                        .into(),
-                                );
-                            }
-                            let fresh = |context: &Value| {
-                                observation_age::check(
-                                    context,
-                                    registrations.workflow(),
-                                    &p.observation_age_program,
-                                    r.config.timeout_seconds,
-                                    r.config.output_limit_bytes,
-                                    &r.environment,
-                                    |command, input| {
-                                        let _custody = crate::retention::forward_scope()?;
-                                        let result =
-                                            crate::process::run_process(root, command, input)?;
-                                        Ok((
-                                            result.exit_code,
-                                            result.stdout_bytes,
-                                            result.stderr_bytes,
-                                        ))
-                                    },
-                                )
-                            };
-                            let cached_fresh =
-                                fresh(&previous).map_err(|e| format!("E_LOCAL_CONTEXT: {e}"))?;
-                            let mut comparison = previous.clone();
-                            comparison["observed_at"] = ctx["observed_at"].clone();
-                            let matching_context = comparison == ctx;
-                            let current_fresh = matching_context && fresh(&ctx)?;
-                            if crate::verified_lifecycle::reuse_cached_observation(
-                                cached_fresh,
-                                matching_context,
-                                current_fresh,
-                            ) {
-                                ctx = previous;
-                            }
+                    if let Some(raw) = optional_read(
+                        fs::read(current)
+                            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        let previous: Value = decode(&raw)?;
+                        if !current_context(previous.is_object(), previous["schema_version"] == 2) {
+                            return Err(
+                                "E_LOCAL_CONTEXT: cached context must be a schema2 object".into()
+                            );
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.to_string()),
+                        let fresh = |context: &Value| {
+                            observation_age::check(
+                                context,
+                                registrations.workflow(),
+                                &p.observation_age_program,
+                                r.config.timeout_seconds,
+                                r.config.output_limit_bytes,
+                                &r.environment,
+                                |command, input| {
+                                    let _custody = crate::retention::forward_scope()?;
+                                    let result = crate::process::run_process(root, command, input)?;
+                                    Ok((result.exit_code, result.stdout_bytes, result.stderr_bytes))
+                                },
+                            )
+                        };
+                        let (cached_fresh, matching_context, current_fresh) = check_freshness(
+                            fresh(&previous).map_err(|e| format!("E_LOCAL_CONTEXT: {e}")),
+                            || {
+                                let mut comparison = previous.clone();
+                                comparison["observed_at"] = ctx["observed_at"].clone();
+                                comparison == ctx
+                            },
+                            || fresh(&ctx),
+                        )?;
+                        if crate::verified_lifecycle::reuse_cached_observation(
+                            cached_fresh,
+                            matching_context,
+                            current_fresh,
+                        ) {
+                            ctx = previous;
+                        }
                     }
                 }
                 // Keep the exact producer context immutable; the configured path is its current projection.
@@ -635,12 +853,7 @@ fn produce(
                     raw: retained_raw,
                 })
             };
-            if !facts::identity_text(Some(&r.oid(root, "HEAD")?), &candidate) {
-                return Err("HEAD advanced during local preparation".into());
-            }
-            start::check_input_cleanliness(r, root, &candidate, registrations.config())?;
-            verify_input()?;
-            req.validate(&r.config)?;
+            finish(r)?;
             report["registry_digest"] = json!(digest);
             report["base"] = json!(base);
             report["candidate"] = json!(candidate);
@@ -702,8 +915,9 @@ fn produce(
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 51a2e528114a2ea9a81bc7589ba76904d412680575cb03e9ea1b8c52ae5b053f Use input_arguments and bounded_request before native request decoding and response serialization.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    if args.len() != 3 || args[0] != "check-inputs" || args[1] != "--config" {
+    if !input_arguments(args) {
         return Err("check-inputs requires its registered worktree --config".into());
     }
     let mut raw = Vec::new();
@@ -711,7 +925,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         .take(64 * 1024 * 1024 + 1)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
-    if raw.len() > 64 * 1024 * 1024 {
+    if !bounded_request(raw.len()) {
         return Err("check input request exceeds bound".into());
     }
     let req: InputRequest = decode(&raw)?;
