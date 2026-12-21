@@ -192,6 +192,13 @@ pub use crate::automatic::{
     known_absent_enrollment, missing_cache_observation, publish_enrollment_record,
     retain_cleanup_attempt, unfinished_cleanup_publication,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::automatic::{
+    adopted_original, adoption_matches, anchor_files, inventory_entry, live_policy,
+    namespace_write, persist_record, policy_format, process_stream, replace_prepared,
+    selected_owner, settle_adoption,
+};
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{
     ManagedUseOutcome, ProcessOutcome, binds_completed_use, finish_error, managed_use_outcome,
