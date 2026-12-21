@@ -1,7 +1,53 @@
+#[cfg(verus_keep_ghost)]
+use super::policy;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn age_reply_result(message: &str, malformed: String) {
+    use policy::observation_age::{age_result, ObservationAgeReply};
+    let invalid = || -> (text: String) ensures text@ == malformed@, { malformed.clone() };
+    let fresh = age_result(ObservationAgeReply::Fresh, message, invalid);
+    let stale = age_result(ObservationAgeReply::Stale, message, invalid);
+    let diagnostic = age_result(ObservationAgeReply::Diagnostic, message, invalid);
+    let bad = age_result(ObservationAgeReply::Invalid, message, invalid);
+    assert(fresh == Ok::<bool, String>(true) && stale == Ok::<bool, String>(false));
+    assert(diagnostic is Err && diagnostic->Err_0@ == message@);
+    assert(bad is Err && bad->Err_0@ == malformed@);
+}
+
+fn observation_uses_the_owners_exit_and_both_original_times() {
+    use policy::ObservationAgeReply::*;
+    let fresh = policy::observation_age_reply(0, true, true, false);
+    let stale = policy::observation_age_reply(1, true, false, true);
+    let diagnostic = policy::observation_age_reply(2, true, false, false);
+    let extra = policy::observation_age_reply(0, false, true, false);
+    let unexplained = policy::observation_age_reply(1, true, true, false);
+    let empty = policy::observation_age_reply(2, true, true, false);
+    assert(matches!(fresh, Fresh) && matches!(stale, Stale) && matches!(diagnostic, Diagnostic));
+    assert(matches!(extra, Invalid) && matches!(unexplained, Invalid) && matches!(empty, Invalid));
+    let same = policy::reuse_cached_observation(true, true, true);
+    let expired = policy::reuse_cached_observation(false, true, true);
+    let late = policy::reuse_cached_observation(true, true, false);
+    let changed = policy::reuse_cached_observation(true, false, true);
+    assert(same && !expired && !late && !changed);
+}
+
+fn extra_stdout_invalidates_any_age_verdict(exit: i32, empty: bool, stale: bool) {
+    let reply = policy::observation_age_reply(exit, false, empty, stale);
+    assert(matches!(reply, policy::ObservationAgeReply::Invalid));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_worktree::check_observation_age;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn calls_the_selected_workflow_and_distinguishes_staleness_from_failure() {
     let environment = BTreeMap::from([("PATH".into(), "/opt/tools".into())]);
