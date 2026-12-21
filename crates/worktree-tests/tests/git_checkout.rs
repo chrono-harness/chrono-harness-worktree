@@ -146,6 +146,334 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
+    use policy::GateEvent::{self, *};
+    struct Attempts(std::vec::IntoIter<GateEvent<u8>>, Vec<u64>);
+    impl policy::WaitSource<GateEvent<u8>, u64> for Attempts {
+        fn receive_event(&mut self) -> GateEvent<u8> {
+            self.0.next().expect("extra attempt")
+        }
+        fn apply_event(&mut self, millis: u64) {
+            self.1.push(millis);
+        }
+    }
+    let mut attempts = Attempts(vec![Busy(0), Busy(29), Held(7)].into_iter(), vec![]);
+    assert_eq!(policy::acquire_directory(&mut attempts, 30), Ok(Some(7)));
+    assert_eq!(attempts.1, [10, 10]);
+    let mut attempts = Attempts(vec![Busy(30), Held(7)].into_iter(), vec![]);
+    assert_eq!(policy::acquire_directory(&mut attempts, 30), Ok(None));
+    assert_eq!((attempts.0.len(), attempts.1.len()), (1, 0));
+    let mut attempts = Attempts(vec![Failed("kernel".into())].into_iter(), vec![]);
+    assert_eq!(
+        policy::acquire_directory(&mut attempts, 30),
+        Err("kernel".into())
+    );
+    assert!(attempts.1.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_identity_mismatch_short_circuits_later_observations() {
+    assert_eq!(
+        policy::admit_birth(true, || panic!("legacy read")),
+        Ok(false)
+    );
+    assert!(
+        policy::admit_birth(false, || Ok(true))
+            .unwrap_err()
+            .contains("preserve original")
+    );
+    assert_eq!(
+        policy::open_identity(
+            "chrono-retained-producer/v2",
+            "a",
+            "b",
+            || panic!("directory"),
+            || panic!("records")
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::owner_unchanged(
+            Ok(true),
+            || Ok(false),
+            || panic!("fingerprint"),
+            || panic!("read")
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::owner_unchanged(
+            Ok(true),
+            || Ok(true),
+            || Err("fingerprint".into()),
+            || panic!("read")
+        ),
+        Err("fingerprint".into())
+    );
+    assert_eq!(
+        policy::object_address(Err("relative".into()), 2, "producer-records"),
+        Err("relative".into())
+    );
+    assert!(policy::object_address(Ok(()), 1, "producer-records").is_err());
+    assert_eq!(
+        policy::physical_record(Ok(false), || panic!("symlink")),
+        Ok(false)
+    );
+    let mut loaded = vec![7];
+    let mut guard = Some(11);
+    policy::drop_binding(&mut loaded, &mut guard);
+    assert!(loaded.is_empty() && guard.is_none());
+    assert_eq!(
+        policy::load_if_held::<(), _>(false, || panic!("decode busy")),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::object_exclusion(Err("owner".into()), Some(1), |_| panic!("lease")),
+        Err("owner".into())
+    );
+    assert_eq!(
+        policy::accept_owned("a", "b", || panic!("lease"), || panic!("owner")).unwrap_err(),
+        "producer record addresses a different allocation"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_record_requires_exact_owner_window_and_consumer_or_cache() {
+    assert_eq!(
+        policy::exact_registration(
+            "chrono-retained-producer-object/v1",
+            false,
+            || panic!("address"),
+            1,
+            false
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::exact_registration(
+            "chrono-retained-producer-object/v1",
+            true,
+            || Ok(true),
+            0,
+            false
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::exact_registration(
+            "chrono-retained-producer-object/v1",
+            true,
+            || Ok(true),
+            0,
+            true
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::metadata_gate(Some(3), |n| Ok((n, false)), || panic!("fallback")).unwrap_err(),
+        "rolling directory metadata identity changed"
+    );
+    let valid = |deadline, cache| {
+        policy::producer_intent(
+            true,
+            true,
+            true,
+            true,
+            true,
+            Some((true, true, 5, deadline)),
+            cache,
+        )
+    };
+    assert!(!valid(Some(4), None));
+    assert!(valid(Some(5), Some(true)));
+    assert!(!valid(Some(6), Some(false)));
+    assert!(!policy::legacy_member(false, 1, true));
+    assert_eq!(
+        policy::save_object(&[1, 2], 0, |_| panic!("multiple")).unwrap_err(),
+        "producer save requires one exact owned object"
+    );
+    assert!(policy::save_object(&[1], 1, |_| panic!("index")).is_err());
+    assert_eq!(
+        policy::save_object(&[7], 0, |n| Err(n.to_string())),
+        Err("7".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn partition_reentry_never_replaces_unknown_bytes_and_rechecks_before_activation() {
+    use std::cell::Cell;
+    assert!(policy::partition_entry(false, || panic!("lookup")).is_err());
+    assert_eq!(policy::namespace_birth(true, || panic!("new")), Ok(()));
+    assert!(policy::namespace_birth(false, || Ok(false)).is_err());
+    for (existing, record, writes) in [
+        (None, false, true),
+        (Some(true), false, false),
+        (None, true, true),
+        (Some(true), true, true),
+    ] {
+        let called = Cell::new(false);
+        policy::partition_write(Ok(existing), record, || {
+            called.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(called.get(), writes);
+    }
+    for record in [false, true] {
+        assert!(policy::partition_write(Ok(Some(false)), record, || panic!("replace")).is_err());
+    }
+    assert_eq!(
+        policy::partition_source(Ok(false), || panic!("fingerprint")),
+        Ok(false)
+    );
+    for stop in 0..=4 {
+        let calls = Cell::new(0);
+        let step = |i: usize| {
+            assert_eq!(calls.replace(i + 1), i);
+            if i == stop {
+                Err(i.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let out =
+            policy::activate_partition(step(0), || step(1), || step(2).map(|_| true), || step(3));
+        if stop == 4 {
+            assert_eq!(out, Ok(()))
+        } else {
+            assert_eq!(out, Err(stop.to_string()))
+        }
+        assert_eq!(calls.get(), (stop + 1).min(4));
+    }
+    assert!(
+        policy::activate_partition(Ok(()), || Ok(()), || Ok(false), || panic!("activate")).is_err()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_and_receipt_errors_keep_the_original_diagnosis() {
+    assert_eq!(
+        policy::published_bytes(false, || panic!("decode")),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::sealed_publication(true, None::<u8>, |_| panic!("missing")).unwrap_err(),
+        "producer publication is missing"
+    );
+    assert_eq!(
+        policy::consumer_publication(None::<u8>, false, true, |_| panic!("inline")),
+        Ok(())
+    );
+    assert!(policy::consumer_publication(None::<u8>, true, true, |_| panic!("inline")).is_err());
+    assert_eq!(
+        policy::consumer_publication(Some("read"), true, false, |e| Err(e.into())),
+        Err("read".into())
+    );
+    assert_eq!(
+        policy::retain_receipt(Ok(Some(vec![7])), |v| Ok(v == &[7]), || panic!("rewrite")),
+        Ok(vec![7])
+    );
+    assert_eq!(
+        policy::retain_receipt(Ok(Some(1)), |_| Ok(false), || panic!("collision")),
+        Err("producer receipt collision".into())
+    );
+    assert_eq!(
+        policy::retain_receipt(Ok(None), |_| panic!("decode"), || Ok(9)),
+        Ok(9)
+    );
+    assert_eq!(
+        policy::store_resolution("failed", Some("load"), Some(7)),
+        Err("load".into())
+    );
+    let mut root = Some(1);
+    assert!(policy::bind_coordinator(&mut root, false, 2).is_err());
+    assert_eq!(root, Some(1));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_release_keeps_disposal_and_notification_boundaries() {
+    assert!(!policy::reference_signal(false, Some(1), |_| panic!(
+        "acquire"
+    )));
+    assert!(!policy::reference_signal(true, None::<u8>, |_| panic!(
+        "no root"
+    )));
+    assert!(policy::reference_signal(true, Some(2), |n| assert_eq!(
+        n,
+        2
+    )));
+    assert!(policy::reference_state(false, false, false, true, true).is_err());
+    assert!(policy::reference_state(false, true, false, false, false).is_ok());
+    assert!(policy::reference_state(true, false, true, false, true).is_err());
+    assert!(policy::reference_state(true, false, true, true, true).is_ok());
+    assert_eq!(
+        policy::reference_state(true, false, false, true, false),
+        Err("unknown consumer cannot publish released state")
+    );
+    assert_eq!(
+        policy::generated_directory(Ok(None), || panic!("missing")),
+        Ok(None::<u8>)
+    );
+    assert!(policy::generated_directory::<u8, _>(Ok(Some(false)), || panic!("file")).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
+    use chrono_worktree::RetainedArtifact;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let allocation = root.join("output");
+    fs::create_dir(&allocation).unwrap();
+    let begin = |paths: &[String]| {
+        RetainedArtifact::begin(&root, "runs", &allocation, paths, "reader", "processing")
+    };
+    assert!(begin(&["target/".into(), "target/nested/".into()]).is_err());
+    assert!(begin(&["binding.json/".into()]).is_err());
+    assert!(!root.join("objects.json").exists());
+    let artifact = begin(&["target/".into()]).unwrap();
+    let registration = fs::read_dir(root.join("producer-records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&registration).unwrap();
+    assert!(artifact.release("reader", "early").is_err());
+    assert_eq!(fs::read(&registration).unwrap(), original);
+    for name in ["stdout.bin", "stderr.bin", "binding.json"] {
+        fs::write(allocation.join(name), b"{}").unwrap();
+    }
+    artifact.seal().unwrap();
+    let sealed = fs::read(&registration).unwrap();
+    assert_ne!(sealed, original);
+    assert!(artifact.release("unknown", "done").is_err());
+    fs::write(allocation.join("stdout.bin"), b"[]").unwrap();
+    let error = "producer original evidence changed; preserve object";
+    assert_eq!(
+        RetainedArtifact::resume(&root, "runs", &allocation)
+            .err()
+            .unwrap(),
+        error
+    );
+    assert_eq!(artifact.release("reader", "done").unwrap_err(), error);
+    assert_eq!(fs::read(&registration).unwrap(), sealed);
+    fs::write(allocation.join("stdout.bin"), b"{}").unwrap();
+    RetainedArtifact::resume(&root, "runs", &allocation)
+        .unwrap()
+        .release("reader", "done")
+        .unwrap();
+    assert_ne!(fs::read(&registration).unwrap(), sealed);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scope_input_limits_and_pins_reject_before_decode() {
     assert_eq!(
         policy::bounded_input(false, 8, |_| panic!("non-file")).unwrap_err(),
