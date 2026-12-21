@@ -146,6 +146,291 @@ fn retired_capability_requires_exclusion_empty_content_and_confirmed_absence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn drain_preserves_busy_objects_and_checks_late_errors_before_disposal() {
+    use policy::{DrainRoute, SnapshotAdmission};
+    assert!(matches!(
+        policy::admit_snapshot(Ok(false)),
+        SnapshotAdmission::Busy
+    ));
+    assert!(
+        matches!(policy::admit_snapshot(Err("locked".into())),SnapshotAdmission::Failed(e) if e=="locked")
+    );
+    assert!(policy::drain_reads_current(false, false, false));
+    assert!(!policy::drain_reads_current(false, true, false));
+    assert!(!policy::drain_reads_current(true, true, true));
+    for (identity, intent, lease) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        assert!(policy::snapshot_matches(identity, intent, lease).is_err());
+    }
+    assert!(matches!(
+        policy::drain_route(true, false, true, false, false, true),
+        DrainRoute::Rolling
+    ));
+    assert!(matches!(
+        policy::drain_route(false, true, true, false, true, true),
+        DrainRoute::Protected
+    ));
+    assert!(matches!(
+        policy::drain_route(false, true, false, false, false, false),
+        DrainRoute::Protected
+    ));
+    assert!(matches!(
+        policy::drain_route(false, false, true, true, true, true),
+        DrainRoute::Disposed
+    ));
+    assert!(matches!(
+        policy::drain_route(false, false, true, true, true, false),
+        DrainRoute::Cleanup
+    ));
+    assert_eq!(policy::body_exclusion(Some(&2), false), None);
+    assert!(policy::temporary_outputs::<(), _>(false, || panic!()).is_err());
+    assert_eq!(
+        policy::outputs_absent(3, |i| match i {
+            0 => Ok(true),
+            1 => Err("IO"),
+            _ => panic!(),
+        }),
+        Err("IO")
+    );
+    assert_eq!(policy::outputs_absent(0, |_| panic!()), Ok::<_, ()>(true));
+    assert_eq!(
+        policy::outputs_absent(2, |i| Ok(i == 1)),
+        Ok::<_, ()>(false)
+    );
+    assert!(policy::generated_identity(Ok(true), || Ok(false)).is_err());
+    policy::generated_identity(Ok(false), || panic!()).unwrap();
+    assert!(policy::accept_attempt(false, true).is_err());
+    assert_eq!(policy::accept_attempt(true, false), Ok(false));
+    assert_eq!(policy::drain_result(0, || panic!()), Ok(()));
+    assert_eq!(
+        policy::drain_result(2, || "a; b".into()),
+        Err("a; b".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_terminal_requires_save_before_release_and_recovery_needs_both_guards() {
+    assert_eq!(
+        policy::rolling_deadline(u64::MAX, 1, None, "overflow"),
+        Err("overflow")
+    );
+    assert_eq!(
+        policy::rolling_deadline(u64::MAX, 1, Some(7), "overflow"),
+        Ok(7)
+    );
+    assert_eq!(
+        policy::allocation_report(false, Some("publish"), Some(1)),
+        Err("publish".into())
+    );
+    assert!(policy::allocation_report::<u8>(true, None, None).is_err());
+    let mut slot = None;
+    assert!(policy::terminal_once(&mut slot, || Err("clock".into())).is_err());
+    assert!(slot.is_none());
+    policy::terminal_once(&mut slot, || Ok(3)).unwrap();
+    assert!(policy::terminal_once(&mut slot, || panic!()).is_err());
+    assert_eq!(slot, Some(3));
+    let mut lease = Some(9);
+    assert_eq!(
+        policy::publish_terminal(slot, &mut lease, |_| Err("save")),
+        Err("save")
+    );
+    assert_eq!(lease, Some(9));
+    policy::publish_terminal(slot, &mut lease, |s| {
+        assert_eq!(s, Some(3));
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(lease, None);
+    assert!(policy::staged_binding("chrono-retained-producer-object/v1", true, false).is_err());
+    assert_eq!(
+        policy::staged_rights(Ok(None), || panic!()),
+        Ok::<Option<(u8, u8)>, ()>(None)
+    );
+    assert_eq!(
+        policy::staged_rights(Ok(Some(4)), || Ok(None)),
+        Ok::<Option<(u8, u8)>, ()>(None)
+    );
+    assert_eq!(
+        policy::staged_rights(Ok(Some(4)), || Err("gate")),
+        Err::<Option<(i32, i32)>, _>("gate")
+    );
+    assert_eq!(
+        policy::staged_rights(Ok(Some(4)), || Ok(Some(5))),
+        Ok::<_, ()>(Some((4, 5)))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn temporary_host_rejects_before_creation_and_keeps_originals_on_drop() {
+    use chrono_worktree::TemporaryHost;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("fixtures");
+    let allocate = |prefix| TemporaryHost::allocate(&root, "tests", &["target/".into()], prefix);
+    for prefix in ["a/b", "a\\b", "a\0b"] {
+        assert_eq!(
+            allocate(prefix).err().unwrap(),
+            "temporary allocation prefix must be one literal name"
+        );
+        assert!(!root.exists());
+    }
+    let mut host = allocate("run-").unwrap();
+    let path = host.path().to_owned();
+    let original = path.join("evidence");
+    fs::write(&original, b"before").unwrap();
+    assert_eq!(
+        host.finish(false).unwrap_err(),
+        "allocation has no whole-directory ownership"
+    );
+    drop(host.capability().unwrap());
+    drop(host);
+    assert_eq!(fs::read(&original).unwrap(), b"before");
+    assert!(root.join("objects.json").is_file());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_registration_rejects_duplicate_before_decoding_the_second_value() {
+    use chrono_worktree::RetainedArtifact;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let allocation = root.join("run");
+    fs::create_dir(&allocation).unwrap();
+    let artifact = RetainedArtifact::begin(
+        &root,
+        "runs",
+        &allocation,
+        &["target/".into()],
+        "read",
+        "original",
+    )
+    .unwrap();
+    drop(artifact);
+    let file = fs::read_dir(root.join("producer-records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read_to_string(&file).unwrap();
+    for (field, bad) in [
+        ("generated", r#"{"key":"ok","key":[]}"#),
+        ("evidence", r#"{"outer":{"key":false,"key":true}}"#),
+    ] {
+        let start = original.find(&format!("\"{field}\"")).unwrap();
+        let offset = start + original[start..].find("{}").unwrap();
+        let mut bytes = original.clone();
+        bytes.replace_range(offset..offset + 2, bad);
+        fs::write(&file, &bytes).unwrap();
+        let error = RetainedArtifact::resume(&root, "runs", &allocation)
+            .err()
+            .unwrap();
+        assert!(error.contains("duplicate JSON member key"), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+    }
+    fs::write(&file, original).unwrap();
+    RetainedArtifact::resume(&root, "runs", &allocation).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_input_and_join_keep_wait_errors_ahead_of_pid_publication() {
+    use std::cell::Cell;
+    let calls = Cell::new(0);
+    for (started, joined, want) in [
+        (Ok(1), Ok(3), Ok(3)),
+        (Err("pid"), Ok(4), Err("pid")),
+        (Err("pid"), Err("wait"), Err("wait")),
+        (Ok(0), Err("wait"), Err("wait")),
+    ] {
+        assert_eq!(
+            policy::join_capture(started, || {
+                calls.set(calls.get() + 1);
+                joined
+            }),
+            want
+        );
+    }
+    assert_eq!(calls.get(), 4);
+    assert_eq!(
+        policy::capture_stdin(None, |_| panic!(), || 7),
+        Ok::<_, ()>(7)
+    );
+    assert_eq!(
+        policy::capture_stdin(Some(b""), |b| Ok::<_, ()>(b.len()), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        policy::capture_stdin(
+            Some(b"ab"),
+            |b| {
+                assert_eq!(b, b"ab");
+                Err("sync")
+            },
+            || panic!()
+        ),
+        Err::<usize, _>("sync")
+    );
+    assert_eq!(
+        policy::stable_allocation::<usize, _>(None, |_| panic!()).unwrap_err(),
+        "temporary allocation was handed off"
+    );
+    assert_eq!(
+        policy::stable_allocation(Some(&1), |_| Err("moved".into())).unwrap_err(),
+        "moved"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
+    assert!(policy::producer_ownership(false, false, true).is_err());
+    assert!(policy::producer_ownership(true, false, true).is_err());
+    policy::producer_ownership(true, true, true).unwrap();
+    assert!(policy::unique_operation(true, true, 3, |i| i == 1));
+    assert!(!policy::unique_operation(true, true, 3, |i| {
+        assert!(i < 2);
+        true
+    }));
+    assert!(!policy::unique_operation(true, true, 0, |_| panic!()));
+    assert!(!policy::unique_operation(false, true, 1, |_| panic!()));
+    assert!(!policy::retained_directory(
+        true, true, true, false, true, false, true
+    ));
+    assert!(policy::retained_directory(
+        true, true, true, false, false, false, true
+    ));
+    assert_eq!(
+        policy::source_identity(false, || panic!(), "missing", "wrong"),
+        Err("missing")
+    );
+    assert_eq!(
+        policy::source_identity(true, || Ok(false), "missing", "wrong"),
+        Err("wrong")
+    );
+    assert_eq!(
+        policy::source_identity(true, || Err("git"), "missing", "wrong"),
+        Err("git")
+    );
+    assert_eq!(policy::registered_namespace(false, || panic!()), Ok(false));
+    assert_eq!(
+        policy::recover_before_open(Some("one"), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        policy::recover_before_open(None, || Err("recover".into())),
+        Err("recover".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
     use policy::GateEvent::{self, *};
     struct Attempts(std::vec::IntoIter<GateEvent<u8>>, Vec<u64>);

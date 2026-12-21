@@ -43,6 +43,89 @@ pub fn clamp_rolling_deadline(since: u64, keep: u64, cap: u64) -> (deadline: u64
 {
     if since >= cap || keep >= cap - since { cap } else { since + keep }
 }
+pub fn rolling_deadline(since:u64, keep:u64, cap:Option<u64>, overflow:&'static str)
+    -> (out:Result<u64,&'static str>)
+    ensures match cap {
+        None => if since as int + keep as int > u64::MAX as int { out == Err(overflow) }
+            else { out.is_ok() && out->Ok_0 as int == since as int + keep as int },
+        Some(c) => out.is_ok() && out->Ok_0 <= c &&
+            if since as int + keep as int >= c as int { out->Ok_0 == c }
+            else { out->Ok_0 as int == since as int + keep as int },
+    },
+{
+    if let Some(c) = cap { return Ok(clamp_rolling_deadline(since,keep,c)); }
+    if keep > u64::MAX - since { return Err(overflow); }
+    Ok(since+keep)
+}
+
+pub fn allocation_report<T>(allocated:bool,error:Option<&str>,host:Option<T>)
+    -> (out:Result<T,String>)
+    ensures if !allocated {
+        out.is_err() && out->Err_0@ == match error { Some(e) => e@, None => "temporary allocation failed"@ }
+    } else { match host {
+        None => out.is_err() && out->Err_0@ == "temporary allocation was not published"@,
+        Some(t) => out == Ok(t),
+    } },
+{
+    if !allocated {
+        return Err(match error { Some(e) => e.to_string(), None => "temporary allocation failed".to_string() });
+    }
+    match host { Some(t) => Ok(t), None => Err("temporary allocation was not published".to_string()) }
+}
+
+pub fn terminal_once<T,F:FnOnce()->Result<T,String>>(slot:&mut Option<T>, read:F)
+    -> (out:Result<(),String>)
+    requires read.requires(()),
+    ensures if old(slot).is_some() { *final(slot) == *old(slot) && out.is_err()
+        && out->Err_0@ == "temporary directory already has a terminal handoff"@ }
+        else { match out {
+            Ok(()) => final(slot).is_some() && read.ensures((),Ok(final(slot)->Some_0)),
+            Err(e) => final(slot).is_none() && read.ensures((),Err(e)),
+        } },
+{
+    if slot.is_some() { return Err("temporary directory already has a terminal handoff".to_string()); }
+    let terminal = read()?;
+    *slot=Some(terminal);
+    Ok(())
+}
+
+/// Keep the allocation lease until the store is saved and closed.
+pub fn publish_terminal<S,L,E,F:FnOnce(S)->Result<(),E>>(store:S,lease:&mut Option<L>,save:F)
+    -> (out:Result<(),E>)
+    requires save.requires((store,)),
+    ensures save.ensures((store,),out),
+        *final(lease) == if out.is_ok() { None } else { *old(lease) },
+{
+    save(store)?;
+    *lease=None;
+    Ok(())
+}
+
+pub fn staged_binding(schema:&str, owner:bool, address:bool) -> (out:Result<(),&'static str>)
+    ensures out == if schema@ == "chrono-retained-producer-object/v1"@ && owner && address { Ok(()) }
+        else { Err("staged metadata retirement binding differs") },
+{
+    if schema != "chrono-retained-producer-object/v1" || !owner || !address {
+        return Err("staged metadata retirement binding differs");
+    }
+    Ok(())
+}
+
+pub fn staged_rights<L,G,E,F:FnOnce()->Result<Option<G>,E>>(lease:Result<Option<L>,E>, gate:F)
+    -> (out:Result<Option<(L,G)>,E>)
+    requires gate.requires(()),
+    ensures match lease {
+        Err(e) => out == Err(e), Ok(None) => out == Ok(None),
+        Ok(Some(l)) => match out {
+            Err(e) => gate.ensures((),Err(e)), Ok(None) => gate.ensures((),Ok(None)),
+            Ok(Some((held,g))) => l == held && gate.ensures((),Ok(Some(g))),
+        },
+    },
+{
+    let Some(held)=lease? else { return Ok(None); };
+    let Some(g)=gate()? else { return Ok(None); };
+    Ok(Some((held,g)))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -95,11 +178,15 @@ pub(super) struct Policy {
 
 #[cfg(not(verus_keep_ghost))]
 impl Policy {
+    // verus-boundary 2f1febb01959abb606828404e7a21e4ade03912934a107b99abfd8774b8d2244 Feed the wall clock and interruption policy to rolling_deadline without a cap.
     pub(super) fn birth_window(&self) -> Result<(u64, u64), String> {
         let born_at = now()?;
-        let deadline = born_at
-            .checked_add(self.interrupted_keep_seconds)
-            .ok_or("rolling birth deadline overflow")?;
+        let deadline = rolling_deadline(
+            born_at,
+            self.interrupted_keep_seconds,
+            None,
+            "rolling birth deadline overflow",
+        )?;
         Ok((born_at, deadline))
     }
 }
@@ -130,13 +217,10 @@ pub(super) struct Directory {
 
 #[cfg(not(verus_keep_ghost))]
 impl Directory {
+    // verus-boundary d801570a1bbf37486eaa40f25cc4330efa86aac686a90b9253d49c7fb0c02c2c Bind rolling_deadline to the recorded optional birth cap.
     fn expires(&self, since: u64, keep: u64) -> Result<u64, String> {
-        match self.deadline {
-            Some(cap) => Ok(clamp_rolling_deadline(since, keep, cap)),
-            None => since
-                .checked_add(keep)
-                .ok_or("rolling expiry overflow".into()),
-        }
+        rolling_deadline(since, keep, self.deadline, "rolling expiry overflow")
+            .map_err(String::from)
     }
 }
 
@@ -149,6 +233,7 @@ pub(super) struct Owner {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2e73c5a413db48282710ffde40a09cdd08e2406f17069ea61910d4df607ffa61 Read native UNIX seconds and propagate clock errors.
 pub(super) fn now() -> Result<u64, String> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -200,6 +285,7 @@ impl TemporaryHost {
     /// then inspect every requested store under its own existing exclusion.
     #[cfg(feature = "producer-birth-test")]
     #[doc(hidden)]
+    // verus-boundary 7b197368782160620866b51b0bb63af106185f9f5a3406e9dc2d9e9558e4cee6 Resolve registered stores and visit_producer_stores under each native store exclusion.
     pub fn retired_registered_fixture_stores(
         host_root: &Path,
         config_path: &str,
@@ -279,6 +365,7 @@ impl TemporaryHost {
     }
 
     /// 由现役宿主政策取得整个临时目录的所有权，不接管已有分配。
+    // verus-boundary 2d4cb96142f99b3a840dcd8aa72dd3c24e58ac12dad53bf0f318bfa84d0006ab Bind loaded_index, allocate_owned and allocation_report to the adopted producer, stable inputs and native publication result.
     pub fn registered_allocate(
         host_root: &Path,
         config_path: &str,
@@ -298,12 +385,13 @@ impl TemporaryHost {
             |r, _, report| {
                 let inputs = PolicyInputs::load(r, &root, config_path, &bytes)?
                     .ok_or("temporary allocation owner is not adopted")?;
-                let declaration = inputs
-                    .policy
-                    .retained_producers
-                    .iter()
-                    .find(|p| p.id == producer && p.temporary)
-                    .ok_or("whole temporary directory ownership is not adopted")?;
+                let producers = &inputs.policy.retained_producers;
+                let index = loaded_index(producers.len(), |i| {
+                    let p = &producers[i];
+                    p.id == producer && p.temporary
+                })
+                .ok_or("whole temporary directory ownership is not adopted")?;
+                let declaration = &producers[index];
                 inputs.stable(r)?;
                 let allocation = Self::allocate_owned(
                     &declaration.directory(&inputs.policy.coordinator_root)?,
@@ -327,17 +415,16 @@ impl TemporaryHost {
                 inputs.stable(r)
             },
         )?;
-        if report["status"] != "allocated" {
-            return Err(report["error"]
-                .as_str()
-                .unwrap_or("temporary allocation failed")
-                .into());
-        }
-        allocated.ok_or("temporary allocation was not published".into())
+        allocation_report(
+            report["status"] == "allocated",
+            report["error"].as_str(),
+            allocated,
+        )
     }
 
     /// 调用方已加入自身任务并结束原件消费；失败现场按宿主期限保留。
     /// 不改变工作树任务的终态，也不据句柄消失推断测试成功。
+    // verus-boundary b675f5f249c2974c24f2e57faa5be9c043f92f440d6ab3c2d0998b3416ab2861 Use loaded_index, stable_allocation, terminal_once and publish_terminal before the native maintenance request.
     pub fn finish(&mut self, failed: bool) -> Result<Value, String> {
         let owner = self
             .owner
@@ -360,36 +447,31 @@ impl TemporaryHost {
             |r, _, report| {
                 let inputs = PolicyInputs::load(r, &owner.root, &owner.config_path, &bytes)?
                     .ok_or("temporary allocation owner is not adopted")?;
-                let declaration = inputs
-                    .policy
-                    .retained_producers
-                    .iter()
-                    .find(|p| p.id == owner.producer && p.rolling_directory.is_some())
-                    .ok_or("rolling directory policy is no longer adopted")?;
+                let producers = &inputs.policy.retained_producers;
+                let index = loaded_index(producers.len(), |i| {
+                    let p = &producers[i];
+                    p.id == owner.producer && p.rolling_directory.is_some()
+                })
+                .ok_or("rolling directory policy is no longer adopted")?;
+                let declaration = &producers[index];
                 let directory = declaration.directory(&inputs.policy.coordinator_root)?;
                 let mut store = Store::open(&directory, &owner.producer, false)?;
                 let i = store.load(&path)?;
                 store.stable(&store.state.objects[i])?;
-                self.lease
-                    .as_ref()
-                    .ok_or("temporary allocation was handed off")?
-                    .stable()?;
+                stable_allocation(self.lease.as_ref(), Lease::stable)?;
                 inputs.stable(r)?;
                 let record = Arc::make_mut(&mut store.state.objects[i]);
                 let rolling = record
                     .rolling
                     .as_mut()
                     .ok_or("whole-directory birth missing")?;
-                if rolling.terminal.is_some() {
-                    return Err("temporary directory already has a terminal handoff".into());
-                }
-                rolling.terminal = Some(Terminal {
-                    observed_at: now()?,
-                    failed,
-                });
-                store.save(i)?;
-                drop(store);
-                drop(self.lease.take());
+                terminal_once(&mut rolling.terminal, || {
+                    Ok(Terminal {
+                        observed_at: now()?,
+                        failed,
+                    })
+                })?;
+                publish_terminal(store, &mut self.lease, |mut store| store.save(i))?;
                 report["producer_objects"] = value!([]);
                 report["maintenance_request"] =
                     super::super::service::handoff(&inputs, "producer-finish");
@@ -400,16 +482,14 @@ impl TemporaryHost {
     }
 
     /// 生产者声明有限诊断用途，不建立需要人工释放的永久引用。
+    // verus-boundary 9f89db26b37b48a2c4130e380ef709bc1980034cdea70f61b6d7cf94620fb8bc Forward the owned allocation to registered retention after stable_allocation.
     pub fn retain_diagnostic(&self) -> Result<(), String> {
         let owner = self
             .owner
             .as_ref()
             .ok_or("finite diagnostic retention requires whole-directory ownership")?;
         let directory = self.path.parent().ok_or("allocation parent")?;
-        self.lease
-            .as_ref()
-            .ok_or("temporary allocation was handed off")?
-            .stable()?;
+        stable_allocation(self.lease.as_ref(), Lease::stable)?;
         Self::retain_registered_diagnostic(directory, &owner.producer, &self.path)
     }
 
@@ -721,6 +801,7 @@ fn retire(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 210843009f728a584c52741cdba433d8f35566a0b913d54ef93c08d581a737be Walk physical metadata via walk_directory and apply staged_binding and staged_rights before calling retire under both exclusions.
 pub(super) fn recover(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -736,46 +817,51 @@ pub(super) fn recover(
     let metadata = no_symlink_parents(directory, "rolling-metadata")?;
     let mut recovered = 0;
     if metadata.exists() {
-        for entry in fs::read_dir(metadata).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let record = entry.path().join("retired-record.json");
-            if !record.exists() {
-                continue;
-            }
-            let declaration = json(&fs::read(&record).map_err(|e| e.to_string())?)?;
-            let object: Object =
-                serde_json::from_value(declaration["object"].clone()).map_err(|e| e.to_string())?;
-            if declaration["schema"] != "chrono-retained-producer-object/v1"
-                || declaration["owner_sha256"] != sha256(&store.owner_bytes)
-                || object
-                    .rolling
+        let entries = fs::read_dir(metadata).map_err(|e| e.to_string())?;
+        recovered = super::super::retirement::walk_directory(
+            super::super::retirement::Entries(entries),
+            (0usize, &mut store, r),
+            |(n, store, r), entry| {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let record = entry.path().join("retired-record.json");
+                if !record.exists() {
+                    return Ok((n, store, r));
+                }
+                let declaration = json(&fs::read(&record).map_err(|e| e.to_string())?)?;
+                let object: Object = serde_json::from_value(declaration["object"].clone())
+                    .map_err(|e| e.to_string())?;
+                staged_binding(
+                    declaration["schema"].as_str().unwrap_or_default(),
+                    declaration["owner_sha256"] == sha256(&store.owner_bytes),
+                    object
+                        .rolling
+                        .as_ref()
+                        .is_some_and(|d| directory.join(&d.metadata) == entry.path()),
+                )?;
+                let binding = object
+                    .cache_lease
                     .as_ref()
-                    .is_none_or(|d| directory.join(&d.metadata) != entry.path())
-            {
-                return Err("staged metadata retirement binding differs".into());
-            }
-            let binding = object
-                .cache_lease
-                .as_ref()
-                .ok_or("staged allocation lease missing")?;
-            let Some(held) = Lease::acquire(
-                &no_symlink_parents(directory, &binding.path)?,
-                Some(&binding.id),
-                false,
-                true,
-                None,
-            )?
-            else {
-                continue;
-            };
-            let Some(gate) = DirectoryGate::available(&entry.path())? else {
-                continue;
-            };
-            store.object_guard = Some(gate);
-            retire(policy, inputs, r, &mut store, &object, &held, true)?;
-            drop(store.object_guard.take());
-            recovered += 1;
-        }
+                    .ok_or("staged allocation lease missing")?;
+                let Some((held, gate)) = staged_rights(
+                    Lease::acquire(
+                        &no_symlink_parents(directory, &binding.path)?,
+                        Some(&binding.id),
+                        false,
+                        true,
+                        None,
+                    ),
+                    || DirectoryGate::available(&entry.path()),
+                )?
+                else {
+                    return Ok((n, store, r));
+                };
+                store.object_guard = Some(gate);
+                retire(policy, inputs, r, store, &object, &held, true)?;
+                drop(store.object_guard.take());
+                Ok((n + 1, store, r))
+            },
+        )?
+        .0;
     }
     report["rolling_metadata"] =
         value!({"retired_namespaces_removed":removed,"interrupted_handoffs_recovered":recovered});
