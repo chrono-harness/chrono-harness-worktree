@@ -7,6 +7,133 @@ use vstd::prelude::*;
 
 verus! {
 
+fn host_program(absolute:bool,component:bool) -> (join:bool)
+    ensures join==(!absolute && component),
+{ !absolute && component }
+
+
+fn deployment_source(main:bool,held:bool) -> (ok:bool)
+    ensures ok==(main && held),
+{ main && held }
+
+fn deployment_enrollment(cache:bool,status:&str,terminal:bool) -> (ok:bool)
+    ensures ok==(cache && status@=="active"@ && !terminal),
+{ cache && status=="active" && !terminal }
+
+fn deployment_namespace(coordinator:bool,common:bool,foreign:bool) -> (ok:bool)
+    ensures ok==(coordinator && common && !foreign),
+{ coordinator && common && !foreign }
+
+pub fn inventory_entry(enrolled:bool,locked:bool,prunable:bool) -> (out:Result<(),bool>)
+    ensures if !enrolled {out==Err::<(),bool>(false)}
+        else if locked || prunable {out==Err::<(),bool>(true)}
+        else {out.is_ok()},
+{
+    if !enrolled {return Err(false);}
+    if locked || prunable {return Err(true);}
+    Ok(())
+}
+
+fn deployment_reference(branch:bool,local:bool,detached:bool) -> (out:Result<bool,&'static str>)
+    ensures if branch && local && !detached {out==Ok::<bool,&str>(true)}
+        else if !branch && detached {out==Ok::<bool,&str>(false)}
+        else {out==Err::<bool,&str>("owner deployment checkout reference is unknown")},
+{
+    if branch && local && !detached {Ok(true)}
+    else if !branch && detached {Ok(false)}
+    else {Err("owner deployment checkout reference is unknown")}
+}
+
+fn stage_origin(schema:&str,status:&str,config:bool,clean:bool,commit:bool,root:bool) -> (ok:bool)
+    ensures ok==(schema@=="chrono-bootstrap-result/v1"@ && status@=="passed"@ && config && clean && commit && root),
+{ schema=="chrono-bootstrap-result/v1" && status=="passed" && config && clean && commit && root }
+
+pub fn settle_adoption<G,W,S>(guard:Result<G,String>,write:W,settle:S) -> (out:Result<G,String>)
+    where W:FnOnce()->Result<(),String>, S:FnOnce()->Result<(),String>,
+    requires guard.is_ok() ==> write.requires(()), settle.requires(()),
+    ensures match guard {
+        Err(e)=>out==Err::<G,String>(e),
+        Ok(g)=>(out.is_err() && write.ensures((),Err(out->Err_0))) ||
+            (write.ensures((),Ok(())) && match out {Err(e)=>settle.ensures((),Err(e)),Ok(t)=>t==g && settle.ensures((),Ok(()))}),
+    },
+{
+    let retained=guard?;
+    write()?;
+    settle()?;
+    Ok(retained)
+}
+
+
+fn adoption_scope(consumer:bool,inside:bool) -> (ok:bool)
+    ensures ok==(!consumer || inside),
+{ !consumer || inside }
+
+pub fn adoption_matches<F>(digest:bool,equal:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires digest ==> equal.requires(()),
+    ensures if digest {equal.ensures((),out)} else {out==Ok::<bool,String>(false)},
+{ Ok(digest && equal()?) }
+
+fn valid_owner_input(absolute:bool,directory:bool,bin:bool) -> (valid:bool)
+    ensures valid==(absolute && directory && bin),
+{ absolute && directory && bin }
+
+pub fn selected_owner<F>(commit:Option<bool>,installed:bool,read:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires commit!=Some(false) && installed ==> read.requires(()),
+    ensures if commit==Some(false) {out==Ok::<bool,String>(false)}
+        else if installed {read.ensures((),out)}
+        else {out==Ok::<bool,String>(true)},
+{
+    if let Some(false)=commit {return Ok(false);}
+    if installed {read()} else {Ok(true)}
+}
+
+fn publication_matches<F>(header:bool,stage:bool,installed:bool,verify:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires header && stage && installed ==> verify.requires(()),
+    ensures if header && stage && installed {verify.ensures((),out)}
+        else {out==Ok::<bool,String>(false)},
+{ Ok(header && stage && installed && verify()?) }
+
+pub fn adopted_original<I,S>(publication:bool,installed:bool,previous:bool,image:I,slot:S)
+    -> (out:Result<bool,String>)
+    where I:FnOnce()->Result<bool,String>, S:FnOnce()->Result<bool,String>,
+    requires publication && installed && previous ==> image.requires(()), slot.requires(()),
+    ensures if !publication || !installed || !previous {out==Ok::<bool,String>(false)}
+        else {(out.is_err() && image.ensures((),Err(out->Err_0))) ||
+            (out==Ok::<bool,String>(false) && image.ensures((),Ok(false))) ||
+            (image.ensures((),Ok(true)) && slot.ensures((),out))},
+{ Ok(publication && installed && previous && image()? && slot()?) }
+
+pub fn replace_prepared<F>(same:bool,rename:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires same ==> rename.requires(()),
+    ensures if same {rename.ensures((),out)}
+        else {out.is_err() && out->Err_0@=="prepared publication owner changed"@},
+{
+    if !same {return Err("prepared publication owner changed".to_string());}
+    rename()
+}
+
+fn qualified_stage<T,F>(complete:bool,read:F) -> (out:Result<Option<T>,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires complete ==> read.requires(()),
+    ensures if complete {match out {
+        Err(e)=>read.ensures((),Err(e)), Ok(Some(t))=>read.ensures((),Ok(t)), Ok(None)=>false,
+    }} else {out==Ok::<Option<T>,String>(None)},
+{ if complete {Ok(Some(read()?))} else {Ok(None)} }
+
+fn absent_pair<T,M>(known:bool,target:T,metadata:M) -> (out:Result<bool,String>)
+    where T:FnOnce()->Result<bool,String>, M:FnOnce()->Result<bool,String>,
+    requires known ==> target.requires(()), metadata.requires(()),
+    ensures if !known {out==Ok::<bool,String>(false)}
+        else {(out.is_err() && target.ensures((),Err(out->Err_0))) ||
+            (out==Ok::<bool,String>(false) && target.ensures((),Ok(false))) ||
+            (target.ensures((),Ok(true)) && metadata.ensures((),out))},
+{ Ok(known && target()? && metadata()?) }
+
+
 pub fn known_absent_enrollment(cache_only: bool, kind: &str) -> (known: bool)
     ensures known == (!cache_only && (kind@ == "birth"@ || kind@ == "import"@)),
 {
@@ -31,6 +158,7 @@ use crate::verified_owner_publication as publication_policy;
 const CURRENT_OWNER_SLOT: &str = ".chrono-harness/state/bootstrap-owner-current.json";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8af2b99cbb3231cc5088ef7945c12487377cb74c14add083e421c2304a76a4dc Check owner_adoption_header and adoption_scope before reading the receipt. Use adoption_matches to check the digest before JSON content.
 fn adoption_original(
     root: &Path,
     adoption: &Value,
@@ -41,11 +169,12 @@ fn adoption_original(
     }
     let receipt: Receipt = serde_json::from_value(adoption["receipt"].clone())
         .map_err(|e| format!("current owner adoption receipt: {e}"))?;
-    if consumer.is_some()
-        && !receipt
+    if !adoption_scope(
+        consumer.is_some(),
+        receipt
             .path
-            .starts_with(".chrono-harness/state/automatic-cleanup-v2/")
-    {
+            .starts_with(".chrono-harness/state/automatic-cleanup-v2/"),
+    ) {
         return Err("current owner adoption receipt outside lifecycle state".into());
     }
     let raw = crate::recovery::state_bytes_for_consumer(root, &receipt.path, consumer)?;
@@ -54,13 +183,16 @@ fn adoption_original(
         .as_object_mut()
         .ok_or("owner adoption object")?
         .remove("receipt");
-    if sha256(&raw) != receipt.sha256 || json(&raw)? != original {
+    if !adoption_matches(sha256(&raw) == receipt.sha256, || {
+        Ok(json(&raw)? == original)
+    })? {
         return Err("current owner adoption original changed".into());
     }
     Ok((receipt, original))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 98204cb250ded5935227c648ab06904dcf5be5a068ef6f1b4b9fdf8f467c13ed Forward verified adoption_original and its original paths to the native retained report guard.
 fn protect_adoption(
     root: &Path,
     adoption: &Value,
@@ -75,6 +207,7 @@ fn protect_adoption(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3b5c41053def0b857ea4f8b229598dfa8c603e286be2722746713f555e4409cb Supply native identity, timestamps and lengths around the byte read to stable_observation before hashing.
 fn executable_binding(path: &Path) -> Result<Value, String> {
     use std::os::unix::fs::MetadataExt;
     let id = crate::ownership::identity(path)?;
@@ -98,6 +231,7 @@ fn executable_binding(path: &Path) -> Result<Value, String> {
 
 // Fixed producer data is checked here before any selected bytes change.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 52b2a1b901b6f3036552649484d45a9de64fd7b10b877410dd6cf300a80fb3b3 Compare native file bytes and the committed Git blob using valid_stage_requirement.
 fn stage_registration(
     r: &mut Runner,
     root: &Path,
@@ -120,6 +254,7 @@ fn stage_registration(
 // Decoding, serialization, hashing and path/OS observations are interface
 // operations. The finite predicates over their results use the required root.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe0176d0405ebebafafcbe815fc8789d2fa08b9f29f2f1217d0f12ff27e228aa Append the supplied typed StageRequirement and native diagnostic for first_stage_failure.
 fn stage_claim(
     checks: &mut Vec<publication_policy::StageCheck>,
     requirement: publication_policy::StageRequirement,
@@ -132,6 +267,7 @@ fn stage_claim(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1348dd5882ab9aacbd1f370f088dd8b1eed66b3f4c4f63879470f1af6fdc21f Serialize actual and expected native JSON into an Equal stage_claim.
 fn stage_value(
     checks: &mut Vec<publication_policy::StageCheck>,
     actual: &Value,
@@ -162,6 +298,7 @@ struct StageToolBinding {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1464a464ff1930ef0deffce17f07228815cb8b89d21ddf908ffa7763fdf3b80 Preserve explicitly present typed values by deserializing before wrapping them in Some.
 fn present_stage_binding<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -171,6 +308,7 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8261bd15f0e3ce113cc71722d961682fa842e20ebc0a8bd011bfa6c588ba4a2f Use replay_entries on registered source inputs and recover_entries on actual operations with both original streams. Evaluate typed requirements with first_stage_failure.
 fn validate_stage(
     r: &mut Runner,
     root: &Path,
@@ -206,13 +344,17 @@ fn validate_stage(
     if let Some(path) = policy.get("owner_upgrade") {
         paths.push(path.as_str().ok_or("owner stage upgrade path")?);
     }
-    let mut registrations = serde_json::Map::new();
-    let mut registration_bytes = BTreeMap::new();
-    for path in paths {
-        let bytes = stage_registration(r, root, head, path)?;
-        registrations.insert(path.into(), value!(sha256(&bytes)));
-        registration_bytes.insert(path, bytes);
-    }
+    let (_, registrations, registration_bytes) = crate::verified_lifecycle::replay_entries(
+        (&mut *r, serde_json::Map::new(), BTreeMap::new()),
+        paths.len(),
+        |(r, mut registrations, mut originals), i| {
+            let path = paths[i];
+            let bytes = stage_registration(r, root, head, path)?;
+            registrations.insert(path.into(), value!(sha256(&bytes)));
+            originals.insert(path, bytes);
+            Ok::<_, String>((r, registrations, originals))
+        },
+    )?;
     stage_value(
         &mut checks,
         &stage["registrations"],
@@ -503,90 +645,102 @@ fn validate_stage(
         "owner stage producer operations differ",
     )?;
     let mut streams = Vec::new();
-    for row in actual {
-        let name = row["operation"]
-            .as_str()
-            .ok_or("owner stage operation name")?;
-        let declarations = actions
-            .get(name)
-            .ok_or("owner stage operation is not registered")?;
-        stage_value(
-            &mut checks,
-            &value!(declarations.len()),
-            &value!(1),
-            format!("duplicate owner stage operation: {name}"),
-        )?;
-        let action = declarations
-            .first()
-            .ok_or("owner stage operation is not registered")?;
-        let tool = action["tool"]
-            .as_str()
-            .ok_or("owner stage operation tool")?;
-        let program = match selected.get(tool) {
-            Some(path) => *path,
-            None => policy["tools"][tool]
+    crate::verified_lifecycle::recover_entries(
+        (&mut checks, &mut streams),
+        actual.len(),
+        |(checks, streams), i| {
+            let row = &actual[i];
+            let name = row["operation"]
                 .as_str()
-                .ok_or("owner stage operation executable")?,
-        };
-        let program = if !Path::new(program).is_absolute() && program.contains('/') {
-            root.join(program)
-                .to_str()
-                .ok_or("owner stage executable UTF-8")?
-                .to_owned()
-        } else {
-            program.to_owned()
-        };
-        let mut argv = vec![value!(program)];
-        argv.extend(
-            action["argv"]
-                .as_array()
-                .ok_or("owner stage operation argv")?
-                .iter()
-                .cloned(),
-        );
-        let message = format!("owner stage producer operation execution differs: {name}");
-        stage_value(&mut checks, &row["tool"], &action["tool"], &message)?;
-        stage_value(&mut checks, &row["argv"], &value!(argv), &message)?;
-        stage_value(&mut checks, &row["cwd"], &value!(root), &message)?;
-        stage_claim(
-            &mut checks,
-            Requirement::Process {
-                exit: row["exit_code"].as_i64(),
-                pid: row["pid"].as_u64(),
-            },
-            message,
-        );
-        if selected.contains_key(tool) {
+                .ok_or("owner stage operation name")?;
+            let declarations = actions
+                .get(name)
+                .ok_or("owner stage operation is not registered")?;
             stage_value(
-                &mut checks,
-                &row["executable_sha256"],
-                &bindings.unwrap()[tool]["sha256"],
-                "owner stage operation executable differs",
+                checks,
+                &value!(declarations.len()),
+                &value!(1),
+                format!("duplicate owner stage operation: {name}"),
             )?;
-        }
-        for channel in ["stdout", "stderr"] {
-            let reference = &row[channel];
-            let path = reference["path"]
+            let action = declarations
+                .first()
+                .ok_or("owner stage operation is not registered")?;
+            let tool = action["tool"]
                 .as_str()
-                .ok_or("owner stage original stream path")?;
-            let bytes = crate::recovery::state_bytes(root, path)?;
-            streams.push(path.to_owned());
-            let message = format!("owner stage original process stream differs: {path}");
-            stage_value(
-                &mut checks,
-                &reference["sha256"],
-                &value!(sha256(&bytes)),
-                &message,
-            )?;
-            // Decode integer observations, preserving the prior as_u64 contract.
-            stage_value(
-                &mut checks,
-                &value!(reference["size"].as_u64()),
-                &value!(Some(bytes.len() as u64)),
+                .ok_or("owner stage operation tool")?;
+            let program = match selected.get(tool) {
+                Some(path) => *path,
+                None => policy["tools"][tool]
+                    .as_str()
+                    .ok_or("owner stage operation executable")?,
+            };
+            let program = if host_program(Path::new(program).is_absolute(), program.contains('/')) {
+                root.join(program)
+                    .to_str()
+                    .ok_or("owner stage executable UTF-8")?
+                    .to_owned()
+            } else {
+                program.to_owned()
+            };
+            let mut argv = vec![value!(program)];
+            argv.extend(
+                action["argv"]
+                    .as_array()
+                    .ok_or("owner stage operation argv")?
+                    .iter()
+                    .cloned(),
+            );
+            let message = format!("owner stage producer operation execution differs: {name}");
+            stage_value(checks, &row["tool"], &action["tool"], &message)?;
+            stage_value(checks, &row["argv"], &value!(argv), &message)?;
+            stage_value(checks, &row["cwd"], &value!(root), &message)?;
+            stage_claim(
+                checks,
+                Requirement::Process {
+                    exit: row["exit_code"].as_i64(),
+                    pid: row["pid"].as_u64(),
+                },
                 message,
-            )?;
-        }
-    }
+            );
+            if selected.contains_key(tool) {
+                stage_value(
+                    checks,
+                    &row["executable_sha256"],
+                    &bindings.unwrap()[tool]["sha256"],
+                    "owner stage operation executable differs",
+                )?;
+            }
+            let channels = ["stdout", "stderr"];
+            crate::verified_lifecycle::replay_entries(
+                (checks, streams),
+                channels.len(),
+                |(checks, streams), i| {
+                    let channel = channels[i];
+                    let reference = &row[channel];
+                    let path = reference["path"]
+                        .as_str()
+                        .ok_or("owner stage original stream path")?;
+                    let bytes = crate::recovery::state_bytes(root, path)?;
+                    streams.push(path.to_owned());
+                    let message = format!("owner stage original process stream differs: {path}");
+                    stage_value(
+                        checks,
+                        &reference["sha256"],
+                        &value!(sha256(&bytes)),
+                        &message,
+                    )?;
+                    // Decode integer observations, preserving the prior as_u64 contract.
+                    stage_value(
+                        checks,
+                        &value!(reference["size"].as_u64()),
+                        &value!(Some(bytes.len() as u64)),
+                        message,
+                    )?;
+                    Ok::<_, String>((checks, streams))
+                },
+            )
+        },
+    )?;
     stage_claim(
         &mut checks,
         Requirement::Names {
@@ -602,11 +756,13 @@ fn validate_stage(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 178b584936ef1d75ba5368f94ba7100892466af761ab591904bf252b5d22e2be Decode the checked executable_binding as the publication root's typed Binding.
 fn owner_binding(path: &Path) -> Result<publication_policy::Binding, String> {
     serde_json::from_value(executable_binding(path)?).map_err(|e| e.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e49ab7a0d1fd94a43cd11b64da7cf26920afe9884955f9e93101b084c41e63d9 Use immutable_original to select native creation, exact reuse or collision refusal.
 fn publication_original(
     path: &Path,
     value: &Value,
@@ -635,6 +791,7 @@ fn publication_original(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 856d70cfd4bafc657965601104f2e2aa0da614aa0c1ae98a1e6f60a344dd1784 Feed selected_action, owner_publication_header, valid_intent and valid_publication into publication_matches with native report and retained executable observations.
 fn completed_publication(
     record: &Value,
     expected: &publication_policy::Stage,
@@ -663,20 +820,24 @@ fn completed_publication(
         task_completion: String,
     }
     let completed: Completed = serde_json::from_value(result.clone()).map_err(|e| e.to_string())?;
-    if !publication_policy::owner_publication_header(
-        &completed.schema,
-        &completed.adoption,
-        &completed.task_completion,
-    ) || completed.stage != *record
-        || completed.installed != value!(installed)
-        || !publication_policy::valid_intent(&planned, expected)
-        || !publication_policy::valid_publication(
-            &installed,
-            &planned.replacement,
-            &owner_binding(previous)?,
-            expected,
-        )
-    {
+    if !publication_matches(
+        publication_policy::owner_publication_header(
+            &completed.schema,
+            &completed.adoption,
+            &completed.task_completion,
+        ),
+        completed.stage == *record,
+        completed.installed == value!(installed),
+        || {
+            Ok(publication_policy::valid_intent(&planned, expected)
+                && publication_policy::valid_publication(
+                    &installed,
+                    &planned.replacement,
+                    &owner_binding(previous)?,
+                    expected,
+                ))
+        },
+    )? {
         return Err("completed owner publication changed; preserve originals".into());
     }
     Ok(result)
@@ -684,6 +845,7 @@ fn completed_publication(
 
 /// Return the validated publication for a bootstrap caller holding its own construction report.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 53ba7f1763369cd7cbf7560df6ba25ec2a1b762790e4f76d58edd290d40d3e71 Use valid_owner_input, selected_owner, retained_paths, staged_binding_equal and adopted_original around reads of the deployment slot and original binaries.
 pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
     let (root, selected, match_installed, commit) = match args {
         [_, root, selected] => (root, selected, false, None),
@@ -696,7 +858,11 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
         }
     };
     let root = Path::new(root);
-    if !root.is_absolute() || !root.is_dir() || !selected.starts_with(".chrono-harness/bin/") {
+    if !valid_owner_input(
+        root.is_absolute(),
+        root.is_dir(),
+        selected.starts_with(".chrono-harness/bin/"),
+    ) {
         return Err("invalid owner host root or selected path".into());
     }
     let target = no_symlink_parents(root, selected)?;
@@ -706,11 +872,13 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => return Err(error.to_string()),
     };
-    if commit.is_some_and(|id| {
-        current["schema"] != "chrono-worktree-owner-adoption/v1"
-            || current["source_commit"].as_str() != Some(id.as_str())
-    }) || (match_installed && current["installed"] != executable_binding(&target)?)
-    {
+    let selected_commit = commit.map(|id| {
+        current["schema"] == "chrono-worktree-owner-adoption/v1"
+            && current["source_commit"].as_str() == Some(id.as_str())
+    });
+    if !selected_owner(selected_commit, match_installed, || {
+        Ok(current["installed"] == executable_binding(&target)?)
+    })? {
         return Ok(Value::Null);
     }
     use crate::retention;
@@ -764,12 +932,13 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
         &retained("publication-intent.json")?,
         &retained("publication-result.json")?,
     )?;
-    if publication != adopted.publication
-        || publication["installed"] != value!(adopted.installed)
-        || record["previous"] != value!(adopted.original_owner)
-        || executable_binding(&target)? != value!(adopted.installed)
-        || json(&fs::read(&slot).map_err(|e| e.to_string())?)? != current
-    {
+    if !adopted_original(
+        publication == adopted.publication,
+        publication["installed"] == value!(adopted.installed),
+        record["previous"] == value!(adopted.original_owner),
+        || Ok(executable_binding(&target)? == value!(adopted.installed)),
+        || Ok(json(&fs::read(&slot).map_err(|e| e.to_string())?)? == current),
+    )? {
         return Err("current owner adoption changed".into());
     }
     Ok(
@@ -783,6 +952,7 @@ pub(crate) fn adopted_owner(args: &[String]) -> Result<Value, String> {
 // enrollment remain exclusive. Intent and the retained inode survive interruption
 // after rename; publication alone claims neither adoption nor task completion.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 83e18fdd8aec863e28e0d7459a59af9f1ce953d2b2a815b5b9ecd5a84fa15a41 Use qualified_stage, preserve_original, intent_action and selected_action to drive the native publication. Gate rename on replace_prepared and require valid_publication before completion.
 fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
     let expected: publication_policy::Stage =
         serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
@@ -801,10 +971,11 @@ fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
     let intent = no_symlink_parents(root, &format!("{parent}/publication-intent.json"))?;
     let next = no_symlink_parents(root, &format!("{parent}/publication-next-owner"))?;
     let result_path = no_symlink_parents(root, &format!("{parent}/publication-result.json"))?;
-    if result_path.is_file() {
-        // A completed directory is immutable. A retry can consume its exact
-        // publication, but cannot reopen it or repair changed originals.
-        return completed_publication(record, &expected, &target, &previous, &intent, &result_path);
+    // A completed publication may only be consumed with its original inputs.
+    if let Some(result) = qualified_stage(result_path.is_file(), || {
+        completed_publication(record, &expected, &target, &previous, &intent, &result_path)
+    })? {
+        return Ok(result);
     }
     let publication = crate::retention::Inventory::adopted(root)?
         .map(|inventory| inventory.resume_unfinished_directory("bootstrap-owner-stage", parent))
@@ -871,10 +1042,10 @@ fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
     let current = owner_binding(&target)?;
     match publication_policy::selected_action(&current, &expected.previous, &planned.replacement) {
         publication_policy::SelectedAction::Replace => {
-            if !publication_policy::binding_equal(&owner_binding(&next)?, &planned.replacement) {
-                return Err("prepared publication owner changed".into());
-            }
-            fs::rename(&next, &target).map_err(|e| e.to_string())?;
+            replace_prepared(
+                publication_policy::binding_equal(&owner_binding(&next)?, &planned.replacement),
+                || fs::rename(&next, &target).map_err(|e| e.to_string()),
+            )?;
         }
         publication_policy::SelectedAction::Keep => {}
         publication_policy::SelectedAction::Reject => {
@@ -903,6 +1074,7 @@ fn publish_owner(root: &Path, record: &Value) -> Result<Value, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
+    // verus-boundary b35091f949ce10677acb7a18bd27ac32a1f625b7d095db519c7acf3bd750bb14 Use known_absent_enrollment, absent_pair and absent_attachment_conflict before checking the enrolled policy and Git locks.
     pub(super) fn check_absent_enrollment(
         &self,
         entry: &Entry,
@@ -910,12 +1082,14 @@ impl Manager {
     ) -> Result<(), String> {
         absolute(&entry.path, true)?;
         absolute(&entry.attachment.metadata, true)?;
-        if !known_absent_enrollment(
-            entry.cache_only,
-            entry.enrollment["kind"].as_str().unwrap_or(""),
-        ) || !retirement::absent(&entry.path)?
-            || !retirement::absent(&entry.attachment.metadata)?
-        {
+        if !absent_pair(
+            known_absent_enrollment(
+                entry.cache_only,
+                entry.enrollment["kind"].as_str().unwrap_or(""),
+            ),
+            || retirement::absent(&entry.path),
+            || retirement::absent(&entry.attachment.metadata),
+        )? {
             return Err(format!(
                 "enrollment {} has a partial or unknown attachment; preserve original work",
                 entry.path.display()
@@ -937,6 +1111,7 @@ impl Manager {
         self.git_locks(entry, None)
     }
 
+    // verus-boundary de2ff2174c31c778e3d8ca76fdd9456b3ad8f9411f6b1943e4520ffc0b1f2a2c Bind Git and ledger observations to deployment_source, deployment_enrollment, deployment_namespace, inventory_entry, deployment_reference and stage_origin. Replay exclusions and recheck originals before settle_adoption.
     pub(super) fn deploy_owner(
         &mut self,
         r: &mut Runner,
@@ -946,87 +1121,102 @@ impl Manager {
         stage_sha: &str,
         report: &mut Value,
     ) -> Result<(), String> {
-        if root != self.inputs.policy.coordinator_root || self._gate.lease.is_none() {
+        if !deployment_source(
+            root == self.inputs.policy.coordinator_root,
+            self._gate.lease.is_some(),
+        ) {
             return Err("owner deployment requires the original kernel Git-main owner".into());
         }
         let i = self
             .current_entry(root)
             .ok_or("owner deployment requires enrollment")?;
         let e = self.ledger.entries[i].clone();
-        if !e.cache_only || e.status != "active" || e.terminal.is_some() {
+        if !deployment_enrollment(e.cache_only, &e.status, e.terminal.is_some()) {
             return Err("owner deployment preserves unknown or terminal enrollment".into());
         }
         // Exclusive executable deployment excludes new ordinary entrants. Each already admitted target
         // has its own enrollment SH, including linked checkout descendants.
         let inventory = r.inventory(root)?;
-        let mut entries = Vec::new();
-        let mut originals = Vec::new();
-        for path in self.enrollment_paths()? {
-            let file = record_directory(&self.directory, &path)?.join("ledger.json");
-            let raw = fs::read(&file).map_err(|e| e.to_string())?;
-            let ledger: Ledger = decode(&raw)?;
-            if ledger.coordinator_root != self.inputs.policy.coordinator_root
-                || ledger.common != self.inputs.common
-                || ledger.entries.iter().any(|entry| entry.path != path)
-            {
-                return Err("owner deployment enrollment namespace changed".into());
-            }
-            entries.extend(
-                ledger
-                    .entries
-                    .into_iter()
-                    .filter(|entry| entry.status != "disposed"),
-            );
-            originals.push((file, raw));
-        }
-        for row in &inventory {
+        use crate::verified_lifecycle::{recover_entries, replay_entries};
+        let paths = self.enrollment_paths()?;
+        let (entries, originals) = replay_entries(
+            (Vec::new(), Vec::new()),
+            paths.len(),
+            |(mut entries, mut originals), i| {
+                let path = &paths[i];
+                let file = record_directory(&self.directory, &path)?.join("ledger.json");
+                let raw = fs::read(&file).map_err(|e| e.to_string())?;
+                let ledger: Ledger = decode(&raw)?;
+                if !deployment_namespace(
+                    ledger.coordinator_root == self.inputs.policy.coordinator_root,
+                    ledger.common == self.inputs.common,
+                    ledger.entries.iter().any(|entry| entry.path != *path),
+                ) {
+                    return Err("owner deployment enrollment namespace changed".into());
+                }
+                entries.extend(
+                    ledger
+                        .entries
+                        .into_iter()
+                        .filter(|entry| entry.status != "disposed"),
+                );
+                originals.push((file, raw));
+                Ok::<_, String>((entries, originals))
+            },
+        )?;
+        recover_entries((), inventory.len(), |(), i| {
+            let row = &inventory[i];
             let path = Path::new(&row["worktree"]);
-            if !entries.iter().any(|entry| entry.path == path) {
-                return Err(format!(
-                    "owner deployment affected checkout {} has no current enrollment; original custodian exclusion required; preserve selected bytes",
-                    path.display()
-                ));
-            }
-            if row.contains_key("locked") || row.contains_key("prunable") {
-                return Err(format!(
-                    "owner deployment affected checkout {} has unknown Git ownership; preserve selected bytes",
-                    path.display()
-                ));
-            }
-        }
-        let mut exclusions = Vec::new();
-        for entry in &entries {
-            let lease = self.lease(entry, true)?.ok_or_else(|| format!(
+            inventory_entry(entries.iter().any(|entry|entry.path==path),row.contains_key("locked"),row.contains_key("prunable"))
+                .map_err(|unknown|if unknown {
+                    format!("owner deployment affected checkout {} has unknown Git ownership; preserve selected bytes",path.display())
+                } else {
+                    format!("owner deployment affected checkout {} has no current enrollment; original custodian exclusion required; preserve selected bytes",path.display())
+                })
+        })?;
+        let (_, exclusions) = replay_entries(
+            (&mut *r, Vec::new()),
+            entries.len(),
+            |(r, mut exclusions), i| {
+                let entry = &entries[i];
+                let lease = self.lease(entry, true)?.ok_or_else(|| format!(
                 "owner deployment affected enrollment {} has live inherited consumers; preserve selected bytes", entry.path.display()))?;
-            if !entry.uses.is_empty() {
-                return Err(format!(
-                    "owner deployment affected enrollment {} has unjoined use inputs; preserve selected bytes",
-                    entry.path.display()
-                ));
-            }
-            let rows = inventory
-                .iter()
-                .filter(|row| Path::new(&row["worktree"]) == entry.path)
-                .collect::<Vec<_>>();
-            let checkout = match rows.as_slice() {
-                [row] => {
-                    let reference = match (row.get("branch"), row.contains_key("detached")) {
-                        (Some(branch), false) if branch.starts_with("refs/heads/") => {
-                            branch.clone()
-                        }
-                        (None, true) => "HEAD".into(),
-                        _ => return Err("owner deployment checkout reference is unknown".into()),
-                    };
-                    Some((r.oid(&entry.path, "HEAD")?, reference))
+                if !entry.uses.is_empty() {
+                    return Err(format!(
+                        "owner deployment affected enrollment {} has unjoined use inputs; preserve selected bytes",
+                        entry.path.display()
+                    ));
                 }
-                [] => {
-                    self.check_absent_enrollment(entry, &inventory)?;
-                    None
-                }
-                _ => return Err("owner deployment enrollment inventory is ambiguous".into()),
-            };
-            exclusions.push((entry, checkout, lease));
-        }
+                let rows = inventory
+                    .iter()
+                    .filter(|row| Path::new(&row["worktree"]) == entry.path)
+                    .collect::<Vec<_>>();
+                let checkout = match rows.as_slice() {
+                    [row] => {
+                        let branch = row.get("branch");
+                        let reference = if deployment_reference(
+                            branch.is_some(),
+                            branch.is_some_and(|b| b.starts_with("refs/heads/")),
+                            row.contains_key("detached"),
+                        )? {
+                            branch
+                                .ok_or("owner deployment checkout reference is unknown")?
+                                .clone()
+                        } else {
+                            "HEAD".into()
+                        };
+                        Some((r.oid(&entry.path, "HEAD")?, reference))
+                    }
+                    [] => {
+                        self.check_absent_enrollment(entry, &inventory)?;
+                        None
+                    }
+                    _ => return Err("owner deployment enrollment inventory is ambiguous".into()),
+                };
+                exclusions.push((entry, checkout, lease));
+                Ok::<_, String>((r, exclusions))
+            },
+        )?;
         let ledger_path = self.record_directory.join("ledger.json");
         let ledger_bytes = fs::read(&ledger_path).map_err(|e| e.to_string())?;
         if value!(decode::<Ledger>(&ledger_bytes)?) != value!(&self.ledger) {
@@ -1037,11 +1227,15 @@ impl Manager {
         let stable = |r: &mut Runner| -> Result<(), String> {
             self.stable(r)?;
             self.inputs.anchor_stable(r)?;
-            for (file, raw) in &originals {
-                if fs::read(file).map_err(|e| e.to_string())? != *raw {
-                    return Err("owner deployment enrollment changed; preserve originals".into());
+            recover_entries((), originals.len(), |(), i| {
+                let (file, raw) = &originals[i];
+                if !crate::facts::equal_bytes(&fs::read(file).map_err(|e| e.to_string())?, raw) {
+                    return Err(
+                        "owner deployment enrollment changed; preserve originals".to_string()
+                    );
                 }
-            }
+                Ok(())
+            })?;
             if fs::read(&ledger_path).map_err(|e| e.to_string())? != ledger_bytes
                 || r.inventory(root)? != inventory
             {
@@ -1050,7 +1244,8 @@ impl Manager {
                         .into(),
                 );
             }
-            for (entry, checkout, lease) in &exclusions {
+            recover_entries(&mut *r, exclusions.len(), |r, i| {
+                let (entry, checkout, lease) = &exclusions[i];
                 lease.stable()?;
                 self.birth_ready(entry)?;
                 match checkout {
@@ -1073,8 +1268,8 @@ impl Manager {
                     }
                     None => self.check_absent_enrollment(entry, &inventory)?,
                 }
-            }
-            Ok(())
+                Ok::<_, String>(r)
+            })
         };
         stable(r)?;
         let head = r.oid(root, "HEAD")?;
@@ -1088,13 +1283,14 @@ impl Manager {
             return Err("owner deployment stage report changed".into());
         }
         let stage = json(&raw)?;
-        if stage["schema"] != "chrono-bootstrap-result/v1"
-            || stage["status"] != "passed"
-            || stage["config"] != profile
-            || stage["source"]["state"] != "clean"
-            || stage["source"]["commit"] != head
-            || stage["host_root"] != value!(root)
-        {
+        if !stage_origin(
+            stage["schema"].as_str().unwrap_or_default(),
+            stage["status"].as_str().unwrap_or_default(),
+            stage["config"] == profile,
+            stage["source"]["state"] == "clean",
+            stage["source"]["commit"] == head,
+            stage["host_root"] == value!(root),
+        ) {
             return Err("owner deployment stage source/configuration differs".into());
         }
         start::cleanliness_at(r, root, &head, self.inputs.registrations.config())?;
@@ -1184,9 +1380,11 @@ impl Manager {
         adoption["receipt"] = value!(receipt);
         // The existing fixed-slot owner extends its root across retries, so a
         // failed pointer publication cannot shed a previous pending original.
-        let _slot = protect_adoption(root, &adoption)?;
-        write_json(&index, &adoption, false)?;
-        crate::retention::settle_report(root, CURRENT_OWNER_SLOT, &receipt.path)?;
+        let _slot = settle_adoption(
+            protect_adoption(root, &adoption),
+            || write_json(&index, &adoption, false).map(|_| ()),
+            || crate::retention::settle_report(root, CURRENT_OWNER_SLOT, &receipt.path),
+        )?;
         stable(r)?;
         report["owner_deployment"] = adoption;
         Ok(())

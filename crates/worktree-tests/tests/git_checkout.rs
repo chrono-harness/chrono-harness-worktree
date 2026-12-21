@@ -10476,6 +10476,158 @@ fn external_selector_owns_the_maintenance_lease_after_the_component_exits() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn namespace_collision_and_durable_writes_keep_the_first_error() {
+    use policy::{namespace_write, persist_record, process_stream};
+    namespace_write(true, || panic!(), || panic!()).unwrap();
+    namespace_write(false, || Ok(()), || panic!()).unwrap();
+    namespace_write(false, || Err("collision".into()), || true).unwrap();
+    assert_eq!(
+        namespace_write(false, || Err("collision".into()), || false),
+        Err("collision".into())
+    );
+    assert_eq!(
+        persist_record(
+            1,
+            true,
+            |_| Err("write".into()),
+            |_| panic!(),
+            |_, _| panic!()
+        ),
+        Err("write".into())
+    );
+    assert_eq!(
+        persist_record(1, false, Ok, |_| Err("sync".into()), |_, _| panic!()),
+        Err("sync".into())
+    );
+    for immutable in [true, false] {
+        persist_record(
+            0,
+            immutable,
+            |n| Ok(n + 1),
+            |n| Ok(n + 1),
+            |n, mode| {
+                assert_eq!((n, mode), (2, immutable));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert!(process_stream("a", "a", 2, 2));
+    assert!(!process_stream("a", "b", 2, 2));
+    assert!(!process_stream("a", "a", 3, 2));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn coordinator_drift_stops_before_the_next_original() {
+    use policy::{anchor_files, live_policy, policy_format};
+    assert_eq!(anchor_files(false, || panic!(), || panic!()), Ok(false));
+    assert_eq!(anchor_files(true, || Ok(false), || panic!()), Ok(false));
+    assert_eq!(
+        anchor_files(true, || Err("config".into()), || panic!()),
+        Err("config".into())
+    );
+    assert_eq!(
+        anchor_files(true, || Ok(true), || Err("policy".into())),
+        Err("policy".into())
+    );
+    for (schema, kernel) in [
+        ("chrono-worktree-automatic-cleanup/v1", false),
+        ("chrono-worktree-automatic-cleanup/v2", true),
+    ] {
+        assert_eq!(policy_format(schema, true, true, true), Ok(kernel));
+        assert!(policy_format(schema, true, false, true).is_err());
+    }
+    assert!(policy_format("unknown", true, true, true).is_err());
+    assert_eq!(live_policy(true, true), (true, true));
+    assert_eq!(live_policy(true, false), (false, true));
+    assert_eq!(live_policy(false, true), (true, false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn deployment_refuses_drift_and_does_not_settle_partial_adoption() {
+    use policy::{
+        adopted_original, adoption_matches, inventory_entry, replace_prepared, selected_owner,
+        settle_adoption,
+    };
+    assert_eq!(inventory_entry(false, true, true), Err(false));
+    assert_eq!(inventory_entry(true, true, false), Err(true));
+    assert_eq!(inventory_entry(true, false, true), Err(true));
+    inventory_entry(true, false, false).unwrap();
+    assert_eq!(selected_owner(Some(false), true, || panic!()), Ok(false));
+    assert_eq!(selected_owner(None, false, || panic!()), Ok(true));
+    assert_eq!(adoption_matches(false, || panic!()), Ok(false));
+    assert_eq!(
+        adopted_original(true, true, false, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        adopted_original(true, true, true, || Ok(false), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        adopted_original(true, true, true, || Ok(true), || Err("slot".into())),
+        Err("slot".into())
+    );
+    assert!(replace_prepared(false, || panic!()).is_err());
+    assert_eq!(
+        replace_prepared(true, || Err("rename".into())),
+        Err("rename".into())
+    );
+    assert_eq!(
+        settle_adoption::<(), _, _>(Err("guard".into()), || panic!(), || panic!()),
+        Err("guard".into())
+    );
+    assert_eq!(
+        settle_adoption(Ok(5), || Err("save".into()), || panic!()),
+        Err("save".into())
+    );
+    assert_eq!(
+        settle_adoption(Ok(5), || Ok(()), || Err("settle".into())),
+        Err("settle".into())
+    );
+    assert_eq!(settle_adoption(Ok(5), || Ok(()), || Ok(())), Ok(5));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn adoption_lookup_skips_other_commits_and_preserves_the_original_slot() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let slot = root.join(".chrono-harness/state/bootstrap-owner-current.json");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::create_dir_all(root.join(".chrono-harness/bin")).unwrap();
+    let lookup = |id: &str| {
+        chrono_worktree::run(
+            &[
+                "adopted-owner-v1",
+                root.to_str().unwrap(),
+                ".chrono-harness/bin/owner",
+                "--if-installed",
+                id,
+            ]
+            .map(String::from),
+        )
+    };
+    let missing = lookup("a");
+    assert_eq!((missing.exit_code, missing.stdout.as_str()), (0, "null\n"));
+    let original = br#"{"schema":"chrono-worktree-owner-adoption/v1","source_commit":"a"}"#;
+    fs::write(&slot, original).unwrap();
+    let different = lookup("b");
+    assert_eq!(
+        (different.exit_code, different.stdout.as_str()),
+        (0, "null\n")
+    );
+    let matched = lookup("a");
+    assert_eq!(matched.exit_code, 2);
+    assert!(matched.stderr.starts_with("E_OWNER_ADOPTION: "));
+    assert!(matched.stdout.is_empty());
+    assert_eq!(fs::read(&slot).unwrap(), original);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn start_registration_requires_both_owners_and_keeps_the_first_failure() {
     use serde_json::json;
     let config = json!({"artifacts":[{"tracked":true,"path":"tracked/"},{"tracked":false,"path":"reports/"}]});

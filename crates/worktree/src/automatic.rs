@@ -11,6 +11,195 @@ pub use owner_deployment::{absent_attachment_conflict, known_absent_enrollment};
 
 verus! {
 
+fn linked_attachment(regular:bool) -> (out:Result<(),&'static str>)
+    ensures if regular {out.is_ok()} else {out==Err::<(),&str>("only an existing linked worktree can enroll")},
+{ if regular {Ok(())} else {Err("only an existing linked worktree can enroll")} }
+
+fn policy_bytes_or_missing<T>(read:Result<T,(bool,String)>) -> (out:Result<Option<T>,String>)
+    ensures match read {
+        Ok(t)=>out==Ok::<Option<T>,String>(Some(t)),
+        Err((missing,e))=>out==if missing {Ok(None)} else {Err(e)},
+    },
+{
+    match read {Ok(t)=>Ok(Some(t)),Err((true,_))=>Ok(None),Err((false,e))=>Err(e)}
+}
+
+
+fn protect_coordinator(different:bool,held:bool) -> (acquire:bool)
+    ensures acquire==(different && !held),
+{ different && !held }
+
+fn mapped_inputs<T,U,F>(source:Option<T>,open:F) -> (out:Result<Option<U>,String>)
+    where F:FnOnce(T)->Result<U,String>,
+    requires source.is_some() ==> open.requires((source->Some_0,)),
+    ensures match source {
+        None=>out==Ok::<Option<U>,String>(None),
+        Some(t)=>match out {Err(e)=>open.ensures((t,),Err(e)),Ok(Some(u))=>open.ensures((t,),Ok(u)),Ok(None)=>false},
+    },
+{
+    match source {None=>Ok(None),Some(t)=>Ok(Some(open(t)?))}
+}
+
+pub fn live_policy(original:bool,imported:bool) -> (actions:(bool,bool))
+    ensures actions.0==(!original || imported), actions.1==original,
+{ (!original || imported,original) }
+
+fn managed_import<F>(imported:bool,maintenance:bool,adopted:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires imported && maintenance ==> adopted.requires(()),
+    ensures if imported && maintenance {adopted.ensures((),out)} else {out==Ok::<bool,String>(false)},
+{ Ok(imported && maintenance && adopted()?) }
+
+fn restore_missing<F>(present:bool,restore:F) -> (out:Result<(),String>)
+    where F:FnOnce()->Result<(),String>,
+    requires !present ==> restore.requires(()),
+    ensures if present {out.is_ok()} else {restore.ensures((),out)},
+{ if present {Ok(())} else {restore()} }
+
+
+fn tracked_cleanup(inside:bool,state:bool) -> (ok:bool)
+    ensures ok==(inside && !state),
+{ inside && !state }
+
+pub fn policy_format(schema:&str,state:bool,slash:bool,branch:bool) -> (out:Result<bool,&'static str>)
+    ensures if state && slash && branch && (schema@=="chrono-worktree-automatic-cleanup/v1"@ ||
+        schema@=="chrono-worktree-automatic-cleanup/v2"@) {
+            out==Ok::<bool,&str>(schema@=="chrono-worktree-automatic-cleanup/v2"@)
+        } else {out==Err::<bool,&str>("invalid automatic cleanup policy")},
+{
+    let kernel=schema=="chrono-worktree-automatic-cleanup/v2";
+    if !state || !slash || !branch || (!kernel && schema!="chrono-worktree-automatic-cleanup/v1") {
+        return Err("invalid automatic cleanup policy");
+    }
+    Ok(kernel)
+}
+
+fn policy_features(kernel:bool,cache:bool,producers:bool) -> (out:Result<(),&'static str>)
+    ensures if !kernel && cache {out==Err::<(),&str>("main cache ownership requires kernel cleanup v2")}
+        else if !kernel && producers {out==Err::<(),&str>("retained producer references require kernel cleanup v2")}
+        else {out.is_ok()},
+{
+    if !kernel && cache { return Err("main cache ownership requires kernel cleanup v2"); }
+    if !kernel && producers {return Err("retained producer references require kernel cleanup v2");}
+    Ok(())
+}
+
+fn bounded_history(kernel:bool,entries:bool,bytes:bool) -> (ok:bool)
+    ensures ok==(kernel && entries && bytes),
+{ kernel && entries && bytes }
+
+fn producer_collision(other:bool,below:bool,above:bool) -> (overlap:bool)
+    ensures overlap==(other && (below || above)),
+{ other && (below || above) }
+
+fn artifact_member<F>(directory:bool,insert:F) -> (valid:bool)
+    where F:FnOnce()->bool,
+    requires directory ==> insert.requires(()),
+    ensures if directory {insert.ensures((),valid)} else {!valid},
+{ directory && insert() }
+
+fn direct_branch(status:i32) -> (ok:bool)
+    ensures ok==(status==1),
+{ status==1 }
+
+pub fn anchor_files<C,P>(head:bool,config:C,policy:P) -> (out:Result<bool,String>)
+    where C:FnOnce()->Result<bool,String>, P:FnOnce()->Result<bool,String>,
+    requires head ==> config.requires(()), policy.requires(()),
+    ensures if !head {out==Ok::<bool,String>(false)}
+        else {(out.is_err() && config.ensures((),Err(out->Err_0))) ||
+            (out==Ok::<bool,String>(false) && config.ensures((),Ok(false))) ||
+            (config.ensures((),Ok(true)) && policy.ensures((),out))},
+{ Ok(head && config()? && policy()?) }
+
+fn common_repository<F>(local:bool,same:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires !local ==> same.requires(()),
+    ensures if local {out==Ok::<bool,String>(true)} else {same.ensures((),out)},
+{ Ok(local || same()?) }
+
+
+pub fn namespace_write<W,R>(present:bool,write:W,identical:R) -> (out:Result<(),String>)
+    where W:FnOnce()->Result<(),String>, R:FnOnce()->bool,
+    requires !present ==> write.requires(()), identical.requires(()),
+    ensures if present {out.is_ok()} else {
+        exists|attempt:Result<(),String>| #[trigger] write.ensures((),attempt) &&
+            match attempt {
+                Ok(())=>out.is_ok(),
+                Err(e)=>(out.is_ok() && identical.ensures((),true)) ||
+                    (out==Err::<(),String>(e) && identical.ensures((),false)),
+            }
+    },
+{
+    if present {return Ok(());}
+    let attempt=write();
+    assert(write.ensures((),attempt));
+    match attempt {
+        Ok(())=>Ok(()),
+        Err(e)=>if identical() {Ok(())} else {Err(e)},
+    }
+}
+
+fn namespace_available(ledger:bool,owner:bool) -> (ok:bool)
+    ensures ok==(!ledger && !owner),
+{ !ledger && !owner }
+
+fn literal_path(absolute:bool,invalid:bool) -> (ok:bool)
+    ensures ok==(absolute && !invalid),
+{ absolute && !invalid }
+
+fn stable_path<F>(absent:bool,same:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires !absent ==> same.requires(()),
+    ensures if absent {out==Ok::<bool,String>(true)} else {same.ensures((),out)},
+{ if absent {Ok(true)} else {same()} }
+
+fn attachment_id<T,F>(link:bool,read:F) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>,
+    requires !link ==> read.requires(()),
+    ensures if link {out.is_err() && out->Err_0@=="attachment must not be a symlink"@}
+        else {read.ensures((),out)},
+{
+    if link {return Err("attachment must not be a symlink".to_string());}
+    read()
+}
+
+fn main_directory<F>(directory:bool,same:F) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<bool,String>,
+    requires directory ==> same.requires(()),
+    ensures if directory {same.ensures((),out)} else {out==Ok::<bool,String>(false)},
+{ if directory {same()} else {Ok(false)} }
+
+pub fn persist_record<T,W,S,P>(file:T,immutable:bool,write:W,sync:S,persist:P) -> (out:Result<(),String>)
+    where W:FnOnce(T)->Result<T,String>, S:FnOnce(T)->Result<T,String>, P:FnOnce(T,bool)->Result<(),String>,
+    requires write.requires((file,)), forall|t:T| sync.requires((t,)), forall|t:T| persist.requires((t,immutable)),
+    ensures (out.is_err() && write.ensures((file,),Err(out->Err_0))) ||
+        (exists|w:T| #[trigger] write.ensures((file,),Ok(w)) &&
+            ((out.is_err() && sync.ensures((w,),Err(out->Err_0))) ||
+            (exists|s:T| #[trigger] sync.ensures((w,),Ok(s)) && persist.ensures((s,immutable),out)))),
+{
+    persist(sync(write(file)?)?,immutable)
+}
+
+pub fn process_stream(actual:&str,expected:&str,length:u64,size:u64) -> (ok:bool)
+    ensures ok==(actual@==expected@ && length==size),
+{ actual==expected && length==size }
+
+fn recorded_file<T,P,N,D>(publication:Option<T>,published:P,native:N,durable:D) -> (out:Result<(),String>)
+    where P:FnOnce(T)->Result<(),String>, N:FnOnce()->Result<(),String>, D:FnOnce()->Result<(),String>,
+    requires publication.is_some() ==> published.requires((publication->Some_0,)),
+        publication.is_none() ==> native.requires(()), durable.requires(()),
+    ensures match publication {
+        Some(t)=>(out.is_err() && published.ensures((t,),out)) ||
+            (published.ensures((t,),Ok(())) && durable.ensures((),out)),
+        None=>(out.is_err() && native.ensures((),out)) ||
+            (native.ensures((),Ok(())) && durable.ensures((),out)),
+    },
+{
+    match publication {Some(t)=>published(t)?,None=>native()?}
+    durable()
+}
+
+
 #[verifier::prophetic]
 pub open spec fn admission_handoff_result<S, H, R, P>(initial: S,
     handoff: H, reload: R, protect: P, out: (S, Result<(), String>)) -> bool
@@ -311,6 +500,12 @@ pub(crate) mod migration;
 mod owner_deployment;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use owner_deployment::adopted_owner;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use owner_deployment::{
+    adopted_original, adoption_matches, inventory_entry, replace_prepared, selected_owner,
+    settle_adoption,
+};
 #[cfg(verus_keep_ghost)]
 #[path = "automatic/producer.rs"]
 #[rustfmt::skip]
@@ -379,6 +574,7 @@ impl EvidenceGuard {
 }
 #[cfg(not(verus_keep_ghost))]
 impl EvidenceExclusion {
+    // verus-boundary 9d6a0f90014b0fc3b8e65b5c6248e25597219c3fe8eb5c23d4a4433cf42621ee Bind native leases, inventory and ledger to custody policy_owner, enrollment_binding, git_ownership and available_enrollment. Visit Git locks with recover_entries before checking attachment.
     pub(crate) fn acquire(&self, r: &mut Runner, target: &Path) -> Result<EvidenceGuard, String> {
         use crate::evidence_retirement as custody;
         let coordinator = absolute(&self.coordinator_root, false)?;
@@ -499,17 +695,19 @@ impl EvidenceExclusion {
         let branch = custody::lock_reference(e.cache_only, observed.branch.clone(), || {
             maintenance::checkout_reference(e.current_branch())
         });
-        for lock in [
+        let locks = [
             observed.metadata.join("index.lock"),
             observed.metadata.join("HEAD.lock"),
             common.join("packed-refs.lock"),
             common.join("config.lock"),
             common.join(format!("{branch}.lock")),
-        ] {
-            if custody::present(&lock)? {
-                return Err("evidence checkout has an active or unknown Git lock".into());
+        ];
+        crate::verified_lifecycle::recover_entries((), locks.len(), |(), i| {
+            if custody::present(&locks[i])? {
+                return Err("evidence checkout has an active or unknown Git lock".to_string());
             }
-        }
+            Ok(())
+        })?;
         let actual = if e.cache_only {
             main_attachment(target, &observed.metadata)?
         } else {
@@ -895,6 +1093,7 @@ struct Manager {
     _gate: Gate,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0ca79db514dcd225b53afc6843e1d203abcd0309e9796435ced7f86a09bb6993 Use namespace_available and namespace_write on legacy files and the exclusive declaration write. Read back the native deployment identity.
 fn open_namespace(
     inputs: &PolicyInputs,
     directory: &Path,
@@ -903,7 +1102,10 @@ fn open_namespace(
 ) -> Result<Lease, String> {
     let anchor = &inputs.policy.coordinator_root;
     let common = &inputs.common;
-    if directory.join("ledger.json").exists() || directory.join("owner.json").exists() {
+    if !namespace_available(
+        directory.join("ledger.json").exists(),
+        directory.join("owner.json").exists(),
+    ) {
         return Err("aggregate cleanup state is retired; preserve originals and partition current enrollments".into());
     }
     let namespace = Lease::acquire(
@@ -917,18 +1119,17 @@ fn open_namespace(
     let declaration = value!({"schema":"chrono-worktree-enrollments/v1",
         "coordinator_root":anchor,"common":common,"deployment_id":namespace.id()});
     let namespace_path = no_symlink_parents(directory, "namespace.json")?;
-    if !namespace_path.exists() {
-        if let Err(error) = write_json(&namespace_path, &declaration, true) {
-            if fs::read(&namespace_path)
+    namespace_write(
+        namespace_path.exists(),
+        || write_json(&namespace_path, &declaration, true).map(|_| ()),
+        || {
+            fs::read(&namespace_path)
                 .ok()
                 .and_then(|raw| json(&raw).ok())
                 .as_ref()
-                != Some(&declaration)
-            {
-                return Err(error);
-            }
-        }
-    }
+                == Some(&declaration)
+        },
+    )?;
     if json(&fs::read(&namespace_path).map_err(|e| e.to_string())?)? != declaration {
         return Err("enrollment namespace deployment identity changed; preserve records".into());
     }
@@ -936,6 +1137,7 @@ fn open_namespace(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f27104b268de481799fa2da1ed3c6ed14066924d9e1e2ec051e3e200237ac32a Encode the UTF-8 address using the native SHA256 library and resolve the enrollment below the symlink-checked owner directory.
 fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> {
     let address = target.to_str().ok_or("worktree address is not UTF-8")?;
     no_symlink_parents(
@@ -961,12 +1163,13 @@ pub fn prepare_enrollment_directory(
     Ok(record)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4bedeca08fe14e3dd31fb3d2fad1ca19bc532101b500aff589d1266330b41bfb Pass native component and canonicalization observations to literal_path and stable_path.
 fn absolute(path: &Path, absent: bool) -> Result<PathBuf, String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-    {
+    if !literal_path(
+        path.is_absolute(),
+        path.components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_))),
+    ) {
         return Err("automatic cleanup requires a literal absolute physical path".into());
     }
     let text = path
@@ -975,46 +1178,49 @@ fn absolute(path: &Path, absent: bool) -> Result<PathBuf, String> {
         .to_str()
         .ok_or("path UTF-8")?;
     let p = no_symlink_parents(Path::new("/"), text)?;
-    if !absent && fs::canonicalize(&p).map_err(|e| e.to_string())? != p {
+    if !stable_path(absent, || {
+        Ok(fs::canonicalize(&p).map_err(|e| e.to_string())? == p)
+    })? {
         return Err("physical path changed".into());
     }
     Ok(p)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ee916f0c7d96319ee8461c76e13520cd7e45a959604aea5c91632ca585b0dccc Use attachment_id before reading native device and inode identity from metadata.
 pub(crate) fn directory_id(path: &Path) -> Result<String, String> {
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if m.file_type().is_symlink() {
-        return Err("attachment must not be a symlink".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}", m.dev(), m.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(format!(
-            "{:?}:{}",
-            m.created().map_err(|e| e.to_string())?,
-            m.len()
-        ))
-    }
+    attachment_id(m.file_type().is_symlink(), || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(format!("{}:{}", m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(format!(
+                "{:?}:{}",
+                m.created().map_err(|e| e.to_string())?,
+                m.len()
+            ))
+        }
+    })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 57dbccb85f530afc1c588017a2cc763f27c14204540582661492459e1da8d278 Pass the Git absolute metadata directory and target to attachment_at.
 fn attachment(r: &mut Runner, target: &Path) -> Result<Attachment, String> {
     let metadata = r.text(target, &["rev-parse", "--absolute-git-dir"])?;
     attachment_at(target, Path::new(metadata.trim()))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ae2e259e5e119047767049573972852669aaeb2fdb555d3d54b513967a6c3404 Apply linked_attachment to the physical Git file type before binding file and metadata identities.
 fn attachment_at(target: &Path, metadata: &Path) -> Result<Attachment, String> {
     absolute(target, false)?;
     let gitfile = target.join(".git");
-    if !fs::symlink_metadata(&gitfile)
-        .map_err(|e| e.to_string())?
-        .is_file()
-    {
-        return Err("only an existing linked worktree can enroll".into());
-    }
+    linked_attachment(
+        fs::symlink_metadata(&gitfile)
+            .map_err(|e| e.to_string())?
+            .is_file(),
+    )?;
     let metadata = absolute(metadata, false)?;
     Ok(Attachment {
         gitfile_sha256: sha256(&fs::read(&gitfile).map_err(|e| e.to_string())?),
@@ -1024,13 +1230,15 @@ fn attachment_at(target: &Path, metadata: &Path) -> Result<Attachment, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6c2b8c4da577248074a70e1fdffa5a4ccc785cd9a807c9117f2f4f87046794ae Use main_directory to require the physical Git directory and canonical metadata match before building its native attachment.
 fn main_attachment(target: &Path, metadata: &Path) -> Result<Attachment, String> {
     let git = target.join(".git");
-    if !fs::symlink_metadata(&git)
-        .map_err(|e| e.to_string())?
-        .is_dir()
-        || absolute(&git, false)? != absolute(metadata, false)?
-    {
+    if !main_directory(
+        fs::symlink_metadata(&git)
+            .map_err(|e| e.to_string())?
+            .is_dir(),
+        || Ok(absolute(&git, false)? == absolute(metadata, false)?),
+    )? {
         return Err("main cache ownership requires the physical Git main directory".into());
     }
     Ok(Attachment {
@@ -1041,6 +1249,7 @@ fn main_attachment(target: &Path, metadata: &Path) -> Result<Attachment, String>
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fa929c10e540fe3cbd5c0f935d9bb809b539dfd71f46d71bd494a8c598caba2c Serialize the native JSON with its trailing newline and return those bytes after write_bytes succeeds.
 fn write_json(path: &Path, v: &impl Serialize, immutable: bool) -> Result<Vec<u8>, String> {
     let mut bytes = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
@@ -1048,6 +1257,7 @@ fn write_json(path: &Path, v: &impl Serialize, immutable: bool) -> Result<Vec<u8
     Ok(bytes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 48fe094969de7071e273df401534038ca5899089a48023575149dc7ca02b971c Forward the owner path and its parent staging directory to write_bytes_staged.
 fn write_bytes(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), String> {
     write_bytes_staged(
         path,
@@ -1057,24 +1267,38 @@ fn write_bytes(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), String>
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d38d35046fdea34ef27bd067c09b1d384440b9d4d4950e376ee2f5e06da5f0b5 Bind temporary file write, sync and atomic persistence to persist_record with the original no-clobber flag.
 fn write_bytes_staged(
     path: &Path,
     bytes: &[u8],
     immutable: bool,
     staging_directory: &Path,
 ) -> Result<(), String> {
-    let mut out = tempfile::Builder::new()
+    let out = tempfile::Builder::new()
         .prefix(".publish-")
         .tempfile_in(staging_directory)
         .map_err(|e| e.to_string())?;
-    out.write_all(bytes).map_err(|e| e.to_string())?;
-    out.as_file().sync_all().map_err(|e| e.to_string())?;
-    if immutable {
-        out.persist_noclobber(path).map_err(|e| e.to_string())?;
-    } else {
-        out.persist(path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    persist_record(
+        out,
+        immutable,
+        |mut file| {
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            Ok(file)
+        },
+        |file| {
+            file.as_file().sync_all().map_err(|e| e.to_string())?;
+            Ok(file)
+        },
+        |file, no_replace| {
+            if no_replace {
+                file.persist_noclobber(path)
+            } else {
+                file.persist(path)
+            }
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        },
+    )
 }
 
 /// The lifecycle report owns these live process originals, even when the
@@ -1087,6 +1311,7 @@ struct ManagedProcessOriginals {
 }
 #[cfg(not(verus_keep_ghost))]
 impl ManagedProcessOriginals {
+    // verus-boundary 6e5cacf8ecd0f3523e1d1c3f618fe740bd3d84d68c29132e214fdca14e262aa4 Bind native report inputs to the reserved managed process directory and its publication capability.
     fn begin(report: &mut Value) -> Result<Self, String> {
         let root = PathBuf::from(
             report["source_root"]
@@ -1116,6 +1341,7 @@ impl ManagedProcessOriginals {
         })
     }
 
+    // verus-boundary 1a7a25c9599ae133f6c75b90de7c583b8809cfb2c517f5443ee12d287c9c6c16 Observe the native process, record its result before launch validation and visit original streams with recover_entries and process_stream before handoff.
     fn run(
         self,
         target: &Path,
@@ -1168,7 +1394,7 @@ impl ManagedProcessOriginals {
         receipt["stderr_original"] = value!({"path":paths[1].strip_prefix(&self.root).map_err(|e| e.to_string())?,"sha256":process.stderr_sha256,"length":process.stderr_bytes.len()});
         self.record("result.json", &receipt)?;
         process.validate_launch(&paths[2])?;
-        for (path, expected, length) in [
+        let streams = [
             (
                 &paths[0],
                 &process.stdout_sha256,
@@ -1179,12 +1405,15 @@ impl ManagedProcessOriginals {
                 &process.stderr_sha256,
                 process.stderr_bytes.len(),
             ),
-        ] {
+        ];
+        crate::verified_lifecycle::recover_entries((), streams.len(), |(), i| {
+            let (path, expected, length) = streams[i];
             let (actual, actual_length) = crate::document::file_identity(path)?;
-            if actual != *expected || actual_length != length as u64 {
-                return Err("managed process stream differs from returned original".into());
+            if !process_stream(&actual, expected, actual_length, length as u64) {
+                return Err("managed process stream differs from returned original".to_string());
             }
-        }
+            Ok(())
+        })?;
         if let Some(publication) = self.publication {
             publication.complete(
                 value!({"kind":"managed-process","owned_work_joined":process.owned_work_joined,
@@ -1195,25 +1424,31 @@ impl ManagedProcessOriginals {
         Ok(process)
     }
 
+    // verus-boundary 708301c39008408b81e4ef5bed6cdcaea24bc05f1e235d35b9083199a9e6626e Use recorded_file to choose the publication capability or exclusive native write and require directory sync on success.
     fn record(&self, name: &str, value: &Value) -> Result<(), String> {
         let path = self.directory.join(name);
         let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        if let Some(publication) = &self.publication {
-            publication.write_file(&path, &data)?;
-        } else {
-            let mut output = fs::File::create_new(path).map_err(|e| e.to_string())?;
-            output
-                .write_all(&data)
-                .and_then(|()| output.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        fs::File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| e.to_string())
+        recorded_file(
+            self.publication.as_ref(),
+            |publication| publication.write_file(&path, &data),
+            || {
+                let mut output = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+                output
+                    .write_all(&data)
+                    .and_then(|()| output.sync_all())
+                    .map_err(|e| e.to_string())
+            },
+            || {
+                fs::File::open(&self.directory)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ff3b991ae08674f15fa3e6f85b850ca632562201795584ce4ee25cb7d49a54eb Bind the selected tracked_cleanup path and both committed inputs through facts::equal_bytes before parse_policy.
 fn load_policy(
     r: &mut Runner,
     root: &Path,
@@ -1225,50 +1460,43 @@ fn load_policy(
         return Ok(None);
     };
     relative_path(&path)?;
-    if !path.starts_with(".chrono-harness/") || path.starts_with(".chrono-harness/state/") {
+    if !tracked_cleanup(
+        path.starts_with(".chrono-harness/"),
+        path.starts_with(".chrono-harness/state/"),
+    ) {
         return Err("automatic cleanup policy must be a tracked .chrono-harness input".into());
     }
     let head = r.oid(root, "HEAD")?;
-    if r.blob(root, &head, config_path)? != bytes {
+    if !facts::equal_bytes(&r.blob(root, &head, config_path)?, bytes) {
         return Err("worktree configuration differs from source commit".into());
     }
     let policy_bytes = fs::read(no_symlink_parents(root, &path)?).map_err(|e| e.to_string())?;
-    if r.blob(root, &head, &path)? != policy_bytes {
+    if !facts::equal_bytes(&r.blob(root, &head, &path)?, &policy_bytes) {
         return Err("automatic cleanup policy differs from source commit".into());
     }
     let p = parse_policy(r, root, &policy_bytes)?;
     Ok(Some((p, path, policy_bytes)))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c78c66d250deba77e65befa90b1579b30a8ab5c86a7dcc426371e13b3daf04da Use policy_format, policy_features, bounded_history, artifact_member, recover_entries and direct_branch on decoded declarations and Git output.
 fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
     let mut p: Policy = decode(policy_bytes)?;
-    if !matches!(
-        p.schema.as_str(),
-        "chrono-worktree-automatic-cleanup/v1" | "chrono-worktree-automatic-cleanup/v2"
-    ) || !p.state_directory.starts_with(".chrono-harness/state/")
-        || !p.state_directory.ends_with('/')
-        || !p.retained_ref.starts_with("refs/heads/")
-    {
-        return Err("invalid automatic cleanup policy".into());
-    }
+    let kernel = policy_format(
+        &p.schema,
+        p.state_directory.starts_with(".chrono-harness/state/"),
+        p.state_directory.ends_with('/'),
+        p.retained_ref.starts_with("refs/heads/"),
+    )?;
     relative_path(p.state_directory.trim_end_matches('/'))?;
     if let Some(age) = &p.age_policy {
-        age.validate(p.schema == "chrono-worktree-automatic-cleanup/v2")?;
+        age.validate(kernel)?;
     }
-    if p.main_cache_only && p.schema != "chrono-worktree-automatic-cleanup/v2" {
-        return Err("main cache ownership requires kernel cleanup v2".into());
-    }
-    if !p.retained_producers.is_empty() && p.schema != "chrono-worktree-automatic-cleanup/v2" {
-        return Err("retained producer references require kernel cleanup v2".into());
-    }
+    policy_features(kernel, p.main_cache_only, !p.retained_producers.is_empty())?;
     for history in [&p.terminal_history, &p.cache_history]
         .into_iter()
         .flatten()
     {
-        if p.schema != "chrono-worktree-automatic-cleanup/v2"
-            || history.max_entries == 0
-            || history.max_bytes == 0
-        {
+        if !bounded_history(kernel, history.max_entries > 0, history.max_bytes > 0) {
             return Err(
                 "lifecycle history requires kernel cleanup v2 and positive record/byte limits"
                     .into(),
@@ -1285,30 +1513,36 @@ fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Poli
         );
     }
     absolute(&p.coordinator_root, false)?;
-    let mut seen = BTreeSet::new();
-    for a in &p.artifacts {
-        if !a.path.ends_with('/') || !seen.insert(&a.path) {
-            return Err("invalid or repeated automatic artifact path".into());
+    use crate::verified_lifecycle::recover_entries;
+    recover_entries(BTreeSet::new(), p.artifacts.len(), |mut seen, i| {
+        let a = &p.artifacts[i];
+        if !artifact_member(a.path.ends_with('/'), || seen.insert(&a.path)) {
+            return Err("invalid or repeated automatic artifact path".to_string());
         }
         relative_path(a.path.trim_end_matches('/'))?;
-    }
-    for a in &p.artifacts {
-        for b in &p.artifacts {
+        Ok(seen)
+    })?;
+    recover_entries((), p.artifacts.len(), |(), i| {
+        let a = &p.artifacts[i];
+        recover_entries((), p.artifacts.len(), |(), j| {
+            let b = &p.artifacts[j];
             if a.path != b.path && a.path.starts_with(&b.path) {
-                return Err("overlapping automatic artifact selections".into());
+                return Err("overlapping automatic artifact selections".to_string());
             }
-        }
-    }
+            Ok(())
+        })
+    })?;
     r.git(root, &["check-ref-format", &p.retained_ref])?;
-    if r.command(root, &["symbolic-ref", "--quiet", &p.retained_ref])?
-        .exit_code
-        != 1
-    {
+    if !direct_branch(
+        r.command(root, &["symbolic-ref", "--quiet", &p.retained_ref])?
+            .exit_code,
+    ) {
         return Err("automatic retention requires a direct registered local branch".into());
     }
     Ok(p)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary db6587486af59e736905997aeb09e1d7757b3d698bb65e9f22ec2e9accf90acc Project the schema, raw coordinator address and state directory into the verified PolicyNamespace.
 fn policy_namespace(policy: &Policy) -> PolicyNamespace {
     PolicyNamespace {
         schema: policy.schema.clone(),
@@ -1322,6 +1556,7 @@ fn policy_namespace(policy: &Policy) -> PolicyNamespace {
 }
 #[cfg(not(verus_keep_ghost))]
 impl PolicyInputs {
+    // verus-boundary 94a933082a98d6f2bcd9897601cbfec26b684452f020fdfc65f1d4f49dcd0537 Render the native coordinator and policy source roots and fixed commit into the owning report.
     fn report_source(&self, report: &mut Value) {
         report["source_root"] = value!(self.policy.coordinator_root);
         report["policy_source_root"] = value!(self.source_root);
@@ -1329,6 +1564,7 @@ impl PolicyInputs {
         report["lifecycle_coordinator_root"] = value!(self.policy.coordinator_root);
         report["source_commit"] = value!(self.anchor_head);
     }
+    // verus-boundary dc058dac5d0bf76ff15ceed2099d328c745daf15e2a5c71e9be2d72b9bd0a80a Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
     fn load(
         r: &mut Runner,
         root: &Path,
@@ -1347,14 +1583,14 @@ impl PolicyInputs {
         let common = absolute(&observed.common, false)?;
         // One live checkout observation supplies both roles when the caller is
         // the coordinator. Distinct checkouts still establish their shared owner.
-        if anchor != root {
+        if !common_repository(anchor == root, || {
             let root_common = fs::canonicalize(
                 root.join(r.text(root, &["rev-parse", "--git-common-dir"])?.trim()),
             )
             .map_err(|e| e.to_string())?;
-            if common != root_common {
-                return Err("coordinator belongs to a different repository".into());
-            }
+            Ok(common == root_common)
+        })? {
+            return Err("coordinator belongs to a different repository".into());
         }
         let anchor_head = observed.head;
         let config: crate::Config = decode(bytes)?;
@@ -1407,12 +1643,28 @@ impl PolicyInputs {
             let (regs, digest) = start::registrations(r, root, &source_head, &config.host_config)?;
             (Arc::new(regs), digest)
         };
-        for path in [config_path, &anchor_policy_path] {
-            start::registered_policy(&anchor_registrations, path, &anchor_policy.state_directory)?;
-        }
-        for path in [config_path, &policy_path] {
-            start::registered_policy(&registrations, path, &policy.state_directory)?;
-        }
+        let roles = [
+            (
+                &anchor_registrations,
+                config_path,
+                &anchor_policy.state_directory,
+            ),
+            (
+                &anchor_registrations,
+                anchor_policy_path.as_str(),
+                &anchor_policy.state_directory,
+            ),
+            (&registrations, config_path, &policy.state_directory),
+            (
+                &registrations,
+                policy_path.as_str(),
+                &policy.state_directory,
+            ),
+        ];
+        crate::verified_lifecycle::recover_entries((), roles.len(), |(), i| {
+            let (registry, path, state) = roles[i];
+            start::registered_policy(registry, path, state)
+        })?;
         artifact_disposal::registered(
             &policy
                 .artifacts
@@ -1421,19 +1673,29 @@ impl PolicyInputs {
                 .collect::<Vec<_>>(),
             &[registrations.config()],
         )?;
-        let mut producers = BTreeSet::new();
-        for producer in &anchor_policy.retained_producers {
-            producer.validate(&anchor_policy)?;
-            if !producers.insert(&producer.id)
-                || anchor_policy.retained_producers.iter().any(|other| {
-                    other.id != producer.id
-                        && (other.directory.starts_with(&producer.directory)
-                            || producer.directory.starts_with(&other.directory))
-                })
-            {
-                return Err("repeated or overlapping retained producer registrations".into());
-            }
-        }
+        let retained = &anchor_policy.retained_producers;
+        crate::verified_lifecycle::recover_entries(
+            BTreeSet::new(),
+            retained.len(),
+            |mut producers, i| {
+                let producer = &retained[i];
+                producer.validate(&anchor_policy)?;
+                if !producers.insert(&producer.id)
+                    || retained.iter().any(|other| {
+                        producer_collision(
+                            other.id != producer.id,
+                            other.directory.starts_with(&producer.directory),
+                            producer.directory.starts_with(&other.directory),
+                        )
+                    })
+                {
+                    return Err(
+                        "repeated or overlapping retained producer registrations".to_string()
+                    );
+                }
+                Ok(producers)
+            },
+        )?;
         start::registered_policy(&registrations, config_path, &config.report_directory)?;
         Ok(Some(Self {
             policy,
@@ -1454,6 +1716,7 @@ impl PolicyInputs {
             common,
         }))
     }
+    // verus-boundary ec67399fc13f8184c7dedfb0bb9950116900ea9b63884b4f743d2a42f9fff2ff Use facts::equal_bytes and policy_namespace_matches to recheck committed coordinator configuration and selected ownership namespace.
     fn stable(&self, r: &mut Runner) -> Result<(), String> {
         let anchor = &self.policy.coordinator_root;
         let head = r.oid(anchor, "HEAD")?;
@@ -1480,18 +1743,27 @@ impl PolicyInputs {
         }
         Ok(())
     }
+    // verus-boundary e80e83848aebb2968665365eead85be03b325d27a8c35aa7b1d211fb4743de50 Use anchor_files to order HEAD, configuration and policy checks after verifying the physical checkout and common directory.
     fn anchor_stable(&self, r: &mut Runner) -> Result<(), String> {
         let anchor = &self.policy.coordinator_root;
         let observed = r.checkout_identity(anchor)?;
         if absolute(&observed.top, false)? != *anchor
             || absolute(&observed.common, false)? != self.common
-            || observed.head != self.anchor_head
-            || fs::read(no_symlink_parents(anchor, &self.config_path)?)
-                .map_err(|e| e.to_string())?
-                != self.anchor_config_bytes
-            || fs::read(no_symlink_parents(anchor, &self.anchor_policy_path)?)
-                .map_err(|e| e.to_string())?
-                != self.anchor_policy_bytes
+            || !anchor_files(
+                observed.head == self.anchor_head,
+                || {
+                    Ok(fs::read(no_symlink_parents(anchor, &self.config_path)?)
+                        .map_err(|e| e.to_string())?
+                        == self.anchor_config_bytes)
+                },
+                || {
+                    Ok(
+                        fs::read(no_symlink_parents(anchor, &self.anchor_policy_path)?)
+                            .map_err(|e| e.to_string())?
+                            == self.anchor_policy_bytes,
+                    )
+                },
+            )?
         {
             return Err(
                 "coordinator HEAD/configuration/policy changed; preserve pending work".into(),
@@ -2157,13 +2429,15 @@ impl Observation<'_> {
 impl Manager {
     // Drop metadata leases before dispatch. Keep this operation's fixed
     // registrations so completion cannot activate the coordinator as a caller.
+    // verus-boundary b8fcbefb32a610159523698b80e472cd3f3a29695e7e354c9720e4a119af135c Transfer the loaded PolicyInputs out of the manager without reconstructing ownership.
     fn into_inputs(self) -> PolicyInputs {
         self.inputs
     }
 
+    // verus-boundary 9329bd57f26f46281fea5a1f029ae4237259dcb2d502de42cc678bed7f6e59ba Use protect_coordinator to open a separate native read scope only for a distinct unprotected coordinator.
     fn protect_reports(&self, r: &mut Runner, invoking: &Path) -> Result<(), String> {
         let coordinator = &self.inputs.policy.coordinator_root;
-        if coordinator != invoking && r.coordinator_inputs.is_none() {
+        if protect_coordinator(coordinator != invoking, r.coordinator_inputs.is_some()) {
             // Maintain a distinct coordinator once and retain only this
             // invocation's explicitly read originals until publication.
             r.coordinator_inputs = Some(crate::retention::read_scope(coordinator)?);
@@ -2171,6 +2445,7 @@ impl Manager {
         Ok(())
     }
 
+    // verus-boundary 2f43994ff87735d8b8ce1a2c619b35cf0cd6d4e07798056d9348c9d484cd0620 Pass the metadata result through mapped_inputs to restore_absent_policy with the original manager.
     fn open(
         r: &mut Runner,
         root: &Path,
@@ -2181,25 +2456,27 @@ impl Manager {
         exclusive_namespace: bool,
         wait: bool,
     ) -> Result<Option<Self>, String> {
-        let Some(mut manager) = Self::open_metadata(
-            r,
-            root,
-            config_path,
-            bytes,
-            token,
-            scope,
-            exclusive_namespace,
-            wait,
-            false,
-        )?
-        else {
-            return Ok(None);
-        };
-        manager.restore_absent_policy(r)?;
-        Ok(Some(manager))
+        mapped_inputs(
+            Self::open_metadata(
+                r,
+                root,
+                config_path,
+                bytes,
+                token,
+                scope,
+                exclusive_namespace,
+                wait,
+                false,
+            )?,
+            |mut manager| {
+                manager.restore_absent_policy(r)?;
+                Ok(manager)
+            },
+        )
     }
     // Metadata ownership and its durable consumers do not depend on whether an
     // absent checkout's adopted policy can still be interpreted.
+    // verus-boundary f387d0e3c23ce326e00f0f0ca6260aa7591192bd1879b971fc089fdeb7030aa9 Use mapped_inputs to bind PolicyInputs::load to the selected shared or exclusive namespace acquisition.
     fn open_metadata(
         r: &mut Runner,
         root: &Path,
@@ -2211,24 +2488,22 @@ impl Manager {
         wait: bool,
         recover_published_results: bool,
     ) -> Result<Option<Self>, String> {
-        let Some(inputs) = PolicyInputs::load(r, root, config_path, bytes)? else {
-            return Ok(None);
-        };
-        Self::from_inputs(
-            r,
-            inputs,
-            token,
-            scope,
-            if exclusive_namespace {
-                EnrollmentAccess::Exclusive
-            } else {
-                EnrollmentAccess::Shared
-            },
-            wait,
-            true,
-            recover_published_results,
-        )
-        .map(Some)
+        mapped_inputs(PolicyInputs::load(r, root, config_path, bytes)?, |inputs| {
+            Self::from_inputs(
+                r,
+                inputs,
+                token,
+                scope,
+                if exclusive_namespace {
+                    EnrollmentAccess::Exclusive
+                } else {
+                    EnrollmentAccess::Shared
+                },
+                wait,
+                true,
+                recover_published_results,
+            )
+        })
     }
     fn from_inputs(
         r: &mut Runner,
@@ -2916,35 +3191,40 @@ impl Manager {
         })
     }
 
+    // verus-boundary 7315f2a5fbf0109f4f6d113b7751b59a1b55afe14066224502b2c87aafca842a Use live_policy to select current-target validation and retained input restoration for the observed enrollment.
     fn adopt_live_policy(&mut self, r: &mut Runner) -> Result<(), String> {
-        if let Some(i) = self.current_entry(&self.scope) {
-            if self
-                .policy_binding(&self.ledger.entries[i])?
-                .policy_source
-                .is_some()
-            {
-                // Persisting an import's caller source does not adopt the
-                // target's executable format or authorize its output scopes.
-                // Ordinary live operations keep their current-target check.
-                if self.ledger.entries[i].enrollment["kind"] == "import" {
-                    self.adopt_target_policy(r)?;
-                }
-                return self.restore_adopted_policy(r);
-            }
+        let (original, imported) = if let Some(i) = self.current_entry(&self.scope) {
+            let entry = &self.ledger.entries[i];
+            (
+                self.policy_binding(entry)?.policy_source.is_some(),
+                entry.enrollment["kind"] == "import",
+            )
+        } else {
+            (false, false)
+        };
+        // An import still validates its current target before restoring its retained source.
+        let (target, restore) = live_policy(original, imported);
+        if target {
+            self.adopt_target_policy(r)?;
         }
-        self.adopt_target_policy(r)
+        if restore {
+            self.restore_adopted_policy(r)?;
+        }
+        Ok(())
     }
 
+    // verus-boundary bb51e7ae72d0c44cfbe43ec68ced55bf30c6cfe7dd8cc2d98ec240affe54294f Apply policy_bytes_or_missing and policy_namespace_matches before replacing the loaded policy inputs.
     fn adopt_target_policy(&mut self, r: &mut Runner) -> Result<(), String> {
         if self.scope == self.inputs.source_root {
             return Ok(());
         }
         // A target without its own cleanup policy keeps the invoking policy.
         let path = no_symlink_parents(&self.scope, &self.inputs.config_path)?;
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.to_string()),
+        let Some(bytes) = policy_bytes_or_missing(
+            fs::read(path).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )?
+        else {
+            return Ok(());
         };
         if let Some(inputs) = PolicyInputs::load(r, &self.scope, &self.inputs.config_path, &bytes)?
         {
@@ -2961,17 +3241,19 @@ impl Manager {
         Ok(())
     }
 
+    // verus-boundary be4563409d0f04f7be273cade765f914fbc45abab32c4d51edee0e48c53fd2e6 Use managed_import and restore_present_import to select the retained original or live policy.
     fn adopt_cleanup_policy(&mut self, r: &mut Runner, maintenance: bool) -> Result<(), String> {
         let imported = self
             .current_entry(&self.scope)
             .is_some_and(|i| self.ledger.entries[i].enrollment["kind"] == "import");
         // An optional retention owner supplies the identity-bound original.
         // Other hosts retain their existing current-target validation path.
-        let managed_originals = if imported && maintenance {
-            crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root)?.is_some()
-        } else {
-            false
-        };
+        let managed_originals = managed_import(imported, maintenance, || {
+            Ok(
+                crate::retention::Inventory::adopted(&self.inputs.policy.coordinator_root)?
+                    .is_some(),
+            )
+        })?;
         if crate::verified_lifecycle::restore_present_import(
             imported,
             maintenance,
@@ -2983,11 +3265,9 @@ impl Manager {
         }
     }
 
+    // verus-boundary 58b23596fd00d9266a91df8c601a889e90e3cf182a676953a7546d833ad92b80 Feed native target presence into restore_missing before restoring adopted inputs.
     fn restore_absent_policy(&mut self, r: &mut Runner) -> Result<(), String> {
-        if self.scope.exists() {
-            return Ok(());
-        }
-        self.restore_adopted_policy(r)
+        restore_missing(self.scope.exists(), || self.restore_adopted_policy(r))
     }
 
     /// Imports retain the caller's adopted policy until explicit migration.
@@ -3226,22 +3506,23 @@ impl Manager {
     // Only this worktree's metadata is excluded. Independent report owners
     // and worktrees use their own capabilities; no global release/reload join
     // is required around physical IO or an independent owner's failure.
+    // verus-boundary ec24a3083a8a2d666adb88d1fbeef06527130b7c9db74398bd86cb17055f2d30 Use after_check to run the native activity only under stable enrollment capabilities.
     fn outside_enrollment_readonly<T>(
         &mut self,
         r: &mut Runner,
         activity: impl FnOnce(&Self, &mut Runner) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.stable(r)?;
-        activity(self, r)
+        crate::verified_lifecycle::after_check(self.stable(r), || activity(self, r))
     }
+    // verus-boundary 111141d22df06a2dfe026450295acb86f5f9abfd84d4389048fad742f68e019c Apply direct_branch to Git symbolic-ref status before retained_commit_reachable consumes the observed OID.
     fn pinned_retention(&self, r: &mut Runner, t: &Terminal) -> Result<(), String> {
-        if r.command(
-            &self.inputs.policy.coordinator_root,
-            &["symbolic-ref", "--quiet", &self.inputs.policy.retained_ref],
-        )?
-        .exit_code
-            != 1
-        {
+        if !direct_branch(
+            r.command(
+                &self.inputs.policy.coordinator_root,
+                &["symbolic-ref", "--quiet", &self.inputs.policy.retained_ref],
+            )?
+            .exit_code,
+        ) {
             return Err(
                 "retained reference changed after terminal handoff; preserve checkout".into(),
             );
@@ -3257,6 +3538,7 @@ impl Manager {
             &current,
         )
     }
+    // verus-boundary 0d53efad186fb02fb7bed1b7178cf6ae34614a9a49c9b702ab6773359170e2c1 Use replay_entries on configuration and policy paths with native Git blobs and physical file observations.
     fn target_policy_inputs(
         &self,
         r: &mut Runner,
@@ -3264,31 +3546,37 @@ impl Manager {
         head: &str,
     ) -> Result<BTreeMap<String, Option<String>>, String> {
         let tree = r.tree(target, head)?;
-        let mut inputs = BTreeMap::new();
-        for path in [&self.inputs.config_path, &self.inputs.policy_path] {
-            let physical = no_symlink_parents(target, path)?;
-            let digest = if tree.contains_key(path) {
-                let committed = r.blob(target, head, path)?;
-                if fs::read(&physical).map_err(|e| e.to_string())? != committed {
-                    return Err(format!(
-                        "enrolled target policy input differs from commit: {path}"
-                    ));
-                }
-                Some(sha256(&committed))
-            } else {
-                match fs::symlink_metadata(&physical) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e.to_string()),
-                    Ok(_) => {
+        let paths = [&self.inputs.config_path, &self.inputs.policy_path];
+        let (_, inputs) = crate::verified_lifecycle::replay_entries(
+            (&mut *r, BTreeMap::new()),
+            paths.len(),
+            |(r, mut inputs), i| {
+                let path = paths[i];
+                let physical = no_symlink_parents(target, path)?;
+                let digest = if tree.contains_key(path) {
+                    let committed = r.blob(target, head, path)?;
+                    if fs::read(&physical).map_err(|e| e.to_string())? != committed {
                         return Err(format!(
-                            "uncommitted target policy input must be preserved: {path}"
+                            "enrolled target policy input differs from commit: {path}"
                         ));
                     }
-                }
-                None
-            };
-            inputs.insert(path.clone(), digest);
-        }
+                    Some(sha256(&committed))
+                } else {
+                    match fs::symlink_metadata(&physical) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.to_string()),
+                        Ok(_) => {
+                            return Err(format!(
+                                "uncommitted target policy input must be preserved: {path}"
+                            ));
+                        }
+                    }
+                    None
+                };
+                inputs.insert(path.clone(), digest);
+                Ok::<_, String>((r, inputs))
+            },
+        )?;
         Ok(inputs)
     }
     fn check_entry(
