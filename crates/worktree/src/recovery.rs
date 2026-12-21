@@ -9,6 +9,54 @@ verus! {
 
 pub enum RecoveryResult { Unknown, FailedRebind, Terminal }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct RetainedRecord<P> {
+    schema: String,
+    source_root: P,
+    path: String,
+    sha256: String,
+    byte_length: usize,
+    format: String,
+}
+
+fn retained_record<'a,P,H>(root:P, path:&str, bytes:&'a [u8], format:&str, digest:H)
+    -> (record: RetainedRecord<P>)
+    where H: FnOnce(&'a [u8]) -> String,
+    requires digest.requires((bytes,)),
+    ensures record.schema@ == "chrono-worktree-retained-input/v1"@,
+        record.source_root == root, record.path@ == path@, record.format@ == format@,
+        record.byte_length == bytes.len(), digest.ensures((bytes,),record.sha256),
+{
+    RetainedRecord {
+        schema: "chrono-worktree-retained-input/v1".to_string(),
+        source_root: root,
+        path: path.to_string(),
+        sha256: digest(bytes),
+        byte_length: bytes.len(),
+        format: format.to_string(),
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(tag = "presence", rename_all = "lowercase", deny_unknown_fields))]
+pub enum ExpectedResult {
+    Absent {},
+    Present { sha256: String },
+}
+
+fn expected_digest(expected: &ExpectedResult) -> (out: Option<&str>)
+    ensures match expected {
+        ExpectedResult::Absent {} => out.is_none(),
+        ExpectedResult::Present { sha256 } => out.is_some() && out.unwrap()@ == sha256@,
+    },
+{
+    match expected {
+        ExpectedResult::Absent {} => None,
+        ExpectedResult::Present { sha256 } => Some(sha256.as_str()),
+    }
+}
+
 pub fn recovery_result(schema: Option<&str>, status: Option<&str>, op: Option<&str>,
     allow_failed_rebind: bool) -> (decision: RecoveryResult)
     ensures
@@ -85,7 +133,7 @@ use crate::document::{decode, json, no_symlink_parents, relative_path};
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
 #[cfg(not(verus_keep_ghost))]
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json as value};
 #[cfg(not(verus_keep_ghost))]
@@ -123,13 +171,13 @@ fn state_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b1f20fb2cb86f721a2a3f9c950e91c49ec0678cb68b8a2cdc176c31a63fd211b Forward a native state path without a consumer role to state_bytes_for_consumer.
-pub(crate) fn state_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
+// verus-boundary bc4d38923025624542ef64c28fc61a34203afe1a8185b060fe3e973f69532462 Forward a native state path without a consumer role to state_bytes_for_consumer.
+pub fn state_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     state_bytes_for_consumer(root, path, None)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9946435a7919220d4f980d4fedad63f6bd622618c5653ac5c1464dc138c3fdcd Supply role-scoped and ordinary retention guards and the actual filesystem read to recovery_read.
-pub(crate) fn state_bytes_for_consumer(
+// verus-boundary ce495179cb3bff18b264c9a69e27d2d16dbf29854c280a2ea82d1f7429cabbd5 Supply role-scoped and ordinary retention guards and the actual filesystem read to recovery_read.
+pub fn state_bytes_for_consumer(
     root: &Path,
     path: &str,
     consumer: Option<&str>,
@@ -141,29 +189,20 @@ pub(crate) fn state_bytes_for_consumer(
         || fs::read(state_path(root, path)?).map_err(|e| e.to_string()),
     )
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct RetainedInput {
-    schema: String,
-    source_root: PathBuf,
-    path: String,
-    sha256: String,
-    byte_length: usize,
-    format: String,
-}
+type RetainedInput = RetainedRecord<PathBuf>;
 #[cfg(not(verus_keep_ghost))]
 impl RetainedInput {
     // verus-boundary aa13026e4519391c57763d33be0998f483302980e823d490dc7810dd3d8079b1 Supply the native RetainedInput and root without an explicit reader role.
     fn bytes(&self, root: &Path) -> Result<Vec<u8>, String> {
         self.bytes_for_consumer(root, None)
     }
-    // verus-boundary afe1b91f8b67329362bb7a786e6ef85ef568c38f146acd28da99660c527d2388 Pass native source equality, guarded bytes and digest comparison to retained_binding and retained_content.
+    // verus-boundary eedee9c33b67a308a978b407824a47e3bca23c430a5391f6b9cf0b4b4b117bdd Supply source equality to retained_binding, then the guarded read and digest comparison to read_retained.
     fn bytes_for_consumer(&self, root: &Path, consumer: Option<&str>) -> Result<Vec<u8>, String> {
         use crate::verified_lifecycle as policy;
-        policy::retained_binding(&self.schema, self.source_root == root, &self.format)?;
-        policy::retained_content(
-            state_bytes_for_consumer(root, &self.path, consumer)?,
+        policy::read_retained(
+            policy::retained_binding(&self.schema, self.source_root == root, &self.format),
+            || state_bytes_for_consumer(root, &self.path, consumer),
             self.byte_length,
             |bytes| sha256(bytes) == self.sha256,
         )
@@ -171,24 +210,23 @@ impl RetainedInput {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 56230baa689479038d1b808c951117fc9d3b0090477deedf8a97f628709a685c Deserialize the typed native retained input and forward its checked read.
-pub(crate) fn retained_bytes(root: &Path, input: &Value) -> Result<Vec<u8>, String> {
+// verus-boundary e6d6d6916ef25625b75db1485eb87aecf670e6534e934640f18ef2934899f304 Deserialize the typed native retained input and forward its checked read.
+pub fn retained_bytes(root: &Path, input: &Value) -> Result<Vec<u8>, String> {
     let input: RetainedInput = serde_json::from_value(input.clone())
         .map_err(|e| format!("invalid retained lifecycle input: {e}"))?;
     input.bytes(root)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 10f0ac9bd6bad3f6777603715e0c7a409795a0aea0b27ced7c6baeb92ef6ec4d Serialize the native root, path, format, length and SHA-256 of the retained bytes.
-pub(crate) fn retained_input(root: &Path, path: &str, bytes: &[u8], format: &str) -> Value {
-    value!(RetainedInput {
-        schema: "chrono-worktree-retained-input/v1".into(),
-        source_root: root.to_owned(),
-        path: path.into(),
-        sha256: sha256(bytes),
-        byte_length: bytes.len(),
-        format: format.into(),
-    })
+// verus-boundary 61dd116090e928c4298ce0730d02979726c96926fef4574482fba88afcbf8087 Serialize the retained_record bound to the native root and SHA-256 of the original bytes.
+pub fn retained_input(root: &Path, path: &str, bytes: &[u8], format: &str) -> Value {
+    value!(retained_record(
+        root.to_owned(),
+        path,
+        bytes,
+        format,
+        sha256
+    ))
 }
 
 /// Follow only the reference-bearing fields of the lifecycle contract.
@@ -262,8 +300,8 @@ fn collect_inputs(report: &Value, inputs: &mut Vec<RetainedInput>) -> Result<(),
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d51fc352f4f286c7b21c3bb150edd37afc95a97d6072c9add0b9160cff4b0e28 Forward the native report and root for input verification without a scoped consumer.
-pub(crate) fn verify_inputs(root: &Path, report: &Value) -> Result<(), String> {
+// verus-boundary 811f09025db40bd6cbba863b61b87137feec6a69b493d79a286812922833ad0b Forward the native report and root for input verification without a scoped consumer.
+pub fn verify_inputs(root: &Path, report: &Value) -> Result<(), String> {
     verify_inputs_for_consumer(root, report, None)
 }
 #[cfg(not(verus_keep_ghost))]
@@ -419,15 +457,8 @@ pub(crate) fn publish_fields(
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "presence", rename_all = "lowercase", deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-pub(crate) enum ExpectedResult {
-    Absent {},
-    Present { sha256: String },
-}
-#[cfg(not(verus_keep_ghost))]
-pub(crate) struct Evidence {
+pub struct Evidence {
     pub(crate) descriptor: Value,
     root: PathBuf,
     intent_path: String,
@@ -438,8 +469,8 @@ pub(crate) struct Evidence {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Evidence {
-    // verus-boundary f09adeab69c77d621775916d0a1c1c0abe4d1c1613bbc8016107936fcb616359 Provide native intent and result bytes to canonical_step and require_match for evidence stability.
-    pub(crate) fn stable(&self) -> Result<(), String> {
+    // verus-boundary 25a8f42db20031706eca6fd968364d69a639d6d856face9cc57edf5834174d77 Provide native intent and result bytes to canonical_step and require_match for evidence stability.
+    pub fn stable(&self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let same = policy::canonical_step(
             state_bytes(&self.root, &self.intent_path).map(|bytes| bytes == self.intent_bytes),
@@ -522,8 +553,8 @@ pub(crate) fn read_intent(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d8ce8e70f8dd1ad4f5c751126bef3639ed1cca59a39c2f63b58926ac14cba780 Forward native observed evidence with failed rebind recovery disabled.
-pub(crate) fn observe_result(
+// verus-boundary 6f4c9c3053efc4cc51d8b268681743bed2a6fd695b126f16c4098d99d377dab1 Forward native observed evidence with failed rebind recovery disabled.
+pub fn observe_result(
     root: &Path,
     path: &str,
     bytes: Vec<u8>,
@@ -545,8 +576,8 @@ pub(crate) fn observe_result(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 949320715488aafcd28303a4d58eba3a6ab79f5e8fc378171b54f6761cc06ee5 Forward native observed evidence with the failed rebind recovery mode enabled.
-pub(crate) fn observe_rebind_result(
+// verus-boundary 90ac76545b1bbf02ee88978c48406e7df7dc1e43f3a46e191256ba1465a988e3 Forward native observed evidence with the failed rebind recovery mode enabled.
+pub fn observe_rebind_result(
     root: &Path,
     path: &str,
     bytes: Vec<u8>,
@@ -567,7 +598,7 @@ pub(crate) fn observe_rebind_result(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 45a4d93db6a1d5196f8705b3a9a643042926dbc18ce55e0431050fcb82c6bbbc Project native expected presence and original JSON into expected_original and observed_outcome, serialize the result and acquire recovery_guards.
+// verus-boundary 5b615f3a1167bbff6a489b0cbd6dd387e248e8d8d1518961a8061d079d89ce8f Project native expected presence and original JSON into expected_original and observed_outcome, serialize the result and acquire recovery_guards.
 fn observe_result_kind(
     root: &Path,
     path: &str,
@@ -580,11 +611,7 @@ fn observe_result_kind(
 ) -> Result<Evidence, String> {
     use crate::verified_lifecycle as policy;
     let result = original_bytes(root, result_path)?;
-    let expected_digest = match expected {
-        ExpectedResult::Absent {} => None,
-        ExpectedResult::Present { sha256 } => Some(sha256.as_str()),
-    };
-    policy::expected_original(expected_digest, result.as_deref(), sha256)?;
+    policy::expected_original(expected_digest(expected), result.as_deref(), sha256)?;
     report["prior_result"] = match &result {
         Some(bytes) => {
             value!({"path":result_path,"presence":"present","sha256":sha256(bytes),"input_bytes":bytes})
@@ -727,8 +754,8 @@ pub(crate) fn release_managed_process_original(root: &Path, report: &Value) -> R
 /// Attach recovery inputs before the domain releases a use token or returns
 /// an original which its still-unpublished report must consume.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3fb72ee6d2152c7421629477bc87a8225caf6ee47b220df982a910f7f13b1f64 Forward native report and root references without an existing retention role.
-pub(crate) fn bind_report_inputs(root: &Path, report: &Value) -> Result<(), String> {
+// verus-boundary f164d1937f9a082a0e8bba0a2afb3a0be981a6e9edc2b590250747c0e4527b46 Forward native report and root references without an existing retention role.
+pub fn bind_report_inputs(root: &Path, report: &Value) -> Result<(), String> {
     bind_report_inputs_for_consumer(root, report, None)
 }
 

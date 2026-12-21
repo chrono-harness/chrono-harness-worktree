@@ -24,6 +24,24 @@ fn main() {
         return;
     }
     match args.next().as_deref() {
+        Some("retained-artifacts-v1") => {
+            use std::io::BufRead;
+            assert!(args.next().is_none());
+            let script: Vec<(serde_json::Value, serde_json::Value)> =
+                serde_json::from_slice(&std::fs::read("exchanges.json").unwrap()).unwrap();
+            let mut lines = std::io::stdin().lock().lines();
+            for (expected, reply) in script {
+                let line = lines.next().expect("missing retention request").unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    expected
+                );
+                println!("{reply}");
+                std::io::stdout().flush().unwrap();
+            }
+            assert!(lines.next().is_none(), "unexpected extra retention request");
+            std::fs::write("exchanges-complete", b"joined").unwrap();
+        }
         Some("--version") => {
             assert!(args.next().is_none());
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
