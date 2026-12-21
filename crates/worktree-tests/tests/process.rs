@@ -884,7 +884,7 @@ fn process_binding_and_completion_preserve_the_first_failure() {
         Err("reserve".into())
     );
     assert_eq!(
-        policy::bind_process(3, |joined| {
+        policy::bind_process(Ok(3), |joined| {
             assert!(!joined);
             Err("bind".into())
         }),
