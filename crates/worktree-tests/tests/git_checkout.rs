@@ -26,6 +26,160 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn reflog_preserves_each_unreachable_tip_and_stops_at_the_first_failure() {
+    use policy::preserve_history;
+    use std::cell::RefCell;
+
+    for (fault, expected, calls) in [
+        ("none", None, "VaVbQbVcQcRcVdQdRdVeQeRe"),
+        ("validate", Some("invalid"), "VaVbQbVcQcRcVd"),
+        ("query", Some("git"), "VaVbQbVcQcRcVdQd"),
+        (
+            "unknown",
+            Some("could not verify reflog retention"),
+            "VaVbQbVcQcRcVdQd",
+        ),
+        ("save", Some("write"), "VaVbQbVcQcRcVdQdRd"),
+    ] {
+        let log = RefCell::new(String::new());
+        let out = preserve_history(
+            Vec::new(),
+            &["a", "b", "c", "d", "e"],
+            "a",
+            |oid| {
+                log.borrow_mut().push_str(&format!("V{oid}"));
+                if fault == "validate" && oid == "d" {
+                    return Err("invalid".into());
+                }
+                Ok(())
+            },
+            |saved, oid, head| {
+                assert_eq!(head, "a");
+                log.borrow_mut().push_str(&format!("Q{oid}"));
+                let code = match (fault, oid) {
+                    ("query", "d") => return Err("git".into()),
+                    ("unknown", "d") => 128,
+                    (_, "b") => 0,
+                    _ => 1,
+                };
+                Ok((saved, code))
+            },
+            |mut saved, oid| {
+                log.borrow_mut().push_str(&format!("R{oid}"));
+                if fault == "save" && oid == "d" {
+                    assert_eq!(saved, ["c"]);
+                    return Err("write".into());
+                }
+                saved.push(oid);
+                Ok(saved)
+            },
+        );
+        assert_eq!(
+            out,
+            expected.map_or_else(|| Ok(vec!["c", "d", "e"]), |e| Err(e.into()))
+        );
+        assert_eq!(log.into_inner(), calls);
+    }
+    let empty = preserve_history(
+        7,
+        &[],
+        "h",
+        |_| panic!(),
+        |_, _, _| panic!(),
+        |_, _| panic!(),
+    );
+    assert_eq!(empty, Ok(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reconstruction_source_checks_head_and_endpoints_before_ancestry() {
+    use chrono_worktree::reconstruction_source;
+    let drift = "reconstruction candidate differs from source HEAD";
+    let invalid = "reconstruction endpoint is not a commit";
+    for (fault, expected, trace) in [
+        ("none", Ok(()), "HBCA"),
+        ("drift", Err(drift), "H"),
+        ("base", Err(invalid), "HB"),
+        ("candidate", Err(invalid), "HBC"),
+        ("read", Err("read"), "HBC"),
+        ("command", Err("git"), "HBCA"),
+        ("unrelated", Err("exit 1"), "HBCA"),
+        ("fatal", Err("exit 128"), "HBCA"),
+    ] {
+        let mut events = String::new();
+        let out = reconstruction_source(
+            &mut events,
+            "base",
+            "candidate",
+            |log, revision| {
+                log.push(match revision {
+                    None => 'H',
+                    Some("base") => 'B',
+                    Some("candidate") => 'C',
+                    _ => panic!(),
+                });
+                if fault == "read" && revision == Some("candidate") {
+                    return Err("read".into());
+                }
+                let value = if revision.unwrap_or("drift") == fault {
+                    "other"
+                } else {
+                    revision.unwrap_or("candidate")
+                };
+                Ok((log, value.to_owned()))
+            },
+            |log, base, candidate| {
+                assert_eq!((base, candidate), ("base", "candidate"));
+                log.push('A');
+                let exit = match fault {
+                    "command" => return Err("git".into()),
+                    "unrelated" => 1,
+                    "fatal" => 128,
+                    _ => 0,
+                };
+                Ok((log, exit))
+            },
+            |code| format!("exit {code}"),
+        );
+        assert_eq!(out.map(|_| ()), expected.map_err(str::to_owned));
+        assert_eq!(events, trace);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reconstruction_requires_the_entire_delta_and_only_stages_carried_paths() {
+    use chrono_worktree::{ReconstructionAction as Action, reconstruction_paths, staged_subset};
+    use std::cell::RefCell;
+
+    let choices = [
+        ("a", &Action::Carry),
+        ("b", &Action::Retire),
+        ("c", &Action::Carry),
+    ];
+    assert_eq!(reconstruction_paths(&[], &[]), Ok(vec![]));
+    assert_eq!(reconstruction_paths(&["b"], &choices[1..2]), Ok(vec![]));
+    assert_eq!(reconstruction_paths(&["a", "c", "d"], &choices), Err(1));
+    assert_eq!(reconstruction_paths(&["a", "b"], &choices), Err(2));
+    assert_eq!(
+        reconstruction_paths(&["a", "b", "c"], &choices[..2]),
+        Err(2)
+    );
+    let kept = reconstruction_paths(&["a", "b", "c"], &choices).unwrap();
+    assert_eq!(kept, ["a", "c"]);
+    assert!(staged_subset(&[], |_| panic!()));
+    assert!(staged_subset(&["c"], |p| kept.binary_search(&p).is_ok()));
+    let seen = RefCell::new(Vec::new());
+    assert!(!staged_subset(&["a", "b", "c"], |p| {
+        seen.borrow_mut().push(p);
+        kept.binary_search(&p).is_ok()
+    }));
+    assert_eq!(seen.into_inner(), ["a", "b"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reconstruction_unlock_requires_all_three_checks() {
     use chrono_worktree::{apply_reconstruction_patch, complete_reconstruction};
     let mut called = false;

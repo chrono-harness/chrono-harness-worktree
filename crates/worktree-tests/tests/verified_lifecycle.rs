@@ -759,11 +759,11 @@ fn reconstruction_declarations(reason: &str) {
 fn reconstruction_pairs(path: String, declared: String, extra: String, missing: String) {
     use policy::reconstruct::{select_path, Action, Selection};
     let end = select_path(None, None);
-    let extra_choice = select_path(None, Some((extra, Action::Retire)));
-    let missing_choice = select_path(Some(missing), None);
+    let extra_choice = select_path(None, Some((extra.as_str(), &Action::Retire)));
+    let missing_choice = select_path(Some(missing.as_str()), None);
     assert(end is Done && extra_choice is Mismatch && missing_choice is Mismatch);
-    let kept = select_path(Some(path.clone()), Some((declared.clone(), Action::Carry)));
-    let retired = select_path(Some(path.clone()), Some((declared.clone(), Action::Retire)));
+    let kept = select_path(Some(path.as_str()), Some((declared.as_str(), &Action::Carry)));
+    let retired = select_path(Some(path.as_str()), Some((declared.as_str(), &Action::Retire)));
     proof { if path@ == declared@ {
         assert(kept is Carry && kept->Carry_0@ == path@ && retired is Retire);
     } else {
