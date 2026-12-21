@@ -966,13 +966,13 @@ pub struct DeclarationRows<'a> { pub rows: Vec<(&'a str, bool)> }
 
 impl<'a> policy::ProducerDeclarations for DeclarationRows<'a> {
     open spec fn count(&self) -> nat { self.rows@.len() }
-    open spec fn name_at(&self, index: int) -> &str { self.rows@[index].0 }
+    open spec fn name_at(&self, index: int) -> Seq<char> { self.rows@[index].0@ }
     open spec fn temporary_at(&self, index: int) -> bool { self.rows@[index].1 }
     fn len(&self) -> (out: usize)
         ensures out == self.count(),
     { self.rows.len() }
     fn name(&self, index: usize) -> (out: &str)
-        ensures out == self.name_at(index as int),
+        ensures out@ == self.name_at(index as int),
     { self.rows[index].0 }
     fn temporary(&self, index: usize) -> (out: bool)
         ensures out == self.temporary_at(index as int),
@@ -991,7 +991,7 @@ fn producer_lookup_preserves_first_match_and_temporary_admission() {
     entries.push(("", true));
     let rows = DeclarationRows { rows: entries };
     assert(rows.count() == 3);
-    assert(rows.name_at(0)@ == "fixture λ\0\n"@ && !rows.temporary_at(0));
+    assert(rows.name_at(0) == "fixture λ\0\n"@ && !rows.temporary_at(0));
     match policy::find_producer_declaration(&rows, "fixture λ\0\n", false) {
         Ok(index) => expect(index == 0), _ => expect(false),
     }
@@ -1005,12 +1005,12 @@ fn producer_lookup_preserves_first_match_and_temporary_admission() {
     match policy::find_producer_declaration(&rows, "", true) {
         Ok(index) => expect(index == 2),
         Err(policy::ProducerLookupError::Missing) => {
-            assert(rows.name_at(2)@ == ""@);
+            assert(rows.name_at(2) == ""@);
             expect(false);
         },
         Err(policy::ProducerLookupError::NotTemporary(index)) => {
             assert(index < 3);
-            if index < 2 { assert(rows.name_at(index as int)@ != ""@); }
+            if index < 2 { assert(rows.name_at(index as int) != ""@); }
             else { assert(rows.temporary_at(2)); }
             expect(false);
         },

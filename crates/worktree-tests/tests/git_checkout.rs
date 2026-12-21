@@ -1963,18 +1963,24 @@ fn paged_activation_rechecks_prepared_bytes_after_archiving() {
     assert_eq!(fs::read(&archived).unwrap(), original);
     assert_eq!(fs::read(&flat).unwrap(), b"changed");
     fs::write(&flat, prepared.unwrap()).unwrap();
-    let output = chrono_worktree::RetainedArtifact::partition_with_observer(
-        &dir,
-        "tests",
-        "candidate",
-        |_| Ok(()),
-    )
-    .unwrap();
+    let output = policy::ProducerStore::partition(&dir, "tests", "candidate").unwrap();
     assert_eq!(output["status"], "partitioned");
     assert_eq!(output["objects"], 1);
     assert_eq!(fs::read(&archived).unwrap(), original);
     assert_eq!(fs::read(archive.join("owner.json")).unwrap(), bytes);
-    assert_ne!(fs::read(owner_path).unwrap(), bytes);
+    let current = fs::read(&owner_path).unwrap();
+    assert_ne!(current, bytes);
+    assert_eq!(
+        policy::ProducerStore::partition(&dir, "tests", "candidate").unwrap(),
+        json!({"status":"already-current","producer":"tests","disposal":"not-performed",
+            "historical_outcomes":"unchanged"})
+    );
+    assert_eq!(
+        policy::ProducerStore::partition(&dir, "other", "candidate").unwrap_err(),
+        "producer owner identity differs; preserve objects"
+    );
+    assert_eq!(fs::read(&owner_path).unwrap(), current);
+    assert_eq!(fs::read(&archived).unwrap(), original);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2323,9 +2329,19 @@ fn producer_registration_rejects_duplicate_before_decoding_the_second_value() {
         .unwrap()
         .path();
     let original = fs::read_to_string(&file).unwrap();
-    for (field, bad) in [
-        ("generated", r#"{"key":"ok","key":[]}"#),
-        ("evidence", r#"{"outer":{"key":false,"key":true}}"#),
+    let duplicate = "duplicate JSON member key";
+    for (field, bad, expected) in [
+        ("generated", r#"{"key":"ok","key":[]}"#, duplicate),
+        (
+            "evidence",
+            r#"{"outer":{"key":false,"key":true}}"#,
+            duplicate,
+        ),
+        (
+            "generated",
+            "[]",
+            "expected a map without duplicate members",
+        ),
     ] {
         let start = original.find(&format!("\"{field}\"")).unwrap();
         let offset = start + original[start..].find("{}").unwrap();
@@ -2335,7 +2351,7 @@ fn producer_registration_rejects_duplicate_before_decoding_the_second_value() {
         let error = RetainedArtifact::resume(&root, "runs", &allocation)
             .err()
             .unwrap();
-        assert!(error.contains("duplicate JSON member key"), "{error}");
+        assert!(error.contains(expected), "{error}");
         assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
     }
     fs::write(&file, original).unwrap();
@@ -2435,6 +2451,75 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn producer_declarations_use_native_names_defaults_and_first_match() {
+    use policy::{ProducerDeclarations, ProducerLookupError, find_producer_declaration};
+    let rows: Vec<policy::ProducerPolicy> = serde_json::from_str(
+        r#"[
+        {"id":"runs","directory":"one/","generated_outputs":[]},
+        {"id":"runs","directory":"two/","generated_outputs":[],"temporary":true},
+        {"id":"runs\u0000","directory":"three/","generated_outputs":[],"temporary":true}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(ProducerDeclarations::len(&rows), 3);
+    assert_eq!(rows.name(2), "runs\0");
+    assert!(!rows.temporary(0));
+    assert!(rows.temporary(1));
+    assert!(matches!(
+        find_producer_declaration(&rows, "runs", false),
+        Ok(0)
+    ));
+    assert!(matches!(
+        find_producer_declaration(&rows, "runs", true),
+        Err(ProducerLookupError::NotTemporary(0))
+    ));
+    assert!(matches!(
+        find_producer_declaration(&rows, "runs\0", true),
+        Ok(2)
+    ));
+    assert!(matches!(
+        find_producer_declaration(&rows, "run", false),
+        Err(ProducerLookupError::Missing)
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_release_observes_native_references_and_preserves_rolling_ownership() {
+    use policy::{DrainRoute, Releases, drain_route, ordinary_released};
+    use std::collections::BTreeMap;
+    let mut refs = BTreeMap::<String, policy::ProducerReference>::new();
+    assert!(ordinary_released(false, refs.values()));
+    assert!(!ordinary_released(true, refs.values()));
+    let entry = |released: bool| {
+        serde_json::from_value(
+            serde_json::json!({"released":released,"reason":"read","receipt":null}),
+        )
+        .unwrap()
+    };
+    refs.insert("c".into(), entry(true));
+    refs.insert("a".into(), entry(true));
+    refs.insert("b".into(), entry(false));
+    let mut flags = refs.values();
+    assert_eq!(flags.next_release(), Some(true));
+    assert_eq!(flags.next_release(), Some(false));
+    assert_eq!(flags.next_release(), Some(true));
+    assert_eq!(flags.next_release(), None);
+    let route = |released| drain_route(false, true, false, false, released, false);
+    assert!(matches!(
+        route(ordinary_released(false, refs.values())),
+        DrainRoute::Protected
+    ));
+    refs.insert("b".into(), entry(true));
+    assert!(matches!(
+        route(ordinary_released(false, refs.values())),
+        DrainRoute::Cleanup
+    ));
+    assert!(!ordinary_released(true, refs.values()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
     use policy::GateEvent::{self, *};
     struct Attempts(std::vec::IntoIter<GateEvent<u8>>, Vec<u64>);
@@ -2458,6 +2543,69 @@ fn producer_directory_wait_honors_deadline_and_stops_on_first_result() {
         Err("kernel".into())
     );
     assert!(attempts.1.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn producer_gate_binds_real_contention_to_retry_and_rechecks_the_directory() {
+    use policy::{DirectoryAttempts, DirectoryGate, WaitSource};
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("producer");
+    let missing = DirectoryGate::acquire(&dir, Instant::now(), Duration::ZERO, &mut |_| {
+        panic!("missing directory is not contention")
+    })
+    .err()
+    .unwrap();
+    assert!(missing.starts_with("directory ownership "), "{missing}");
+    assert!(!dir.exists());
+    fs::create_dir(&dir).unwrap();
+    let mut held = DirectoryGate::available(&dir).unwrap();
+    held.as_ref().unwrap().stable().unwrap();
+    let mut count = 0;
+    let timeout = DirectoryGate::acquire(&dir, Instant::now(), Duration::ZERO, &mut |event| {
+        assert_eq!(event, "birth-gate-busy");
+        count += 1;
+    })
+    .err()
+    .unwrap();
+    assert!(timeout.contains("producer directory admission remains busy"));
+    assert!(timeout.ends_with("bound_millis=0"));
+    assert_eq!(count, 1);
+    held.as_ref().unwrap().stable().unwrap();
+    let mut sleeps = Vec::new();
+    let mut observed = Vec::new();
+    let mut observer = |event: &str| observed.push(event.to_owned());
+    let mut io = DirectoryAttempts {
+        directory: &dir,
+        began: Instant::now(),
+        observer: &mut observer,
+        sleep: |delay| {
+            sleeps.push(delay);
+            if sleeps.len() == 2 {
+                drop(held.take().unwrap());
+            }
+            assert!(sleeps.len() <= 3);
+        },
+    };
+    let gate = policy::acquire_directory(&mut io, u128::MAX)
+        .unwrap()
+        .unwrap();
+    io.apply_event(17);
+    assert_eq!(sleeps, [10, 10, 17].map(Duration::from_millis));
+    assert_eq!(observed, ["birth-gate-busy", "birth-gate-busy"]);
+    gate.stable().unwrap();
+    assert!(DirectoryGate::available(&dir).unwrap().is_none());
+    let original = dir.with_file_name("original");
+    fs::rename(&dir, &original).unwrap();
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        gate.stable().unwrap_err(),
+        "held ownership lease identity changed"
+    );
+    assert!(DirectoryGate::available(&original).unwrap().is_none());
+    drop(gate);
+    assert!(DirectoryGate::available(&original).unwrap().is_some());
 }
 
 #[cfg(not(verus_keep_ghost))]

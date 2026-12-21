@@ -472,14 +472,15 @@ pub fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
         .map(|age| age.as_secs()))
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub(super) struct Policy {
     success_keep_seconds: u64,
     failure_keep_seconds: u64,
     interrupted_keep_seconds: u64,
     metadata_keep_seconds: u64,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]

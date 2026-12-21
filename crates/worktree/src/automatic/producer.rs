@@ -48,14 +48,14 @@ pub fn producer_namespace_retired(objects_empty: bool, metadata_empty: bool,
 /// Observe the original declarations without copying their policy or fields.
 pub trait ProducerDeclarations {
     spec fn count(&self) -> nat;
-    spec fn name_at(&self, index: int) -> &str;
+    spec fn name_at(&self, index: int) -> Seq<char>;
     spec fn temporary_at(&self, index: int) -> bool;
 
     fn len(&self) -> (out: usize)
         ensures out == self.count();
     fn name(&self, index: usize) -> (out: &str)
         requires index < self.count(),
-        ensures out == self.name_at(index as int);
+        ensures out@ == self.name_at(index as int);
     fn temporary(&self, index: usize) -> (out: bool)
         requires index < self.count(),
         ensures out == self.temporary_at(index as int);
@@ -82,22 +82,22 @@ pub fn find_producer_declaration<R: ProducerDeclarations>(rows: &R, producer: &s
     temporary: bool) -> (out: Result<usize, ProducerLookupError>)
     ensures match out {
         Ok(index) => index < rows.count()
-            && rows.name_at(index as int)@ == producer@
+            && rows.name_at(index as int) == producer@
             && (!temporary || rows.temporary_at(index as int))
-            && forall|j: int| 0 <= j < index ==> rows.name_at(j)@ != producer@,
+            && forall|j: int| 0 <= j < index ==> rows.name_at(j) != producer@,
         Err(ProducerLookupError::Missing) =>
-            forall|j: int| 0 <= j < rows.count() ==> rows.name_at(j)@ != producer@
+            forall|j: int| 0 <= j < rows.count() ==> rows.name_at(j) != producer@
         ,
         Err(ProducerLookupError::NotTemporary(index)) => temporary && index < rows.count()
-            && rows.name_at(index as int)@ == producer@ && !rows.temporary_at(index as int)
-            && forall|j: int| 0 <= j < index ==> rows.name_at(j)@ != producer@,
+            && rows.name_at(index as int) == producer@ && !rows.temporary_at(index as int)
+            && forall|j: int| 0 <= j < index ==> rows.name_at(j) != producer@,
     },
 {
     let count = rows.len();
     let mut index = 0usize;
     while index < count
         invariant index <= count, count == rows.count(),
-            forall|j: int| 0 <= j < index ==> rows.name_at(j)@ != producer@,
+            forall|j: int| 0 <= j < index ==> rows.name_at(j) != producer@,
         decreases count - index,
     {
         if rows.name(index) == producer {
@@ -198,6 +198,22 @@ pub fn take_resolved_store<T>(mut stores: Vec<T>) -> (out: Result<T, &'static st
 }
 
 pub enum GateEvent<G> { Held(G), Busy(u128), Failed(String) }
+
+fn directory_event<G, F: FnOnce() -> u128>(attempt: Result<Option<G>, String>, busy: F)
+    -> (event: GateEvent<G>)
+    requires busy.requires(()),
+    ensures match attempt {
+        Ok(Some(g)) => event == GateEvent::Held(g),
+        Err(e) => event == GateEvent::<G>::Failed(e),
+        Ok(None) => event is Busy && busy.ensures((), event->Busy_0),
+    },
+{
+    match attempt {
+        Ok(Some(g)) => GateEvent::Held(g),
+        Err(e) => GateEvent::Failed(e),
+        Ok(None) => GateEvent::Busy(busy()),
+    }
+}
 
 pub open spec fn gate_retry<G>(event:GateEvent<G>, limit:u128) -> bool {
     match event { GateEvent::Busy(n) => n < limit, _ => false }
@@ -1093,6 +1109,12 @@ pub trait Releases {
         };
 }
 
+pub fn ordinary_released<I:Releases>(rolling:bool, values:I) -> (released:bool)
+    ensures released == (!rolling && !values.remaining().contains(false)),
+{
+    !rolling && all_released(values)
+}
+
 pub fn all_released<I:Releases>(values:I) -> (released:bool)
     ensures released == !values.remaining().contains(false),
 {
@@ -1132,42 +1154,45 @@ pub(crate) mod rolling;
 #[cfg(not(verus_keep_ghost))]
 use body::fingerprint;
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-pub(super) struct ProducerPolicy {
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub struct ProducerPolicy {
     pub(super) id: String,
     pub(super) directory: String,
     pub(super) generated_outputs: Vec<String>,
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     pub(super) temporary: bool,
     /// Exact Git roots within each allocation; no nested repository discovery.
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     pub(super) source_roots: Vec<String>,
     /// Exact copied input members are enrolled by the producer, never discovered.
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     pub(super) fixture_bodies: bool,
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     rolling_directory: Option<rolling::Policy>,
     /// These exact registered operations publish one whole run directory.
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     pub(super) operations: Vec<String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl ProducerDeclarations for Vec<ProducerPolicy> {
-    // verus-boundary a5700399e11a84e530c877c54180f38a3c255332a503251bacf53d5d7db41a5f Supply the native declaration count for find_producer_declaration.
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-    // verus-boundary 9d671b0e2d4ba6c310772d961200c6cf6b395c5dd8bae193a454a5e0a22ef357 Read the registered name at the checked lookup index.
-    fn name(&self, index: usize) -> &str {
-        self[index].id.as_str()
-    }
-    // verus-boundary c82dae7da69a3ecbd79a9f8d6480724ffe7a86ba48f380cba3c3016da857d82a Read the temporary flag of the selected declaration.
-    fn temporary(&self, index: usize) -> bool {
-        self[index].temporary
-    }
+    open spec fn count(&self) -> nat { self@.len() }
+    closed spec fn name_at(&self, index: int) -> Seq<char> { self@[index].id@ }
+    closed spec fn temporary_at(&self, index: int) -> bool { self@[index].temporary }
+
+    fn len(&self) -> (count: usize)
+        ensures count == self@.len(),
+    { Vec::len(self) }
+
+    fn name(&self, index: usize) -> (name: &str)
+        ensures name@ == self.name_at(index as int),
+    { self[index].id.as_str() }
+
+    fn temporary(&self, index: usize) -> (temporary: bool)
+        ensures temporary == self.temporary_at(index as int),
+    { self[index].temporary }
+}
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1181,7 +1206,7 @@ struct CacheLease {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-struct Reference {
+pub struct Reference {
     released: bool,
     reason: String,
     receipt: Option<Receipt>,
@@ -1320,7 +1345,7 @@ struct Loaded {
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct Store {
+pub struct Store {
     directory: PathBuf,
     owner: Owner,
     owner_bytes: Vec<u8>,
@@ -1333,37 +1358,36 @@ struct Store {
 // publishing the named lease cannot expose an unlocked, unexplained birth to
 // another ordinary publisher. This gate never creates or adopts an owner file.
 #[cfg(not(verus_keep_ghost))]
-struct DirectoryGate(crate::ownership::DirectoryLease);
+pub struct DirectoryGate(crate::ownership::DirectoryLease);
 
 #[cfg(not(verus_keep_ghost))]
-struct DirectoryAttempts<'a, F> {
-    directory: &'a Path,
-    began: std::time::Instant,
-    observer: &'a mut F,
+pub struct DirectoryAttempts<'a, F, S> {
+    pub directory: &'a Path,
+    pub began: std::time::Instant,
+    pub observer: &'a mut F,
+    pub sleep: S,
 }
 #[cfg(not(verus_keep_ghost))]
-impl<F: FnMut(&str)> WaitSource<GateEvent<DirectoryGate>, u64> for DirectoryAttempts<'_, F> {
-    // verus-boundary 3d98ba11bb86333259105ac23f52ab548ed593bdc591d48beb8f1c09a36d4e75 Observe one kernel attempt and monotonic time on contention. Eventual acquisition, error or clock expiry is assumed.
+impl<F: FnMut(&str), S: FnMut(std::time::Duration)> WaitSource<GateEvent<DirectoryGate>, u64>
+    for DirectoryAttempts<'_, F, S>
+{
+    // verus-boundary 0098ab8ecabd20d26ca4f5464dd897734f109d39367e2853220afb1e7df61a01 Feed one kernel attempt to directory_event and observe monotonic time only on contention. Eventual acquisition, error or clock expiry is assumed.
     fn receive_event(&mut self) -> GateEvent<DirectoryGate> {
-        match DirectoryGate::available(self.directory) {
-            Ok(Some(gate)) => GateEvent::Held(gate),
-            Err(error) => GateEvent::Failed(error),
-            Ok(None) => {
-                (self.observer)("birth-gate-busy");
-                GateEvent::Busy(self.began.elapsed().as_nanos())
-            }
-        }
+        directory_event(DirectoryGate::available(self.directory), || {
+            (self.observer)("birth-gate-busy");
+            self.began.elapsed().as_nanos()
+        })
     }
-    // verus-boundary 9e2bb044321fdbe4df538877500367ba665837b1cc3d579faa60e4c6a8133739 Sleep for the duration selected by acquire_directory.
+    // verus-boundary 09049985a3653522817833025fbb281af037ee01f84d4782b29673aa1c045bf0 Pass the millisecond duration to the sleeper bound by DirectoryGate::acquire.
     fn apply_event(&mut self, millis: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(millis));
+        (self.sleep)(std::time::Duration::from_millis(millis));
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl DirectoryGate {
-    // verus-boundary 53f42bd7fc17939fa49d108a682107b86f629931f169a7989296a50f8745a97d Bind acquire_directory to the native directory, clock, observer and timeout message.
-    fn acquire(
+    // verus-boundary 1e7be51a628f19384b73992bda7f024bc5740a573cc687bc6f4060e1b4a9e55b Bind acquire_directory to the native directory, clock, observer and timeout message.
+    pub fn acquire(
         directory: &Path,
         began: std::time::Instant,
         bound: std::time::Duration,
@@ -1373,27 +1397,28 @@ impl DirectoryGate {
             directory,
             began,
             observer,
+            sleep: std::thread::sleep,
         };
         acquire_directory(&mut io,bound.as_nanos())?.ok_or_else(||format!(
             "producer directory admission remains busy; preserve objects: directory={} elapsed_millis={} bound_millis={}",
             directory.display(),began.elapsed().as_millis(),bound.as_millis()))
     }
 
-    // verus-boundary ae841275ea699e1b85e190e2536e5b7160007601a25ea41c5bef9d392062a884 Request nonblocking exclusive ownership from DirectoryLease.
-    fn available(directory: &Path) -> Result<Option<Self>, String> {
+    // verus-boundary 6b1bbfb6e12d74fee39201b3646e25e2764df0cda39ae015b30c34cca7ba647b Request nonblocking exclusive ownership from DirectoryLease.
+    pub fn available(directory: &Path) -> Result<Option<Self>, String> {
         crate::ownership::DirectoryLease::acquire(directory, true, None)
             .map(|lease| lease.map(Self))
     }
-    // verus-boundary 93e0a88fddcd7371e87f3cb544bd29e7cee685d8e21943740182b2526cff9aca Ask the kernel lease to recheck its physical identity.
-    fn stable(&self) -> Result<(), String> {
+    // verus-boundary 4cee8b0d678731fe410080047f3043cdc72ebadeac5ecb8ea11d451793aae26b Ask the kernel lease to recheck its physical identity.
+    pub fn stable(&self) -> Result<(), String> {
         self.0.stable()
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Store {
-    // verus-boundary 27e96a66467dcda5d2416b8efa0b56f93ec9413fffc78c743954e5bae2e65b0f Invoke the explicit partition adapter without interruption injection.
-    fn partition(directory: &Path, producer: &str, candidate: &str) -> Result<Value, String> {
+    // verus-boundary 9fbc9e10eb4f8be9c7ed23b28867c1046057737d97884224397cc772135e2b1c Invoke the explicit partition adapter without interruption injection.
+    pub fn partition(directory: &Path, producer: &str, candidate: &str) -> Result<Value, String> {
         Self::partition_observed(directory, producer, candidate, |_| Ok(()))
     }
 
@@ -2922,7 +2947,7 @@ impl ProducerPolicy {
         self.drain_selected(inputs, r, report, None)
     }
 
-    // verus-boundary a225b5a24a4056cffae451a5228f02f3d2dbac89f35cf46bb317160db91fe1ab Bind replay_entries, admit_snapshot, snapshot_matches, all_released, drain_route, outputs_absent, generated_identity and accept_attempt to leases, native IO, disposal and report publication.
+    // verus-boundary caffbfd4082100b6c23bb262b0a4b4dfd48f3a6f45772bd6dc2439812a493f44 Bind replay_entries, admit_snapshot, snapshot_matches, ordinary_released, drain_route, outputs_absent, generated_identity and accept_attempt to leases, native IO, disposal and report publication.
     fn drain_selected(
         &self,
         inputs: &PolicyInputs,
@@ -3066,7 +3091,8 @@ impl ProducerPolicy {
                 let mut row = value!({"producer":self.id,"path":format!("{}{}",self.directory,object.path),
                 "retention_reason":object.retention_reason,"consumers":object.consumers,
                 "registered_generated_objects":object.generated.len(),"evidence":"retained"});
-                let released = object.rolling.is_none() && all_released(object.consumers.values());
+                let released =
+                    ordinary_released(object.rolling.is_some(), object.consumers.values());
                 let route = drain_route(
                     object.rolling.is_some(),
                     object.sealed,
