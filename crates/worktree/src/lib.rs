@@ -1021,12 +1021,17 @@ pub use automatic::service::run_with_socket as run_maintenance_service_socket;
 pub use automatic::service::validate_activation as validate_maintenance_activation;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 349b656e1227187fa2f2231ae3d4e446b31eddf305f44436d1f2506aef881e9e Supply native PATH file observations and absolute sibling lookup to installed_path.
+// verus-boundary d98990543de7d560fa2d7dfe29cb55b0d9231151972805c1a56696af6cd385a6 Supply native PATH file observations and absolute sibling lookup to installed_path.
 pub fn installed_tool(name: &str) -> std::path::PathBuf {
     use std::path::{Path, PathBuf};
     let name = Path::new(name);
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()));
+    let on_path = std::env::var_os("PATH").is_some_and(|paths| {
+        let mut candidates = std::env::split_paths(&paths).map(|dir| dir.join(name));
+        verified_lifecycle::first_reply(&mut NativeAttempts(|()| {
+            process::program_candidate(candidates.next(), |p| p.is_file())
+        }))
+        .is_some()
+    });
     installed_path(name.to_owned(), on_path, || {
         std::env::args_os()
             .next()

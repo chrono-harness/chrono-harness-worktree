@@ -23,6 +23,22 @@ pub(crate) fn program_source<T,D,P>(direct:bool,local:D,search:P) -> (out:Result
     ensures if direct {out.is_ok() && local.ensures((),out->Ok_0)} else {search.ensures((),out)},
 { if direct {Ok(local())} else {search()} }
 
+/// None asks first_reply to keep searching. Exhaustion is a terminal miss.
+pub(crate) fn program_candidate<T,F:FnOnce(&T)->bool>(next:Option<T>,regular:F)
+    -> (out:Option<Option<T>>)
+    requires next.is_some() ==> regular.requires((&next.unwrap(),)),
+    ensures match next {
+        None=>out==Some(None),
+        Some(path)=>(out==Some(Some(path)) && regular.ensures((&path,),true))
+            || (out.is_none() && regular.ensures((&path,),false)),
+    },
+{
+    match next {
+        None=>Some(None),
+        Some(path)=>if regular(&path) {Some(Some(path))} else {None},
+    }
+}
+
 fn reserve_original<T,R,F>(path:T,publication:Option<R>,limit:u64,reserve:F) -> (out:Result<T,String>)
     where F:FnOnce(R,T,u64)->Result<T,String>,
     requires publication.is_some() ==> reserve.requires((publication->Some_0,path,limit)),
@@ -66,9 +82,61 @@ pub(crate) fn launch_written<T,E,C,W>(child:T,written:Result<(),E>,cancel:C,reap
     }
 }
 
-fn declared_program(path:bool,environment:bool) -> (ok:bool)
-    ensures ok==(path || environment),
-{ path || environment }
+fn declared_program<T,F:FnOnce()->Result<T,String>>(path:bool,environment:bool,probe:F)
+    -> (out:Result<T,String>)
+    requires path || environment ==> probe.requires(()),
+    ensures if path || environment {probe.ensures((),out)} else {
+        out.is_err() && out->Err_0@=="tool resolution requires declared PATH"@
+    },
+{
+    if !path && !environment {return Err("tool resolution requires declared PATH".to_string());}
+    probe()
+}
+
+fn git_recheck<F:FnOnce()->Result<String,String>>(git:bool,before:&str,read:F)
+    -> (error:Option<String>)
+    requires git ==> read.requires(()),
+    ensures if !git {error.is_none()} else {
+        exists|r:Result<String,String>| #[trigger] read.ensures((),r) && match r {
+            Ok(after)=>if before@==after@ {error.is_none()} else {
+                error.is_some() && error.unwrap()@=="Git executable changed during execution"@
+            },
+            Err(e)=>error.is_some() &&
+                error.unwrap()@=="cannot verify Git executable after execution: "@+e@,
+        }
+    },
+{
+    if !git {return None;}
+    let r=read();
+    assert(read.ensures((),r));
+    match r {
+        Ok(after)=>if executable_matches(Some(before),after.as_str()) {None}
+            else {Some("Git executable changed during execution".to_string())},
+        Err(e)=>{
+            let mut message="cannot verify Git executable after execution: ".to_string();
+            message.push_str(e.as_str());
+            Some(message)
+        },
+    }
+}
+
+fn process_failure(transfer:Option<String>,identity:Option<String>) -> (out:Option<String>)
+    ensures match (transfer,identity) {
+        (Some(first),Some(second))=>out.is_some() && out.unwrap()@==first@+"; "@+second@,
+        (None,_)=>out==identity,
+        (_,None)=>out==transfer,
+    },
+{
+    match (transfer,identity) {
+        (Some(mut first),Some(second))=>{
+            first.push_str("; ");
+            first.push_str(second.as_str());
+            Some(first)
+        },
+        (None,b)=>b,
+        (a,None)=>a,
+    }
+}
 
 pub(crate) fn checked_stream<T,H,C>(size:usize,text:T,hash:H,compress:C) -> (out:Result<Vec<u8>,String>)
     where T:FnOnce()->bool,H:FnOnce()->bool,C:FnOnce()->Vec<u8>,
@@ -127,12 +195,16 @@ fn launch_matches(same:bool) -> (out:Result<(),String>)
     ensures if same {out.is_ok()} else {out.is_err() && out->Err_0@=="launch original differs from joined native process"@},
 { if same {Ok(())} else {Err("launch original differs from joined native process".to_string())} }
 
-pub(crate) fn compiler_request(args:&[String]) -> (matched:bool)
-    ensures matched==(args@.len()==12 &&
+spec fn compiler_shape(args:&[String]) -> bool {
+    args@.len()==12 &&
         args@[0]@=="--crate-type=lib"@ && args@[1]@=="--no-cheating"@ &&
         args@[2]@=="--no-external-by-default"@ && args@[3]@=="--num-threads"@ &&
         args@[4]@=="2"@ && args@[5]@=="--output-json"@ && args@[6]@=="--compile"@ &&
-        args@[8]@.len()>0 && args@[9]@=="-o"@ && args@[11]@=="-Zchecksum-hash-algorithm=sha256"@),
+        args@[8]@.len()>0 && args@[9]@=="-o"@ && args@[11]@=="-Zchecksum-hash-algorithm=sha256"@
+}
+
+fn compiler_request(args:&[String]) -> (matched:bool)
+    ensures matched==compiler_shape(args),
 {
     args.len()==12 && args[0].as_str()=="--crate-type=lib" && args[1].as_str()=="--no-cheating" &&
         args[2].as_str()=="--no-external-by-default" && args[3].as_str()=="--num-threads" &&
@@ -143,6 +215,48 @@ pub(crate) fn compiler_request(args:&[String]) -> (matched:bool)
 fn compiler_pair(library:bool,nested:bool,emit:&str,expected:&str) -> (accept:bool)
     ensures accept==(library && !nested && emit@==expected@),
 { library && !nested && emit==expected }
+
+spec fn emit_arg(output:Seq<char>) -> Seq<char> {
+    "--emit=link="@ + output + ",dep-info="@ + output + ".d"@
+}
+
+fn compiler_emit(output:&str) -> (emit:String)
+    ensures emit@==emit_arg(output@),
+{
+    let mut emit="--emit=link=".to_string();
+    emit.push_str(output);
+    emit.push_str(",dep-info=");
+    emit.push_str(output);
+    emit.push_str(".d");
+    emit
+}
+
+/// Both paths refer to the same output. Leave every unrelated argument intact.
+fn bind_outputs(args:&mut [String], directory:&str, leaf:Option<(String,bool,bool)>)
+    ensures ({
+        let original=old(args)@;
+        let result=final(args)@;
+        match leaf {
+            Some((name,lib,nested))=>if compiler_shape(old(args)) && lib && !nested &&
+                original[7]@==emit_arg(original[10]@) {
+                let target=directory@ + "/"@ + name@;
+                result.len()==12 && result[10]@==target && result[7]@==emit_arg(target) &&
+                    forall|i:int| 0<=i<12 && i!=7 && i!=10 ==> result[i]==original[i]
+            } else { result==original },
+            None=>result==original,
+        }
+    }),
+{
+    if !compiler_request(args) {return;}
+    let Some((name,lib,nested))=leaf else {return;};
+    let expected=compiler_emit(args[10].as_str());
+    if !compiler_pair(lib,nested,args[7].as_str(),expected.as_str()) {return;}
+    let mut target=directory.to_string();
+    target.push_str("/");
+    target.push_str(name.as_str());
+    args[7]=compiler_emit(target.as_str());
+    args[10]=target;
+}
 
 pub(crate) fn transport_limit(bytes: usize) -> (valid: bool)
     ensures valid == (1 <= bytes <= 67108864),
@@ -213,7 +327,7 @@ pub(crate) fn validate_command(s: &CommandSpec) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ad81a3d23b37598d0786da7bbffa1a063593c8e955d2494cc37000bcb4357663 Use program_source for a direct path or first regular file in native PATH order.
+// verus-boundary 5c7836c85826a82107c25888cb954ec1bb3aab2c461e83f98813ac8692c44239 Use program_source for a direct path or first regular file in native PATH order.
 pub(crate) fn resolve_program(
     root: &Path,
     name: &str,
@@ -231,9 +345,10 @@ pub(crate) fn resolve_program(
                 .map(OsString::from)
                 .or_else(|| std::env::var_os("PATH"))
                 .ok_or("PATH missing")?;
-            Ok(std::env::split_paths(&path)
-                .map(|dir| root.join(dir).join(name))
-                .find(|p| p.is_file()))
+            let mut paths = std::env::split_paths(&path).map(|dir| root.join(dir).join(name));
+            Ok(crate::verified_lifecycle::first_reply(
+                &mut crate::NativeAttempts(|()| program_candidate(paths.next(), |p| p.is_file())),
+            ))
         },
     )?
     .ok_or_else(|| format!("executable not found: {name}"))
@@ -315,7 +430,7 @@ pub(crate) fn git_process(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5c9c5c9bc84bcb3c04fac9482314f0eee76d662f76ebdad26a1baba8f7313f02 Use isolated_environment, executable_matches and evidence_files before spawn. Apply launch_written on native record persistence and capture the joined process with child_io.
+// verus-boundary 226a978fbda4e797b4a2cbf5024189a6da12cecc7ae4a8f4f3ab6bda5b40464c Use isolated_environment, executable_matches and evidence_files before spawn. Apply launch_written on native record persistence and capture the joined process with child_io.
 fn execute(
     root: &Path,
     s: &CommandSpec,
@@ -434,22 +549,13 @@ fn execute(
     .map_err(|e| e.to_string())?;
     let out = captured.stdout.bytes;
     let err = captured.stderr.bytes;
-    let mut failure = captured
+    let transfer = captured
         .failure
         .map(|cause| format!("{cause}; child {child_pid}, argv {}", json!(&argv)));
-    if git {
-        let changed = match file_identity(&executable) {
-            Ok((after, _)) if executable_matches(Some(&hash), &after) => None,
-            Ok(_) => Some("Git executable changed during execution".to_owned()),
-            Err(e) => Some(format!("cannot verify Git executable after execution: {e}")),
-        };
-        if let Some(error) = changed {
-            failure = Some(match failure {
-                Some(previous) => format!("{previous}; {error}"),
-                None => error,
-            });
-        }
-    }
+    let changed = git_recheck(git, &hash, || {
+        file_identity(&executable).map(|(after, _)| after)
+    });
+    let failure = process_failure(transfer, changed);
     let failure_record=failure.as_ref().map(|message| json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::process","code":"E_PROCESS_BOUND","message":message,"context":{"child_pid":child_pid},"source":null}}));
     let launch_original = if let Some(original) = evidence {
         let path = original.directory.join("launch.json");
@@ -532,7 +638,7 @@ pub(crate) struct Tool {
     pub(crate) version: ProcessResult,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 891a3d1e81bb57e237d5400589f1035a0da790baf4fc76da7de062ac36b1c2da Apply declared_program before binding the native version process and executable identity.
+// verus-boundary cc212729c1e80d96235d0f1a48d1419dcca888441ae718d077cf9c5d542e6453 Apply declared_program before binding the native version process and executable identity.
 pub(crate) fn tool(
     root: &Path,
     program: &str,
@@ -541,17 +647,16 @@ pub(crate) fn tool(
     timeout: u64,
     limit: usize,
 ) -> Result<Tool, String> {
-    if !declared_program(program.contains('/'), env.contains_key("PATH")) {
-        return Err("tool resolution requires declared PATH".into());
-    }
-    let s = CommandSpec {
-        program: program.into(),
-        args: version.to_vec(),
-        env: env.clone(),
-        timeout_seconds: timeout,
-        output_limit_bytes: limit,
-    };
-    let version = git_process(root, &s, &[], None, limit)?;
+    let version = declared_program(program.contains('/'), env.contains_key("PATH"), || {
+        let s = CommandSpec {
+            program: program.into(),
+            args: version.to_vec(),
+            env: env.clone(),
+            timeout_seconds: timeout,
+            output_limit_bytes: limit,
+        };
+        git_process(root, &s, &[], None, limit)
+    })?;
     let path = version.executable.clone();
     Ok(Tool {
         program: program.into(),
@@ -611,24 +716,11 @@ impl ProcessResult {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8579658ce577bcf3605687319f0f66ec6e185e4b056440f53e8a62b1adef7881 Apply compiler_request and compiler_pair to the original argv before binding both compiler outputs to the operation directory.
+// verus-boundary 962cf2bed61578456ebc676ab465a936b24647931bb9d2b9b5a7ded72ca7c2e8 Supply the operation-state prefix, library suffix and path separator observations to bind_outputs.
 pub(crate) fn bind_compiler_directory(args: &mut [String], directory: &str) {
-    if !compiler_request(args) {
-        return;
-    }
-    let original = &args[10];
-    let Some(name) = original.strip_prefix("{operation_state}/") else {
-        return;
-    };
-    if !compiler_pair(
-        name.ends_with(".rlib"),
-        name.contains('/'),
-        &args[7],
-        &format!("--emit=link={original},dep-info={original}.d"),
-    ) {
-        return;
-    }
-    let bound = format!("{directory}/{name}");
-    args[7] = format!("--emit=link={bound},dep-info={bound}.d");
-    args[10] = bound;
+    let leaf = args
+        .get(10)
+        .and_then(|original| original.strip_prefix("{operation_state}/"))
+        .map(|name| (name.to_owned(), name.ends_with(".rlib"), name.contains('/')));
+    bind_outputs(args, directory, leaf);
 }
