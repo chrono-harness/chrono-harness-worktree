@@ -627,6 +627,38 @@ pub fn initialized<T,F>(valid:bool, child:F) -> (out:Result<T,String>)
     child()
 }
 
+/// The checkout lease must still be stable after the child exits. Preserve
+/// the allocator's low byte of the exit code or negated Unix signal.
+pub fn initialization_status<F>(child:Result<(Option<i32>,Option<i32>),String>, stable:F)
+    -> (out:Result<u8,String>)
+    where F:FnOnce()->Result<(),String>,
+    requires child.is_ok() ==> stable.requires(()),
+    ensures match child {
+        Err(e) => out == Err::<u8,String>(e),
+        Ok((code,signal)) => (out.is_err() && stable.ensures((),Err(out->Err_0))) ||
+            (stable.ensures((),Ok(())) && match code {
+                Some(n) => out.is_ok() && out->Ok_0 == n as int % 256,
+                None => match signal {
+                    Some(n) => out.is_ok() && out->Ok_0 == -(n as int) % 256,
+                    None => out.is_err() && out->Err_0@ == "missing initialization status"@,
+                },
+            }),
+    },
+{
+    let (code,signal) = child?;
+    stable()?;
+    let value = match code {
+        Some(n) => n as i64,
+        None => match signal {
+            Some(n) => -(n as i64),
+            None => return Err("missing initialization status".to_string()),
+        },
+    };
+    // Adding a multiple of 256 keeps the same low byte for negative signals.
+    let positive = (value + 0x1_0000_0000i64) as u64;
+    Ok((positive % 256) as u8)
+}
+
 fn initialization_name(directory:&str, digest:&str) -> (name:String)
     ensures name@ == directory@ + "/"@ + digest@ + ".lock"@,
 {
@@ -1033,7 +1065,7 @@ mod native {
         }
     }
 
-    // verus-boundary 6c69524b70173b6b9c2b85a709c7b1b2af5e581d7f7c34598e3699e8322cf6c2 Pass physical lease metadata through transferable_maintenance_lock and initialized before invoking the OS child. Recheck stability before converting Unix status.
+    // verus-boundary cf6fa366c9aaec7e3a836902cf917f1b0832d13c707df4ca0d0172c82732e5c2 Pass physical lease metadata through transferable_maintenance_lock and initialized before invoking the OS child. Use initialization_status to recheck stability before returning the Unix status byte.
     fn run_initialization(
         root: &Path,
         path: &Path,
@@ -1063,13 +1095,9 @@ mod native {
                 let status = std::process::Command::new(program)
                     .args(args)
                     .status()
-                    .map_err(|e| {
-                        format!("could not start initialization command {program}: {e}")
-                    })?;
-                lease.stable()?;
-                // Python's subprocess returncode is negative for a signal, then SystemExit
-                // exposes its low byte to the calling .NET process.
-                Ok(status.code().unwrap_or_else(|| -status.signal().unwrap()) as u8)
+                    .map_err(|e| format!("could not start initialization command {program}: {e}"))
+                    .map(|status| (status.code(), status.signal()));
+                super::initialization_status(status, || lease.stable())
             },
         )
     }

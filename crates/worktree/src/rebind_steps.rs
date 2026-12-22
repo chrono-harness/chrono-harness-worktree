@@ -81,6 +81,20 @@ pub(crate) fn read_present<T,F>(present:bool, read:F) -> (out:Result<Option<T>,S
     if present { Ok(Some(read()?)) } else { Ok(None) }
 }
 
+fn pointer_value<'a>(parsed:Option<Option<&'a str>>) -> (out:Result<&'a str,String>)
+    ensures match parsed {
+        None => out.is_err() && out->Err_0@ == "new Git pointer is not UTF-8"@,
+        Some(None) => out.is_err() && out->Err_0@ == "new Git pointer is malformed"@,
+        Some(Some(path)) => out == Ok(path),
+    },
+{
+    match parsed {
+        None => Err("new Git pointer is not UTF-8".to_string()),
+        Some(None) => Err("new Git pointer is malformed".to_string()),
+        Some(Some(path)) => Ok(path),
+    }
+}
+
 pub(crate) fn required_file<T,F>(present:bool, read:F) -> (out:Result<T,String>)
     where F:FnOnce()->Result<T,String>,
     requires present ==> read.requires(()),
@@ -350,10 +364,12 @@ fn directory(path: &Path) -> Result<bool, String> {
     .map(|entry| entry.is_some())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a92c1af138244c99f2afe941df7b44cea30fbb4f977176872fbd8f0081765a64 Feed native directory entries in iterator order to retained_name and preserve the first I/O or unexpected-name error.
+// verus-boundary f6d2ecb0a11cdc03db6fee76140cfc560a01734b4ee1f796659f7d79dbd67f5a Bind directory admission to read_present, then walk_directory and retained_name to each native entry in order.
 pub fn entries(path: &Path, scope: &RetainedDirectory) -> Result<(), String> {
-    if directory(path)? {
-        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+    use crate::automatic::retirement::{Entries, walk_directory};
+    read_present(directory(path)?, || {
+        let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
+        walk_directory(Entries(entries), (), |(), entry| {
             let entry = entry.map_err(|e| e.to_string())?;
             if !retained_name(scope, entry.file_name().to_str()) {
                 return Err(format!(
@@ -361,8 +377,9 @@ pub fn entries(path: &Path, scope: &RetainedDirectory) -> Result<(), String> {
                     entry.path().display()
                 ));
             }
-        }
-    }
+            Ok(())
+        })
+    })?;
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
@@ -373,15 +390,16 @@ fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c2cf32496314bc3b76b3d90e81fd0987c9e77cd754e2a48a8844dbb0640dd567 Feed the observed gitfile to read_present and decode its Git prefix before resolving native path components with pointer_step.
+// verus-boundary 95d3bf1f2b703eae4ef44c5100a45f34f70c5cb467a1df0593b678f615845db8 Bind the observed gitfile to read_present and UTF-8 and Git prefix observations to pointer_value before resolving the literal path.
 pub fn pointer(checkout: &Path) -> Result<Option<PathBuf>, String> {
     let gitfile = checkout.join(".git");
     read_present(inputs::identity(&gitfile)?.is_some(), || {
         let raw = bytes(&gitfile)?;
-        let raw = std::str::from_utf8(&raw).map_err(|_| "new Git pointer is not UTF-8")?;
-        let path = raw
-            .strip_prefix("gitdir: ")
-            .ok_or("new Git pointer is malformed")?;
+        let path = pointer_value(
+            std::str::from_utf8(&raw)
+                .ok()
+                .map(|text| text.strip_prefix("gitdir: ")),
+        )?;
         inputs::pointer(checkout, path.trim_end_matches('\n'))
     })
 }

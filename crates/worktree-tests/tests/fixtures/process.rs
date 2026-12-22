@@ -144,6 +144,11 @@ fn main() {
                 }
             }
         }
+        Some("initialization-busy") => {
+            assert!(args.next().is_none());
+            eprintln!("checkout initialization is busy");
+            std::process::exit(73);
+        }
         Some("initialization") => {
             let lock = std::fs::File::open(args.next().unwrap()).unwrap();
             assert!(matches!(

@@ -231,7 +231,7 @@ use serde_json::{Value, json as value};
 use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -259,19 +259,37 @@ pub(crate) fn physical_input(role: PhysicalRole, meta: Option<&fs::Metadata>) ->
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d892440e2d07bbeb9fab25035c994bb61bef479dd16d52a13ea00b32c0a0b2b8 Supply native components to pointer_step and assemble the resulting names under the platform root.
+// verus-boundary 05be0d173ec156842e871a3839ae80d48f2d58d4429e92c9801e678deb07641e Bind native Git pointer components to replay_entries and component_step. Apply pointer_step to each name and parent before extending the platform root.
 pub(crate) fn pointer(base: &Path, value: &str) -> Result<PathBuf, String> {
     let joined = base.join(value);
-    let mut path = PathBuf::new();
-    let mut parts = Vec::new();
-    for part in joined.components() {
-        match part {
-            Component::CurDir => (),
-            Component::ParentDir => pointer_step(&mut parts, None)?,
-            Component::Normal(name) => pointer_step(&mut parts, Some(name))?,
-            Component::Prefix(_) | Component::RootDir => path.push(part.as_os_str()),
-        }
-    }
+    let items = joined.components();
+    let count = items.clone().count();
+    let ((mut path, parts), _) = crate::verified_lifecycle::replay_entries(
+        ((PathBuf::new(), Vec::new()), items),
+        count,
+        |(state, mut items), _| {
+            let item = items.next().expect("fixed component count");
+            let root = |(mut path, parts): (PathBuf, _)| {
+                path.push(item.as_os_str());
+                Ok::<_, String>((path, parts))
+            };
+            let next = wire::component_step(
+                state,
+                wire::path_part(item),
+                root,
+                |(path, mut parts)| {
+                    pointer_step(&mut parts, None)?;
+                    Ok((path, parts))
+                },
+                |(path, mut parts)| {
+                    pointer_step(&mut parts, Some(item.as_os_str()))?;
+                    Ok((path, parts))
+                },
+                root,
+            )?;
+            Ok::<_, String>((next, items))
+        },
+    )?;
     path.extend(parts);
     Ok(path)
 }

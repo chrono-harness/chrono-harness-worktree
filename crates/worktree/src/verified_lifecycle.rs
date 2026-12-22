@@ -178,10 +178,11 @@ pub(crate) mod start_verification;
 pub use crate::allocation::{
     AllocationPolicy, Rejection, acquire_pair, allocation_source, candidate_at,
     complete_preparation, contributor_command, create_directory, disk_capacity, disk_pair,
-    fresh_route, head_timestamp, initialized, lease_result, new_space, notify_refusal,
-    owned_resume, pending_retry, pool_busy, pool_entry, preparation_result, prepare_step,
-    prepared_identity, record_disk, record_disk_for_target, rejection, release_reservation,
-    request_mode, switch_checkout, vacant_target, valid_stale_key, validate_preparation,
+    fresh_route, head_timestamp, initialization_status, initialized, lease_result, new_space,
+    notify_refusal, owned_resume, pending_retry, pool_busy, pool_entry, preparation_result,
+    prepare_step, prepared_identity, record_disk, record_disk_for_target, rejection,
+    release_reservation, request_mode, switch_checkout, vacant_target, valid_stale_key,
+    validate_preparation,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -594,7 +595,7 @@ mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::document::{
-    checked_component, copy_hashed, decode, digest, file_identity, no_symlink_parents,
+    bound_file, checked_component, copy_hashed, decode, digest, file_identity, no_symlink_parents,
     path_segment, physical_path, relative_input,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]

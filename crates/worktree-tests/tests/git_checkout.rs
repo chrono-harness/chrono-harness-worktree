@@ -175,6 +175,10 @@ fn stream_blob_checks_eof_after_interrupts_and_preserves_late_read_failure() {
 fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
     use std::io::{self, Write};
     use std::os::unix::net::UnixStream;
+    // EOF here must depend only on the writer passed to close_diagnostic.
+    if run_lease_test_in_child("diagnostic_frames_stop_on_the_first_error_and_close_before_wait") {
+        return;
+    }
     struct Sink {
         fail: &'static str,
         bytes: Vec<u8>,
@@ -218,6 +222,30 @@ fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
         }
         assert_eq!(sink.calls, expected);
     }
+    // Control: another open writer prevents EOF even after our own writer is gone.
+    let (pipe, mut reader) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let extra = pipe.try_clone().unwrap();
+    let mut writer = Some(pipe);
+    chrono_worktree::diagnostic_line(
+        writer.as_mut().unwrap(),
+        &serde_json::json!({"exit_code":37}),
+    )
+    .unwrap();
+    policy::close_diagnostic(&mut writer, &mut reader, |input| {
+        let mut bytes = Vec::new();
+        assert_eq!(
+            std::io::Read::read_to_end(input, &mut bytes)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(bytes, b"{\"exit_code\":37}\n");
+        drop(extra);
+        assert_eq!(std::io::Read::read_to_end(input, &mut bytes).unwrap(), 0);
+    });
+    assert!(writer.is_none());
+
     let (pipe, mut reader) = UnixStream::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
     let mut writer = Some(pipe);
@@ -530,20 +558,22 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
         "effective_config":host,"effective_config_sha256":hash(cfg.to_string().as_bytes()),
         "profile":profile,"profile_sha256":hash(b"{}"),"selection":{"kind":"all"},
         "native_artifacts":null,"prepared":null});
-    fs::write(root.join("request"), request.to_string()).unwrap();
+    let initial = ".chrono-harness/initial.json";
     let head = "a".repeat(64);
     let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
-    let runner = step(
-        &["check-invocation-v1"],
-        &json!({"mode":"local-preparation","request":request}).to_string(),
-        "null",
-    );
+    let runner = |request: &Value| {
+        step(
+            &["check-invocation-v1"],
+            &json!({"mode":"local-preparation","request":request}).to_string(),
+            "null",
+        )
+    };
     let git = |args: &[&str], stdout: &str| {
         step(&[&["--no-replace-objects"][..], args].concat(), "", stdout)
     };
     let show = |path: &str, bytes: &str| git(&["show", &format!("{head}:{path}")], bytes);
     let mut plan = vec![
-        runner.clone(),
+        runner(&request),
         step(&["--version"], "", "git version 2.49.0\n"),
         git(
             &[
@@ -617,14 +647,44 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
         &head,
     ));
     plan.extend(clean);
-    for drift in [false, true] {
+    for case in [
+        "ordinary", "drift", "initial", "unit", "collect", "mismatch",
+    ] {
         fs::write(root.join(optional), "old").unwrap();
+        let mut request = request.clone();
         let mut steps = plan.clone();
-        if drift {
-            steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
-        } else {
-            steps.push(runner.clone());
+        let error = match case {
+            "drift" => {
+                steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
+                Some("declared input changed during local preparation")
+            }
+            "unit" | "collect" => {
+                request["selection"] = if case == "unit" {
+                    json!({"kind":"unit","unit":"worktree"})
+                } else {
+                    json!({"kind":"collect"})
+                };
+                steps.truncate(resolve);
+                Some("initial inventory requires a bare check")
+            }
+            "mismatch" => {
+                steps.truncate(5);
+                Some("local initial profile differs from committed HEAD")
+            }
+            _ => None,
+        };
+        if !matches!(case, "ordinary" | "drift") {
+            request["initial_profile"] = json!({"path":initial,"sha256":hash(b"[]")});
+            steps.insert(
+                5,
+                show(initial, if case == "mismatch" { "{}" } else { "[]" }),
+            );
         }
+        steps[0] = runner(&request);
+        if error.is_none() {
+            steps.push(runner(&request));
+        }
+        fs::write(root.join("request"), request.to_string()).unwrap();
         fs::write(root.join("git-plan"), serde_json::to_vec(&steps).unwrap()).unwrap();
         fs::write(root.join("git-trace"), []).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"))
@@ -639,8 +699,8 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
         let calls = fs::read_to_string(root.join("git-trace")).unwrap();
         assert_eq!(
             out.status.code(),
-            Some(if drift { 2 } else { 0 }),
-            "{err}\n{calls}"
+            Some(if error.is_some() { 2 } else { 0 }),
+            "{case}: {err}\n{calls}"
         );
         let seen: Vec<Value> = calls
             .lines()
@@ -653,15 +713,12 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
                 .map(|row| row["call"].clone())
                 .collect::<Vec<_>>()
         );
-        if drift {
+        if let Some(reason) = error {
             assert!(out.stdout.is_empty());
             let failed: Value =
                 serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
             assert_eq!(failed["status"], "failed");
-            assert_eq!(
-                failed["error"],
-                "declared input changed during local preparation"
-            );
+            assert_eq!(failed["error"], reason);
             let raw = fs::read(root.join(failed["report_path"].as_str().unwrap())).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), failed);
         } else {
@@ -675,6 +732,9 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
             let raw = fs::read(root.join(path)).unwrap();
             let report: Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(report["status"], "prepared");
+            let selected = if case == "initial" { initial } else { profile };
+            assert_eq!(result["profile"], selected);
+            assert_eq!(report["profile"], selected);
             assert_eq!(
                 report["optional_input_file"],
                 json!({"path":optional,"identity":[hash(b"old"),3]})
@@ -752,6 +812,30 @@ fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
         json!({"call":{"cwd":cwd,"argv":args,"stdin":""},"stdout":output,
             "stderr":error,"exit":if error.is_empty() {0} else {23}})
     };
+    let escape = root.join("outside");
+    symlink("/", &escape).unwrap();
+    let outside = escape.join("missing-worktree-root");
+    for (tail, reason) in [
+        (vec!["--root"], "missing value for --root"),
+        (vec!["--root", "/"], "root must be /tmp or under it"),
+        (
+            vec!["--root", outside.to_str().unwrap()],
+            "resolved root must be /tmp or under it",
+        ),
+        (
+            vec!["--root", root.to_str().unwrap(), "--manifest", "."],
+            "--manifest FILE required",
+        ),
+        (vec!["--min-age-min", "NaN"], "invalid minimum age"),
+    ] {
+        let mut args = vec!["clean-manifest", "--source", source.to_str().unwrap()];
+        args.extend(tail);
+        let result = chrono_worktree::run(&args.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(result.exit_code, 64);
+        assert_eq!(result.stderr, format!("clean-manifest: {reason}\n"));
+        assert!(result.stdout.is_empty());
+        assert!(!source.join("git-trace").exists());
+    }
     let rows = format!("worktree {}\0\0", main.display());
     for (first, second, expected, reads) in [
         ("no primary", "", "no primary", 0),
@@ -1365,8 +1449,30 @@ fn initialization_resolves_aliases_even_after_a_checkout_disappears() {
         policy::physical_path(&alias.join("leaf")).unwrap(),
         checkout.join("leaf")
     );
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    symlink("./../absent/../planned", nested.join("relative")).unwrap();
+    symlink(root.join("missing"), nested.join("absolute")).unwrap();
+    for (name, expected) in [("relative", "planned"), ("absolute", "missing")] {
+        assert_eq!(
+            policy::physical_path(&nested.join(name).join("next/../leaf")).unwrap(),
+            root.join(expected).join("leaf")
+        );
+    }
+    fs::write(root.join("plain"), b"original").unwrap();
+    assert_eq!(
+        policy::physical_path(&root.join("plain/missing")).unwrap(),
+        root.join("plain/missing")
+    );
     symlink("cycle", root.join("cycle")).unwrap();
     let cycle = root.join("cycle");
+    // A later parent must not hide the first non-missing error.
+    assert_eq!(
+        policy::physical_path(&cycle.join("../planned"))
+            .unwrap_err()
+            .raw_os_error(),
+        cycle.canonicalize().unwrap_err().raw_os_error()
+    );
     assert_eq!(
         policy::physical_path(&cycle).unwrap_err().raw_os_error(),
         cycle.canonicalize().unwrap_err().raw_os_error()
@@ -1505,6 +1611,46 @@ fn registration_reads_the_held_directory_and_refuses_replacement_evidence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn opened_input_must_match_the_observed_file_before_streaming() {
+    let bind = |regular, opened| {
+        policy::bound_file(
+            regular,
+            2,
+            3,
+            || {
+                assert!(regular);
+                opened
+            },
+            || "not regular".into(),
+            || "identity changed".into(),
+        )
+    };
+    assert_eq!(bind(false, Ok((1, true, 2, 3))), Err("not regular".into()));
+    assert_eq!(bind(true, Err("open".into())), Err("open".into()));
+    for (regular, device, inode) in [(false, 2, 3), (true, 1, 3), (true, 2, 4)] {
+        assert_eq!(
+            bind(true, Ok((1, regular, device, inode))),
+            Err("identity changed".into())
+        );
+    }
+    assert_eq!(bind(true, Ok((1, true, 2, 3))), Ok(1));
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("boundary");
+    assert!(
+        policy::file_identity(&file)
+            .unwrap_err()
+            .contains("boundary")
+    );
+    let bytes = vec![0xc3; 65537];
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(
+        policy::file_identity(&file),
+        Ok((hex::encode(Sha256::digest(&bytes)), 65537))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn rebind_snapshot_keeps_raw_link_targets_and_skips_only_root_gitfile() {
     use serde_json::json;
     let temp = tempfile::tempdir().unwrap();
@@ -1545,6 +1691,81 @@ fn rebind_snapshot_keeps_raw_link_targets_and_skips_only_root_gitfile() {
     assert_eq!(
         policy::snapshot(root, false).unwrap()["entries"][1]["path_bytes"],
         json!(b".git")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn worker_receipt_checks_all_digest_bytes_before_using_the_installation() {
+    use serde_json::json;
+    use std::{env, path::Path, process::Command};
+    let Some(dir) = env::var_os("WORKTREE_RECEIPT_ROOT") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_mock-publication-git"),
+            root.join("chrono-distribution"),
+        )
+        .unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker_receipt_checks_all_digest_bytes_before_using_the_installation",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", &root)
+            .env("WORKTREE_RECEIPT_ROOT", &root)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+            "{child:?}"
+        );
+        return;
+    };
+    let root = Path::new(&dir);
+    let runtime = root.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let worker = runtime.join("worker");
+    let valid = "0af1".repeat(16);
+    let hashes = [
+        valid.clone(),
+        "0".repeat(63),
+        "0".repeat(65),
+        format!("{}A", "0".repeat(63)),
+        format!("{}g", "a".repeat(63)),
+        "é".repeat(32),
+    ];
+    let plan = hashes
+        .iter()
+        .map(|digest| {
+            let reply = json!({"installed":true,"program":"chrono-worktree","sha256":digest,
+            "path":worker,"size":123});
+            json!({"call":{"cwd":root,"argv":["install-http","--host-root",root,
+            "--pin","mise.toml","--repository","chrono-harness/chrono-harness-worktree",
+            "--program","chrono-worktree","--reserved","tools"],"stdin":""},
+            "environment":{"MISE_CEILING_PATHS":runtime,"MISE_TRUSTED_CONFIG_PATHS":root},
+            "stdout":reply.to_string(),"exit":0})
+        })
+        .collect::<Vec<_>>();
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    for (i, digest) in hashes.iter().enumerate() {
+        let result = policy::enroll::released_worker(root, &runtime, b"[tools]\n");
+        if i == 0 {
+            assert_eq!(result, Ok((worker.clone(), (valid.clone(), 123))));
+        } else {
+            assert_eq!(result, Err("invalid worker digest".into()), "{digest}");
+        }
+    }
+    assert_eq!(fs::read(root.join("mise.toml")).unwrap(), b"[tools]\n");
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
     );
 }
 
@@ -5818,6 +6039,16 @@ fn inventory_window_and_receipt_bind_the_written_json_lines() {
     assert!(policy::timestamp().unwrap() > 0);
     assert!(policy::InventoryReport::begin(&root, &mut parent()).is_err());
     assert_eq!(fs::read(path).unwrap(), original);
+
+    // The held writer can finish successfully even if the original path vanished.
+    let mut lost = json!({"report_path":"lost","maintenance_trigger":"test"});
+    let writer = policy::InventoryReport::begin(&root, &mut lost).unwrap();
+    fs::rename(root.join("lost.inventory.jsonl"), root.join("moved")).unwrap();
+    let error = writer.finish(&mut lost).unwrap_err();
+    assert!(error.contains("lost.inventory.jsonl"), "{error}");
+    assert_eq!(lost["complete_inventory"]["publication_complete"], false);
+    assert!(lost["complete_inventory"].get("receipt").is_none());
+    assert!(fs::read(root.join("moved")).unwrap().ends_with(b"\n"));
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -15756,6 +15987,21 @@ fn rebind_literal_pointer_and_output_rules() {
     assert_eq!(policy::new_path(&root, "donor", true), Ok(donor.clone()));
     assert_eq!(policy::rebind_pointer(&donor), Ok(None));
     let pointer = donor.join(".git");
+    symlink("absent", &pointer).unwrap();
+    assert!(
+        policy::rebind_pointer(&donor)
+            .unwrap_err()
+            .contains("absent or regular file")
+    );
+    assert!(pointer.is_symlink());
+    fs::remove_file(&pointer).unwrap();
+    fs::write(&pointer, b"gitdir: /../member\n").unwrap();
+    assert_eq!(
+        policy::rebind_pointer(&donor),
+        Err("Git pointer escapes filesystem root".into())
+    );
+    fs::write(&pointer, b"gitdir: /a/./b/../c\n").unwrap();
+    assert_eq!(policy::rebind_pointer(&donor), Ok(Some("/a/c".into())));
     fs::write(&pointer, [255]).unwrap();
     assert_eq!(
         policy::rebind_pointer(&donor),
@@ -17659,6 +17905,22 @@ fn initialization_child_shares_the_physical_checkout_lease() {
         eprint!("{}", result.stderr);
         std::process::exit(result.exit_code.into());
     }
+    assert_eq!(
+        policy::initialization_status(Err("launch".into()), || panic!()),
+        Err("launch".into())
+    );
+    assert_eq!(
+        policy::initialization_status(Ok((Some(37), None)), || Err("changed".into())),
+        Err("changed".into())
+    );
+    assert_eq!(
+        policy::initialization_status(Ok((None, Some(15))), || Ok(())),
+        Ok(241)
+    );
+    assert_eq!(
+        policy::initialization_status(Ok((None, None)), || Ok(())),
+        Err("missing initialization status".into())
+    );
     let test = "initialization_child_shares_the_physical_checkout_lease";
     let host = Host::new(test, json!({}));
     let caller = host.base.join("caller");
@@ -17733,7 +17995,8 @@ fn initialization_child_shares_the_physical_checkout_lease() {
             .output()
             .unwrap()
     };
-    let refused = run_with_report("/bin/sh", &["-c", "exit 0"]);
+    let child_program = env!("CARGO_BIN_EXE_mock-worktree-child");
+    let refused = run_with_report(child_program, &["initialization-busy"]);
     assert_eq!(refused.status.code(), Some(73));
     assert!(refused.stderr.is_empty());
     assert!(fs::read_to_string(&refusal).unwrap().contains("busy"));
@@ -17759,10 +18022,7 @@ fn initialization_child_shares_the_physical_checkout_lease() {
         fs::remove_file(&marker).unwrap();
         fs::File::open(lock).unwrap().try_lock().unwrap();
     }
-    let child = run_with_report(
-        "/bin/sh",
-        &["-c", "echo 'checkout initialization is busy' >&2; exit 73"],
-    );
+    let child = run_with_report(child_program, &["initialization-busy"]);
     assert_eq!(child.status.code(), Some(73));
     assert_eq!(child.stderr, b"checkout initialization is busy\n");
     assert!(!refusal.exists());
