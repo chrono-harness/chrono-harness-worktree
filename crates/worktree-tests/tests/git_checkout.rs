@@ -175,6 +175,10 @@ fn stream_blob_checks_eof_after_interrupts_and_preserves_late_read_failure() {
 fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
     use std::io::{self, Write};
     use std::os::unix::net::UnixStream;
+    // EOF here must depend only on the writer passed to close_diagnostic.
+    if run_lease_test_in_child("diagnostic_frames_stop_on_the_first_error_and_close_before_wait") {
+        return;
+    }
     struct Sink {
         fail: &'static str,
         bytes: Vec<u8>,
@@ -218,6 +222,28 @@ fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
         }
         assert_eq!(sink.calls, expected);
     }
+    // Control: another open writer prevents EOF even after our own writer is gone.
+    let (pipe, mut reader) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let extra = pipe.try_clone().unwrap();
+    let mut writer = Some(pipe);
+    chrono_worktree::diagnostic_line(
+        writer.as_mut().unwrap(),
+        &serde_json::json!({"exit_code":37}),
+    )
+    .unwrap();
+    policy::close_diagnostic(&mut writer, &mut reader, |input| {
+        let mut bytes = Vec::new();
+        assert_eq!(
+            std::io::Read::read_to_end(input, &mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(bytes, b"{\"exit_code\":37}\n");
+        drop(extra);
+        assert_eq!(std::io::Read::read_to_end(input, &mut bytes).unwrap(), 0);
+    });
+    assert!(writer.is_none());
+
     let (pipe, mut reader) = UnixStream::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
     let mut writer = Some(pipe);
