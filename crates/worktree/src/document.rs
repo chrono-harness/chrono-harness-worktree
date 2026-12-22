@@ -348,19 +348,25 @@ fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<P
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 217768d2eb7a5ff8a1f4dc359236ffe446cae22bb6d442ee8bebcb790c3607b6 Bind native path traversal and symlink_metadata results to relative_path and checked_component.
-pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
+// verus-boundary ab5990abdb50e3dcc5d0f58cfd8d9bcc35465161b03dba4371bdf07c525ecf3e Bind every component including the leaf to replay_entries and checked_component.
+pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
-    let mut current = root.to_owned();
-    for part in Path::new(relative).components() {
-        current.push(part);
-        checked_component(
-            fs::symlink_metadata(&current)
-                .map(|meta| meta.is_symlink())
-                .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e.to_string())),
-            || format!("symlink path is not allowed: {}", current.display()),
-        )?;
-    }
+    let parts = Path::new(relative).components();
+    let count = parts.clone().count();
+    let (current, _) = crate::verified_lifecycle::replay_entries(
+        (root.to_owned(), parts),
+        count,
+        |(mut current, mut parts), _| {
+            current.push(parts.next().ok_or("missing path component")?);
+            checked_component(
+                fs::symlink_metadata(&current)
+                    .map(|meta| meta.is_symlink())
+                    .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e.to_string())),
+                || format!("symlink path is not allowed: {}", current.display()),
+            )?;
+            Ok::<_, String>((current, parts))
+        },
+    )?;
     Ok(current)
 }
 #[cfg(not(verus_keep_ghost))]

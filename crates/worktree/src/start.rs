@@ -1055,7 +1055,7 @@ pub(crate) fn checkout_identity(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bce3469c463631469466f1cf8b45108c95c0dec08d9b6cf02234e401d0b789e5 Bind both levels of walk_nul to native UTF-8 fields and unique_entry to map insertion and worktree presence.
+// verus-boundary c11ecece3ad44c20e49308ac638f212475ec4f66ee761b67ba0aaecf3dd5c13e Bind both levels of walk_nul to native UTF-8 fields and unique_entry to map insertion and worktree presence.
 pub fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
     facts::walk_nul(
         text.as_bytes(),
@@ -1076,7 +1076,7 @@ pub fn parse_inventory(text: &str) -> Result<Vec<BTreeMap<String, String>>, Stri
                         fields.insert(key.into(), v.into()).is_none(),
                         "duplicate Git worktree inventory field",
                     )?;
-                    Ok(fields)
+                    Ok::<_, String>(fields)
                 },
             )?;
             facts::unique_entry(

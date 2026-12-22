@@ -582,8 +582,8 @@ mod host_service;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::document::{
-    checked_component, copy_hashed, decode, digest, file_identity, path_segment, physical_path,
-    relative_input,
+    checked_component, copy_hashed, decode, digest, file_identity, no_symlink_parents,
+    path_segment, physical_path, relative_input,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
