@@ -14220,6 +14220,24 @@ fn checkout_records_preserve_literal_paths_and_reject_ambiguous_input() {
         "duplicate Git path"
     );
     assert_eq!(policy::git_paths(b"a\0\0b c\0".to_vec()).unwrap().len(), 2);
+    assert!(policy::git_paths(vec![]).unwrap().is_empty());
+    assert_eq!(
+        policy::git_paths("\0z\0\0a b\0é\0".as_bytes().to_vec())
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["a b", "z", "é"]
+    );
+    for (raw, error) in [
+        ("../bad\0tail", "incomplete Git path inventory"),
+        ("../bad\0a\0a\0", "invalid relative path: \"../bad\""),
+        ("a\0a\0../bad\0", "duplicate Git path"),
+    ] {
+        assert_eq!(
+            policy::git_paths(raw.as_bytes().to_vec()).unwrap_err(),
+            error
+        );
+    }
     let line = format!("100644 blob {CONTENT}\talias/f\0");
     assert_eq!(
         parse_tree(line.repeat(2).as_bytes()).unwrap_err(),
@@ -14695,6 +14713,172 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
         checkout_changes(root.path(), &links, index.as_bytes())
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn checkout_observes_each_live_index_and_admits_only_declared_gitlinks() {
+    if run_lease_test_in_child(
+        "checkout_observes_each_live_index_and_admits_only_declared_gitlinks",
+    ) {
+        return;
+    }
+    use serde_json::{Value, json};
+    use std::path::Path;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let other = root.join("other");
+    for name in [".git", "one", "two", "other"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fs::write(root.join(".gitmodules"), []).unwrap();
+    let program = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry",
+        "git":{"program":program},"remote":"origin","environment":{"inherit":[],"values":{"HOME":root}},
+        "registration_program":"./registration","timeout_seconds":30,"output_limit_bytes":1048576,
+        "report_directory":"reports/"});
+    let config = json!({"artifacts":[{"path":"out[1]/","tracked":false}]});
+    let next = "b".repeat(40);
+    let contents = format!(
+        "100644 blob {EMPTY}\t.gitmodules\x00160000 commit {COMMIT}\tone\x00160000 commit {COMMIT}\ttwo\0"
+    );
+    let stages = format!(
+        "100644 {EMPTY} 0\t.gitmodules\x00160000 {COMMIT} 0\tone\x00160000 {COMMIT} 0\ttwo\0"
+    );
+    let git = |cwd: &Path, args: &[&str], out: &str| {
+        let mut argv = vec!["--no-replace-objects"];
+        argv.extend_from_slice(args);
+        json!({"call":{"cwd":cwd,"argv":argv,"stdin":""},"stdout":out,"exit":0})
+    };
+    let tree =
+        |cwd: &Path, oid: &str, rows: &str| git(cwd, &["ls-tree", "-rz", "--full-tree", oid], rows);
+    let index = |cwd: &Path, rows: &str| git(cwd, &["ls-files", "--stage", "-z"], rows);
+    let modules = |stdout: &str, stderr: &str, code: i32| {
+        let mut row = git(
+            &root,
+            &[
+                "config",
+                "--no-includes",
+                "--null",
+                "--blob",
+                &format!("{COMMIT}:.gitmodules"),
+                "--get-regexp",
+                r"^submodule\..*\.path$",
+            ],
+            stdout,
+        );
+        row["stderr"] = json!(stderr);
+        row["exit"] = json!(code);
+        row
+    };
+    let declared = modules(
+        "submodule.first.path\none\0submodule.second.path\ntwo\0",
+        "",
+        0,
+    );
+    let inventory = |cwd: &Path, rows: &str| {
+        let mut step = git(
+            cwd,
+            &[
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+                "--",
+                ".",
+                ":(top,exclude,literal)out[1]/",
+            ],
+            rows,
+        );
+        step["pathspec_controls"] = json!("0");
+        step
+    };
+    let query = |paths: &[&str], remaining: &[&str]| {
+        let input = json!({"operation":"nonartifact-paths","config":config,"paths":paths});
+        json!({"call":{"cwd":root,"argv":["worktree-inputs-v1"],"stdin":input.to_string()},
+            "stdout":json!({"paths":remaining}).to_string(),"exit":0})
+    };
+    let resolve = git(
+        &root,
+        &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+        COMMIT,
+    );
+    let plan = [
+        json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+        tree(&root, COMMIT, &contents),
+        index(&root, &stages),
+        modules("", "", 1),
+        index(&root, &stages),
+        modules("", "broken", 1),
+        index(&root, &stages),
+        modules("submodule.first.path\none\0", "", 0),
+        index(&root, &stages),
+        declared.clone(),
+        inventory(&root, "z\0\0out[1]/data\0a\0"),
+        query(&["a", "out[1]/data", "z"], &["a", "z"]),
+        resolve.clone(),
+        index(&root, &stages),
+        index(&root, &stages),
+        declared,
+        inventory(&root, ""),
+        query(&[], &[]),
+        tree(&other, COMMIT, ""),
+        index(&other, ""),
+        inventory(&other, "a\0"),
+        query(&["a"], &["extra"]),
+        tree(&root, &next, ""),
+        index(&root, ""),
+        inventory(&root, "a\0a\0"),
+        index(&root, &format!("100644 {EMPTY} 0\tnew\0")),
+        resolve,
+        index(&root, &stages),
+        git(
+            &root,
+            &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+            &next,
+        ),
+        index(&root, ""),
+        inventory(&root, "out[1]/file\0"),
+        query(&["out[1]/file"], &[]),
+    ];
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let report = policy::with_report(&root,".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),&serde_json::to_vec(&settings).unwrap(),
+        "inspect","observed",|runner,_,_| {
+            let dirty = |name:&str| format!("E_SNAPSHOT_DIRTY: index or working tree differs from the requested snapshot at {name:?}; preserve it for recovery");
+            let check = |r:&mut policy::Runner| policy::check_input_cleanliness(r,&root,COMMIT,&config);
+            assert_eq!(check(runner).unwrap_err(),dirty("one"));
+            assert_eq!(check(runner).unwrap_err(),"E_SNAPSHOT_DIRTY: cannot verify submodule \"one\": Git config exited 1: broken");
+            assert_eq!(check(runner).unwrap_err(),dirty("two"));
+            assert_eq!(runner.registration().err().unwrap(),"executable not found: ./registration");
+            symlink(program,root.join("registration")).unwrap();
+            let client=runner.registration()?;
+            assert_eq!(check(runner).unwrap_err(),"E_SNAPSHOT_DIRTY: untracked path \"a\" is outside the registered artifact directories; preserve it for recovery");
+            assert_eq!(policy::cleanliness(runner,&root,&config).unwrap_err(),dirty("one"));
+            check(runner)?;
+            assert_eq!(policy::check_input_cleanliness(runner,&other,COMMIT,&config).unwrap_err(),
+                "registration returned paths outside the queried batch");
+            assert_eq!(policy::check_input_cleanliness(runner,&root,&next,&config).unwrap_err(),"duplicate Git path");
+            assert_eq!(policy::check_input_cleanliness(runner,&root,&next,&config).unwrap_err(),dirty("new"));
+            assert_eq!(policy::cleanliness(runner,&root,&config).unwrap_err(),dirty("one"));
+            policy::cleanliness(runner,&root,&config)?;
+            assert!(std::sync::Arc::ptr_eq(&client,&runner.registration()?));
+            Ok(())
+        }).unwrap();
+    assert_eq!(report["status"], "observed", "{report}");
+    let calls = fs::read_to_string(root.join("git-trace")).unwrap();
+    let actual: Vec<Value> = calls
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        actual,
+        plan.iter()
+            .map(|row| row["call"].clone())
+            .collect::<Vec<_>>()
     );
 }
 
