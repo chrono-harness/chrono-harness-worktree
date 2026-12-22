@@ -10,7 +10,11 @@
 
 ## 安装工具与选择版本
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。各分支、标签和 detached HEAD 使用相同规则。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。每次安装默认选择各项 Chrono 工具最新的公开正式版。安装器校验下载文件，将版本和平台摘要写入 `.chrono-harness/state/tool-selection/versions.toml`。[mise](../.config/mise/conf.d/selected-chrono-harness.toml) 据此选择后续命令。[基础配方](../.config/mise/conf.d/chrono-harness.toml) 提供安装前的默认值和配对的 Rust、Verus 版本。
+
+要长期指定个别工具的版本，同步修改[模板答案](template-answers.yml)中的 `tool_versions` 和[安装请求](installer/request.json)中对应的选择。要临时试用预发行版，运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`。也可指定 `stable` 或所有已选工具都发布过的精确 `v` 标签。再次运行普通安装即可恢复本仓选择。各分支、标签和 detached HEAD 使用相同规则。
+
+解析或校验失败后，原收据可能仍然生效。先查看错误，用 `mise which chrono-worktree` 和 `mise which chrono-inputs` 核实当前路径，再重试。刷新指南后将其随候选一起提交再检查。[CI 固定组件](ci/fixed-components/action.yml)和[维护程序](maintenance-worker.toml)单独选版。
 
 开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见[中文指南](../AGENTS.zh-CN.md)。
 

@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Setup](.chrono-harness/USAGE.md) · [Recovery](#resume-a-failed-enrollment) · [Maintenance](#manage-the-host-service) · [Allocation reference](#configure-contributor-allocation) · [SPEC](spec/catalog.json)
 
-Create, manage and clean up task worktrees. From the repository root, install the [selected tools](.config/mise/conf.d/chrono-harness.toml) and run `mise exec -- ./check.sh` for checks affected by the change. The [installation script](.chrono-harness/ci/install.sh) and mise configuration select pinned Verus.
+Create, manage and clean up task worktrees. From the repository root, install the [selected tools](.chrono-harness/USAGE.md#choose-tool-versions) and run `mise exec -- ./check.sh` for checks affected by the change. The [installation script](.chrono-harness/ci/install.sh) and mise configuration select pinned Verus.
 
 ## Migrate Git configuration for 0.2.0
 
@@ -199,11 +199,11 @@ In [historical macOS acceptance](https://github.com/chrono-harness/chrono-harnes
 
 Local units and collection use `chrono-inputs capture-delta` on both endpoints of the fixed DELTA. Explicit units join selected units before capture. Native full checks use the full input contract.
 
-To reuse a context for units or collection, install the mise-pinned `chrono-judge-workflow` release outside the worktree on its PATH or configure `check_inputs.observation_age_program`. Its `check-observation-age` compares original UTC time against host `max_age_hours`. Identical valid context keeps its original observation time. Expiry creates a new context. Invalid timestamps, thresholds or command failures preserve the original cause.
+To reuse a context for units or collection, install the selected `chrono-judge-workflow` release outside the worktree on its PATH or configure `check_inputs.observation_age_program`. Its `check-observation-age` compares original UTC time against host `max_age_hours`. Identical valid context keeps its original observation time. Expiry creates a new context. Invalid timestamps, thresholds or command failures preserve the original cause.
 
 Optionally commit `check_inputs.optional_input_file` in the same worktree configuration, for example `.chrono-harness/state/tool-selection/versions.toml` for installer selections. Omission keeps existing checks. The file may be absent. When present its dedicated directory accepts only that named regular file. Preparation reads it before and after work, compares SHA-256 and size and records both observations.
 
-Worktree reads Git and checkout state. The installed `chrono-judge-registration worktree-inputs-v1` validates fixed Git inputs supplied on stdin and returns selected configuration, FILEMAP or paths. With `reserved_files`, Worktree supplies paths and Git modes from the same commit for expansion. Use PATH or `registration_program` and pin both commands separately with mise.
+Worktree reads Git and checkout state. The installed `chrono-judge-registration worktree-inputs-v1` validates fixed Git inputs supplied on stdin and returns selected configuration, FILEMAP or paths. With `reserved_files`, Worktree supplies paths and Git modes from the same commit for expansion. Use PATH or `registration_program`. Mise selects Worktree and Registration independently.
 
 Standalone `chrono-worktree-config/v3` can omit `registration_program` and read registered business directories, file paths and branches from the fixed Git commit. A configured judge validates the full registration through the same operation. v1/v2 retain existing installation selection. Hosts enable original retention and file logging through retention.json and logging.json respectively.
 
