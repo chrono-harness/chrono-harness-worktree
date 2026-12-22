@@ -1297,8 +1297,8 @@ pub fn verify_completed_checkout(
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 604b729a230810e20431d4d69d791649dd6d76b7a0190d7dd63836c0268f9732 Pass native registry lookup results and errors to maintenance_artifacts.
-pub(crate) fn artifacts(registrations: &Registrations, paths: &[&str]) -> Result<(), String> {
+// verus-boundary 06e0a9d60868564e2305b41b40d6405d8ac5c6ffc57be6723f1f02462fa0d519 Pass native registry lookup results and errors to maintenance_artifacts.
+pub fn artifacts(registrations: &Registrations, paths: &[&str]) -> Result<(), String> {
     let paths: Vec<_> = paths.iter().map(|p| (*p).to_string()).collect();
     maintenance_artifacts(
         registrations

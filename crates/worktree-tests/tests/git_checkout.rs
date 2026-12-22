@@ -6070,6 +6070,120 @@ fn artifact_filter_preserves_order_multiplicity_and_directory_boundaries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn standalone_custody_stops_before_read_and_returns_only_the_checked_document() {
+    use serde_json::json;
+    let client = policy::RegistrationClient::Standalone;
+    for (config, expected) in [
+        (json!({}), "worktree custody FILEMAP path missing"),
+        (
+            json!({"registries":{"filemap":"../map"}}),
+            "invalid relative path: \"../map\"",
+        ),
+        (
+            json!({"registries":{"filemap":"map"}}),
+            "missing worktree artifact registrations",
+        ),
+    ] {
+        assert_eq!(
+            client
+                .custody(&config, |_| panic!("unapproved read"))
+                .unwrap_err(),
+            expected
+        );
+    }
+    let dir = json!({"path":"out/","tracked":false});
+    for (artifacts, expected) in [
+        (json!([{}]), "missing artifact path"),
+        (
+            json!([{"path":"out"}]),
+            "worktree artifact must name a directory",
+        ),
+        (
+            json!([{"path":"../escape/","tracked":true}]),
+            "invalid relative path: \"../escape\"",
+        ),
+        (
+            json!([{"path":"out/"}]),
+            "invalid worktree artifact directory: out/",
+        ),
+        (
+            json!([{"path":"out/","tracked":true}]),
+            "invalid worktree artifact directory: out/",
+        ),
+        (
+            json!([{"path":"a/.git/b/","tracked":false}]),
+            "invalid worktree artifact directory: a/.git/b/",
+        ),
+        (
+            json!([{"path":"a//b/","tracked":false}]),
+            "invalid worktree artifact directory: a//b/",
+        ),
+        (
+            json!([{"path":"a/./b/","tracked":false}]),
+            "invalid worktree artifact directory: a/./b/",
+        ),
+        (
+            json!([dir, dir, {}]),
+            "duplicate worktree artifact directory: out/",
+        ),
+    ] {
+        let config = json!({"registries":{"filemap":"map"},"artifacts":artifacts});
+        assert_eq!(
+            client
+                .custody(&config, |_| panic!("invalid artifacts"))
+                .unwrap_err(),
+            expected
+        );
+    }
+    let config = json!({"registries":{"filemap":"map"},"artifacts":[dir,{"path":"a/.github/","tracked":false}]});
+    assert_eq!(
+        client
+            .custody(&config, |_| Err("blob unavailable".into()))
+            .unwrap_err(),
+        "blob unavailable"
+    );
+    assert!(
+        client
+            .custody(&config, |_| Ok(b"{".to_vec()))
+            .unwrap_err()
+            .contains("EOF")
+    );
+    for (document, expected) in [
+        (json!({}), "missing worktree file registrations"),
+        (
+            json!({"files":[{"path":"a"}, {}, {"path":"../bad"}]}),
+            "worktree registration path",
+        ),
+        (
+            json!({"files":[{"path":"../bad"}, {}]}),
+            "invalid relative path: \"../bad\"",
+        ),
+    ] {
+        assert_eq!(
+            client
+                .custody(&config, |_| Ok(document.to_string().into_bytes()))
+                .unwrap_err(),
+            expected
+        );
+    }
+    let map = json!({"files":[{"path":"a"},{"path":"policy"}],"extra":1});
+    let checked = client
+        .custody(&config, |path| {
+            assert_eq!(path, "map");
+            Ok(map.to_string().into_bytes())
+        })
+        .unwrap();
+    assert_eq!(checked, map);
+    policy::registered_policy_inputs(&config, &checked, "policy", "a/.github/reports/").unwrap();
+    let paths = ["out/x", "out", "a/.github/job", "outside", "out"].map(str::to_string);
+    assert_eq!(
+        client.nonartifact_paths(&config, &paths).unwrap(),
+        ["out", "outside", "out"]
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn fixed_registry_reads_bind_policy_and_stop_on_the_first_missing_document() {
     for stop in ["different", "config", "projects", "workflow", "ok"] {
         let mut calls = vec![];
@@ -6108,6 +6222,136 @@ fn fixed_registry_reads_bind_policy_and_stop_on_the_first_missing_document() {
         policy::registry_document("projects", None, |_| -> Option<u8> { panic!("no path") })
             .unwrap_err(),
         "missing validated registry path"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registered_custody_checks_each_reply_and_limits_the_actual_capture() {
+    if run_lease_test_in_child("registered_custody_checks_each_reply_and_limits_the_actual_capture")
+    {
+        return;
+    }
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = serde_json::from_value(json!({"schema":"chrono-worktree-config/v3",
+        "host_config":"entry","registration_program":program,"git":{"program":program},"remote":"origin",
+        "environment":{"inherit":[],"values":{}},"report_directory":"reports/",
+        "timeout_seconds":30,"output_limit_bytes":1024})).unwrap();
+    let client = policy::RegistrationClient::bind(&root, &settings, &Default::default()).unwrap();
+    let config =
+        json!({"registries":{"filemap":"map"},"artifacts":[{"path":"out/","tracked":false}]});
+    let map = json!({"files":[{"path":"policy"}]});
+    let approve = json!({"operation":"custody-config","config":config});
+    let validate = json!({"operation":"custody-filemap","filemap":map});
+    let paths = ["a", "out/x", "a", "b"].map(str::to_string);
+    let batch = json!({"operation":"nonartifact-paths","config":{"artifacts":config["artifacts"]},"paths":paths});
+    let mut plan = Vec::new();
+    let mut step = |request: &Value, stdout: String, exit: i32| {
+        plan.push(
+            json!({"call":{"cwd":root,"argv":["worktree-inputs-v1"],"stdin":request.to_string()},
+            "stdout":stdout,"stderr":"diagnostic\n","exit":exit}),
+        );
+    };
+    let accepted = json!({"filemap_path":"map"}).to_string();
+    step(&approve, json!({"filemap_path":"other"}).to_string(), 0);
+    step(&approve, accepted.clone(), 0);
+    for valid in [json!(false), json!(null), json!(true)] {
+        step(&approve, accepted.clone(), 0);
+        step(&validate, json!({"valid":valid}).to_string(), 0);
+    }
+    for reply in [
+        json!(["a", "a", "b"]),
+        json!(["b", "a"]),
+        json!(["a", "a", "a"]),
+        json!(["extra"]),
+    ] {
+        step(&batch, json!({"paths":reply}).to_string(), 0);
+    }
+    step(&batch, "invalid".into(), 17);
+    let plain = json!({"operation":"snapshot","entry":"entry","documents":{}});
+    let tree = json!({"operation":"snapshot","entry":"entry","documents":{},"tree":{}});
+    let limits = [(&plain, plain.to_string().len() + 256), (&tree, 1024)];
+    for (request, limit) in limits {
+        step(request, format!("{:limit$}", "true"), 0);
+        step(request, format!("{:limit$} ", "true"), 17);
+    }
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let no_read = |_: &str| panic!("path not admitted");
+    assert_eq!(
+        client
+            .custody(&json!({"registries":{"filemap":"../map"}}), |_| panic!(
+                "invalid path"
+            ))
+            .unwrap_err(),
+        "invalid relative path: \"../map\""
+    );
+    assert_eq!(
+        client.custody(&config, no_read).unwrap_err(),
+        "registration custody FILEMAP path differs"
+    );
+    assert_eq!(
+        client
+            .custody(&config, |_| Err("read failed".into()))
+            .unwrap_err(),
+        "read failed"
+    );
+    let read = |path: &str| {
+        assert_eq!(path, "map");
+        Ok(map.to_string().into_bytes())
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            client.custody(&config, read).unwrap_err(),
+            "registration custody FILEMAP is not valid"
+        );
+    }
+    let checked = client.custody(&config, read).unwrap();
+    assert_eq!(checked, map);
+    policy::registered_policy_inputs(&config, &checked, "policy", "out/start/").unwrap();
+    assert_eq!(
+        client.nonartifact_paths(&config, &paths).unwrap(),
+        ["a", "a", "b"]
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            client.nonartifact_paths(&config, &paths).unwrap_err(),
+            "registration returned paths outside the queried batch"
+        );
+    }
+    assert_eq!(
+        client.nonartifact_paths(&config, &paths).unwrap_err(),
+        "worktree-inputs-v1 exited 17: diagnostic"
+    );
+    let policy::RegistrationClient::Registered(registered) = client else {
+        panic!("explicit registration");
+    };
+    for (request, limit) in limits {
+        assert_eq!(registered.query::<bool>(request), Ok(true));
+        let error = registered.query::<bool>(request).unwrap_err();
+        let (cause, child) = error.split_once("; child ").unwrap();
+        assert_eq!(
+            cause,
+            format!("worktree command exceeded its stdout bound ({limit} B)")
+        );
+        let (pid, argv) = child.split_once(", argv ").unwrap();
+        assert!(pid.parse::<u32>().unwrap() > 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(argv).unwrap(),
+            json!([program, "worktree-inputs-v1"])
+        );
+    }
+    let trace = fs::read_to_string(root.join("git-trace")).unwrap();
+    let calls: Vec<Value> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        plan.iter().map(|s| s["call"].clone()).collect::<Vec<_>>()
     );
 }
 
@@ -6831,6 +7075,9 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 assert_eq!(policy::registered_policy(&snapshot,accepted,"reports-other/").unwrap_err(),
                     "worktree report directory lacks a registered untracked artifact owner");
                 if reply.is_none() {
+                    policy::check_artifacts(&snapshot, &["reports/a","reports/b"])?;
+                    assert_eq!(policy::check_artifacts(&snapshot,&["reports/a","reports-other/b"]).unwrap_err(),
+                        "maintenance input/output lacks a registered artifact owner");
                     let cleanup = || policy::LocalCleanup {
                         path:target.clone(), branch:"feature/task".into(), head:head.clone(),
                         retained_ref:"refs/heads/dev".into(), retained_commit:head.clone(),

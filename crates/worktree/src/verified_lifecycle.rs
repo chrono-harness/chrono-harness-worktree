@@ -127,12 +127,12 @@ pub(crate) mod maintenance_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::maintenance::{
-    Cleanup as LocalCleanup, CleanupStep, Retention, checkout_effects, cleanup_preflight,
-    cleanup_reference, cleanup_steps, delete_matching_ref, detached_cleanup, discard_directory,
-    explicit_binding, fetch_absence, guarded_unlock, joined_effect, maintenance_artifacts,
-    maintenance_option, maintenance_status, reach_commit, receipt_digest, recovery_index,
-    registration_conflict, report_field, resume_publication, retention_count, retention_proof,
-    stable_inputs, start_context, target_present,
+    Cleanup as LocalCleanup, CleanupStep, Retention, artifacts as check_artifacts,
+    checkout_effects, cleanup_preflight, cleanup_reference, cleanup_steps, delete_matching_ref,
+    detached_cleanup, discard_directory, explicit_binding, fetch_absence, guarded_unlock,
+    joined_effect, maintenance_artifacts, maintenance_option, maintenance_status, reach_commit,
+    receipt_digest, recovery_index, registration_conflict, report_field, resume_publication,
+    retention_count, retention_proof, stable_inputs, start_context, target_present,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::maintenance::{removed_checkout, retained_reference_ancestor_required};
@@ -242,7 +242,7 @@ pub use crate::child_io::{capture, exit_observation, poll_observation, release_o
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::{
-    registration::Registrations,
+    registration::{Client as RegistrationClient, Registrations},
     start::{CheckoutIdentity, Runner},
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
@@ -3237,6 +3237,19 @@ pub fn registration_program<'a>(program: Option<&'a str>) -> (picked: &'a str)
     match program { Some(p) => p, None => "chrono-judge-registration" }
 }
 
+pub(crate) fn registration_environment<'a>(path:Option<&'a String>)
+    -> (binding:Option<(String,String)>)
+    ensures match path {
+        None=>binding.is_none(),
+        Some(value)=>binding.is_some() && binding.unwrap().0@=="PATH"@ && binding.unwrap().1@==value@,
+    },
+{
+    match path {
+        Some(value)=>Some(("PATH".to_string(),value.clone())),
+        None=>None,
+    }
+}
+
 pub fn bind_registration<T,F>(schema: &str, configured: bool, standalone: T, bind: F)
     -> (out: Result<T,String>)
     where F: FnOnce() -> Result<T,String>,
@@ -3375,6 +3388,40 @@ pub fn custody_reply(valid: Option<bool>) -> (out: Result<(),String>)
         Some(true) => Ok(()),
         _ => Err("registration custody FILEMAP is not valid".to_string()),
     }
+}
+
+/// A target policy may only supply the document at the admitted relative path.
+/// Check the same decoded document that migration will pass to the owner checks.
+pub(crate) fn custody_document<'a,D,P,A,R,C,V>(path:Option<&'a str>,relative:P,approve:A,read:R,decode:C,validate:V)
+    -> (out:Result<D,String>)
+    where P:FnOnce(&'a str)->Result<(),String>, A:FnOnce(&'a str)->Result<(),String>,
+        R:FnOnce(&'a str)->Result<Vec<u8>,String>, C:FnOnce(Vec<u8>)->Result<D,String>,
+        V:FnOnce(&D)->Result<(),String>,
+    requires forall|p:&'a str| relative.requires((p,)) && approve.requires((p,)) && read.requires((p,)),
+        forall|bytes:Vec<u8>| decode.requires((bytes,)), forall|d:&D| validate.requires((d,)),
+    ensures match path {
+        None=>out.is_err() && out->Err_0@=="worktree custody FILEMAP path missing"@,
+        Some(p)=>match out {
+            Ok(d)=>relative.ensures((p,),Ok(())) && approve.ensures((p,),Ok(())) &&
+                validate.ensures((&d,),Ok(())) &&
+                exists|b:Vec<u8>| #[trigger] read.ensures((p,),Ok(b)) && decode.ensures((b,),Ok(d)),
+            Err(e)=>relative.ensures((p,),Err(e)) || (relative.ensures((p,),Ok(())) &&
+                (approve.ensures((p,),Err(e)) || (approve.ensures((p,),Ok(())) &&
+                    (read.ensures((p,),Err(e)) ||
+                        exists|b:Vec<u8>| #[trigger] read.ensures((p,),Ok(b)) &&
+                            (decode.ensures((b,),Err(e)) ||
+                                exists|d:D| #[trigger] decode.ensures((b,),Ok(d)) &&
+                                    validate.ensures((&d,),Err(e))))))),
+        },
+    },
+{
+    let Some(p)=path else {return Err("worktree custody FILEMAP path missing".to_string());};
+    relative(p)?;
+    approve(p)?;
+    let bytes=read(p)?;
+    let document=decode(bytes)?;
+    validate(&document)?;
+    Ok(document)
 }
 
 pub fn artifact_component(name: &str) -> (valid: bool)

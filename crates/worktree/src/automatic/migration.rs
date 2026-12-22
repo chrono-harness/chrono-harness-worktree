@@ -514,7 +514,7 @@ impl Manager {
         Ok(retained)
     }
 
-    // verus-boundary cd7484018dc83b74b48a0aeb4a228cc94292afbadcbe85a16477e62e824a5cea Git, registration, leases and ledger IO for checkout_change, settle_migration, publish_adoption and record_recovery.
+    // verus-boundary 4d01bc744236835787198696ccc79c0fc7d50e5f1439072544b6acb109615db5 Git, registration, leases and ledger IO for checkout_change, settle_migration, publish_adoption and record_recovery.
     pub(super) fn migrate(
         &mut self,
         r: &mut Runner,
@@ -612,9 +612,7 @@ impl Manager {
         })?
         .into_selected()?;
         let client = r.registration()?;
-        let filemap_path = client.custody(&target_config)?;
-        let target_filemap: Value = decode(&r.blob(&target, &head, &filemap_path)?)?;
-        client.custody_filemap(&target_filemap)?;
+        let target_filemap = client.custody(&target_config, |path| r.blob(&target, &head, path))?;
         artifact_disposal::registered(
             &self
                 .inputs

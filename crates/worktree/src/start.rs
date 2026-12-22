@@ -292,6 +292,19 @@ fn finish_creation<F>(keep:bool, release:F) -> (out:Result<(),String>)
     if keep { Ok(()) } else { release() }
 }
 
+fn report_owner<'a,F>(is_tracked:Option<bool>,path:Option<&'a str>,prefix:F) -> (owned:bool)
+    where F:FnOnce(&'a str)->bool,
+    requires forall|p:&'a str| prefix.requires((p,)),
+    ensures if is_tracked==Some(false) && path.is_some() {
+        prefix.ensures((path.unwrap(),),owned)
+    } else { !owned },
+{
+    match (is_tracked,path) {
+        (Some(false),Some(p))=>prefix(p),
+        _=>false,
+    }
+}
+
 fn policy_owners<F>(listed:bool, untracked:F) -> (out:Result<(),&'static str>)
     where F:FnOnce()->bool,
     requires listed ==> untracked.requires(()),
@@ -1666,25 +1679,23 @@ pub fn registered_policy(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ef55379260b45c550674e56f12ec5cdffe429651cce889ec6d3afe22454aecd0 Project JSON membership and the untracked directory prefix into policy_owners in diagnostic order.
+// verus-boundary 2f4cac5934de6a4a741fa4deb4ff477c923231a855e8eb65715d5bf3339aebb7 Project JSON membership and the untracked directory prefix into policy_owners in diagnostic order.
 pub fn registered_policy_inputs(
     config: &Value,
     filemap: &Value,
     policy: &str,
     report_directory: &str,
 ) -> Result<(), String> {
+    let files = filemap["files"].as_array().unwrap();
     policy_owners(
-        filemap["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["path"] == policy),
+        !crate::verified_lifecycle::all_recovery_rows(files.len(), |i| files[i]["path"] != policy),
         || {
-            config["artifacts"].as_array().unwrap().iter().any(|a| {
-                a["tracked"] == false
-                    && a["path"]
-                        .as_str()
-                        .is_some_and(|p| report_directory.starts_with(p))
+            let artifacts = config["artifacts"].as_array().unwrap();
+            !crate::verified_lifecycle::all_recovery_rows(artifacts.len(), |i| {
+                let a = &artifacts[i];
+                !report_owner(a["tracked"].as_bool(), a["path"].as_str(), |p| {
+                    report_directory.starts_with(p)
+                })
             })
         },
     )
