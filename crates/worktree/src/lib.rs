@@ -501,6 +501,21 @@ pub mod verified_attention;
 #[allow(unexpected_cfgs)]
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_lifecycle;
+
+#[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+// verus-boundary 36de503e00ff648ddcd5d65d135b3ed3bd0b9bc17661ec910d62b0aad86f94ee Bind JSON serialization, newline write and flush on the diagnostic pipe to diagnostic_frame.
+pub fn diagnostic_line(
+    writer: &mut impl std::io::Write,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    let encoded = serde_json::to_writer(&mut *writer, value).map_err(std::io::Error::from);
+    verified_lifecycle::diagnostic_frame(
+        encoded.map(|()| writer),
+        |sink| sink.write_all(b"\n").map(|()| sink),
+        |sink| sink.flush(),
+    )
+}
 #[allow(unexpected_cfgs)]
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_owner_publication;

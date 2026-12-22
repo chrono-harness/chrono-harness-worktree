@@ -144,13 +144,16 @@ pub use maintenance_verification::{removed_checkout, retained_reference_ancestor
 #[cfg(verus_keep_ghost)]
 #[path = "check_inputs.rs"]
 pub(crate) mod check_inputs;
-#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-#[doc(hidden)]
-pub use crate::check_inputs::verify_input_identity;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::check_inputs::{
     accepts_input_entry, dedicated_input_path, full_paths_distinct, unchanged_input,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::check_inputs::{prepared_originals, verify_input_identity};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::prepared::participation;
 #[cfg(verus_keep_ghost)]
 pub use check_inputs::usable_input_component;
 #[cfg(verus_keep_ghost)]
@@ -168,8 +171,8 @@ pub use crate::allocation::{
     complete_preparation, contributor_command, create_directory, disk_capacity, disk_pair,
     fresh_route, head_timestamp, initialized, lease_result, new_space, notify_refusal,
     owned_resume, pending_retry, pool_busy, pool_entry, preparation_result, prepare_step,
-    prepared_identity, rejection, release_reservation, request_mode, switch_checkout,
-    vacant_target, valid_stale_key, validate_preparation,
+    prepared_identity, record_disk, record_disk_for_target, rejection, release_reservation,
+    request_mode, switch_checkout, vacant_target, valid_stale_key, validate_preparation,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -650,6 +653,33 @@ pub use host_cleanup::{
 };
 
 verus! {
+/// The JSON writer, newline and flush share one sink. Only a complete frame
+/// reaches flush, and no later operation can replace an earlier error.
+pub(crate) fn diagnostic_frame<S,E,N,F>(encoded:Result<S,E>, newline:N, flush:F)
+    -> (out:Result<(),E>)
+    where N:FnOnce(S)->Result<S,E>, F:FnOnce(S)->Result<(),E>,
+    requires forall|s:S| newline.requires((s,)) && flush.requires((s,)),
+    ensures match encoded {
+        Err(e) => out == Err::<(),E>(e),
+        Ok(s) => (out.is_err() && newline.ensures((s,),Err(out->Err_0))) ||
+            exists|next:S| #[trigger] newline.ensures((s,),Ok(next)) && flush.ensures((next,),out),
+    },
+{
+    let writer = newline(encoded?)?;
+    flush(writer)
+}
+
+/// The child may need EOF to exit. Consume the pipe before handing off to wait.
+#[doc(hidden)]
+pub fn close_diagnostic<W,C,T,F:FnOnce(C)->T>(writer:&mut Option<W>, child:C, wait:F)
+    -> (out:T)
+    requires wait.requires((child,)),
+    ensures final(writer).is_none(), wait.ensures((child,),out),
+{
+    writer.take();
+    wait(child)
+}
+
 pub enum TerminalOriginal { Absent, Completion, Unknown }
 
 pub(crate) fn terminal_original(schema: Option<&str>) -> (kind: TerminalOriginal)
@@ -3733,6 +3763,12 @@ pub fn refusal_request(args: &[String], routes: &str) -> (out: Result<Vec<String
         i += 1;
     }
     Ok(request)
+}
+
+pub(crate) fn disk_subject<P:Copy>(second:bool, root:P, target:(P,P)) -> (out:(P,P))
+    ensures out == if second { target } else { (root, root) },
+{
+    if second { target } else { (root, root) }
 }
 
 pub fn disk_events<T,F>(enabled: bool, sample: F) -> (out: Result<Option<[T;2]>,String>)

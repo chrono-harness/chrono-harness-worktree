@@ -20,8 +20,10 @@ use std::{
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
-    let home = if env::args().nth(1).as_deref() == Some("worktree-inputs-v1") {
-        // Registration receives PATH only. Its fixed root is the mock's host directory.
+    let home = if env::args().nth(1).as_deref() == Some("worktree-inputs-v1")
+        || env::var_os("HOME").is_none()
+    {
+        // Registration and bootstrap reads receive PATH only.
         env::current_dir().unwrap()
     } else {
         PathBuf::from(env::var_os("HOME").unwrap())

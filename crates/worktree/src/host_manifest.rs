@@ -4,6 +4,22 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+fn repository_pair<T,C,F:FnOnce(&T)->Result<C,String>>(primary:Result<T,String>, common:F)
+    -> (out:Result<(T,C),String>)
+    requires forall|root:&T| common.requires((root,)),
+    ensures match primary {
+        Err(e)=>out==Err::<(T,C),String>(e),
+        Ok(root)=>match out {
+            Err(e)=>common.ensures((&root,),Err(e)),
+            Ok((main,dir))=>main==root && common.ensures((&root,),Ok(dir)),
+        },
+    },
+{
+    let main = primary?;
+    let dir = common(&main)?;
+    Ok((main,dir))
+}
+
 pub fn manifest_input<L,M,A,R>(apply:bool,acquire:A,read:R) -> (out:Result<(Option<L>,M),(u8,String)>)
     where A:FnOnce()->Result<L,String>,R:FnOnce()->Result<M,String>,
     requires apply ==> acquire.requires(()),read.requires(()),
@@ -335,10 +351,12 @@ mod runtime {
     }
 
     impl Repository {
-        // verus-boundary 0217653b7b048f7371a908f1b39f20d41a277ef82204a65c819379d724298dcc Read the primary checkout and its common Git directory through the existing native repository interfaces.
+        // verus-boundary c777dabacf3e74c8f60ba6ff8f602cf458e58bf865d525713550c3287753e2a1 Bind native inventory and git_common_dir to repository_pair.
         fn open(source: &Path) -> Result<Self, String> {
-            let main = PathBuf::from(primary_checkout(source)?);
-            let common = crate::publication::git_common_dir(&main, None)?;
+            let (main, common) =
+                super::repository_pair(primary_checkout(source).map(PathBuf::from), |main| {
+                    crate::publication::git_common_dir(main, None)
+                })?;
             Ok(Self { main, common })
         }
 

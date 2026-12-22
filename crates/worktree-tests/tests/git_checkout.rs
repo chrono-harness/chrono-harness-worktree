@@ -26,6 +26,296 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
+    use std::io::{self, Write};
+    use std::os::unix::net::UnixStream;
+    struct Sink {
+        fail: &'static str,
+        bytes: Vec<u8>,
+        calls: Vec<&'static str>,
+    }
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let step = if buf == b"\n" { "newline" } else { "json" };
+            self.calls.push(step);
+            if step == self.fail {
+                return Err(io::Error::other(step));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.calls.push("flush");
+            if self.fail == "flush" {
+                return Err(io::Error::other("flush"));
+            }
+            Ok(())
+        }
+    }
+    for (failure, expected) in [
+        ("json", &["json"][..]),
+        ("newline", &["json", "newline"]),
+        ("flush", &["json", "newline", "flush"]),
+        ("", &["json", "newline", "flush"]),
+    ] {
+        let mut sink = Sink {
+            fail: failure,
+            bytes: vec![],
+            calls: vec![],
+        };
+        let result = chrono_worktree::diagnostic_line(&mut sink, &serde_json::json!(37));
+        if failure.is_empty() {
+            result.unwrap();
+            assert_eq!(sink.bytes, b"37\n");
+        } else {
+            assert!(result.unwrap_err().to_string().contains(failure));
+        }
+        assert_eq!(sink.calls, expected);
+    }
+    let (pipe, mut reader) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let mut writer = Some(pipe);
+    chrono_worktree::diagnostic_line(
+        writer.as_mut().unwrap(),
+        &serde_json::json!({"exit_code":37}),
+    )
+    .unwrap();
+    for code in [Err("wait"), Ok(37)] {
+        let observed = policy::close_diagnostic(&mut writer, &mut reader, |input| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(input, &mut bytes).unwrap();
+            assert_eq!(
+                bytes,
+                if code.is_err() {
+                    &b"{\"exit_code\":37}\n"[..]
+                } else {
+                    &[]
+                }
+            );
+            code
+        });
+        assert_eq!(observed, code);
+        assert!(writer.is_none());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disk_reports_commit_both_paths_only_after_the_second_sample() {
+    use serde_json::json;
+    use std::path::Path;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("new checkout");
+    let previous = json!({"disk":"preserved","other":7});
+    let mut report = previous.clone();
+    let missing = Path::new("");
+    policy::record_disk(missing, missing, 100, false, &mut report).unwrap();
+    assert_eq!(report, previous);
+    for (first, second) in [(missing, target.as_path()), (root.as_path(), missing)] {
+        let error = policy::record_disk(first, second, 100, true, &mut report).unwrap_err();
+        assert!(error.contains("no existing ancestor"), "{error}");
+        assert_eq!(report, previous);
+    }
+    policy::record_disk(&root, &target, 100, true, &mut report).unwrap();
+    assert_eq!(report["disk"].as_array().unwrap().len(), 2);
+    for (i, path) in [&root, &target].into_iter().enumerate() {
+        assert_eq!(report["disk"][i]["event"], "worktree_disk");
+        assert_eq!(report["disk"][i]["path"], json!(path));
+        assert_eq!(report["disk"][i]["measured_path"], json!(root));
+    }
+    let label = Path::new("requested");
+    policy::record_disk_for_target(&root, (&target, label), 100, true, &mut report).unwrap();
+    assert_eq!(report["disk"][0]["path"], json!(root));
+    assert_eq!(report["disk"][1]["path"], json!(label));
+    assert_eq!(report["disk"][1]["measured_path"], json!(root));
+    assert_eq!(report["other"], 7);
+    assert!(!target.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn prepared_originals_preserve_paths_digests_and_first_error() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let state = ".chrono-harness/state";
+    fs::create_dir_all(root.join(state)).unwrap();
+    let [report, context, origin, birth] =
+        ["report", "context", "origin", "birth"].map(|name| format!("{state}/{name}"));
+    let mut expected = vec![];
+    for path in [&report, &context, &origin, &birth] {
+        let bytes = [path.as_bytes(), &[0, 255]].concat();
+        fs::write(root.join(path), &bytes).unwrap();
+        expected.push(json!({"path":path,"sha256":hex::encode(Sha256::digest(&bytes))}));
+    }
+    let read = |doc| {
+        policy::prepared_originals(root, &doc).map(|rows| serde_json::to_value(rows).unwrap())
+    };
+    let full = json!({"report_path":report,"check_context":{"path":context},
+        "origin":{"path":origin,"birth_report":birth}});
+    assert_eq!(read(full.clone()).unwrap(), json!(expected));
+    assert_eq!(
+        read(json!({"report_path":report,"origin":{"birth_report":birth}})).unwrap(),
+        json!([expected[0], expected[3]])
+    );
+    assert_eq!(
+        read(json!({"origin":{"path":origin}})).unwrap_err(),
+        "report path"
+    );
+    fs::remove_file(root.join(&context)).unwrap();
+    symlink(root.join(&report), root.join(&context)).unwrap();
+    let first = read(full.clone()).unwrap_err();
+    assert!(first.contains("symlink"), "{first}");
+    fs::remove_file(root.join(&origin)).unwrap();
+    assert_eq!(read(full.clone()).unwrap_err(), first);
+    let mut outside = full;
+    outside["report_path"] = json!("outside");
+    let error = read(outside).unwrap_err();
+    assert_eq!(error, "check artifact must be in .chrono-harness/state/");
+    assert!(root.join(report).is_file());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
+    use chrono_worktree::process::CommandSpec;
+    use serde_json::{Value, json};
+    use std::{env, path::Path, process::Command};
+    let Some(dir) = env::var_os("WORKTREE_NATIVE_HANDOFF_TEST") else {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mock = env!("CARGO_BIN_EXE_mock-publication-git");
+        symlink(mock, root.join("git")).unwrap();
+        fs::copy(mock, root.join("chrono-harness")).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "manifest_and_participation_use_the_observed_root_and_preserve_failures",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", &root)
+            .env("WORKTREE_NATIVE_HANDOFF_TEST", &root)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+            "{child:?}"
+        );
+        return;
+    };
+    let root = Path::new(&dir);
+    let source = root.join("linked");
+    let main = root.join("primary");
+    let common = main.join(".git");
+    let manifest = root.join("manifest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(&common).unwrap();
+    fs::write(&manifest, json!({"paths":[main]}).to_string()).unwrap();
+    let plan = |cwd: &Path, steps: Value| {
+        fs::write(cwd.join("git-plan"), steps.to_string()).unwrap();
+        fs::write(cwd.join("git-trace"), "").unwrap();
+    };
+    let count = |cwd: &Path| {
+        fs::read_to_string(cwd.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let list = [
+        "--no-replace-objects",
+        "worktree",
+        "list",
+        "--porcelain",
+        "-z",
+    ];
+    let lookup = [
+        "--no-replace-objects",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ];
+    let step = |cwd: &Path, args: &[&str], output: String, error: &str| {
+        json!({"call":{"cwd":cwd,"argv":args,"stdin":""},"stdout":output,
+            "stderr":error,"exit":if error.is_empty() {0} else {23}})
+    };
+    let rows = format!("worktree {}\0\0", main.display());
+    for (first, second, expected, reads) in [
+        ("no primary", "", "no primary", 0),
+        ("", "no common", "no common", 1),
+        ("", "", "main_worktree", 2),
+    ] {
+        plan(&source, json!([step(&source, &list, rows.clone(), first)]));
+        plan(
+            &main,
+            json!([
+                step(&main, &lookup, format!("{}\n", common.display()), second),
+                step(&main, &list, rows.clone(), "")
+            ]),
+        );
+        let out = chrono_worktree::run(
+            &[
+                "clean-manifest",
+                "--source",
+                source.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--root",
+                root.to_str().unwrap(),
+            ]
+            .map(String::from),
+        );
+        assert_eq!(out.exit_code, if reads == 2 { 0 } else { 74 }, "{out:?}");
+        let receipt: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(receipt["entries"][0]["reason"], expected);
+        assert_eq!(receipt["removed"], json!([]));
+        assert_eq!((count(&source), count(&main)), (1, reads));
+        assert!(common.is_dir());
+    }
+
+    let config = json!({"runner":{"path":"selected"},"input":"two words"});
+    let request = json!({"mode":"participation","config":config}).to_string();
+    let reply = json!({"operation":"worktree.check","tool":"runner","argv":["check"]});
+    let mut cmd = CommandSpec {
+        program: "selected".into(),
+        args: vec!["check".into()],
+        env: [("HOME".into(), root.to_str().unwrap().into())].into(),
+        timeout_seconds: 10,
+        output_limit_bytes: 1024,
+    };
+    let invocation = |stdout: String, exit| {
+        json!({
+            "call":{"cwd":source,"argv":["check-invocation-v1"],"stdin":request},
+            "stdout":stdout,"stderr":if exit == 0 {""} else {"runner refused\n"},"exit":exit
+        })
+    };
+    plan(
+        root,
+        json!([
+            invocation(reply.to_string(), 0),
+            invocation("null".into(), 0),
+            invocation("invalid".into(), 27),
+            invocation(reply.to_string(), 0)
+        ]),
+    );
+    let query = |cmd: &CommandSpec| policy::participation(&source, &config, cmd);
+    let action = query(&cmd).unwrap().unwrap();
+    assert_eq!(action.operation, "worktree.check");
+    assert_eq!(action.argv, ["check"]);
+    assert!(query(&cmd).unwrap().is_none());
+    assert_eq!(
+        query(&cmd).err().unwrap(),
+        "check-invocation-v1 exited 27: runner refused"
+    );
+    cmd.output_limit_bytes = 16;
+    let failure = query(&cmd).err().unwrap();
+    assert!(failure.contains("stdout bound (16 B)"), "{failure}");
+    assert_eq!(count(root), 4);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reflog_preserves_each_unreachable_tip_and_stops_at_the_first_failure() {
     use policy::preserve_history;
     use std::cell::RefCell;

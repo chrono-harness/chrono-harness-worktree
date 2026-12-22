@@ -833,7 +833,7 @@ pub fn allocation_can_switch(coordinator: bool, path_lease: bool, same_attachmen
 }
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-pub use native::{Policy as AllocationPolicy, head_timestamp};
+pub use native::{Policy as AllocationPolicy, head_timestamp, record_disk, record_disk_for_target};
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
@@ -1776,7 +1776,7 @@ mod native {
 
     // A selected host may supply its recovery instruction for a Git preflight refusal.
     // Recheck an unresolved base using Git's actual fetch and revision diagnostics.
-    // verus-boundary 9d1ac8cdb443c1339e98ba8ef6126c5a8f79bbba1ec44724b690300d6ad38b2d Use preflight for complete Git observations before reporting a refusal and base_route and fetch_target for configured remote fetches.
+    // verus-boundary 76d9021a8c03a7c5398cfdb1f8f44249c010e02b53cdc43d000579b6c3764461 Use preflight for complete Git observations before reporting a refusal and base_route and fetch_target for configured remote fetches.
     fn contributor_base<'a>(
         r: &mut Runner,
         req: &Request<'a>,
@@ -1804,11 +1804,11 @@ mod native {
             });
             let requested = req.root.join(req.requested_path);
             record_disk_for_target(
-                req,
-                policy,
+                &req.root,
+                (&requested, Path::new(req.requested_path)),
+                policy.minimum_available_percent as u8,
+                req.allow_low_disk,
                 report,
-                &requested,
-                Path::new(req.requested_path),
             )?;
             report["contributor_refusal"] = json!(failure.to_string());
             // No allocation was started. The caller still receives its pending advisory.
@@ -1852,7 +1852,7 @@ mod native {
         Ok((oid, reference, fetched))
     }
 
-    // verus-boundary 77501c5fd689ab7ff3e483bc8783422d6ae8f279330a71e20b6e09726513bf97 Supply Git inventory, lease, disk and attachment facts to reservation_state, pool_entry, rank_entry, candidate_at and recover_entries. Use pool_busy, rejection, fresh_route, switch_checkout, new_space and create_directory before the checked preparation and release callbacks.
+    // verus-boundary 5e78655aaeeb2a0faaae946f70596c268a7dc6e9af15d083e4391e812ecb1c71 Supply Git inventory, lease, disk and attachment facts to reservation_state, pool_entry, rank_entry, candidate_at and recover_entries. Use pool_busy, rejection, fresh_route, switch_checkout, new_space and create_directory before the checked preparation and release callbacks.
     fn allocate(
         r: &mut Runner,
         req: &Request,
@@ -2379,7 +2379,13 @@ mod native {
             }
         }
         if report["contributor_started"] == true {
-            record_disk(req, policy, report)?;
+            record_disk(
+                &req.root,
+                &req.target,
+                policy.minimum_available_percent as u8,
+                req.allow_low_disk,
+                report,
+            )?;
         }
         report["event"] = json!("worktree_init");
         report["base_revision"] = json!(base);
@@ -2639,27 +2645,29 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary ed66b79f35c9f5251fd6d4f6bcc4f71ac1ce108485870853daa07bfd3595abd1 Forward the ordinary target as both measured and displayed path to record_disk_for_target.
-    fn record_disk(req: &Request, policy: &Policy, report: &mut Value) -> Result<(), String> {
-        record_disk_for_target(req, policy, report, &req.target, &req.target)
+    // verus-boundary 5e839ce60614f6e193a8a9737a5ea6b9c0780e5f2db903aa47f4d6e719ee4a8a Forward the ordinary target as both measured and displayed path to record_disk_for_target.
+    pub fn record_disk(
+        root: &Path,
+        target: &Path,
+        minimum: u8,
+        allow: bool,
+        report: &mut Value,
+    ) -> Result<(), String> {
+        record_disk_for_target(root, (target, target), minimum, allow, report)
     }
 
-    // verus-boundary 56d51003ed98154a0fac033bd65b73f342956fda6deae35c864258e64ea5de91 Supply root and target disk observations to disk_events and store the completed JSON pair.
-    fn record_disk_for_target(
-        req: &Request,
-        policy: &Policy,
+    // verus-boundary 9f9ea84493baa93ef74b53380b207de88863dada91a3769c36ffa5e50a793362 Supply root and target disk observations to disk_events and store the completed JSON pair.
+    pub fn record_disk_for_target(
+        root: &Path,
+        target: (&Path, &Path),
+        minimum: u8,
+        allow: bool,
         report: &mut Value,
-        target: &Path,
-        displayed: &Path,
     ) -> Result<(), String> {
-        let events = crate::verified_lifecycle::disk_events(req.allow_low_disk, |second| {
-            let (path, label) = if second {
-                (target, displayed)
-            } else {
-                (req.root.as_path(), req.root.as_path())
-            };
-            let (_, mut sample) = sample_disk(path, policy.minimum_available_percent as u8, true)
-                .map_err(|(_, message)| message)?;
+        let events = crate::verified_lifecycle::disk_events(allow, |second| {
+            let (path, label) = crate::verified_lifecycle::disk_subject(second, root, target);
+            let (_, mut sample) =
+                sample_disk(path, minimum, true).map_err(|(_, message)| message)?;
             sample["event"] = json!("worktree_disk");
             sample["path"] = json!(label);
             Ok(sample)
@@ -2670,7 +2678,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 508c6671438de2acd7de7d62de9048ede0696b478bde534fb560f5a1b3969de1 Supply the requested path and disk result to contributor_refusal and publish the native report field.
+    // verus-boundary 0e56074e9f295a3b10ca105c2a887acd3a3f029299f3d989e0b8888ec4704fa6 Supply the requested path and disk result to contributor_refusal and publish the native report field.
     fn refuse_contributor(
         req: &Request,
         policy: &Policy,
@@ -2680,11 +2688,11 @@ mod native {
         report["contributor_started"] = json!(true);
         let requested = req.root.join(req.requested_path);
         let recorded = record_disk_for_target(
-            req,
-            policy,
+            &req.root,
+            (&requested, Path::new(req.requested_path)),
+            policy.minimum_available_percent as u8,
+            req.allow_low_disk,
             report,
-            &requested,
-            Path::new(req.requested_path),
         );
         crate::verified_lifecycle::contributor_refusal(recorded, reason, |r| {
             report["contributor_refusal"] = json!(r)
