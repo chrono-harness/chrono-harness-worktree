@@ -136,6 +136,19 @@ fn main() {
             std::io::stderr().write_all(&[0xff, 0xfe]).unwrap();
             std::process::exit(7);
         }
+        Some("sentinel-payload") => {
+            use std::os::fd::BorrowedFd;
+            let list = env::var("CHRONO_PROCESS_FDS").unwrap();
+            let fd: i32 = list.rsplit(',').next().unwrap().parse().unwrap();
+            assert!(fd >= 202 && fd != 255);
+            // The harness appends the open lineage socket last and keeps it
+            // inherited across exec. This mock never closes that descriptor.
+            let socket = unsafe { BorrowedFd::borrow_raw(fd) };
+            assert_eq!(
+                rustix::net::send(socket, b"x", rustix::net::SendFlags::empty()).unwrap(),
+                1
+            );
+        }
         Some("burst") => {
             std::io::stdout().write_all(&[0xab; 4096]).unwrap();
         }

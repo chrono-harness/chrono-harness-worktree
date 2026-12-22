@@ -9806,6 +9806,41 @@ fn descriptor_copies_avoid_stdio_and_the_reserved_shell_number() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn inherited_list_stops_at_first_invalid_field_before_probing_scopes() {
+    let invalid = "invalid ownership descriptor";
+    let rejected = "invalid or duplicate ownership descriptor";
+    for (text, fields, expected) in [
+        ("9,3,255", 3, Ok(vec![9, 3, 255])),
+        ("3,3,x", 2, Err(rejected)),
+        ("3,,3", 2, Err(invalid)),
+        ("2,x", 1, Err(rejected)),
+        ("", 1, Err(invalid)),
+    ] {
+        let mut count = 0;
+        let mut items = text.split(',');
+        let result = policy::inherited_descriptors(&mut policy::NativeAttempts(|()| {
+            items.next().map(|field| {
+                count += 1;
+                field.parse().ok()
+            })
+        }));
+        assert_eq!(count, fields);
+        assert_eq!(result, expected.map_err(str::to_owned));
+    }
+    for found in [Ok(true), Err("metadata".to_owned())] {
+        assert_eq!(
+            policy::search_scopes(found.clone(), || panic!("probed local scope")),
+            found
+        );
+    }
+    let local = policy::search_scopes(Ok(false), || Ok(true));
+    assert!(
+        policy::machine_lock(local, || -> Result<(), String> { panic!("nested lock") }).is_err()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn child_flags_hide_every_original_before_exposing_copies_and_stop_on_error() {
     use std::cell::RefCell;
     for fail in [0, 1, 2, 3, 4, 5] {

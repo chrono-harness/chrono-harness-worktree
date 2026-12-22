@@ -98,25 +98,19 @@ impl Drop for Scope {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 429734b42c67f9a401d9ddef0a5920007f9700a486ef3853a21810a52ad2792a Supply native environment decoding, comma splitting and i32 parsing to descriptor_environment and insert_descriptor.
+// verus-boundary 5f82862e429bcf67de2527959984f79b40c97840d8072f5cbe589a892aa9cc14 Supply environment decoding and one split field at a time to descriptor_environment and inherited_descriptors.
 fn inherited() -> Result<Vec<RawFd>, String> {
     let value = std::env::var_os(ENV);
     let Some(text) = policy::descriptor_environment(value.as_ref().map(|s| s.to_str()))? else {
         return Ok(vec![]);
     };
-    let mut seen = descriptor_set();
-    text.split(',')
-        .map(|item| {
-            let fd: RawFd = item.parse().map_err(|_| "invalid ownership descriptor")?;
-            if !insert_descriptor(&mut seen, fd) {
-                return Err("invalid or duplicate ownership descriptor".into());
-            }
-            Ok(fd)
-        })
-        .collect()
+    let mut fields = text.split(',');
+    policy::inherited_descriptors(&mut crate::NativeAttempts(|()| {
+        fields.next().map(|item| item.parse().ok())
+    }))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d15dbeb7187a89dd22bb7960043fa1b85abbd427853d13325945536d78b7c5e6 Supply duplicated OS metadata, inherited and scoped handles to carried_directory and directory_identity.
+// verus-boundary 41f4b528237f31a8d6b8b39240f1d793c3b8c7e9217776d4f4b07e9b2ce65cbc Supply duplicated OS metadata, inherited and scoped handles to carried_directory and directory_identity.
 pub(crate) fn carries_directory(path: &std::path::Path) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -135,28 +129,28 @@ pub(crate) fn carries_directory(path: &std::path::Path) -> Result<bool, String> 
                 target.ino(),
             ))
         };
-        if policy::carried_directory(inherited.len(), |i| inspect(inherited[i]))? {
-            return Ok(true);
-        }
-        policy::carried_directory(scopes.len(), |i| {
-            let local = &scopes[i].1;
-            policy::carried_directory(local.len(), |j| inspect(local[j].as_raw_fd()))
+        let found = policy::carried_directory(inherited.len(), |i| inspect(inherited[i]));
+        policy::search_scopes(found, || {
+            policy::carried_directory(scopes.len(), |i| {
+                let local = &scopes[i].1;
+                policy::carried_directory(local.len(), |j| inspect(local[j].as_raw_fd()))
+            })
         })
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2e3ef791e1fb3b2eb3ee3795677b5da6f9f6f60af94fc02c431ec495a4f6fe65 Supply native Command environment, scope handles and pre_exec fcntl operations to gather_descriptors, forward_carrier and child_flags.
+// verus-boundary d19662db6ac9545c30e8ae47e1093b6c6d55c621680cf45c4fcbb6c7733b6a1e Supply native Command environment, scope handles and pre_exec fcntl operations to gather_descriptors, forward_carrier and child_flags.
 pub(crate) fn forward_command(
     command: &mut Command,
     extra: &[BorrowedFd<'_>],
 ) -> Result<Option<String>, String> {
     policy::unbound_descriptors(command.get_envs().any(|(key, _)| key == ENV))?;
     let old = inherited()?;
-    let inherited = old
-        .iter()
-        .copied()
-        .map(owned_copy)
-        .collect::<io::Result<Vec<_>>>();
+    let inherited =
+        policy::replay_entries(Vec::with_capacity(old.len()), old.len(), |mut out, i| {
+            out.push(owned_copy(old[i])?);
+            Ok::<_, io::Error>(out)
+        });
     let copies = policy::gather_descriptors(
         inherited,
         |mut copies| {
