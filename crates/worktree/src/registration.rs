@@ -134,7 +134,7 @@ pub struct Registered {
 #[cfg(not(verus_keep_ghost))]
 impl crate::Config {
     /// Bind the registration query and its declared nested runner search path.
-    // verus-boundary 59f5e70072125efb3834442cb844a1bf9d057291c5c02be984f950ff7cca89db Resolve registration_program with the declared native PATH and build the worktree-inputs-v1 command.
+    // verus-boundary aaf3f0fa76a7ff69198a4f36cc06b6e0546baa325d1875351841fd496d06c3f7 Resolve registration_program with the declared native PATH and build the worktree-inputs-v1 command.
     pub fn registration_command(
         &self,
         root: &Path,
@@ -146,17 +146,14 @@ impl crate::Config {
             policy::registration_program(self.registration_program.as_deref()),
             path.map(String::as_str),
         )?;
-        let mut env = BTreeMap::new();
-        if let Some(path) = path {
-            env.insert("PATH".into(), path.clone());
-        }
         Ok(CommandSpec {
-            program: executable
-                .to_str()
-                .ok_or("registration path is not UTF-8")?
-                .into(),
+            program: crate::facts::required_field(
+                executable.to_str(),
+                "registration path is not UTF-8",
+            )?
+            .into(),
             args: vec!["worktree-inputs-v1".into()],
-            env,
+            env: policy::registration_environment(path).into_iter().collect(),
             timeout_seconds: self.timeout_seconds,
             output_limit_bytes: self.output_limit_bytes,
         })
@@ -165,8 +162,8 @@ impl crate::Config {
 
 #[cfg(not(verus_keep_ghost))]
 impl Client {
-    // verus-boundary b20ca9b8d4f0d9a051c1bafc1dfb54af003136500d081452bce55fb52d402ebb Supply schema, program presence and the native executable identity lookup to bind_registration.
-    pub(crate) fn bind(
+    // verus-boundary 88d00949c414099301be349145b6a17022a1ce890d490a79fdca4138dab4fb76 Supply schema, program presence and the native executable identity lookup to bind_registration.
+    pub fn bind(
         root: &Path,
         config: &crate::Config,
         host_environment: &BTreeMap<String, String>,
@@ -186,44 +183,60 @@ impl Client {
         )
     }
 
-    // verus-boundary 288e94b8f2cbf8804e3a350f70f7b3226b690e289588e284bdabf83e9b33594e Supply JSON rows, component splitting and relative path observations to recover_entries, artifact_directory and register_directory.
+    // verus-boundary dada2f3971af82d63b3727cf2bccb2934eb975fa978d7c31e8e10574a6640739 Supply JSON rows, component splitting and relative path observations to recover_entries, artifact_directory and register_directory.
     fn standalone_artifacts(config: &Value) -> Result<Vec<&str>, String> {
-        let rows = config["artifacts"]
-            .as_array()
-            .ok_or("missing worktree artifact registrations")?;
+        let rows = crate::facts::required_field(
+            config["artifacts"].as_array(),
+            "missing worktree artifact registrations",
+        )?;
         let mut result = Vec::new();
         policy::recover_entries(&mut result, rows.len(), |result, i| {
             let row = &rows[i];
             let (prefix, physical) =
                 policy::artifact_directory(row["path"].as_str(), |s| s.strip_suffix('/'))?;
+            let parts = physical.split('/');
+            let count = parts.clone().count();
             policy::register_directory(
                 result,
                 prefix,
                 crate::document::relative_path(physical),
                 row["tracked"].as_bool(),
-                physical.split('/').all(policy::artifact_component),
+                policy::recover_entries(parts, count, |mut parts, _| {
+                    let part = parts.next().ok_or(())?;
+                    policy::require_match(policy::artifact_component(part), ())?;
+                    Ok::<_, ()>(parts)
+                })
+                .is_ok(),
             )?;
             Ok::<_, String>(result)
         })?;
         Ok(result)
     }
 
-    // verus-boundary 9f9f8f6f4214db02db5127817fef12e28473c08e997f1f043ee0f2ce6af2ded9 Supply the FILEMAP registration, local validation and native query to registration_route and custody_path.
-    pub(crate) fn custody(&self, config: &Value) -> Result<String, String> {
-        let expected = config["registries"]["filemap"]
-            .as_str()
-            .ok_or("worktree custody FILEMAP path missing")?;
-        crate::document::relative_path(expected)?;
-        policy::registration_route(
-            self.registered(),
-            || Self::standalone_artifacts(config).map(|_| ()),
-            |registered| {
-                let result: Value =
-                    registered.query(&json!({"operation":"custody-config","config":config}))?;
-                policy::custody_path(expected, result["filemap_path"].as_str())
+    // verus-boundary 398196b08cd82e21b0e91954fe407a4a3c391bd70341020a7a94c9f45074e819 Supply path observations, registration_route, fixed blob read and JSON decode to custody_document.
+    pub fn custody(
+        &self,
+        config: &Value,
+        read: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Value, String> {
+        policy::custody_document(
+            config["registries"]["filemap"].as_str(),
+            crate::document::relative_path,
+            |expected| {
+                policy::registration_route(
+                    self.registered(),
+                    || Self::standalone_artifacts(config).map(|_| ()),
+                    |registered| {
+                        let result: Value = registered
+                            .query(&json!({"operation":"custody-config","config":config}))?;
+                        policy::custody_path(expected, result["filemap_path"].as_str())
+                    },
+                )
             },
-        )?;
-        Ok(expected.to_owned())
+            read,
+            |bytes| decode(&bytes),
+            |document| self.custody_filemap(document),
+        )
     }
 
     // verus-boundary 99a7136b78c171bbec977b712b2f13b8d90dd7259eea1bf6fec719908e93f434 Supply the FILEMAP document, native query and JSON validity field to registration_route and custody_reply.
@@ -239,22 +252,22 @@ impl Client {
         )
     }
 
-    // verus-boundary 660d09a49d3466d31d5ceb3480dc37f7fc14598af77b66728881e943739d9e4f Project each FILEMAP JSON path for relative_path in the recover_entries traversal.
+    // verus-boundary ca62c1fdd6a48b48660c69e8952f0a77ef34994741737dceb6180b60f1a30163 Project each FILEMAP JSON path for relative_path in the recover_entries traversal.
     fn file_paths(filemap: &Value) -> Result<(), String> {
-        let rows = filemap["files"]
-            .as_array()
-            .ok_or("missing worktree file registrations")?;
+        let rows = crate::facts::required_field(
+            filemap["files"].as_array(),
+            "missing worktree file registrations",
+        )?;
         policy::recover_entries((), rows.len(), |(), i| {
-            crate::document::relative_path(
-                rows[i]["path"]
-                    .as_str()
-                    .ok_or("worktree registration path")?,
-            )
+            crate::document::relative_path(crate::facts::required_field(
+                rows[i]["path"].as_str(),
+                "worktree registration path",
+            )?)
         })
     }
 
-    // verus-boundary d0f4cea4840c34a94b6f6000cecbed55ab9c14487ab075032449a054416f342b Supply the native registration query or local starts_with operation to registration_route and standalone_paths.
-    pub(crate) fn nonartifact_paths(
+    // verus-boundary 441508e29af99ad854b4f887d0e01121cd1f572e60404a6ee29962e985db5264 Supply the native registration query or local starts_with operation to registration_route and standalone_paths.
+    pub fn nonartifact_paths(
         &self,
         config: &Value,
         paths: &[String],
@@ -338,11 +351,8 @@ pub fn registered_snapshot_request(
 
 #[cfg(not(verus_keep_ghost))]
 impl Registered {
-    // verus-boundary b56a1603ec5f2e71a2e10ef5a5acd25ba627266bf447b43996448ee3efd96d3b Serialize the native request, enforce registration_bound and supply captured bytes and diagnostics to command_response.
-    pub(crate) fn query<T: serde::de::DeserializeOwned>(
-        &self,
-        request: &Value,
-    ) -> Result<T, String> {
+    // verus-boundary aa84ad9569b4d3500d9d7058dc05a864812f025c6e5f40e0300a032fc061c42c Serialize the native request, enforce registration_bound and supply captured bytes and diagnostics to command_response.
+    pub fn query<T: serde::de::DeserializeOwned>(&self, request: &Value) -> Result<T, String> {
         let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         // A resolved reservation can repeat its declaration for many tracked files.
         // The host response budget covers expansion beyond the original request.

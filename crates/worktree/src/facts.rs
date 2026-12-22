@@ -274,7 +274,7 @@ fn tree_entry<F:FnOnce()->bool>(oid:&str, insert:F) -> (out:Result<(),String>)
     match unique_entry(insert(),"duplicate Git tree path") {Ok(())=>Ok(()),Err(e)=>Err(e.to_string())}
 }
 
-fn required_field<T>(value:Option<T>, missing:&'static str) -> (out:Result<T,&'static str>)
+pub(crate) fn required_field<T>(value:Option<T>, missing:&'static str) -> (out:Result<T,&'static str>)
     ensures out==match value { Some(v)=>Ok::<T,&str>(v), None=>Err::<T,&str>(missing) },
 {
     match value { Some(v)=>Ok(v), None=>Err(missing) }
