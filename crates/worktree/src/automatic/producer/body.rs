@@ -104,6 +104,31 @@ pub fn regular_input<T,F:FnOnce()->Result<T,String>>(regular:bool,error:&'static
     read()
 }
 
+/// Never pair a digest with a byte count from a different observation.
+fn measured_input(length:u64, read:Result<(String,u64),String>) -> (out:Result<(String,u64),String>)
+    ensures match read {
+        Err(e) => out == Err::<(String,u64),String>(e),
+        Ok(pair) => if pair.1 == length { out == Ok::<(String,u64),String>(pair) }
+            else { out.is_err() && out->Err_0@ == "copied fixture input length changed; preserve it"@ },
+    },
+{
+    let pair = read?;
+    if pair.1 != length { return Err("copied fixture input length changed; preserve it".to_string()); }
+    Ok(pair)
+}
+
+/// Both an existing original and the winner of a publication race need verification.
+fn retained_original<T,P,V>(exists:bool, publish:P, verify:V) -> (out:Result<T,String>)
+    where P:FnOnce()->Result<(),String>, V:FnOnce()->Result<T,String>,
+    requires !exists ==> publish.requires(()), verify.requires(()),
+    ensures if exists { verify.ensures((),out) }
+        else { (out.is_err() && publish.ensures((),Err(out->Err_0))) ||
+            (publish.ensures((),Ok(())) && verify.ensures((),out)) },
+{
+    if !exists { publish()?; }
+    verify()
+}
+
 pub fn check_original<F:FnOnce()->Result<bool,String>>(first:Result<bool,String>, second:F,
     message:&'static str) -> (out:Result<(),String>)
     requires second.requires(()),
@@ -301,55 +326,77 @@ fn nested_released(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d81d64551d0907e4ad9f69b2c3fef76544890fb925cce65a148db8dadbdea7f6 Use regular_input before reading the digest and length of native file bytes.
+// verus-boundary 969198db79b15a029e87543dffa02e2e05998fe2eae185018cf641f1954288b1 Delegate rechecks to the same copy input reader without an observation hook.
 fn input(path: &Path) -> Result<(String, u64), String> {
+    input_observed(path, || {})
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 71ca37e85879ad9a07a715f4b1b749f68b07eb7f777a5ab935c67a94fc45fa08 Pass lstat and a non-following open to observed_file_identity. measured_input checks the stream length.
+fn input_observed(path: &Path, observed: impl FnOnce()) -> Result<(String, u64), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    observed();
     regular_input(
         m.is_file(),
         "copied fixture input must be a regular file; preserve it",
         || {
-            let (digest, _) = crate::document::file_identity(path)?;
-            Ok((digest, m.len()))
+            let read = crate::document::observed_file_identity(path, &m, || {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+            });
+            measured_input(m.len(), read)
         },
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c2e89373daf3e032583af8bd358d3ee84e901f8aa98254d3875931e390ca2a50 Use check_original and publish_original for source, temporary file, no-clobber publication and winner recheck.
+// verus-boundary fcda40c89a5cffbd269f9a7792d2322b8b43b92b994263c3b749a46941e2fe4e Supply retained_original with native staging, no-clobber publication and winner rechecks through check_original and publish_original.
 fn original(
     directory: &Path,
     source: &Path,
     observer: &mut impl FnMut(&str),
 ) -> Result<(String, String, u64, String), String> {
-    let (digest, length) = input(source)?;
+    let (digest, length) = input_observed(source, || observer("copy-source-metadata"))?;
     let name = format!("body-inputs/{digest}.bin");
     let path = no_symlink_parents(directory, &name)?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    if !path.exists() {
-        let temporary =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::copy(source, temporary.path()).map_err(|e| e.to_string())?;
-        check_original(
-            input(source).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
-            || input(temporary.path()).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
-            "copied input changed during original custody transfer",
-        )?;
-        temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-        observer("copy-original-publish");
-        // A concurrent publication is accepted only after verifying its actual bytes below.
-        publish_original(
-            temporary
-                .persist_noclobber(&path)
-                .map(drop)
-                .map_err(|e| (e.error.kind() == std::io::ErrorKind::AlreadyExists, e)),
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let identity = fingerprint(&path)?;
-    check_original(
-        input(&path).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
-        || Ok(fingerprint(&path)? == identity),
-        "retained copied-input original differs; preserve bodies",
+    let identity = retained_original(
+        path.exists(),
+        || {
+            let temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+                .map_err(|e| e.to_string())?;
+            fs::copy(source, temporary.path()).map_err(|e| e.to_string())?;
+            check_original(
+                input(source).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
+                || {
+                    input(temporary.path())
+                        .map(|(d, n)| copied_content_matches(&d, n, &digest, length))
+                },
+                "copied input changed during original custody transfer",
+            )?;
+            temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+            observer("copy-original-publish");
+            // A concurrent publication is accepted only after verifying its actual bytes below.
+            publish_original(
+                temporary
+                    .persist_noclobber(&path)
+                    .map(drop)
+                    .map_err(|e| (e.error.kind() == std::io::ErrorKind::AlreadyExists, e)),
+            )
+            .map_err(|e| e.to_string())
+        },
+        || {
+            let identity = fingerprint(&path)?;
+            check_original(
+                input(&path).map(|(d, n)| copied_content_matches(&d, n, &digest, length)),
+                || Ok(fingerprint(&path)? == identity),
+                "retained copied-input original differs; preserve bodies",
+            )?;
+            Ok(identity)
+        },
     )?;
     Ok((name, digest, length, identity))
 }
