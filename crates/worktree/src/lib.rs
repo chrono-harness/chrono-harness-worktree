@@ -703,13 +703,20 @@ pub struct Config {
     pub immutable_input_limits: BTreeMap<String, usize>,
     pub report_directory: String,
 }
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
-pub(crate) struct AgentIdentity {
-    id: String,
-    environment: String,
+mod identity {
+    #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AgentIdentity {
+        pub(super) id: String,
+        pub(super) environment: String,
+    }
 }
+#[cfg(all(not(verus_keep_ghost), not(feature = "producer-birth-test")))]
+pub(crate) use identity::AgentIdentity;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use identity::AgentIdentity;
 #[cfg(not(verus_keep_ghost))]
 impl AgentIdentity {
     // verus-boundary ed4b01534688cc24e9bcd5366fe8bee11db89d898fb270f0d2c0001b32df3933 Borrow the serialized identity strings as UTF-8 bytes for agent_record.
@@ -719,30 +726,29 @@ impl AgentIdentity {
             self.environment.as_bytes(),
         )
     }
-    // verus-boundary 6db879ef5c476cc11fabf0f84161f8d966dbc9767bbb2d25aca6d0998753cbc7 Read the environment variable selected by agent_input and serialize agent_identifier acceptance or unknown reasons.
-    fn context(config: &Config) -> serde_json::Value {
+    // verus-boundary 6ca2811b4c9445b459913c0eb5eda1d0358eee7b9d54c3c3c1b94cae8980ea5c Supply native environment reads to observe_agent and serialize its known or unknown result.
+    pub fn context(config: &Config) -> serde_json::Value {
         use serde_json::json;
-        use verified_attention::agent_pending::{AgentInput, agent_input};
-        let name = match agent_input(config.agent_identity_env.as_deref()) {
-            AgentInput::Unconfigured => {
-                return json!({"status":"unknown","reason":"agent identity input is not configured"});
+        use verified_attention::agent_pending::{AgentContext, observe_agent};
+        match observe_agent(config.agent_identity_env.as_deref(), |name| {
+            std::env::var(name).ok()
+        }) {
+            AgentContext::Unconfigured => {
+                json!({"status":"unknown","reason":"agent identity input is not configured"})
             }
-            AgentInput::InvalidName => {
-                return json!({"status":"unknown","reason":"configured agent environment name is invalid"});
+            AgentContext::InvalidName => {
+                json!({"status":"unknown","reason":"configured agent environment name is invalid"})
             }
-            AgentInput::Read(name) => name,
-        };
-        match std::env::var(name) {
-            Ok(id) if verified_attention::agent_pending::agent_identifier(id.as_bytes()) => {
+            AgentContext::Known(name, id) => {
                 json!({"status":"known","identity":Self {id,environment:name.to_owned()}})
             }
-            _ => {
+            AgentContext::Unavailable(name) => {
                 json!({"status":"unknown","reason":"configured agent identity is missing or invalid","environment":name})
             }
         }
     }
-    // verus-boundary 17b4d06abb19c02a14870cf8825605e8420a083739f2b487a1e409c12b2f1158 Decode JSON only on request from reported_agent and return the record with its agent_record verdict.
-    pub(crate) fn from_report(report: &serde_json::Value) -> Result<Option<Self>, String> {
+    // verus-boundary 3e8bf53497d260f910f19449738e78a230b87a47fdab376e778e87b8ef563fde Decode JSON only on request from reported_agent and return the record with its agent_record verdict.
+    pub fn from_report(report: &serde_json::Value) -> Result<Option<Self>, String> {
         verified_attention::agent_pending::reported_agent(
             report["agent"]["status"].as_str(),
             || {
