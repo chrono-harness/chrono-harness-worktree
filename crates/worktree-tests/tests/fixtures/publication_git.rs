@@ -44,7 +44,29 @@ fn main() -> ExitCode {
     let step = plan
         .get(next)
         .unwrap_or_else(|| panic!("unexpected Git call {call}"));
+    // Each capture case has its own root. Bind only the random leaf, leaving
+    // the cwd, remaining paths and command arguments under exact comparison.
+    let expanded: Value;
+    let step = if let Some(parent) = step["capture_workspace"].as_str() {
+        let mut entries = fs::read_dir(parent).unwrap();
+        let leaf = entries.next().unwrap().unwrap().file_name();
+        assert!(entries.next().is_none());
+        let leaf = leaf.to_str().unwrap();
+        assert!(leaf.starts_with("capture-"));
+        expanded = serde_json::from_str(&step.to_string().replace("$STAGE", leaf)).unwrap();
+        &expanded
+    } else {
+        step
+    };
     assert_eq!(call, step["call"], "Git call {}", next + 1);
+    if let Some(expected) = step["environment"].as_object() {
+        for (key, value) in expected {
+            assert_eq!(env::var(key).ok().as_deref(), value.as_str(), "{key}");
+        }
+    }
+    if let Some(dir) = step["mkdir"].as_str() {
+        fs::create_dir_all(dir).unwrap();
+    }
     if let Some(expected) = step["pathspec_controls"].as_str() {
         for key in [
             "GIT_LITERAL_PATHSPECS",
