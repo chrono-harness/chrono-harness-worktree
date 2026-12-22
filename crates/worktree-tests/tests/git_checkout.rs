@@ -6198,6 +6198,267 @@ fn local_admission_and_prepared_original_fallback_are_fail_closed() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn standalone_filemap_keeps_the_selected_document_and_first_validation_error() {
+    use std::cell::RefCell;
+    for (stop, expected) in [
+        ("config", Err("missing worktree host configuration")),
+        ("path", Err("missing worktree filemap")),
+        ("map", Err("missing worktree filemap document")),
+        ("files", Err("bad files")),
+        ("artifacts", Err("bad artifacts")),
+        ("ok", Ok(2)),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let result = policy::standalone_filemap(
+            (stop != "config").then_some(1),
+            |config| {
+                assert_eq!(config, 1);
+                calls.borrow_mut().push("path");
+                (stop != "path").then_some("selected")
+            },
+            |name| {
+                assert_eq!(name, "selected");
+                calls.borrow_mut().push("map");
+                (stop != "map").then_some(2)
+            },
+            |map| {
+                assert_eq!(map, 2);
+                calls.borrow_mut().push("files");
+                if stop == "files" {
+                    Err("bad files".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |config| {
+                assert_eq!(config, 1);
+                calls.borrow_mut().push("artifacts");
+                if stop == "artifacts" {
+                    Err("bad artifacts".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, expected.map_err(String::from));
+        let steps = ["path", "map", "files", "artifacts"];
+        let count = match stop {
+            "config" => 0,
+            "path" => 1,
+            "map" => 2,
+            "files" => 3,
+            _ => 4,
+        };
+        assert_eq!(calls.into_inner(), steps[..count]);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_registry_rejects_first_role_document_or_local_path_error() {
+    if run_lease_test_in_child("fixed_registry_rejects_first_role_document_or_local_path_error") {
+        return;
+    }
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let entry = "config";
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,
+        "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":"reports/"});
+    let show = |head: &str, path: &str, stdout: &str| {
+        json!({"call":{"cwd":root,
+        "argv":["--no-replace-objects","show",format!("{head}:{path}")],"stdin":""},"stdout":stdout,"exit":0})
+    };
+    let mut plan = vec![json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},
+        "stdout":"git version 2.49.0\n","exit":0})];
+    let cases = [
+        ("a", "missing judges registry"),
+        ("b", "invalid relative path: \"../bad\""),
+        ("c", "first: expected value"),
+        ("d", "map: expected value"),
+        ("e", "invalid relative path: \"../file\""),
+        ("f", "missing worktree artifact registrations"),
+    ];
+    for (id, _) in cases {
+        let head = id.repeat(40);
+        let registries = match id {
+            "a" => json!({}),
+            "b" => json!({"judges":"../bad"}),
+            _ => json!({"judges":entry,"projects":"first","filemap":"map","workflow":"map"}),
+        };
+        plan.push(show(
+            &head,
+            entry,
+            &json!({"schema_version":5,"registries":registries}).to_string(),
+        ));
+        if !matches!(id, "a" | "b") {
+            plan.push(show(&head, "first", if id == "c" { "?" } else { "{}" }));
+            plan.push(show(
+                &head,
+                "map",
+                match id {
+                    "e" => r#"{"files":[{"path":"../file"},{}]}"#,
+                    "f" => r#"{"files":[]}"#,
+                    _ => "!",
+                },
+            ));
+        }
+    }
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let report = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "inspect",
+        "observed",
+        |runner, _, _| {
+            for (id, expected) in cases {
+                let error = policy::registrations(runner, &root, &id.repeat(40), entry)
+                    .err()
+                    .unwrap();
+                assert!(error.starts_with(expected), "{id}: {error}");
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(report["status"], "observed", "{report}");
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_snapshot_retries_failed_tree_and_queries_only_new_siblings() {
+    if run_lease_test_in_child("fixed_snapshot_retries_failed_tree_and_queries_only_new_siblings") {
+        return;
+    }
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let entry = "filemap.entry.json";
+    let projects = "filemap.projects.json";
+    let extra = "filemap.sibling.json";
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,
+        "remote":"origin","git":{"program":git},"registration_program":git,
+        "environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":"reports/"});
+    let config = json!({"schema_version":5,"registries":{
+        "judges":entry,"projects":projects,"filemap":"map","workflow":"map"}});
+    let files = json!({"reserved_files":[],"files":[]});
+    let effective = json!({"files":[{"path":"expanded"}]});
+    let head = "a".repeat(64);
+    let step = |argv: &[&str], stdin: &str, stdout: &str| {
+        json!({
+        "call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0})
+    };
+    let tree_args = [
+        "--no-replace-objects",
+        "ls-tree",
+        "-rz",
+        "--full-tree",
+        &head,
+    ];
+    let mut failed = step(&tree_args, "", "");
+    failed["exit"] = json!(128);
+    failed["stderr"] = json!("tree unavailable");
+    let tree = format!(
+        "100755 blob {head}\t{extra}\x00100644 blob {head}\t{projects}\x00100644 blob {head}\t{entry}\0"
+    );
+    let documents =
+        json!({(entry):config,(projects):{"projects":[]},"map":files,(extra):{"sibling":true}});
+    let mut headers = String::new();
+    let mut ids = String::new();
+    let mut frames = String::new();
+    for name in [projects, "map", extra] {
+        let bytes = documents[name].to_string();
+        let oid = hex::encode(Sha256::digest(format!("blob {}\0{bytes}", bytes.len())));
+        let header = format!("{oid} blob {}\n", bytes.len());
+        headers.push_str(&header);
+        ids.push_str(&format!("{oid}\n"));
+        frames.push_str(&format!("{header}{bytes}\n"));
+    }
+    let request = step(
+        &["worktree-inputs-v1"],
+        &json!({"operation":"snapshot","entry":entry,"documents":documents,
+            "tree":{(entry):"100644",(projects):"100644",(extra):"100755"}})
+        .to_string(),
+        &json!({"effective_config":entry,"filemap":effective}).to_string(),
+    );
+    let plan = [
+        step(&["--version"], "", "git version 2.49.0\n"),
+        step(
+            &["--no-replace-objects", "show", &format!("{head}:{entry}")],
+            "",
+            &config.to_string(),
+        ),
+        failed,
+        step(&tree_args, "", &tree),
+        step(
+            &["--no-replace-objects", "cat-file", "--batch-check"],
+            &format!("{head}:{projects}\n{head}:map\n{head}:{extra}\n"),
+            &headers,
+        ),
+        step(
+            &["--no-replace-objects", "cat-file", "--batch"],
+            &ids,
+            &frames,
+        ),
+        request.clone(),
+        request,
+    ];
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let report = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "inspect",
+        "observed",
+        |runner, _, _| {
+            assert_eq!(
+                policy::registrations(runner, &root, &head, entry)
+                    .err()
+                    .unwrap(),
+                "Git ls-tree exited 128: tree unavailable"
+            );
+            for _ in 0..2 {
+                let (snapshot, digest) = policy::registrations(runner, &root, &head, entry)?;
+                assert_eq!(digest, policy::digest(&documents)?);
+                assert_eq!(snapshot.config(), &config);
+                assert_eq!(snapshot.projects(), &documents[projects]);
+                assert_eq!(snapshot.workflow(), &files);
+                assert_eq!(snapshot.filemap(), &effective);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(report["status"], "observed", "{report}");
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     if run_lease_test_in_child(
         "fixed_registration_uses_the_selected_documents_and_the_effective_filemap",

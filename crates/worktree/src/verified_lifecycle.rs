@@ -3261,6 +3261,34 @@ pub fn registration_route<R,T,L,Q>(registered: Option<R>, local: L, query: Q)
     match registered { Some(r) => query(r), None => local() }
 }
 
+/// Standalone mode keeps the selected FILEMAP, but only after its paths and
+/// the configuration's artifacts pass, in that order.
+pub fn standalone_filemap<'a,D:Copy,P,L,F,A>(config:Option<D>,path:P,lookup:L,files:F,artifacts:A)
+    -> (out:Result<D,String>)
+    where P:FnOnce(D)->Option<&'a str>, L:FnOnce(&'a str)->Option<D>,
+        F:FnOnce(D)->Result<(),String>, A:FnOnce(D)->Result<(),String>,
+    requires forall|d:D| path.requires((d,)) && files.requires((d,)) && artifacts.requires((d,)),
+        forall|p:&'a str| lookup.requires((p,)),
+    ensures match config {
+        None=>out.is_err() && out->Err_0@=="missing worktree host configuration"@,
+        Some(c)=>(path.ensures((c,),None) && out.is_err() && out->Err_0@=="missing worktree filemap"@) ||
+            exists|p:&'a str| #[trigger] path.ensures((c,),Some(p)) && (
+                (lookup.ensures((p,),None) && out.is_err() && out->Err_0@=="missing worktree filemap document"@) ||
+                exists|m:D| #[trigger] lookup.ensures((p,),Some(m)) && match out {
+                    Ok(v)=>v==m && files.ensures((m,),Ok(())) && artifacts.ensures((c,),Ok(())),
+                    Err(e)=>files.ensures((m,),Err(e)) ||
+                        (files.ensures((m,),Ok(())) && artifacts.ensures((c,),Err(e))),
+                }),
+    },
+{
+    let Some(c)=config else {return Err("missing worktree host configuration".to_string());};
+    let Some(p)=path(c) else {return Err("missing worktree filemap".to_string());};
+    let Some(m)=lookup(p) else {return Err("missing worktree filemap document".to_string());};
+    files(m)?;
+    artifacts(c)?;
+    Ok(m)
+}
+
 /// Only the filemap named by the selected configuration can request modes.
 pub fn snapshot_reserved<'a,D,T,F,P,M>(selected:&'a str, document:F, filemap:P, marker:M)
     -> (reserved:bool)

@@ -374,7 +374,7 @@ pub type Registrations = RegistryInputs<Arc<Client>, Value>;
 
 #[cfg(not(verus_keep_ghost))]
 impl Registrations {
-    // verus-boundary 28d6859c7a01f20540d0c6bd68d55db74aa60c82c8549574f66a6f1c18912a26 Bind the native snapshot query and JSON lookups to registration_route and load_registries, retaining the returned FILEMAP in from_documents.
+    // verus-boundary c3d851a2ad368c3c1630cd5bc2670c2d10c9a2a161a7686e89f22acd0daf2492 Bind registration_route to standalone_filemap or the snapshot query, then load_registries before from_documents preserves the effective FILEMAP.
     pub(crate) fn load(
         client: Arc<Client>,
         mut documents: BTreeMap<String, Value>,
@@ -390,17 +390,13 @@ impl Registrations {
         let view = policy::registration_route(
             client.registered(),
             || {
-                let config = documents
-                    .get(selected)
-                    .ok_or("missing worktree host configuration")?;
-                let files = config["registries"]["filemap"]
-                    .as_str()
-                    .ok_or("missing worktree filemap")?;
-                let filemap = documents
-                    .get(files)
-                    .ok_or("missing worktree filemap document")?;
-                Client::file_paths(filemap)?;
-                Client::standalone_artifacts(config)?;
+                let filemap = policy::standalone_filemap(
+                    documents.get(selected),
+                    |config| config["registries"]["filemap"].as_str(),
+                    |path| documents.get(path),
+                    Client::file_paths,
+                    |config| Client::standalone_artifacts(config).map(|_| ()),
+                )?;
                 // This tool consumes file ownership; execution edges belong to the optional judge.
                 // Preserve the exact immutable filemap as the worktree's binding.
                 Ok(Snapshot {
