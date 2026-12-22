@@ -26,6 +26,152 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn stream_writes_retry_only_the_original_suffix_and_stop_on_first_error() {
+    use chrono_worktree::write_stream;
+    use std::io::{ErrorKind, Write};
+    write_stream(b"", |_| panic!("unexpected write")).unwrap();
+    let mut emitted = Vec::new();
+    let mut calls = Vec::new();
+    write_stream(b"abcdef", |tail| {
+        calls.push(tail.to_vec());
+        match calls.len() {
+            1 | 3 | 4 => Err(ErrorKind::Interrupted.into()),
+            2 => emitted.write(&tail[..2]),
+            5 => emitted.write(&tail[..1]),
+            6 => emitted.write(tail),
+            _ => panic!("write after completion"),
+        }
+    })
+    .unwrap();
+    assert_eq!(emitted, b"abcdef");
+    assert_eq!(
+        calls,
+        [
+            b"abcdef".as_slice(),
+            b"abcdef",
+            b"cdef",
+            b"cdef",
+            b"cdef",
+            b"def"
+        ]
+    );
+    for value in [0, 3, usize::MAX] {
+        let mut count = 0;
+        let err = write_stream(b"abc", |tail| {
+            count += 1;
+            match count {
+                1 => Ok(1),
+                2 => {
+                    assert_eq!(tail, b"bc");
+                    Ok(value)
+                }
+                _ => panic!("retried invalid progress"),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert_eq!(count, 2);
+    }
+    let mut count = 0;
+    let err = write_stream(b"abc", |_| {
+        count += 1;
+        match count {
+            1 => Ok(1),
+            2 => Err(ErrorKind::Interrupted.into()),
+            3 => Err(std::io::Error::from_raw_os_error(32)),
+            _ => panic!("retried terminal error"),
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(32));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn stream_waits_recompute_deadlines_and_preserve_the_first_terminal_result() {
+    use policy::{NativeAttempts, exit_observation, first_reply, poll_observation};
+    let mut attempts = 0;
+    let outcome = first_reply(&mut NativeAttempts(|()| {
+        attempts += 1;
+        exit_observation(-1, || (attempts < 3, attempts))
+    }));
+    assert_eq!(outcome, Err(3));
+    assert_eq!(attempts, 3);
+    assert_eq!(
+        exit_observation::<u8, _>(0, || panic!("read errno on success")),
+        Some(Ok(()))
+    );
+    let mut deadlines = [u128::MAX, 1_000_001, 1, 0].into_iter();
+    let mut polls = Vec::new();
+    let outcome = first_reply(&mut NativeAttempts(|()| {
+        poll_observation(deadlines.next().unwrap(), |ms| {
+            polls.push(ms);
+            match polls.len() {
+                1 | 3 => (0, false, "unused"),
+                2 => (-1, true, "interrupted"),
+                _ => panic!("polled past deadline"),
+            }
+        })
+    }));
+    assert_eq!(polls, [i32::MAX, 2, 1]);
+    assert_eq!(outcome, Ok(false));
+    for (count, result) in [(2, Ok(true)), (-1, Err("poll"))] {
+        let mut calls = 0;
+        let reply = first_reply(&mut NativeAttempts(|()| {
+            poll_observation(1, |_| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                (count, false, "poll")
+            })
+        }));
+        assert_eq!(reply, result);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn stream_blob_checks_eof_after_interrupts_and_preserves_late_read_failure() {
+    use chrono_worktree::facts::matches_blob;
+    use std::io::{self, Read};
+    struct Source(usize, bool);
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 | 2 | 4 => Err(io::ErrorKind::Interrupted.into()),
+                3 => (&b"he"[..]).read(buf),
+                5 => (&b"llo\n"[..]).read(buf),
+                6 if self.1 => Err(io::Error::other("late read")),
+                6 => Ok(0),
+                _ => panic!("read after terminal result"),
+            }
+        }
+    }
+    let oid = hex::encode(Sha256::digest(b"blob 6\0hello\n"));
+    for id in [CONTENT, oid.as_str()] {
+        assert_eq!(matches_blob(id, 6, Source(0, false)), Ok(true));
+        assert_eq!(
+            matches_blob(id, 6, Source(0, true)),
+            Err("late read".into())
+        );
+        for declared in [5, 7] {
+            assert_eq!(
+                matches_blob(id, declared, Source(0, false)),
+                Err("checkout file changed while hashing".into())
+            );
+        }
+    }
+    assert_eq!(matches_blob(EMPTY, 6, Source(0, false)), Ok(false));
+    let mut bytes = Vec::new();
+    assert_eq!(
+        policy::copy_hashed(Source(0, true), &mut bytes),
+        Err("late read".into())
+    );
+    assert_eq!(bytes, b"hello\n");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
     use std::io::{self, Write};
     use std::os::unix::net::UnixStream;
@@ -6053,6 +6199,11 @@ fn local_admission_and_prepared_original_fallback_are_fail_closed() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
+    if run_lease_test_in_child(
+        "fixed_registration_uses_the_selected_documents_and_the_effective_filemap",
+    ) {
+        return;
+    }
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
@@ -6801,23 +6952,25 @@ fn observe_fixed_registration(
         [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
         before
     );
-    let released = |expected: bool| -> Result<(), String> {
+    let released = |phase: &str, expected: bool| -> Result<(), String> {
         for path in [
             directory.join("deployment.lease"),
             primary.join("metadata.lease"),
         ] {
             assert_eq!(
                 Lease::acquire(&path, None, false, true, None)?.is_some(),
-                expected
+                expected,
+                "{phase} file lease at {path:?}"
             );
         }
         assert_eq!(
             DirectoryLease::acquire(&primary, true, None)?.is_some(),
-            expected
+            expected,
+            "{phase} directory lease at {primary:?}"
         );
         Ok(())
     };
-    released(false)?;
+    released("original manager", false)?;
     let mut sample = lifecycle_row();
     sample["path"] = json!(target);
     sample["attachment"]["metadata"] = json!(root.join(".git"));
@@ -6825,7 +6978,7 @@ fn observe_fixed_registration(
     let entry = |v: &Value| serde_json::from_value::<policy::LifecycleEntry>(v.clone()).unwrap();
     assert_eq!(manager.age_eligible(&entry(&sample), true), Ok(false));
     let mut fixed = manager.into_inputs();
-    released(true)?;
+    released("after original manager handoff", true)?;
     assert!(Arc::ptr_eq(&fixed.registrations, &registrations));
     assert_eq!(fixed.registry_digest, digest);
     assert_eq!(fixed.config_bytes, b"source");
@@ -6843,7 +6996,7 @@ fn observe_fixed_registration(
         false,
         false,
     )?;
-    released(false)?;
+    released("reopened manager", false)?;
     let age = |row: &Value| reopened.age_eligible(&entry(row), false);
     let marker = root.join(".git/MERGE_HEAD");
     let lock = root.join(".git/index.lock");
@@ -6878,7 +7031,7 @@ fn observe_fixed_registration(
         &reopened.into_inputs().registrations,
         &registrations
     ));
-    released(true)?;
+    released("after reopened manager handoff", true)?;
     assert_eq!(
         [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
         before
@@ -8017,8 +8170,7 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
 #[cfg(not(verus_keep_ghost))]
 fn run_lease_test_in_child(name: &str) -> bool {
     use std::{env, process::Command};
-    // Another test can fork while a lock is held. Keep the last-close
-    // assertions in a process that never spawns a child while holding a lock.
+    // Isolate last-close assertions from concurrent forks by unrelated tests.
     if env::var("CHRONO_LEASE_TEST").as_deref() == Ok(name) {
         return false;
     }

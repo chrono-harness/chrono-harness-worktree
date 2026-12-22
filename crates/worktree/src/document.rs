@@ -364,18 +364,26 @@ pub(crate) fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf,
     Ok(current)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e01f6d592105be67ce65ca80552a5435e0b441f5df8ead456eddd5e7feb8c2e3 Supply read_event with OS interruptions and copy_blocks with the shared buffer, write_all sink and native SHA-256 state. Repeated interruptions can delay progress.
+// verus-boundary 9a0f03913ed7b43d189262eb14936c8023f4666c36d31ebb6729870149b7d5d4 Bind one native Read result to read_event and first_reply, preserving the first non-interrupted error.
+pub(crate) fn read_block(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize, String> {
+    crate::verified_lifecycle::first_reply(&mut crate::NativeAttempts(|()| {
+        let read = input.read(buffer);
+        let interrupted = matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+        read_event(read, interrupted)
+    }))
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b1a57df8939a2780d3dbf6b15b75cb23b119ac7adb7e6da0589886130ecbdff0 Supply copy_blocks with read_block, the shared buffer, write_all sink and native SHA-256 state.
 pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, u64), String> {
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 65536];
     let (_, length) = copy_blocks(
         (&mut input, &mut output, &mut digest, &mut buffer),
-        |state| loop {
-            let read = state.0.read(state.3);
-            let interrupted = matches!(&read, Err(e) if e.kind() == io::ErrorKind::Interrupted);
-            if let Some(result) = read_event(read, interrupted) {
-                return result.map(|n| (state, n)).map_err(|e| e.to_string());
-            }
+        |state| {
+            let n = read_block(state.0, state.3)?;
+            Ok((state, n))
         },
         |state, n| {
             state

@@ -221,6 +221,9 @@ pub use start_verification::{detached_checkout_matches, select_report_input_scop
 mod automatic_verification;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub use crate::NativeAttempts;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::automatic::{
     Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
     LifecycleOriginals, ManagedProcessOriginals, Manager, Policy, PolicyInputs, Receipt,
@@ -235,7 +238,7 @@ pub use crate::automatic::{
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::child_io::{capture, release_on_drop};
+pub use crate::child_io::{capture, exit_observation, poll_observation, release_on_drop};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::{
@@ -653,6 +656,105 @@ pub use host_cleanup::{
 };
 
 verus! {
+/// Ghost history records calls. Only a run of consecutive retries must be
+/// finite for termination. The native adapter imposes no retry limit.
+pub trait AttemptSource<A,T> {
+    spec fn history(&self) -> Seq<(A,T)>;
+    spec fn remaining(&self) -> nat;
+    spec fn retry(reply:T) -> bool;
+    fn attempt(&mut self, arg:A) -> (reply:T)
+        ensures final(self).history()==old(self).history().push((arg,reply)),
+            Self::retry(reply) ==> final(self).remaining()<old(self).remaining();
+}
+
+/// None requests another observation. Stop exactly at the first Some.
+pub fn first_reply<T,I:AttemptSource<(),Option<T>>>(io:&mut I) -> (out:T)
+    requires I::retry(None),
+    ensures
+        final(io).history().take(old(io).history().len() as int)==old(io).history(),
+        final(io).history().len()>old(io).history().len(),
+        final(io).history().last().1==Some(out),
+        forall|i:int| old(io).history().len()<=i<final(io).history().len()-1 ==>
+            (#[trigger] final(io).history()[i]).1.is_none(),
+{
+    let ghost start=io.history().len() as int;
+    assert(io.history().take(start) =~= io.history());
+    loop
+        invariant
+            I::retry(None), start==old(io).history().len(), start<=io.history().len(),
+            io.history().take(start)==old(io).history(),
+            forall|i:int| start<=i<io.history().len() ==> (#[trigger] io.history()[i]).1.is_none(),
+        decreases io.remaining(),
+    {
+        let ghost prior=io.history();
+        let reply=io.attempt(());
+        assert(io.history().take(start) =~= prior.take(start));
+        assert(io.history().last().1==reply);
+        if let Some(value)=reply { return value; }
+    }
+}
+
+pub(crate) fn write_progress<E>(remaining: usize, result: Result<usize,E>, interrupted: bool, stalled: E)
+    -> (out: Result<usize,E>)
+    ensures out == match result {
+        Err(e) => if interrupted { Ok(0usize) } else { Err(e) },
+        Ok(n) => if n == 0 || n > remaining { Err(stalled) } else { Ok(n) },
+    },
+{
+    match result {
+        Err(_) if interrupted => Ok(0),
+        Err(e) => Err(e),
+        Ok(n) if n == 0 || n > remaining => Err(stalled),
+        Ok(n) => Ok(n),
+    }
+}
+
+/// An invalid trace has no result. Successful writes advance exactly by the
+/// count observed at the current offset. No call may follow a terminal event.
+pub open spec fn write_trace<E>(h:Seq<(usize,(Result<usize,E>,bool))>, start:int, len:usize)
+    -> Option<Result<usize,Option<E>>>
+    decreases h.len(),
+{
+    if h.len()==0 || h.len()<=start { Some(Ok(0usize)) }
+    else {
+        match write_trace(h.drop_last(),start,len) {
+            Some(Ok(at)) if at<len && h.last().0==at => Some(match h.last().1 {
+                (Err(e),intr)=>if intr { Ok(at) } else { Err(Some(e)) },
+                (Ok(n),_)=>if n==0 || at+n>len { Err(None) } else { Ok((at+n) as usize) },
+            }),
+            _=>None,
+        }
+    }
+}
+
+pub fn write_complete<E,I:AttemptSource<usize,(Result<usize,E>,bool)>>(len:usize, io:&mut I)
+    -> (out:Result<(),Option<E>>)
+    requires forall|e:E| I::retry((Err(e),true)),
+    ensures final(io).history().take(old(io).history().len() as int)==old(io).history(),
+        write_trace(final(io).history(),old(io).history().len() as int,len)==
+            Some(match out { Ok(())=>Ok(len), Err(e)=>Err(e) }),
+{
+    let ghost start=io.history().len() as int;
+    assert(io.history().take(start) =~= io.history());
+    let mut at=0usize;
+    while at<len
+        invariant at<=len, start==old(io).history().len(), start<=io.history().len(),
+            forall|e:E| I::retry((Err(e),true)),
+            io.history().take(start)==old(io).history(),
+            write_trace(io.history(),start,len)==Some(Ok(at)),
+        decreases len-at, io.remaining(),
+    {
+        let ghost prior=io.history();
+        let (result,interrupted)=io.attempt(at);
+        assert(io.history().drop_last() =~= prior);
+        assert(io.history().take(start) =~= prior.take(start));
+        assert(io.history().last()==(at,(result,interrupted)));
+        let observed=match result { Ok(n)=>Ok(n),Err(e)=>Err(Some(e)) };
+        at+=write_progress(len-at,observed,interrupted,None)?;
+    }
+    Ok(())
+}
+
 /// The JSON writer, newline and flush share one sink. Only a complete frame
 /// reaches flush, and no later operation can replace an earlier error.
 pub(crate) fn diagnostic_frame<S,E,N,F>(encoded:Result<S,E>, newline:N, flush:F)
