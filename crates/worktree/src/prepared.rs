@@ -57,7 +57,7 @@ pub(crate) enum Selection {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
-pub(crate) enum Scope {
+pub enum Scope {
     Unit { unit: String },
     Collect { manifest: String },
 }

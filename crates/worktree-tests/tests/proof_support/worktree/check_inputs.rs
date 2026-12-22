@@ -13,6 +13,353 @@ use vstd::vpanic as panic;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
+    use input_policy::{CaptureScope, capture_local, digest, output_arguments, with_report};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{env, fs, path::Path, process::Command};
+
+    // Only synthetic variables cross this child boundary. In particular the
+    // two masks are deliberately declared on the opposite side from inherit.
+    let Some(home) = env::var_os("PAIR_TEST_ROOT") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PAIR_TEST_ROOT", &root)
+            .env("HOME", &root)
+            .env("PAIR_OLD", "old")
+            .env("PAIR_NEW", "new")
+            .env("MASK_OLD", "private-old")
+            .env("MASK_NEW", "private-new")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+            "{child:?}"
+        );
+        return;
+    };
+    assert_eq!(
+        output_arguments(vec!["pair".into()], "p", true, "reader"),
+        ["pair", "--output", "p", "--report-consumer", "reader"]
+    );
+    let home = Path::new(&home);
+    let mock = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":".chrono-harness/config.json",
+        "remote":"origin","git":{"program":mock},"environment":{"inherit":[],"values":{"HOME":home,"PATH":"fallback"}},
+        "timeout_seconds":10,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/"});
+    let profile = ".chrono-harness/local.json";
+    let context_path = ".chrono-harness/state/context.json";
+    let prior_pair = ".chrono-harness/state/prior.json";
+    let base = "a".repeat(40);
+    let candidate = "b".repeat(40);
+    let stage = ".chrono-harness/state/input-workspaces/$STAGE";
+    let hash = |raw: &str| hex::encode(Sha256::digest(raw.as_bytes()));
+    let environment = json!({"PAIR_OLD":"old","PAIR_NEW":"new","MASK_OLD":null,"MASK_NEW":null,
+        "PAIR_TEST_ROOT":null,"PATH":"fallback"});
+
+    for case in [
+        "preferred",
+        "base-only",
+        "not-full",
+        "conflict",
+        "unit",
+        "collection",
+        "wrong-commit",
+        "different-reply",
+        "capture-failed",
+        "bad-inherit",
+        "bad-mask",
+    ] {
+        let root = home.join(case);
+        fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+        let mut old = json!({"schema_version":5,"environment":{
+            "inherit":["HOME","PAIR_OLD","MASK_NEW"],"credential_environment":["MASK_OLD"],
+            "inputs":[{"relative_to_tool":"old-package"}]}});
+        let mut new = json!({"schema_version":5,"environment":{
+            "inherit":["PAIR_NEW","MASK_OLD"],"credential_environment":["MASK_NEW"],"inputs":[]}});
+        if case == "bad-inherit" {
+            new["environment"]["inherit"][1] = Value::Null;
+        }
+        if matches!(case, "bad-inherit" | "bad-mask") {
+            old["environment"]["credential_environment"][0] = json!(7);
+        }
+        let retained = json!({"commit":base,"config_path":profile,"config_digest":digest(&old).unwrap(),
+            "selection":{"platform":"test"},"effective_config_path":profile,"kind":"retained"});
+        let mut pair = json!({"base":retained,"candidate":retained});
+        let side = if case == "base-only" {
+            pair["candidate"]["config_digest"] = json!("another config");
+            "base"
+        } else {
+            pair["base"]["kind"] = json!("secondary");
+            "candidate"
+        };
+        let context = json!({"retained_inputs":prior_pair});
+        let mut previous = json!({"context_digest":digest(&context).unwrap(),(side):base,
+            "status":"warn","scope":"configured-judges","preparation":{"result":{"source":"local","scope":null}},
+            "request":{"config_path":profile,"observations":{"retained":pair}}});
+        if case == "not-full" {
+            previous["preparation"]["result"]["scope"] = json!({"kind":"unit","unit":"old"});
+        }
+        if matches!(case, "conflict" | "not-full" | "unit" | "collection") {
+            previous["request"]["observations"]["retained"][side]["kind"] = json!("wrong");
+        }
+        fs::write(root.join(context_path), context.to_string()).unwrap();
+        fs::write(root.join(prior_pair), pair.to_string()).unwrap();
+        fs::write(
+            root.join(".chrono-harness/state/report.json"),
+            previous.to_string(),
+        )
+        .unwrap();
+
+        let step = |cwd: &Path, argv: &[&str], stdout: &str| json!({"call":{"cwd":cwd,"argv":argv,"stdin":""},"stdout":stdout,"exit":0});
+        let mut plan = vec![
+            step(&root, &["--version"], "git version 2.49.0\n"),
+            step(
+                &root,
+                &["--no-replace-objects", "show", &format!("{base}:{profile}")],
+                &old.to_string(),
+            ),
+        ];
+        let scope = match case {
+            "unit" => Some(CaptureScope::Unit {
+                unit: "book".into(),
+            }),
+            "collection" => Some(CaptureScope::Collect {
+                manifest: "manifest".into(),
+            }),
+            _ => None,
+        };
+        let current = json!({"commit":if case=="wrong-commit"{&base}else{&candidate},
+            "config_path":profile,"selection":{"platform":"test"}});
+        let fresh = matches!(case, "unit" | "collection" | "not-full");
+        let baseline = if fresh {
+            json!({"commit":base,"config_path":profile,"kind":"fresh"})
+        } else {
+            retained
+        };
+        let pair_key = hash(&(hash(&baseline.to_string()) + &hash(&current.to_string())));
+        let target = format!(".chrono-harness/state/inputs/local/{pair_key}.json");
+        let snapshot = format!("{stage}/candidate.json");
+        let checkout = root.join(stage).join("base");
+        let old_file = if fresh {
+            ".chrono-harness/state/local-base.json".to_owned()
+        } else {
+            format!("{stage}/baseline.json")
+        };
+        let old_root = if fresh { &checkout } else { &root };
+        let output = json!({"base":baseline,"candidate":current});
+        let capture = |historical: bool| {
+            let (cwd, file, commit, bytes) = if historical {
+                (old_root, &old_file, &base, baseline.to_string())
+            } else {
+                (&root, &snapshot, &candidate, current.to_string())
+            };
+            let mut args = vec![
+                if scope.is_some() {
+                    "capture-delta"
+                } else {
+                    "capture"
+                },
+                "--host-root",
+                ".",
+                "--config",
+                profile,
+                "--commit",
+                commit.as_str(),
+            ];
+            if historical || scope.is_some() {
+                args.extend(["--base", &base, "--candidate", &candidate]);
+            }
+            if historical {
+                args.extend(["--candidate-root", root.to_str().unwrap()]);
+            }
+            match case {
+                "unit" => args.extend(["--unit", "book"]),
+                "collection" => args.extend(["--scope", "collection"]),
+                _ => (),
+            }
+            args.extend(["--output", file]);
+            let mut row = step(cwd, &args, &bytes);
+            row["write"] = json!({"path":cwd.join(file),"bytes":bytes});
+            row["environment"] = environment.clone();
+            row
+        };
+        let failure = match case {
+            "bad-inherit" => Some("invalid input environment name"),
+            "bad-mask" => Some("invalid input credential name"),
+            "capture-failed" => Some("capture exited 23: refused"),
+            "different-reply" => Some("capture reply differs from"),
+            "wrong-commit" => Some("wrong endpoint or profile"),
+            "conflict" => Some("E_INPUT_IDENTITY:"),
+            _ => None,
+        };
+        if !case.starts_with("bad-") {
+            let mut row = capture(false);
+            if case == "different-reply" {
+                row["stdout"] = json!("{}");
+            }
+            if case == "capture-failed" {
+                row["exit"] = json!(23);
+                row["stderr"] = json!("refused\n");
+                row["stdout"] = json!("not JSON");
+            }
+            plan.push(row);
+        }
+        if fresh {
+            let mut clone = step(
+                &root,
+                &[
+                    "--no-replace-objects",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "clone",
+                    "--shared",
+                    "--no-checkout",
+                    "--template=",
+                    "--",
+                    root.to_str().unwrap(),
+                    checkout.to_str().unwrap(),
+                ],
+                "",
+            );
+            clone["mkdir"] = json!(checkout.join(".chrono-harness/state"));
+            plan.push(clone);
+            plan.push(step(
+                &checkout,
+                &[
+                    "--no-replace-objects",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "checkout",
+                    "--detach",
+                    &base,
+                ],
+                "",
+            ));
+            plan.push(capture(true));
+        }
+        if failure.is_none() {
+            let mut row = step(
+                &root,
+                &[
+                    "pair",
+                    "--host-root",
+                    ".",
+                    "--base-root",
+                    old_root.to_str().unwrap(),
+                    "--base-snapshot",
+                    &old_file,
+                    "--candidate-snapshot",
+                    &snapshot,
+                    "--output",
+                    &target,
+                ],
+                &output.to_string(),
+            );
+            row["write"] = json!({"path":root.join(&target),"bytes":output.to_string()});
+            row["environment"] = environment.clone();
+            plan.push(row);
+        }
+        for row in &mut plan[2..] {
+            row["capture_workspace"] = json!(root.join(".chrono-harness/state/input-workspaces"));
+        }
+        fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        fs::write(home.join("git-trace"), []).unwrap();
+        let report = with_report(
+            &root,
+            ".chrono-harness/worktree.json",
+            serde_json::from_value(settings.clone()).unwrap(),
+            &serde_json::to_vec(&settings).unwrap(),
+            "inspect",
+            "observed",
+            |runner, token, report| {
+                let (path, guard) = capture_local(
+                    runner,
+                    &root,
+                    profile,
+                    context_path,
+                    &base,
+                    &candidate,
+                    &new,
+                    scope.as_ref(),
+                    mock,
+                    token,
+                    report,
+                )?;
+                assert_eq!(path, target);
+                assert!(guard.is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let trace = fs::read_to_string(home.join("git-trace")).unwrap();
+        assert_eq!(
+            trace.lines().count(),
+            plan.len(),
+            "{case}: {report}\n{trace}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(prior_pair)).unwrap(),
+            pair.to_string()
+        );
+        if let Some(reason) = failure {
+            assert_eq!(report["status"], "failed", "{case}: {report}");
+            assert!(
+                report["error"].as_str().unwrap().starts_with(reason),
+                "{case}: {report}"
+            );
+            assert!(!root.join(&target).exists());
+            if case.starts_with("bad-") {
+                assert!(!root.join(".chrono-harness/state/input-workspaces").exists());
+                continue;
+            }
+        } else {
+            assert_eq!(report["status"], "observed", "{case}: {report}");
+            assert_eq!(
+                fs::read_to_string(root.join(&target)).unwrap(),
+                output.to_string()
+            );
+            assert_eq!(report.get("retained_base_context_digest").is_some(), !fresh);
+        }
+        let stage = root.join(report["input_workspace"].as_str().unwrap());
+        assert_eq!(
+            report["input_workspace_disposal"]["removed"],
+            failure.is_none()
+        );
+        assert_eq!(stage.exists(), failure.is_some());
+        if failure.is_some() {
+            assert_eq!(
+                fs::read_to_string(stage.join("candidate.json")).unwrap(),
+                current.to_string()
+            );
+        }
+        let processes = report["input_processes"].as_array().unwrap();
+        assert_eq!(
+            processes.len(),
+            if fresh {
+                3
+            } else if failure.is_some() {
+                1
+            } else {
+                2
+            }
+        );
+        assert_eq!(
+            processes[0]["exit_code"],
+            if case == "capture-failed" { 23 } else { 0 }
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn only_the_historical_checkout_needs_a_separate_candidate_root() {
     for scope in [
         None,
@@ -73,6 +420,49 @@ fn age_workspace(path: &std::path::Path) {
         .unwrap()
         .set_modified(SystemTime::UNIX_EPOCH)
         .unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn expiry_reports_each_refusal_in_visit_order_and_counts_only_completed_removals() {
+    use chrono_worktree::{InputWorkspace, expire_input_workspaces};
+    use std::fs;
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    assert_eq!(expire_input_workspaces(root, 0, |_| panic!()), Ok(0));
+    let make = || {
+        let path = InputWorkspace::allocate(root).unwrap().path().to_owned();
+        age_workspace(&path);
+        path
+    };
+    let [a, b, removed, gone] = [make(), make(), make(), make()];
+    let mut calls = vec![];
+    let mut refused = vec![];
+    let result = expire_input_workspaces(root, 0, |name| {
+        let path = root.join(name);
+        calls.push(path.clone());
+        if path == removed {
+            return Ok(());
+        }
+        if path == gone {
+            fs::remove_dir_all(&path).unwrap();
+            return Err("concurrent removal".into());
+        }
+        let error = if path == a {
+            "first source"
+        } else {
+            "second source"
+        };
+        refused.push(format!("{}: {error}", path.display()));
+        Err(error.into())
+    });
+    assert_eq!(calls.len(), 4);
+    assert_eq!(refused.len(), 2);
+    assert_eq!(
+        result,
+        Err(format!("removed 1, preserved: {}", refused.join("; ")))
+    );
+    assert!(a.exists() && b.exists() && !removed.exists() && !gone.exists());
 }
 
 #[cfg(not(verus_keep_ghost))]

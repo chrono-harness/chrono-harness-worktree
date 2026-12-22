@@ -37,10 +37,57 @@ fn prior_side<F: FnOnce() -> bool>(candidate: bool, base: F) -> (side: Option<&'
     if candidate { Some("candidate") } else if base() { Some("base") } else { None }
 }
 
+fn prior_matches(commit:Option<&str>, entry:Option<&str>, base:&str, profile:&str,
+    same_config:bool) -> (ok:bool)
+    ensures ok == (commit.is_some() && entry.is_some() &&
+        commit.unwrap()@ == base@ && entry.unwrap()@ == profile@ && same_config),
+{
+    endpoint_matches(commit,entry,base,profile) && same_config
+}
+
 fn baseline_identity(config: bool, snapshot: bool, platform: bool,
     selected: bool, effective: bool) -> (valid: bool)
     ensures valid == (config && snapshot && platform && (selected ==> effective)),
 { config && snapshot && platform && (!selected || effective) }
+
+/// An ineligible report permits fresh capture. Conflicting evidence from
+/// an otherwise eligible report is a hard error, never a fallback.
+fn reuse_baseline<F:FnOnce()->bool>(eligible:bool, identity:F) -> (out:Result<bool,String>)
+    requires eligible ==> identity.requires(()),
+    ensures if !eligible { out == Ok::<bool,String>(false) } else {
+        (identity.ensures((),true) && out == Ok::<bool,String>(true)) ||
+        (identity.ensures((),false) && out.is_err() &&
+            (out->Err_0)@ == "E_INPUT_IDENTITY: retained baseline differs from the successful local report or current platform"@)
+    },
+{
+    if !eligible { return Ok(false); }
+    if !identity() {
+        return Err("E_INPUT_IDENTITY: retained baseline differs from the successful local report or current platform".to_string());
+    }
+    Ok(true)
+}
+
+pub fn output_arguments(mut args:Vec<String>, output:&str, adopted:bool, consumer:&str)
+    -> (out:Vec<String>)
+    ensures ({
+        let n = args@.len() as int;
+        &&& out@.take(n) == args@
+        &&& out.len() == n + if adopted { 4int } else { 2int }
+        &&& out@[n]@ == "--output"@
+        &&& out@[n+1]@ == output@
+        &&& adopted ==> out@[n+2]@ == "--report-consumer"@ && out@[n+3]@ == consumer@
+    }),
+{
+    let ghost prefix = args@;
+    args.push("--output".to_string());
+    args.push(output.to_string());
+    if adopted {
+        args.push("--report-consumer".to_string());
+        args.push(consumer.to_string());
+    }
+    assert(args@.take(prefix.len() as int) =~= prefix);
+    args
+}
 
 fn capture_exit<E,F: FnOnce() -> E>(failure: Option<E>, code: i32, nonzero: F)
     -> (out: Result<(),E>)
@@ -213,6 +260,66 @@ fn expired_workspace<E,F>(result: Result<bool,E>, disappeared: F) -> (out: Resul
     }
 }
 
+/// Directory iteration errors stop the walk. A refusal for one directory
+/// stays in visit order and does not prevent reclaiming its siblings.
+fn record_expiry(count:usize, mut failures:Vec<String>, result:Result<bool,String>)
+    -> (out:Result<(usize,Vec<String>),String>)
+    ensures match result {
+        Ok(false) => out == Ok::<(usize,Vec<String>),String>((count,failures)),
+        Ok(true) => if count == usize::MAX {
+            out.is_err() && (out->Err_0)@ == "workspace removal count overflow"@
+        } else {
+            out.is_ok() && out.unwrap().0 == count + 1 && out.unwrap().1 == failures
+        },
+        Err(e) => out.is_ok() && out.unwrap().0 == count && out.unwrap().1@ == failures@.push(e),
+    },
+{
+    match result {
+        Ok(false) => Ok((count,failures)),
+        Ok(true) if count == usize::MAX => Err("workspace removal count overflow".to_string()),
+        Ok(true) => Ok((count+1,failures)),
+        Err(e) => {
+            failures.push(e);
+            Ok((count,failures))
+        }
+    }
+}
+
+fn expiry_summary<F>(count:usize, failures:Vec<String>, render:F) -> (out:Result<usize,String>)
+    where F:FnOnce(usize,Vec<String>)->String,
+    requires render.requires((count,failures)),
+    ensures if failures.len()==0 { out==Ok::<usize,String>(count) }
+        else { out.is_err() && render.ensures((count,failures),out->Err_0) },
+{
+    if failures.is_empty() { Ok(count) } else { Err(render(count,failures)) }
+}
+
+/// Remove both credential lists only after both sets of inherited names.
+fn environment_steps<T:Copy>(base:T, candidate:T) -> (steps:[(T,bool);4])
+    ensures steps@ == seq![(base,true),(candidate,true),(base,false),(candidate,false)],
+{
+    [(base,true),(candidate,true),(base,false),(candidate,false)]
+}
+
+fn apply_name<'a,S,I,R>(state:S, inherit:bool, name:Option<&'a str>, read:I, remove:R)
+    -> (out:Result<S,String>)
+    where I:FnOnce(S,&'a str)->S, R:FnOnce(S,&'a str)->S,
+    requires forall|k:&'a str| read.requires((state,k)) && remove.requires((state,k)),
+    ensures match name {
+        None => out.is_err() && (out->Err_0)@ == if inherit { "invalid input environment name"@ }
+            else { "invalid input credential name"@ },
+        Some(k) => out.is_ok() && if inherit { read.ensures((state,k),out.unwrap()) }
+            else { remove.ensures((state,k),out.unwrap()) },
+    },
+{
+    match name {
+        None if inherit => Err("invalid input environment name".to_string()),
+        None => Err("invalid input credential name".to_string()),
+        Some(k) if inherit => Ok(read(state,k)),
+        Some(k) => Ok(remove(state,k)),
+    }
+}
+
 /// A named unit and collection share the same fixed DELTA projection.
 pub fn input_capture_scope<'a>(scoped: bool, unit: Option<&'a str>) -> (args: Option<(&'a str,&'a str)>)
     ensures args == if !scoped { None } else { match unit {
@@ -287,7 +394,7 @@ pub fn full_local_baseline(context_matches: bool, commit_matches: bool, status: 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::WORKSPACES;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::capture;
+pub use native::capture;
 #[cfg(not(verus_keep_ghost))]
 pub use native::{InputWorkspace, expire_input_workspaces};
 
@@ -431,7 +538,7 @@ mod native {
         )
     }
 
-    // verus-boundary 44fc31ce0ce525c623dbbe387509fc41ec5a7716b85f1971e5ede10bf1091874 Use workspace_candidate on native entry types and names and expired_workspace on each reclaim result and concurrent disappearance before counting removals and reporting failures.
+    // verus-boundary ede18d7f3f5c14974239a2009c556cbcc258cc0ca0a4781c676f28bdf86ba1ac Pass native directory observations to walk_directory and workspace_candidate. Use expired_workspace on each reclaim, record_expiry for the tally and expiry_summary for the final result.
     pub fn expire_input_workspaces(
         root: &Path,
         keep: u64,
@@ -443,37 +550,35 @@ mod native {
             Err(e) => return Err(e.to_string()),
             Ok(entries) => entries,
         };
-        let mut count = 0;
-        let mut failures = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if super::workspace_candidate(
-                entry.file_type().map_err(|e| e.to_string())?.is_dir(),
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("capture-")),
-            ) {
+        use crate::automatic::retirement::{Entries, walk_directory};
+        let (count, failures, _) = walk_directory(
+            Entries(entries),
+            (0, Vec::new(), &mut source_safe),
+            |(count, failures, safe), entry| {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !super::workspace_candidate(
+                    entry.file_type().map_err(|e| e.to_string())?.is_dir(),
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("capture-")),
+                ) {
+                    return Ok((count, failures, safe));
+                }
                 let path = entry.path();
                 // Another capture may already have removed its own directory.
-                match super::expired_workspace(
-                    reclaim(root, &path, Some(keep), &mut source_safe),
-                    || matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound),
-                ) {
-                    Ok(true) => count += 1,
-                    Ok(false) => (),
-                    Err(error) => failures.push(format!("{}: {error}", path.display())),
-                }
-            }
-        }
-        if failures.is_empty() {
-            Ok(count)
-        } else {
-            Err(format!(
-                "removed {count}, preserved: {}",
-                failures.join("; ")
-            ))
-        }
+                let reclaimed = reclaim(root, &path, Some(keep), &mut *safe);
+                let result = super::expired_workspace(reclaimed, || {
+                    matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                })
+                .map_err(|error| format!("{}: {error}", path.display()));
+                let (count, failures) = super::record_expiry(count, failures, result)?;
+                Ok((count, failures, safe))
+            },
+        )?;
+        super::expiry_summary(count, failures, |count, failures| {
+            format!("removed {count}, preserved: {}", failures.join("; "))
+        })
     }
 
     struct RetainedEndpoint {
@@ -483,7 +588,7 @@ mod native {
         _pair_guard: Option<Guard>,
     }
 
-    // verus-boundary 6b7c7fce1ce2c48fbff647da38aa904417026c936474a8906a8d52c2d080e458 Use prior_side on the ordered endpoint_matches and native config digest comparisons under the retained pair read guard.
+    // verus-boundary 0d287fc6586aa06099385168675eb373c28e645a6305906e2f11f18eb34dc366 Read the guarded pair and supply commit, path and config digest facts to prior_matches and prior_side in candidate-first order.
     fn prior_endpoint(
         root: &Path,
         context_path: &str,
@@ -508,12 +613,13 @@ mod native {
         let configured = digest(config)?;
         let matches = |side: &str| {
             let end = &pair[side];
-            super::endpoint_matches(
+            super::prior_matches(
                 end["commit"].as_str(),
                 end["config_path"].as_str(),
                 base,
                 profile,
-            ) && end["config_digest"] == configured
+                end["config_digest"] == configured,
+            )
         };
         let Some(side) = super::prior_side(matches("candidate"), || matches("base")) else {
             return Ok(None);
@@ -528,7 +634,7 @@ mod native {
 
     // Runner publishes the latest complete local report at this path. Its request
     // contains the exact pair read by the judges and the preparation's scope.
-    // verus-boundary 41d8248e1f5b8d97da55ee677feec005cf2b38218b22df8fd347e258d863ed04 Apply full_local_baseline and baseline_identity to decoded report, platform, selection and retained snapshot equality.
+    // verus-boundary 7ff1817b4c706889648b38532df0ff791b5547f0213f767aab07a34172590b7c Feed decoded report eligibility to full_local_baseline and distinguish reuse, fallback and conflicting evidence via reuse_baseline and baseline_identity.
     fn full_baseline(
         root: &Path,
         retained: &RetainedEndpoint,
@@ -544,26 +650,23 @@ mod native {
         let report: Value = decode(&bytes)?;
         let prior = &retained.snapshot;
         let preparation = &report["preparation"]["result"];
-        if !super::full_local_baseline(
+        let eligible = super::full_local_baseline(
             report["context_digest"] == retained.context_digest,
             report[retained.side] == prior["commit"],
             report["status"].as_str(),
             report["scope"] == "configured-judges",
             preparation["source"] == "local",
             preparation.get("scope") == Some(&Value::Null),
-        ) {
-            return Ok(false);
-        }
-        if !super::baseline_identity(
-            report["request"]["config_path"] == prior["config_path"],
-            report["request"]["observations"]["retained"][retained.side] == *prior,
-            prior["selection"]["platform"] == captured["selection"]["platform"],
-            prior.get("selection").is_some(),
-            prior["effective_config_path"] == selected_config,
-        ) {
-            return Err("E_INPUT_IDENTITY: retained baseline differs from the successful local report or current platform".into());
-        }
-        Ok(true)
+        );
+        super::reuse_baseline(eligible, || {
+            super::baseline_identity(
+                report["request"]["config_path"] == prior["config_path"],
+                report["request"]["observations"]["retained"][retained.side] == *prior,
+                prior["selection"]["platform"] == captured["selection"]["platform"],
+                prior.get("selection").is_some(),
+                prior["effective_config_path"] == selected_config,
+            )
+        })
     }
 
     struct Inputs {
@@ -572,7 +675,7 @@ mod native {
     }
 
     impl Inputs {
-        // verus-boundary b0edd291370b31e0959d10a53f45251ca462754427ecfae0e851142603a883ee Record native command observations and use capture_exit, capture_reply and capture_matches to check process failure, adoption and original JSON equality.
+        // verus-boundary ff8ad535e1f5746b54b7cc1a6b50a676d209759025e5ded47cab0cdbe39e83eb Pass native adoption to output_arguments. Record command evidence and use capture_exit, capture_reply and capture_matches for exit and original equality.
         fn produce(
             &self,
             cwd: &Path,
@@ -582,16 +685,16 @@ mod native {
             report: &mut Value,
         ) -> Result<Option<Guard>, String> {
             let mut cmd = self.command.clone();
-            cmd.args = args.iter().map(|arg| (*arg).to_owned()).collect();
-            cmd.args.extend(["--output".into(), output.into()]);
             let adopted = Inventory::adopted(cwd)?
                 .map(|owner| owner.accepts("full-original", output))
                 .transpose()?
                 .unwrap_or(false);
-            if adopted {
-                cmd.args
-                    .extend(["--report-consumer".into(), consumer.into()]);
-            }
+            cmd.args = super::output_arguments(
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+                output,
+                adopted,
+                consumer,
+            );
             let _scope = retention::forward_scope()?;
             let result = run_process_observed(cwd, &cmd, &[], &self.digest)?;
             report["input_processes"]
@@ -627,8 +730,8 @@ mod native {
         }
     }
 
-    // verus-boundary 94b3277eb558f9289520c5c9d5d8f54b1d8f9a96709675fa4dd4d93f2b0f1144 Bind native policy and environment data to capture_arguments, registered_address, reuse_candidate and verified_prior. Use endpoint_keys for ordered snapshot reads before pair publication and dispose_capture for independent result and disposal.
-    pub(crate) fn capture(
+    // verus-boundary df942ff80d2862ad4dd40499eb393f7f5201b1f47ecebea34ad95f73f3f278c7 Replay environment_steps and apply_name over native JSON, environment and map operations. Bind capture_arguments, registered_address, reuse_candidate and verified_prior to both endpoints. Use endpoint_keys before pair publication and dispose_capture for independent cleanup.
+    pub fn capture(
         r: &mut Runner,
         root: &Path,
         profile: &str,
@@ -644,27 +747,38 @@ mod native {
         let base_config =
             crate::host_config::read_policy(profile, true, |path| r.blob(root, base, path))?;
         let baseline = &base_config.values[&base_config.selected];
-        let mut env = BTreeMap::new();
-        for cfg in [baseline, config] {
-            for key in cfg["environment"]["inherit"]
-                .as_array()
-                .ok_or("missing input environment")?
-            {
-                let name = key.as_str().ok_or("invalid input environment name")?;
-                if let Ok(value) = std::env::var(name) {
-                    env.insert(name.to_owned(), value);
-                }
-            }
-        }
-        for cfg in [baseline, config] {
-            for name in cfg["environment"]["credential_environment"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                env.remove(name.as_str().ok_or("invalid input credential name")?);
-            }
-        }
+        use crate::verified_lifecycle::replay_entries;
+        let steps = super::environment_steps(baseline, config);
+        let mut env = replay_entries(BTreeMap::new(), steps.len(), |env, i| {
+            let (cfg, inherit) = steps[i];
+            let keys = if inherit {
+                cfg["environment"]["inherit"]
+                    .as_array()
+                    .ok_or("missing input environment")?
+                    .as_slice()
+            } else {
+                cfg["environment"]["credential_environment"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            replay_entries(env, keys.len(), |env, j| {
+                super::apply_name(
+                    env,
+                    inherit,
+                    keys[j].as_str(),
+                    |mut env, key| {
+                        if let Ok(value) = std::env::var(key) {
+                            env.insert(key.to_owned(), value);
+                        }
+                        env
+                    },
+                    |mut env, key| {
+                        env.remove(key);
+                        env
+                    },
+                )
+            })
+        })?;
         let path = resolve_program(root, program, r.environment.get("PATH").map(String::as_str))?;
         if let Some(path) = r.environment.get("PATH") {
             env.entry("PATH".into()).or_insert_with(|| path.clone());

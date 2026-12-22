@@ -10,10 +10,16 @@ pub(crate) mod host_config;
 #[cfg(verus_keep_ghost)]
 #[path = "check_inputs/local_pair.rs"]
 pub(crate) mod local_pair;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::check_inputs::local_pair::{capture as capture_local, output_arguments};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::check_inputs::local_pair::{
     capture_arguments, endpoint_matches, full_local_baseline, input_capture_scope,
 };
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::prepared::Scope as CaptureScope;
 #[cfg(verus_keep_ghost)]
 pub use local_pair::{
     capture_arguments, endpoint_matches, full_local_baseline, input_capture_scope,
