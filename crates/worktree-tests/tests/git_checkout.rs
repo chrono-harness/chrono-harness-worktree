@@ -324,6 +324,372 @@ fn prepared_originals_preserve_paths_digests_and_first_error() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn input_observation_stops_at_the_first_error_and_requires_the_declared_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = ".chrono-harness/state/data/selection";
+    let file = root.join(path);
+    let read = || policy::observe_input_directory(root, path);
+    assert_eq!(read().unwrap(), None);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    assert_eq!(read().unwrap(), None);
+    fs::write(&file, [0, 255]).unwrap();
+    let original = read().unwrap();
+    assert_eq!(original, Some((hex::encode(Sha256::digest([0, 255])), 2)));
+    let extra = file.with_file_name("other");
+    fs::write(&extra, []).unwrap();
+    assert_eq!(
+        read().unwrap_err(),
+        format!("unexpected installation data entry: {}", extra.display())
+    );
+    fs::remove_file(&extra).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_eq!(
+        read().unwrap_err(),
+        format!("unexpected installation data entry: {}", file.display())
+    );
+    fs::remove_dir(&file).unwrap();
+    symlink(&extra, &file).unwrap();
+    assert!(read().unwrap_err().contains("symlink"));
+
+    let mut stream = [Ok(1), Ok(2), Err("metadata"), Err("unread")].into_iter();
+    let result = policy::observe_entries(&mut policy::NativeAttempts(|()| stream.next()));
+    assert_eq!(result, Err("metadata"));
+    assert_eq!(stream.next(), Some(Err("unread")));
+    let mut complete = [Ok::<_, ()>(1), Ok(2)].into_iter();
+    assert_eq!(
+        policy::observe_entries(&mut policy::NativeAttempts(|()| complete.next())),
+        Ok(Some(2))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn origin_publication_preserves_first_birth_and_refuses_conflicting_replays() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path();
+    let root = source.join("target");
+    let state = ".chrono-harness/state";
+    let origin = format!("{state}/origin");
+    let report = format!("{state}/report");
+    let settings: policy::FullPolicy = serde_json::from_value(json!({
+        "origin_path":origin,"context_path":format!("{state}/context"),
+        "collection_manifest":format!("{state}/collection"),"roles":{"integration":"delivery"}
+    }))
+    .unwrap();
+    let mut first = json!({"operation":"resume-start","status":"created",
+        "destination":root,"source_root":source,"report_path":report,
+        "creation_kind":"integration","context":{"fork_point":COMMIT},
+        "prior_report":{"receipt":"first"}});
+    let raw = format!("{first}\n");
+    let hash = hex::encode(Sha256::digest(raw.as_bytes()));
+    let birth = format!("{state}/origins/{hash}.json");
+    fs::create_dir_all(source.join(state)).unwrap();
+    fs::write(source.join(&report), &raw).unwrap();
+    let resume = |doc| policy::publish_resumed_origin(source, doc, &settings);
+    let publish = |doc| policy::publish_origin(source, doc, &settings);
+    let mut changed = first.clone();
+    changed["status"] = json!("failed");
+    assert!(publish(&changed).unwrap_err().contains("differs"));
+    assert!(!root.exists());
+    policy::publish(&root, &birth, b"other", false).unwrap();
+    assert_eq!(
+        publish(&first).unwrap_err(),
+        format!("producer output collision: {birth}")
+    );
+    assert!(!root.join(&origin).exists());
+    assert_eq!(fs::read(root.join(&birth)).unwrap(), b"other");
+    policy::publish(&root, &birth, raw.as_bytes(), true).unwrap();
+    policy::publish(&root, &origin, b"occupied", false).unwrap();
+    fs::remove_file(root.join(&birth)).unwrap();
+    assert_eq!(
+        publish(&first).unwrap_err(),
+        format!("producer output collision: {origin}")
+    );
+    assert_eq!(fs::read_to_string(root.join(&birth)).unwrap(), raw);
+    assert_eq!(fs::read(root.join(&origin)).unwrap(), b"occupied");
+    fs::remove_file(root.join(&origin)).unwrap();
+    resume(&first).unwrap();
+    let association = fs::read(root.join(&origin)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&association).unwrap(),
+        json!({"schema":"chrono-worktree-origin/v1","destination":root,"birth_report":birth,
+            "birth_sha256":hash,"run_kind":"delivery","integration_evidence":null,"retained_inputs":null})
+    );
+    first["report_path"] = json!("not-the-original");
+    resume(&first).unwrap();
+    for key in ["prior_report", "source_root", "context"] {
+        let mut conflict = first.clone();
+        conflict[key] = Value::Null;
+        assert_eq!(
+            resume(&conflict).unwrap_err(),
+            "existing origin belongs to a different start"
+        );
+    }
+    fs::write(source.join(&report), changed.to_string()).unwrap();
+    assert!(resume(&first).unwrap_err().contains("differs"));
+    assert_eq!(fs::read(root.join(&origin)).unwrap(), association);
+    assert_eq!(fs::read_to_string(root.join(&birth)).unwrap(), raw);
+    fs::remove_file(root.join(&birth)).unwrap();
+    symlink(source.join(&report), root.join(&birth)).unwrap();
+    assert!(resume(&first).unwrap_err().contains("symlink"));
+    assert_eq!(fs::read(root.join(&origin)).unwrap(), association);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn prepared_handoff_rereads_before_registering_only_the_other_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report");
+    let rows = ["report", "context", "birth"];
+    let digest = || {
+        fs::read(&report)
+            .map(|raw| hex::encode(Sha256::digest(raw)))
+            .map_err(|e| e.to_string())
+    };
+    fs::write(&report, "original").unwrap();
+    let first = digest().unwrap();
+    let mut calls = vec![];
+    let mut send = |result| {
+        policy::bind_report(
+            &rows,
+            &first,
+            digest(),
+            Some(|tail: &[&str]| {
+                calls.push(tail.join(","));
+                result
+            }),
+        )
+    };
+    assert_eq!(send(Ok(())).unwrap(), first);
+    assert_eq!(send(Err("owner".into())).unwrap_err(), "owner");
+    fs::write(&report, "replaced").unwrap();
+    assert_eq!(
+        send(Ok(())).unwrap_err(),
+        "prepared report changed during handoff"
+    );
+    fs::remove_file(&report).unwrap();
+    assert_eq!(send(Ok(())).unwrap_err(), digest().unwrap_err());
+    assert_eq!(calls, ["context,birth", "context,birth"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_handoff() {
+    use serde_json::{Value, json};
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let config = ".chrono-harness/worktree.json";
+    let host = ".chrono-harness/config.json";
+    let profile = ".chrono-harness/local.json";
+    let optional = ".chrono-harness/state/input/one";
+    let reports = ".chrono-harness/state/worktrees/";
+    let mock = env!("CARGO_BIN_EXE_mock-publication-git");
+    fs::copy(mock, root.join("chrono-harness")).unwrap();
+    fs::create_dir_all(root.join(optional).parent().unwrap()).unwrap();
+    let args = ["check-inputs", "--config", config].map(String::from);
+    let bad = chrono_worktree::run(&args[..2]);
+    assert_eq!(bad.exit_code, 2);
+    assert!(
+        bad.stderr
+            .contains("requires its registered worktree --config")
+    );
+    assert_eq!(
+        policy::request_bytes(&args, |_| Err("stdin".into())).unwrap_err(),
+        "stdin"
+    );
+    let limit = 64 * 1024 * 1024;
+    assert_eq!(
+        policy::request_bytes(&args, |n| {
+            assert_eq!(n, limit as u64 + 1);
+            Ok(vec![0; limit])
+        })
+        .unwrap()
+        .len(),
+        limit
+    );
+    assert_eq!(
+        policy::request_bytes(&args, |n| Ok(vec![0; n as usize])).unwrap_err(),
+        "check input request exceeds bound"
+    );
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":host,
+        "remote":"origin","git":{"program":mock},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":10,"output_limit_bytes":1048576,"report_directory":reports,
+        "check_inputs":{"collection_manifest":".chrono-harness/state/collection",
+            "optional_input_file":optional}});
+    fs::write(root.join(config), settings.to_string()).unwrap();
+    let cfg = json!({"schema_version":5,
+        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
+        "artifacts":[{"path":".chrono-harness/state/","tracked":false}]});
+    let hash = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let request = json!({"schema":"chrono-check-input-request/v1","host_root":root,"source":"local",
+        "host_config":host,"host_config_sha256":hash(cfg.to_string().as_bytes()),
+        "effective_config":host,"effective_config_sha256":hash(cfg.to_string().as_bytes()),
+        "profile":profile,"profile_sha256":hash(b"{}"),"selection":{"kind":"all"},
+        "native_artifacts":null,"prepared":null});
+    fs::write(root.join("request"), request.to_string()).unwrap();
+    let head = "a".repeat(64);
+    let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
+    let runner = step(
+        &["check-invocation-v1"],
+        &json!({"mode":"local-preparation","request":request}).to_string(),
+        "null",
+    );
+    let git = |args: &[&str], stdout: &str| {
+        step(&[&["--no-replace-objects"][..], args].concat(), "", stdout)
+    };
+    let show = |path: &str, bytes: &str| git(&["show", &format!("{head}:{path}")], bytes);
+    let mut plan = vec![
+        runner.clone(),
+        step(&["--version"], "", "git version 2.49.0\n"),
+        git(
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &format!("{}\n.git\n.git\n{head}\nrefs/heads/dev\n", root.display()),
+        ),
+        show(config, &settings.to_string()),
+        show(profile, "{}"),
+        show(host, &cfg.to_string()),
+    ];
+    let (mut names, mut headers, mut keys, mut blobs) =
+        (String::new(), String::new(), String::new(), String::new());
+    for (name, doc) in [
+        ("judges", json!({})),
+        ("projects", json!({"projects":[]})),
+        ("files", json!({"files":[{"path":config}]})),
+        ("workflow", json!({"target_branch":"dev"})),
+    ] {
+        let bytes = doc.to_string();
+        let oid = hash(format!("blob {}\0{bytes}", bytes.len()).as_bytes());
+        let header = format!("{oid} blob {}\n", bytes.len());
+        names.push_str(&format!("{head}:{name}\n"));
+        headers.push_str(&header);
+        keys.push_str(&format!("{oid}\n"));
+        blobs.push_str(&format!("{header}{bytes}\n"));
+    }
+    let clean = [
+        git(&["ls-files", "--stage", "-z"], ""),
+        git(
+            &[
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+                "--",
+                ".",
+                ":(top,exclude,literal).chrono-harness/state/",
+            ],
+            "",
+        ),
+    ];
+    plan.extend([
+        step(
+            &["--no-replace-objects", "cat-file", "--batch-check"],
+            &names,
+            &headers,
+        ),
+        step(
+            &["--no-replace-objects", "cat-file", "--batch"],
+            &keys,
+            &blobs,
+        ),
+        git(&["ls-tree", "-rz", "--full-tree", &head], ""),
+    ]);
+    plan.extend(clean.clone());
+    plan.push(git(
+        &["cat-file", "commit", &head],
+        &format!("tree {head}\n\nroot\n"),
+    ));
+    let resolve = plan.len();
+    plan.push(git(
+        &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+        &head,
+    ));
+    plan.extend(clean);
+    for drift in [false, true] {
+        fs::write(root.join(optional), "old").unwrap();
+        let mut steps = plan.clone();
+        if drift {
+            steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
+        } else {
+            steps.push(runner.clone());
+        }
+        fs::write(root.join("git-plan"), serde_json::to_vec(&steps).unwrap()).unwrap();
+        fs::write(root.join("git-trace"), []).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"))
+            .args(&args)
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root)
+            .stdin(fs::File::open(root.join("request")).unwrap())
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let calls = fs::read_to_string(root.join("git-trace")).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if drift { 2 } else { 0 }),
+            "{err}\n{calls}"
+        );
+        let seen: Vec<Value> = calls
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            seen,
+            steps
+                .iter()
+                .map(|row| row["call"].clone())
+                .collect::<Vec<_>>()
+        );
+        if drift {
+            assert!(out.stdout.is_empty());
+            let failed: Value =
+                serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert_eq!(
+                failed["error"],
+                "declared input changed during local preparation"
+            );
+            let raw = fs::read(root.join(failed["report_path"].as_str().unwrap())).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), failed);
+        } else {
+            assert!(err.is_empty());
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["schema"], "chrono-check-inputs/v1");
+            assert_eq!(result["initial"], true);
+            assert_eq!(result["candidate"], head);
+            assert!(result["base"].is_null() && result["context"].is_null());
+            let path = result["evidence"]["report_path"].as_str().unwrap();
+            let raw = fs::read(root.join(path)).unwrap();
+            let report: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(report["status"], "prepared");
+            assert_eq!(
+                report["optional_input_file"],
+                json!({"path":optional,"identity":[hash(b"old"),3]})
+            );
+            assert_eq!(result["evidence"]["report_sha256"], hash(&raw));
+            assert_eq!(
+                result["originals"],
+                json!([{"path":path,"sha256":hash(&raw)}])
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
     use chrono_worktree::process::CommandSpec;
     use serde_json::{Value, json};
@@ -929,6 +1295,30 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
         );
         save(&host);
         reject(&outside, "plan must be under");
+        if full {
+            for (field, value, diagnostic) in [
+                ("inputs_program", json!(""), "nonempty program"),
+                ("inputs_program", json!("a\0b"), "nonempty program"),
+                ("origin_path", json!(manifest), "origin/context/role"),
+                ("context_path", json!(manifest), "origin/context/role"),
+                ("roles", json!({}), "origin/context/role"),
+                (
+                    "roles",
+                    json!({"feature":"delivery","other":"integration"}),
+                    "origin/context/role",
+                ),
+                (
+                    "roles",
+                    json!({"integration":"other"}),
+                    "origin/context/role",
+                ),
+            ] {
+                let mut invalid = host.clone();
+                invalid["check_inputs"][field] = value;
+                save(&invalid);
+                reject(&outside, diagnostic);
+            }
+        }
         host["check_inputs"]["optional_input_file"] = json!(".chrono-harness/state/one.json");
         host["check_inputs"]["collection_manifest"] = json!("other/manifest");
         save(&host);
