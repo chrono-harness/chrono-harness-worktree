@@ -210,20 +210,68 @@ fn sibling(parent:bool, root:bool, name:&[u8]) -> (keep:bool)
         && name@.skip(name.len() as int-5)==".json".spec_bytes()),
 { parent && !root && filemap_sibling_name(name) }
 
+fn select_sibling<F:FnOnce()->String>(parent:bool, root:bool, name:&[u8],
+    kind:&str, mode:&str, invalid:F) -> (out:Result<bool,String>)
+    requires invalid.requires(()),
+    ensures if parent && !root && name.len()>=13 && name@.take(8)=="filemap.".spec_bytes()
+        && name@.skip(name.len() as int-5)==".json".spec_bytes() {
+        if kind@=="blob"@ && (mode@=="100644"@ || mode@=="100755"@) {
+            out==Ok::<bool,String>(true)
+        } else {out.is_err() && invalid.ensures((),out->Err_0)}
+    } else {out==Ok::<bool,String>(false)},
+{
+    if !sibling(parent,root,name) {return Ok(false);}
+    if !regular_blob(kind,mode) {return Err(invalid());}
+    Ok(true)
+}
+
+fn append_sibling(mut paths:Vec<String>, path:&str, selected:Result<bool,String>)
+    -> (out:Result<Vec<String>,String>)
+    ensures match selected {
+        Err(e)=>out==Err::<Vec<String>,String>(e),
+        Ok(false)=>out==Ok::<Vec<String>,String>(paths),
+        Ok(true)=>out.is_ok() && out->Ok_0@.len()==paths@.len()+1 &&
+            out->Ok_0@.drop_last()==paths@ && out->Ok_0@.last()@==path@,
+    },
+{
+    if selected? {paths.push(path.to_string());}
+    Ok(paths)
+}
+
 pub(crate) fn unique_entry(fresh:bool, message:&'static str) -> (out:Result<(),&'static str>)
     ensures out.is_ok()==fresh, !fresh ==> out==Err::<(),&str>(message),
 {
     if fresh { Ok(()) } else { Err(message) }
 }
 
-fn declaration<F>(fresh:bool, insert:F) -> (out:Result<(),&'static str>)
-    where F:FnOnce()->bool,
-    requires fresh ==> insert.requires(()),
-    ensures out.is_ok() ==> fresh && insert.ensures((),true),
-        out.is_err() ==> (!fresh || insert.ensures((),false)) &&
-            out->Err_0@=="duplicate Git submodule declaration"@,
+fn declaration<'a,V,K,P>(row:Option<(&'a str,&'a str)>, validate:V, key:K, path:P)
+    -> (out:Result<(),String>)
+    where V:FnOnce(&'a str)->Result<(),String>, K:FnOnce(&'a str)->bool, P:FnOnce(&'a str)->bool,
+    requires forall|v:&'a str| validate.requires((v,)) && key.requires((v,)) && path.requires((v,)),
+    ensures match row {
+        None=>out.is_err() && out->Err_0@=="invalid Git submodule declaration"@,
+        Some((k,p))=>(out.is_err() && validate.ensures((p,),Err(out->Err_0))) ||
+            (validate.ensures((p,),Ok(())) &&
+                if out.is_ok() { key.ensures((k,),true) && path.ensures((p,),true) }
+                else { out->Err_0@=="duplicate Git submodule declaration"@ &&
+                    (key.ensures((k,),false) || (key.ensures((k,),true) && path.ensures((p,),false))) }),
+    },
 {
-    unique_entry(fresh && insert(),"duplicate Git submodule declaration")
+    let Some((k,p))=row else {return Err("invalid Git submodule declaration".to_string());};
+    validate(p)?;
+    if !key(k) || !path(p) {return Err("duplicate Git submodule declaration".to_string());}
+    Ok(())
+}
+
+fn tree_entry<F:FnOnce()->bool>(oid:&str, insert:F) -> (out:Result<(),String>)
+    requires insert.requires(()),
+    ensures if !git_oid(oid.spec_bytes()) {
+        out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@
+    } else if out.is_ok() {insert.ensures((),true)}
+    else {insert.ensures((),false) && out->Err_0@=="duplicate Git tree path"@},
+{
+    full_oid(oid)?;
+    match unique_entry(insert(),"duplicate Git tree path") {Ok(())=>Ok(()),Err(e)=>Err(e.to_string())}
 }
 
 fn required_field<T>(value:Option<T>, missing:&'static str) -> (out:Result<T,&'static str>)
@@ -232,6 +280,50 @@ fn required_field<T>(value:Option<T>, missing:&'static str) -> (out:Result<T,&'s
     match value { Some(v)=>Ok(v), None=>Err(missing) }
 }
 
+
+fn metadata_fields<'a,F:FnOnce()->String>(a:Option<&'a str>, b:Option<&'a str>,
+    c:Option<&'a str>, extra:Option<&'a str>, invalid:F)
+    -> (out:Result<[&'a str;3],String>)
+    requires invalid.requires(()),
+    ensures match (a,b,c,extra) {
+        (Some(x),Some(y),Some(z),None)=>out.is_ok() && out->Ok_0@==seq![x,y,z],
+        _=>out.is_err() && invalid.ensures((),out->Err_0),
+    },
+{
+    match (a,b,c,extra) {
+        (Some(x),Some(y),Some(z),None)=>Ok([x,y,z]),
+        _=>Err(invalid()),
+    }
+}
+
+fn artifact_paths<'a,F:Fn(usize)->Option<&'a str>>(count:usize, read:F)
+    -> (out:Result<Vec<&'a str>,String>)
+    requires forall|i:usize| i<count ==> read.requires((i,)),
+    ensures match out {
+        Ok(paths)=>paths.len()==count &&
+            forall|i:usize| i<count ==> read.ensures((i,),Some(#[trigger] paths@[i as int])),
+        Err(e)=>e@=="missing artifact path"@ && exists|paths:Seq<&'a str>| paths.len()<count &&
+            #[trigger] read.ensures((paths.len() as usize,),None) &&
+            forall|j:usize| j<paths.len() ==> read.ensures((j,),Some(#[trigger] paths[j as int])),
+    },
+{
+    let mut paths=Vec::new();
+    let mut i=0usize;
+    while i<count
+        invariant i<=count, paths.len()==i,
+            forall|j:usize| j<count ==> read.requires((j,)),
+            forall|j:usize| j<i ==> read.ensures((j,),Some(#[trigger] paths@[j as int])),
+        decreases count-i,
+    {
+        let Some(path)=read(i) else {
+            assert(read.ensures((paths@.len() as usize,),None));
+            return Err("missing artifact path".to_string());
+        };
+        paths.push(path);
+        i+=1;
+    }
+    Ok(paths)
+}
 
 pub(crate) fn regular_blob(kind:&str, mode:&str) -> (yes:bool)
     ensures yes==(kind@=="blob"@ && (mode@=="100644"@ || mode@=="100755"@)),
@@ -744,6 +836,87 @@ pub(crate) fn full_oid(oid: &str) -> (out: Result<(), String>)
     else { Err("expected full nonzero lowercase commit OID".to_string()) }
 }
 
+spec fn header_span(bytes:Seq<u8>, start:usize, end:usize, next:usize) -> bool {
+    start<end<=bytes.len() &&
+    (if end==bytes.len() {next==end} else {bytes[end as int]==10 && next==end+1}) &&
+    forall|j:int| start<=j<end ==> #[trigger] bytes[j]!=10
+}
+
+fn header_bounds(bytes:&[u8],start:usize) -> (out:(usize,usize))
+    requires start<bytes.len(), bytes@[start as int]!=10,
+    ensures header_span(bytes@,start,out.0,out.1), start<out.0<=out.1<=bytes.len(),
+{
+    let mut end=start+1;
+    while end<bytes.len()
+        invariant start<end<=bytes.len(),
+            forall|j:int| start<=j<end ==> #[trigger] bytes@[j]!=10,
+        decreases bytes.len()-end,
+    {
+        if bytes[end]==10 {return (end,end+1);}
+        end+=1;
+    }
+    (end,end)
+}
+
+#[verifier::prophetic]
+spec fn header_prefix<'a,S,F:Fn(S,&'a [u8])->Result<S,String>>(bytes:Seq<u8>, initial:S,
+    at:usize, state:S, visit:F) -> bool
+    decreases at,
+{
+    if at==0 {initial==state} else {
+        exists|start:usize,end:usize,s:S,line:&'a [u8]| start<at &&
+            #[trigger] header_span(bytes,start,end,at) &&
+            line@==bytes.subrange(start as int,end as int) &&
+            #[trigger] visit.ensures((s,line),Ok(state)) &&
+            header_prefix(bytes,initial,start,s,visit)
+    }
+}
+
+#[verifier::prophetic]
+spec fn headers_complete<'a,S,F:Fn(S,&'a [u8])->Result<S,String>>(bytes:Seq<u8>, initial:S,
+    at:usize, state:S, visit:F) -> bool
+{
+    at<=bytes.len() && header_prefix(bytes,initial,at,state,visit)
+        && (at==bytes.len() || bytes[at as int]==10)
+}
+
+/// Only commit headers are records. A blank line ends the walk even if the
+/// message contains further parent lines or non-UTF-8 bytes.
+fn walk_headers<'a,S,F:Fn(S,&'a [u8])->Result<S,String>>(bytes:&'a [u8], initial:S, visit:F)
+    -> (out:Result<(usize,S),String>)
+    requires forall|s:S,line:&'a [u8]| visit.requires((s,line)),
+    ensures match out {
+        Ok((at,state))=>headers_complete(bytes@,initial,at,state,visit),
+        Err(e)=>exists|at:usize,end:usize,next:usize,s:S,line:&'a [u8]|
+            #[trigger] header_prefix(bytes@,initial,at,s,visit) &&
+            #[trigger] header_span(bytes@,at,end,next) &&
+            line@==bytes@.subrange(at as int,end as int) &&
+            #[trigger] visit.ensures((s,line),Err(e)),
+    },
+{
+    let mut at=0usize;
+    let mut state=initial;
+    while at<bytes.len()
+        invariant at<=bytes.len(), header_prefix(bytes@,initial,at,state,visit),
+            forall|s:S,line:&'a [u8]| visit.requires((s,line)),
+        decreases bytes.len()-at,
+    {
+        if bytes[at]==10 {
+            assert(headers_complete(bytes@,initial,at,state,visit));
+            return Ok((at,state));
+        }
+        let (end,next)=header_bounds(bytes,at);
+        let (prefix,_)=bytes.split_at(end);
+        let (_,line)=prefix.split_at(at);
+        assert(line@ =~= bytes@.subrange(at as int,end as int));
+        state=visit(state,line)?;
+        assert(header_prefix(bytes@,initial,next,state,visit));
+        at=next;
+    }
+    assert(headers_complete(bytes@,initial,at,state,visit));
+    Ok((at,state))
+}
+
 pub(crate) enum ParentLine<'a> { End, Other, Parent(&'a [u8]) }
 
 pub(crate) open spec fn has_parent_prefix(line: Seq<u8>) -> bool {
@@ -770,6 +943,29 @@ pub(crate) fn parent_header(line: &[u8]) -> (result: ParentLine<'_>)
     }
     ParentLine::Other
 }
+
+fn append_parent<'a,F:FnOnce(&'a [u8])->Result<&'a str,String>>(mut parents:Vec<String>,
+    line:&'a [u8], decode:F) -> (out:Result<Vec<String>,String>)
+    requires forall|raw:&'a [u8]| decode.requires((raw,)),
+    ensures if !has_parent_prefix(line@) {out==Ok::<Vec<String>,String>(parents)} else {
+        exists|raw:&'a [u8],r:Result<&'a str,String>|
+            raw@==line@.subrange(7,line.len() as int) && #[trigger] decode.ensures((raw,),r) &&
+            match r {
+                Err(e)=>out==Err::<Vec<String>,String>(e),
+                Ok(oid)=>if git_oid(oid.spec_bytes()) {
+                    out.is_ok() && out->Ok_0@.len()==parents.len()+1 &&
+                    out->Ok_0@.drop_last()==parents@ && out->Ok_0@.last()@==oid@
+                } else {out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@},
+            }
+    },
+{
+    if let ParentLine::Parent(raw)=parent_header(line) {
+        let oid=decode(raw)?;
+        full_oid(oid)?;
+        parents.push(oid.to_string());
+    }
+    Ok(parents)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -791,34 +987,25 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c21cb664117ad54a44eb76e818a680ee7fd223420f62e20ee432e35aebc75e5e Classify each raw commit header with parent_header and validate its decoded parent through full_oid until the header terminator.
-pub(crate) fn commit_parents(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let mut parents = Vec::new();
-    for line in bytes.split(|b| *b == b'\n') {
-        match parent_header(line) {
-            ParentLine::End => break,
-            ParentLine::Other => continue,
-            ParentLine::Parent(raw) => {
-                let oid = std::str::from_utf8(raw).map_err(|_| "invalid parent OID")?;
-                full_oid(oid)?;
-                parents.push(oid.to_owned());
-            }
-        }
-    }
+#[doc(hidden)]
+// verus-boundary 7cd548d5da54c5d34a3ceaf670c3bf6987ff7e7d14cb84489f20c55890e78105 Bind UTF-8 decoding of parent payloads to walk_headers and append_parent.
+pub fn commit_parents(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let (_, parents) = walk_headers(bytes, Vec::new(), |parents, line| {
+        append_parent(parents, line, |raw| {
+            std::str::from_utf8(raw).map_err(|_| "invalid parent OID".to_string())
+        })
+    })?;
     Ok(parents)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cedcf9264d36b20fbc3008433b651a1184279a6606ce409f83c61e0b322accf1 Bind JSON array and path extraction to required_field and preserve declaration order.
-pub(crate) fn artifact_directories(config: &Value) -> Result<Vec<&str>, String> {
-    required_field(
+#[doc(hidden)]
+// verus-boundary 8ed980ad9121ab2c6d0f52648949f9672d2adcbcd9eecb6a34aba8fc62073e32 Bind required_field and artifact_paths to the original JSON array and its path fields.
+pub fn artifact_directories(config: &Value) -> Result<Vec<&str>, String> {
+    let items = required_field(
         config["artifacts"].as_array(),
         "missing artifact declarations",
-    )?
-    .iter()
-    .map(|item| {
-        required_field(item["path"].as_str(), "missing artifact path").map_err(str::to_owned)
-    })
-    .collect()
+    )?;
+    artifact_paths(items.len(), |i| items[i]["path"].as_str())
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 7aca7ece05f4f090c498af8bb3ef08d1b7138b209814ecb79d204567b0c2173b Bind exclusion_patterns and exclude_directory to native suffix splitting, relative_path, component iteration and literal Git formatting.
@@ -844,62 +1031,73 @@ pub type Tree = BTreeMap<String, Entry>;
 
 /// Use the selected registry's exact Git directory and bytewise path order.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 650c664576bcf5eaa3ede9146d0259c9807c27f1232c9300e4add0c9d2012fbd Feed byte-ordered tree entries to sibling and regular_blob using native parent path comparisons.
+// verus-boundary 32e25931915bb6d48e358e3f8475a7e2e636115f9d89bdbfb3cff6e300490cb6 Bind byte-ordered Git paths to replay_entries, select_sibling and append_sibling.
 pub fn filemap_siblings(root: &str, tree: &Tree) -> Result<Vec<String>, String> {
     let directory = root.rsplit_once('/').map(|(dir, _)| dir);
-    let mut paths = Vec::new();
-    for (path, entry) in tree {
-        let (parent, name) = path
-            .rsplit_once('/')
-            .map_or((None, path.as_str()), |(dir, name)| (Some(dir), name));
-        if sibling(parent == directory, path == root, name.as_bytes()) {
-            if !regular_blob(&entry.kind, &entry.mode) {
-                return Err(format!("FILEMAP sibling is not a regular file: {path}"));
-            }
-            paths.push(path.clone());
-        }
-    }
+    let (_, paths) = crate::verified_lifecycle::replay_entries(
+        (tree.iter(), Vec::new()),
+        tree.len(),
+        |(mut entries, paths), _| {
+            let (path, entry) = entries.next().ok_or("incomplete checkout tree")?;
+            let (parent, name) = path
+                .rsplit_once('/')
+                .map_or((None, path.as_str()), |(dir, name)| (Some(dir), name));
+            let selected = select_sibling(
+                parent == directory,
+                path == root,
+                name.as_bytes(),
+                &entry.kind,
+                &entry.mode,
+                || format!("FILEMAP sibling is not a regular file: {path}"),
+            );
+            Ok::<_, String>((entries, append_sibling(paths, path, selected)?))
+        },
+    )?;
     Ok(paths)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 03a1a68963c783008b95ddf13e6710510be1bfd389c74d98ca4701cbc534d3ba Bind inventory_text to strict UTF-8 decoding and split complete NUL-delimited records.
-pub(crate) fn records(raw: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
-    let text = inventory_text(raw, |bytes| {
+// verus-boundary d36d5f19faf9d1102dfd5152f102c4b48de4d93796569adc7243c2e9b66c125b Bind inventory_text to strict UTF-8 decoding of the entire NUL-terminated input.
+pub(crate) fn records(raw: &[u8]) -> Result<&str, String> {
+    inventory_text(raw, |bytes| {
         std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
-    })?;
-    Ok(text.split_terminator('\0'))
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1177beef4c05afaff1b41a2c2781cf8efe503a32d0f8534d33fb6406505a8ed5 Bind required_field to the Git tab separator and convert the split metadata to three tokens before relative_path.
+// verus-boundary 5319c325f3a0aa350a83ae1d575948ef5ad4d116185b1c2615ceccf9dd777b1b Bind required_field and metadata_fields to tab and nonempty space-separated tokens before relative_path.
 pub(crate) fn fields<'a>(line: &'a str, what: &str) -> Result<([&'a str; 3], &'a str), String> {
     let (meta, path) = required_field(line.split_once('\t'), "row")
         .map_err(|what_failed| format!("invalid Git {what} {what_failed}"))?;
-    let tokens: Vec<_> = meta.split(' ').filter(|field| !field.is_empty()).collect();
-    let tokens = tokens
-        .try_into()
-        .map_err(|_| format!("invalid Git {what} metadata"))?;
+    let mut tokens = meta.split(' ').filter(|field| !field.is_empty());
+    let tokens = metadata_fields(
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        || format!("invalid Git {what} metadata"),
+    )?;
     relative_path(path)?;
     Ok((tokens, path))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6cec28ad2ae4a96c7737a9d1edfeac5820f6b301ac50ca933a85bb70b191e1ac Use fields and full_oid for native Git rows and unique_entry for ordered tree insertion.
+// verus-boundary 7da261d2d901c5a6bbabb038c08e86b17eb149d51c97012270724807c68f4b38 Bind walk_nul and tree_entry to validated fields and ordered Git tree insertion.
 pub fn parse_tree(raw: &[u8]) -> Result<Tree, String> {
-    let mut tree = Tree::new();
-    for line in records(raw)? {
-        let ([mode, kind, oid], path) = fields(line, "tree")?;
-        full_oid(oid)?;
-        let previous = tree.insert(
-            path.to_owned(),
-            Entry {
-                mode: mode.into(),
-                kind: kind.into(),
-                oid: oid.into(),
-            },
-        );
-        unique_entry(previous.is_none(), "duplicate Git tree path")?;
-    }
-    Ok(tree)
+    let text = records(raw)?;
+    walk_nul(raw, false, false, Tree::new(), |mut tree, start, end| {
+        let ([mode, kind, oid], path) = fields(&text[start..end], "tree")?;
+        tree_entry(oid, || {
+            tree.insert(
+                path.to_owned(),
+                Entry {
+                    mode: mode.into(),
+                    kind: kind.into(),
+                    oid: oid.into(),
+                },
+            )
+            .is_none()
+        })?;
+        Ok(tree)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary a2cbceaa5ba6cc1092ed4638409ed358dbd5c92fbe0cfafb50781efcf7636437 Bind read_block and the native Git header, digest update and comparison to hash_blob.
@@ -1011,16 +1209,14 @@ pub fn checkout_changes(root: &Path, expected: &Tree, index: &[u8]) -> Result<Ve
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fa3e4f5f39bb92a36200ff6043bba125122ccf1162c32b892304c6ef6ca6e9fe Use walk_nul for the index and replay_entries for the ordered tree. Bind stage identity, match_stage and mark_change to native sets and observers.
+// verus-boundary 8f97d313e7cc56af028075ddbe37ab5fe70129006dfccbb474ee7edf719ced23 Use walk_nul for the index and replay_entries for the ordered tree. Bind stage identity, match_stage and mark_change to native sets and observers.
 pub fn checkout_changes_with_gitlinks(
     root: &Path,
     expected: &Tree,
     index: &[u8],
     mut gitlink_matches: impl FnMut(&str, &str) -> Result<bool, String>,
 ) -> Result<Vec<String>, String> {
-    let text = inventory_text(index, |bytes| {
-        std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
-    })?;
+    let text = records(index)?;
     let (stages, changed) = walk_nul(
         index,
         false,
@@ -1071,23 +1267,31 @@ pub fn checkout_changes_with_gitlinks(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 78031800242eac5dc8276d77c11c4a05a1e29f3353b6fcab89137cccb2fb2b08 Supply validated declarations and native key and path set insertions to declaration.
-pub(crate) fn gitmodule_paths(config: &[u8]) -> Result<BTreeSet<&str>, String> {
-    let mut paths = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    for row in records(config)? {
-        let (key, path) = row
-            .split_once('\n')
-            .ok_or("invalid Git submodule declaration")?;
-        relative_path(path)?;
-        declaration(keys.insert(key), || paths.insert(path))?;
-    }
+#[doc(hidden)]
+// verus-boundary 3a3a0b802e7c31dda9b6f47e67cf9117c029bead2ab6ee56e2bd9cf14fcbde1e Bind walk_nul and declaration to the original row separator, relative path check and distinct native sets.
+pub fn gitmodule_paths(config: &[u8]) -> Result<BTreeSet<&str>, String> {
+    let text = records(config)?;
+    let (_, paths) = walk_nul(
+        config,
+        false,
+        false,
+        (BTreeSet::new(), BTreeSet::new()),
+        |(mut keys, mut paths), start, end| {
+            declaration(
+                text[start..end].split_once('\n'),
+                relative_path,
+                |key| keys.insert(key),
+                |path| paths.insert(path),
+            )?;
+            Ok::<_, String>((keys, paths))
+        },
+    )?;
     Ok(paths)
 }
 
 /// Observe a declared gitlink as a separate checkout at the pinned commit.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 06e44a698fa9b7fec52097712b7036f93f0161f5f6c4d68b2dfd7b99948463cf Bind module_path, module_checkout and module_tip to native metadata and Git. Feed the complete index to walk_nul and module_row before module_status.
+// verus-boundary 98256a9ba6d76d41d33c60582d537acebfd0d22fff8f159f84392eb33af7efd5 Bind module_path, module_checkout and module_tip to native metadata and Git. Feed the complete index to walk_nul and module_row before module_status.
 pub fn gitlink_checkout_matches(
     root: &Path,
     name: &str,
@@ -1125,9 +1329,7 @@ pub fn gitlink_checkout_matches(
                 module_tip(tip, oid, || {
                     // Hidden or nested entries can suppress dirt in status.
                     let index = git(&path, &["ls-files", "-v", "--stage", "-z"])?;
-                    let text = inventory_text(&index, |bytes| {
-                        std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
-                    })?;
+                    let text = records(&index)?;
                     let rows = walk_nul(&index, false, false, (), |(), start, end| {
                         module_row(text[start..end].strip_prefix("H "), |entry| {
                             let ([mode, _, stage], _) = fields(entry, "submodule index")?;
