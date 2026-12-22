@@ -184,6 +184,68 @@ fn bounded_request(size: usize) -> (valid: bool)
     ensures valid == (size <= 67108864),
 { size <= 64 * 1024 * 1024 }
 
+/// Read at most one byte beyond the limit so a truncated prefix is never decoded.
+pub fn request_bytes<R>(args:&[String], read:R) -> (out:Result<Vec<u8>,String>)
+    where R:FnOnce(u64)->Result<Vec<u8>,String>,
+    requires read.requires((67108865u64,)),
+    ensures if args.len()!=3 || args@[0]@!="check-inputs"@ || args@[1]@!="--config"@ {
+        out.is_err() && (out->Err_0)@ == "check-inputs requires its registered worktree --config"@
+    } else {
+        match out {
+            Ok(raw) => raw.len() <= 67108864 && read.ensures((67108865u64,),Ok(raw)),
+            Err(e) => read.ensures((67108865u64,),Err(e)) ||
+                (e@ == "check input request exceeds bound"@ &&
+                    exists|raw:Vec<u8>| #[trigger] read.ensures((67108865u64,),Ok(raw))
+                        && raw.len() > 67108864),
+        }
+    },
+{
+    if !input_arguments(args) {
+        return Err("check-inputs requires its registered worktree --config".to_string());
+    }
+    let raw = read(64 * 1024 * 1024 + 1)?;
+    assert(read.ensures((67108865u64,),Ok(raw)));
+    if !bounded_request(raw.len()) {
+        return Err("check input request exceeds bound".to_string());
+    }
+    Ok(raw)
+}
+
+/// Only the suffix is a dependency of the report itself. A failed or changed
+/// second observation cannot be handed off as evidence for the first one.
+pub fn bind_report<'a,T,F>(rows:&'a [T], expected:&str, reread:Result<String,String>,
+    register:Option<F>) -> (out:Result<String,String>)
+    where F:FnOnce(&'a [T])->Result<(),String>,
+    requires rows.len()>0,
+        forall|f:F, tail:&'a [T]| register == Some(f) && tail@ == rows@.skip(1)
+            ==> #[trigger] f.requires((tail,)),
+    ensures match reread {
+        Err(e) => out == Err::<String,String>(e),
+        Ok(hash) => if hash@ != expected@ {
+            out.is_err() && (out->Err_0)@ == "prepared report changed during handoff"@
+        } else {
+            match register {
+                None => out == Ok::<String,String>(hash),
+                Some(f) => exists|tail:&'a [T]| #[trigger] tail@ == rows@.skip(1) &&
+                    ((out.is_err() && f.ensures((tail,),Err(out->Err_0))) ||
+                        (out == Ok::<String,String>(hash) && f.ensures((tail,),Ok(())))),
+            }
+        },
+    },
+{
+    let hash = reread?;
+    if hash.as_str() != expected {
+        return Err("prepared report changed during handoff".to_string());
+    }
+    if let Some(f) = register {
+        let tail = &rows[1..];
+        assert(tail@ =~= rows@.skip(1));
+        assert(f.requires((tail,)));
+        f(tail)?;
+    }
+    Ok(hash)
+}
+
 pub(crate) fn scoped_check_profile(schema: Option<&str>) -> (scoped: bool)
     ensures scoped == (facts::names(schema, "chrono-ci-check/v1"@)
         || facts::names(schema, "chrono-ci-check/v2"@) || facts::names(schema, "chrono-ci-check/v3"@)),
@@ -455,8 +517,8 @@ pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
 }
 /// A declared subdirectory in the existing state area may contain only its optional data file.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5b62331aab3bd02e480a968982ee19c61896bd7877c6151cff7b72dd79a329f5 Map native read errors through optional_read and reject each entry via accepts_input_entry before observing its file identity.
-fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u64)>, String> {
+// verus-boundary 0b3b7ac72e91c0fbf51914262be021a61e7f3abed2f92c500994479fd75bc637 Map read_dir via optional_read. Supply one native observation per observe_entries step, using accepts_input_entry before file_identity.
+pub fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u64)>, String> {
     let file = no_symlink_parents(root, path)?;
     let parent = file.parent().ok_or("missing declared input directory")?;
     let name = file
@@ -470,8 +532,7 @@ fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u6
     else {
         return Ok(None);
     };
-    let mut observed = None;
-    for item in entries {
+    let mut observations = entries.map(|item| {
         let item = item.map_err(|e| e.to_string())?;
         let actual = item.file_name();
         let kind = item.file_type().map_err(|e| e.to_string())?;
@@ -481,19 +542,15 @@ fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String, u6
                 item.path().display()
             ));
         }
-        observed = Some(file_identity(&file)?);
-    }
-    Ok(observed)
+        file_identity(&file)
+    });
+    crate::verified_lifecycle::observe_entries(&mut crate::NativeAttempts(|()| observations.next()))
 }
 
 /// Replaying a completed recovery reuses the first finalized producer report.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d319cdb46139b0ffadb454a62397618917416e1439be41beb4c7043c105e4443 Pass native NotFound to optional_read and decoded receipt, roots and context equality to same_resumption before replaying the original report.
-pub(crate) fn publish_resumed_origin(
-    source: &Path,
-    report: &Value,
-    p: &FullPolicy,
-) -> Result<(), String> {
+// verus-boundary 17c93a394178fc388393579fdbdaee5260ef0b41fcc85aa792db827770cea11d Pass native NotFound to optional_read and decoded receipt, roots and context equality to same_resumption before replaying the original report.
+pub fn publish_resumed_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
     let root = Path::new(
         report["destination"]
             .as_str()
@@ -528,8 +585,8 @@ pub(crate) fn publish_resumed_origin(
 
 /// Publish the final original producer report in the destination, then its exact association.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1d0e9d9495614d788940f0a46efd6aa47a442c6762afcabc1beb11057fe929d1 Supply finalized JSON equality and native report and association writes to publish_association.
-pub(crate) fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
+// verus-boundary 4bd9594a6fd6aa416ad35b9fa23b11fbc0966300fb83a12c9181537b7d5a2c1b Supply finalized JSON equality and native report and association writes to publish_association.
+pub fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
     let root = Path::new(
         report["destination"]
             .as_str()
@@ -566,8 +623,8 @@ pub(crate) fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> R
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f2000aba64589817c7ca87100b1a21c2444f413123dd207aa5294c296bacb6f7 Bind native existence, byte comparison and tempfile persistence modes to publish_output.
-pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
+// verus-boundary 927cf8a8c56838887bbb6235b17de47e2004d092cda69531087fe900176362a9 Bind native existence, byte comparison and tempfile persistence modes to publish_output.
+pub fn publish(root: &Path, path: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
     let target = no_symlink_parents(root, path)?;
     publish_output(
         target.exists(),
@@ -603,7 +660,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2ad6f0705251371710556f0e47db400400bab24cc49f72b4f40bf37208f8f536 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Native code owns JSON, locks and artifact paths.
+// verus-boundary 477af68633a28eb494cff8bb546a41f24b9c3bc6e2e86c434645d219aa18f390 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -923,22 +980,25 @@ fn produce(
         return Err(serde_json::to_string(&report).map_err(|e| e.to_string())?);
     }
     let originals = prepared_originals(&req.host_root, &report)?;
-    let mut evidence = json!({"report_path":report["report_path"],"report_sha256":file_identity(&no_symlink_parents(&req.host_root,report["report_path"].as_str().ok_or("report path")?)?)?.0,"origin":report["origin"],"remote":report["remote"],"target_ref":report["target_ref"]});
+    let first = originals.first().ok_or("report path")?;
+    let digest = bind_report(
+        &originals,
+        &first.sha256,
+        file_identity(&no_symlink_parents(&req.host_root, &first.path)?).map(|id| id.0),
+        retention.map(|inventory| {
+            let path = &first.path;
+            move |tail: &[prepared::Original]| {
+                let paths = tail.iter().map(|row| row.path.clone()).collect::<Vec<_>>();
+                inventory.dependencies_paths(path, &paths)
+            }
+        }),
+    )?;
+    let mut evidence = json!({"report_path":first.path,"report_sha256":digest,"origin":report["origin"],"remote":report["remote"],"target_ref":report["target_ref"]});
     if let Some(observation) = report.get("current_observation") {
         evidence["current_observation"] = observation.clone();
     }
     if let Some(consumer) = report.get("report_consumer") {
         evidence["report_consumer"] = consumer.clone();
-    }
-    if let Some(inventory) = retention {
-        inventory.dependencies_paths(
-            report["report_path"].as_str().ok_or("report path")?,
-            &originals
-                .iter()
-                .skip(1)
-                .map(|original| original.path.clone())
-                .collect::<Vec<_>>(),
-        )?;
     }
     Ok(PreparedCheck {
         schema: prepared::RESPONSE.into(),
@@ -959,19 +1019,16 @@ fn produce(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 51a2e528114a2ea9a81bc7589ba76904d412680575cb03e9ea1b8c52ae5b053f Use input_arguments and bounded_request before native request decoding and response serialization.
+// verus-boundary 30d1fac7842b3f3d9ef2dc49abbba8e91de7f69f42513a3e8b18f347ced6a97e Use request_bytes with a limited stdin reader before native request decoding and response serialization.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    if !input_arguments(args) {
-        return Err("check-inputs requires its registered worktree --config".into());
-    }
-    let mut raw = Vec::new();
-    std::io::stdin()
-        .take(64 * 1024 * 1024 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    if !bounded_request(raw.len()) {
-        return Err("check input request exceeds bound".into());
-    }
+    let raw = request_bytes(args, |limit| {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    })?;
     let req: InputRequest = decode(&raw)?;
     let (config, bytes) = configuration(&req.host_root, &args[2])?;
     let p = produce(&req, &args[2], config, &bytes)?;

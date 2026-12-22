@@ -144,13 +144,16 @@ pub use maintenance_verification::{removed_checkout, retained_reference_ancestor
 #[cfg(verus_keep_ghost)]
 #[path = "check_inputs.rs"]
 pub(crate) mod check_inputs;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use crate::check_inputs::{
+    FullPolicy, bind_report, observe_input_directory, prepared_originals, publish, publish_origin,
+    publish_resumed_origin, request_bytes, verify_input_identity,
+};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::check_inputs::{
     accepts_input_entry, dedicated_input_path, full_paths_distinct, unchanged_input,
 };
-#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-#[doc(hidden)]
-pub use crate::check_inputs::{prepared_originals, verify_input_identity};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::prepared::participation;
@@ -694,6 +697,55 @@ pub fn first_reply<T,I:AttemptSource<(),Option<T>>>(io:&mut I) -> (out:T)
         assert(io.history().take(start) =~= prior.take(start));
         assert(io.history().last().1==reply);
         if let Some(value)=reply { return value; }
+    }
+}
+
+/// Consume a fallible stream without reading past the first error. At EOF
+/// return the last successful observation, or None for an empty directory.
+pub fn observe_entries<T,E,I:AttemptSource<(),Option<Result<T,E>>>>(io:&mut I)
+    -> (out:Result<Option<T>,E>)
+    requires forall|v:T| I::retry(Some(Ok(v))),
+    ensures ({
+        let start = old(io).history().len() as int;
+        let h = final(io).history();
+        &&& h.take(start) == old(io).history()
+        &&& start < h.len()
+        &&& forall|i:int| start <= i < h.len()-1 ==>
+            (#[trigger] h[i]).1.is_some() && h[i].1.unwrap().is_ok()
+        &&& match out {
+            Err(e) => h.last().1 == Some(Err(e)),
+            Ok(last) => h.last().1.is_none() && match last {
+                None => h.len() == start + 1,
+                Some(v) => h.len() > start + 1 && h[h.len()-2].1 == Some(Ok(v)),
+            },
+        }
+    }),
+{
+    let ghost start=io.history().len() as int;
+    assert(io.history().take(start) =~= io.history());
+    let mut observed = None;
+    loop
+        invariant
+            forall|v:T| I::retry(Some(Ok(v))),
+            start == old(io).history().len(), start <= io.history().len(),
+            io.history().take(start) == old(io).history(),
+            forall|i:int| start <= i < io.history().len() ==>
+                (#[trigger] io.history()[i]).1.is_some() && io.history()[i].1.unwrap().is_ok(),
+            match observed {
+                None => io.history().len() == start,
+                Some(v) => io.history().len() > start && io.history().last().1 == Some(Ok(v)),
+            },
+        decreases io.remaining(),
+    {
+        let ghost prior=io.history();
+        let item=io.attempt(());
+        assert(io.history().take(start) =~= prior.take(start));
+        assert(io.history().last().1==item);
+        match item {
+            None => return Ok(observed),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(value)) => observed = Some(value),
+        }
     }
 }
 
