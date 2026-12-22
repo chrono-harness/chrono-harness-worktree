@@ -3162,6 +3162,101 @@ fn paged_activation_rechecks_prepared_bytes_after_archiving() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn copy_registration_binds_the_observed_source_even_with_an_existing_original() {
+    use chrono_worktree::TemporaryHost;
+    for change in ["grow", "rename", "link", "link-to-same-inode"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let host = TemporaryHost::allocate(&dir, "tests", &["target/".into()], "run-").unwrap();
+        let source = dir.join("input");
+        let replacement = dir.join("replacement");
+        let destination = host.path().join("candidate");
+        let bytes: &[u8] = match change {
+            "grow" => b"longer",
+            "link-to-same-inode" => b"one",
+            _ => b"two",
+        };
+        fs::write(&replacement, bytes).unwrap();
+        let retained = TemporaryHost::register_copy(
+            &dir,
+            "tests",
+            &replacement,
+            &host.path().join("seed"),
+            None,
+            "fixture",
+        )
+        .unwrap();
+        fs::write(&source, b"one").unwrap();
+        let record = fs::read_dir(dir.join("producer-records"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let before = fs::read(&record).unwrap();
+        let files = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|name| name.as_encoded_bytes().starts_with(b"fixture-body-intent-"))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let intents = files();
+        let mut observed = 0;
+        let result = TemporaryHost::register_copy_with_observer(
+            &dir,
+            "tests",
+            &source,
+            &destination,
+            None,
+            "fixture",
+            |stage| {
+                if stage != "copy-source-metadata" {
+                    return;
+                }
+                observed += 1;
+                match change {
+                    "grow" => fs::write(&source, bytes).unwrap(),
+                    "rename" => fs::rename(&replacement, &source).unwrap(),
+                    "link" => {
+                        fs::rename(&source, dir.join("saved")).unwrap();
+                        symlink(&replacement, &source).unwrap();
+                    }
+                    "link-to-same-inode" => {
+                        fs::rename(&source, dir.join("saved")).unwrap();
+                        symlink(dir.join("saved"), &source).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert_eq!(observed, 1);
+        let error = result.unwrap_err();
+        match change {
+            "grow" => assert_eq!(error, "copied fixture input length changed; preserve it"),
+            "rename" => assert_eq!(
+                error,
+                format!("input file changed before open: {}", source.display())
+            ),
+            _ => {
+                assert!(
+                    error.starts_with(&format!("{}: ", source.display())),
+                    "{error}"
+                );
+                assert!(source.is_symlink());
+                assert_eq!(fs::read(dir.join("saved")).unwrap(), b"one");
+            }
+        }
+        assert_eq!(fs::read(&record).unwrap(), before);
+        assert_eq!(files(), intents);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        assert!(!destination.exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn copied_member_rechecks_winner_and_changed_original_before_registration() {
     use chrono_worktree::TemporaryHost;
     use std::fs;
@@ -3221,8 +3316,34 @@ fn copied_member_rechecks_winner_and_changed_original_before_registration() {
     assert_eq!(register("fixture").unwrap(), winner);
     let published = fs::read(&record).unwrap();
     assert_ne!(published, before);
+    assert_eq!(register("fixture").unwrap(), winner);
+    assert_eq!(fs::read(&record).unwrap(), published);
+    assert_eq!(
+        TemporaryHost::register_copy(
+            &dir,
+            "tests",
+            &source,
+            &destination,
+            Some(host.path()),
+            "fixture"
+        )
+        .unwrap_err(),
+        "copied body registration changed; preserve member"
+    );
+    assert_eq!(
+        TemporaryHost::register_copy(
+            &dir,
+            "tests",
+            &source,
+            &host.path().join(".git/index"),
+            Some(host.path()),
+            "fixture"
+        )
+        .unwrap_err(),
+        "Git identity and unretained commits cannot be fixture bodies"
+    );
+    assert_eq!(fs::read(&record).unwrap(), published);
     fs::create_dir(destination.parent().unwrap()).unwrap();
-    fs::write(&destination, b"two").unwrap();
     let relocate = || {
         TemporaryHost::relocate_copies(
             &dir,
@@ -3231,6 +3352,9 @@ fn copied_member_rechecks_winner_and_changed_original_before_registration() {
             &host.path().join("new"),
         )
     };
+    relocate().unwrap();
+    assert_eq!(fs::read(&record).unwrap(), published);
+    fs::write(&destination, b"two").unwrap();
     relocate().unwrap();
     assert_eq!(fs::read(&record).unwrap(), published);
     fs::write(&destination, b"one").unwrap();
@@ -7323,6 +7447,15 @@ fn fixed_snapshot_retries_failed_tree_and_queries_only_new_siblings() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn copy_cleanup_policy(root: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":root,
+        "state_directory":".chrono-harness/state/automatic/","retained_ref":"refs/heads/dev","retention":"ancestor",
+        "remove_branch":false,"allow_evidence_disposal":false,"artifacts":[],
+        "retained_producers":[{"id":"copies","directory":".chrono-harness/state/copies/",
+            "generated_outputs":["target/"],"fixture_bodies":true,"temporary":true}]})
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     if run_lease_test_in_child(
@@ -7646,6 +7779,27 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
                 at_head(),
             ]);
+            // Only the intact member gets as far as checking the committed
+            // coordinator configuration immediately before unlink.
+            let mut copy_config = settings.clone();
+            copy_config["automatic_cleanup"] = json!(".chrono-harness/copy-policy.json");
+            copy_config["report_directory"] = json!(".chrono-harness/state/copy-reports/");
+            fs::create_dir_all(root.join(".chrono-harness")).unwrap();
+            plan.push(at_head());
+            for (file, bytes) in [
+                (".chrono-harness/copy-config.json", copy_config.to_string()),
+                (
+                    ".chrono-harness/copy-policy.json",
+                    copy_cleanup_policy(&root).to_string(),
+                ),
+            ] {
+                fs::write(root.join(file), &bytes).unwrap();
+                plan.push(step(
+                    &["--no-replace-objects", "show", &format!("{head}:{file}")],
+                    "",
+                    &bytes,
+                ));
+            }
             let inventory = [
                 "--no-replace-objects",
                 "worktree",
@@ -7839,6 +7993,70 @@ fn observe_producer_drain(
         policy::drain_records(8, None, |_, _| panic!(), |state| Ok::<_, ()>(state)),
         Ok(8)
     );
+    observe_copy_drain(inputs, runner, root)?;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn observe_copy_drain(
+    inputs: &policy::PolicyInputs,
+    runner: &mut policy::Runner,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    use chrono_worktree::TemporaryHost;
+    use serde_json::{Value, json};
+    let declaration = &copy_cleanup_policy(root)["retained_producers"][0];
+    let producer: policy::ProducerPolicy = serde_json::from_value(declaration.clone()).unwrap();
+    let dir = root.join(declaration["directory"].as_str().unwrap());
+    let host = TemporaryHost::allocate(&dir, "copies", &["target/".into()], "run-")?;
+    let source = root.join("source");
+    let member = host.path().join("body");
+    fs::write(&source, b"one").unwrap();
+    let original = TemporaryHost::register_copy(&dir, "copies", &source, &member, None, "fixture")?;
+    fs::copy(&original, &member).unwrap();
+    let mut drain = |error: Option<&str>| {
+        let mut report = json!({"producer_objects":[]});
+        let result = producer.drain(inputs, runner, &mut report);
+        match error {
+            Some(message) => assert!(result.unwrap_err().contains(message), "{report}"),
+            None => assert_eq!(result, Ok(()), "{report}"),
+        }
+        report["producer_objects"][0]["fixture_bodies"].clone()
+    };
+    let receipt = |address: &Value| -> Value {
+        let bytes = fs::read(dir.join(address["path"].as_str().unwrap())).unwrap();
+        assert_eq!(address["sha256"], hex::encode(Sha256::digest(&bytes)));
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    assert_eq!(drain(None)["status"], "protected");
+    assert_eq!(fs::read(&member).unwrap(), b"one");
+    drop(host);
+    fs::write(&original, b"two").unwrap();
+    let failed = drain(Some("copied input original unavailable or changed"));
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["members"][0]["intent"].is_null());
+    assert_eq!(fs::read(&member).unwrap(), b"one");
+    fs::write(&original, b"one").unwrap();
+    fs::write(&member, b"two").unwrap();
+    let changed = drain(Some(
+        "copied body differs or is partial; preserve original member",
+    ));
+    let failure = receipt(&changed["members"][0]["receipt"]);
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(failure["intent"], changed["members"][0]["intent"]);
+    assert_eq!(receipt(&failure["intent"])["member"], "body");
+    assert_eq!(fs::read(&member).unwrap(), b"two");
+    fs::write(&member, b"one").unwrap();
+    let complete = drain(None);
+    assert_eq!(complete["status"], "recovered");
+    assert_eq!(
+        receipt(&complete["members"][0]["receipt"])["status"],
+        "verified-absent"
+    );
+    assert!(!member.exists());
+    assert_eq!(drain(None)["members"][0]["status"], "already-absent");
+    assert_eq!(fs::read(original).unwrap(), b"one");
+    assert_eq!(fs::read(source).unwrap(), b"one");
     Ok(())
 }
 
@@ -7856,9 +8074,7 @@ fn observe_fixed_registration(
     let state = ".chrono-harness/state/automatic/";
     let directory = root.join(state);
     let common = root.join(".git");
-    let config = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":root,
-        "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
-        "remove_branch":false,"allow_evidence_disposal":false,"artifacts":[]});
+    let config = copy_cleanup_policy(root);
     let policy: policy::Policy = serde_json::from_value(config.clone()).unwrap();
     let namespace = policy::policy_namespace(&policy);
     assert_eq!(namespace.schema, "chrono-worktree-automatic-cleanup/v2");
@@ -7886,7 +8102,7 @@ fn observe_fixed_registration(
         policy: policy.clone(),
         policy_path: "policy".into(),
         policy_bytes: config.to_string().into_bytes(),
-        config_path: "config".into(),
+        config_path: ".chrono-harness/copy-config.json".into(),
         config_bytes: b"source".to_vec(),
         source_root: target.into(),
         source_head: "a".repeat(64),

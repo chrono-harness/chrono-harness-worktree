@@ -480,15 +480,25 @@ pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(Stri
     Ok((hex::encode(digest.finalize()), length))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f72a354becbbd3ac6297799daa66be2f24777345f8d408f40320c5763581aefd Supply native stat and open results to bound_file and stream the admitted handle to copy_hashed before recording test observations.
+// verus-boundary 452e17293978c8312efad445bc2a26985b8afcbba38c3c473f0d0c25dd016044 General callers follow links for both the metadata observation and open.
 pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    observed_file_identity(path, &metadata, || fs::File::open(path))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e2a5a1ffac2c5d59196ad3c9342435c700b07d51b1144f22df523bd6cab50065 Bind the caller's original metadata to the opened handle via bound_file and stream that handle to copy_hashed.
+pub(crate) fn observed_file_identity(
+    path: &Path,
+    metadata: &fs::Metadata,
+    open: impl FnOnce() -> io::Result<fs::File>,
+) -> Result<(String, u64), String> {
     let file = bound_file(
         metadata.is_file(),
         metadata.dev(),
         metadata.ino(),
         || {
-            let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = open().map_err(|e| format!("{}: {e}", path.display()))?;
             let opened = file.metadata().map_err(|e| e.to_string())?;
             Ok((file, opened.is_file(), opened.dev(), opened.ino()))
         },
