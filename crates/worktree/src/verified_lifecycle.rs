@@ -197,7 +197,7 @@ pub use crate::retention::{
 pub use crate::start::{
     GitRead, admit_gitlink, cached_input, check_identity_fields, check_untracked, checkout_lock,
     git_environment, live_checkout, module_source, parse_inventory, paths as git_paths,
-    pending_paths, registry_order, select_blob, transport_receipt,
+    pending_paths, process_record, registry_order, select_blob, transport_receipt,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -248,6 +248,9 @@ pub use crate::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use libc::{ECHILD, WNOHANG, waitpid};
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub const RUN_PROCESS: fn(

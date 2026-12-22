@@ -87,6 +87,42 @@ pub(crate) fn packed_streams(out:usize,err:usize) -> (zipped:bool)
     ensures zipped==(out<=67108864 && err<=67108864),
 { out<=67108864 && err<=67108864 }
 
+fn compress_pair<T:Copy,F:Fn(T)->Result<Vec<u8>,String>>(stdout:T,stderr:T,pack:F)
+    -> (out:Result<(Vec<u8>,Vec<u8>),String>)
+    requires pack.requires((stdout,)),pack.requires((stderr,)),
+    ensures match out {
+        Ok((a,b))=>pack.ensures((stdout,),Ok(a)) && pack.ensures((stderr,),Ok(b)),
+        Err(e)=>pack.ensures((stdout,),Err(e)) ||
+            ((exists|a:Vec<u8>| #[trigger] pack.ensures((stdout,),Ok(a))) && pack.ensures((stderr,),Err(e))),
+    },
+{
+    let a=pack(stdout)?;
+    let b=pack(stderr)?;
+    Ok((a,b))
+}
+
+type StreamField<'a> = (&'static str, &'static str, &'a [u8], Option<usize>);
+
+/// A single version covers both streams. A mixed representation is not decodable.
+fn stream_fields<'a>(stdout:&'a [u8],stderr:&'a [u8],a:&'a [u8],b:&'a [u8])
+    -> (out:(&'static str,StreamField<'a>,StreamField<'a>))
+    ensures if a.len()<=67108864 && b.len()<=67108864 {
+        out==("chrono-retained-process/v2",("stdout","stdout_zlib_hex",a,Some(stdout.len())),
+            ("stderr","stderr_zlib_hex",b,Some(stderr.len())))
+    } else {
+        out==("chrono-retained-process/v1",("stdout","stdout_hex",stdout,None::<usize>),
+            ("stderr","stderr_hex",stderr,None::<usize>))
+    },
+{
+    if packed_streams(a.len(),b.len()) {
+        ("chrono-retained-process/v2",("stdout","stdout_zlib_hex",a,Some(stdout.len())),
+            ("stderr","stderr_zlib_hex",b,Some(stderr.len())))
+    } else {
+        ("chrono-retained-process/v1",("stdout","stdout_hex",stdout,None),
+            ("stderr","stderr_hex",stderr,None))
+    }
+}
+
 fn launch_matches(same:bool) -> (out:Result<(),String>)
     ensures if same {out.is_ok()} else {out.is_err() && out->Err_0@=="launch original differs from joined native process"@},
 { if same {Ok(())} else {Err("launch original differs from joined native process".to_string())} }
@@ -534,58 +570,35 @@ pub(crate) fn tool(
 impl ProcessResult {
     /// Both original streams have already been observed. Encode their checked
     /// bytes once using the public retained-process representation.
-    // verus-boundary cc77811221fa093d87abd8bbd9b79fef004832dd09125ad30fd80d3d8f9f0407 Apply checked_stream before native compression and packed_streams to both sizes before serializing the retained encoding.
+    // verus-boundary 96979e1049a3c87a9060e8a07a9de64f4fdbf3a7b12fa910be6278a4bd001048 Bind compress_pair and checked_stream to native hashes and zlib, then serialize the two stream_fields.
     pub fn compact(&self) -> Result<Value, String> {
-        let streams = [
-            (
-                "stdout",
-                &self.stdout_bytes,
-                &self.stdout,
-                &self.stdout_sha256,
-            ),
-            (
-                "stderr",
-                &self.stderr_bytes,
-                &self.stderr,
-                &self.stderr_sha256,
-            ),
-        ];
-        let mut compressed = vec![];
-        for (_, bytes, text, hash) in &streams {
-            compressed.push(checked_stream(
-                bytes.len(),
-                || String::from_utf8_lossy(bytes) == text.as_str(),
-                || sha256(bytes) == hash.as_str(),
-                || miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1),
-            )?);
-        }
-        let zipped = packed_streams(compressed[0].len(), compressed[1].len());
+        let (stdout, stderr) = compress_pair(
+            (&self.stdout_bytes, &self.stdout, &self.stdout_sha256),
+            (&self.stderr_bytes, &self.stderr, &self.stderr_sha256),
+            |(bytes, text, hash)| {
+                checked_stream(
+                    bytes.len(),
+                    || String::from_utf8_lossy(bytes) == text.as_str(),
+                    || sha256(bytes) == hash.as_str(),
+                    || miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1),
+                )
+            },
+        )?;
+        let (encoding, out, err) =
+            stream_fields(&self.stdout_bytes, &self.stderr_bytes, &stdout, &stderr);
         let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         let record = value.as_object_mut().unwrap();
-        for ((name, bytes, _, _), packed) in streams.into_iter().zip(compressed) {
+        let mut write = |(name, label, data, length): StreamField<'_>| {
             record.remove(name);
             record.remove(&format!("{name}_bytes"));
-            let (label, data) = if zipped {
-                record.insert(format!("{name}_length"), json!(bytes.len()));
-                (format!("{name}_zlib_hex"), packed.as_slice())
-            } else {
-                (format!("{name}_hex"), bytes.as_slice())
-            };
-            let hex = data
-                .iter()
-                .flat_map(|&byte| [byte >> 4, byte & 15])
-                .map(|digit| b"0123456789abcdef"[digit as usize] as char)
-                .collect::<String>();
-            record.insert(label, json!(hex));
-        }
-        record.insert(
-            "encoding".into(),
-            json!(if zipped {
-                "chrono-retained-process/v2"
-            } else {
-                "chrono-retained-process/v1"
-            }),
-        );
+            if let Some(size) = length {
+                record.insert(format!("{name}_length"), json!(size));
+            }
+            record.insert(label.into(), Value::String(hex::encode(data)));
+        };
+        write(out);
+        write(err);
+        record.insert("encoding".into(), json!(encoding));
         Ok(value)
     }
     // verus-boundary a4d5d98daa9e07d91f1790a9b417196ff581fe2449b6e85cf05c9f8f97c037cf Deliver equality of decoded launch JSON and the native joined process record to launch_matches.

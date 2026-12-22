@@ -13752,6 +13752,126 @@ fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn immutable_blob_receipts_isolate_roots_and_only_cache_verified_bytes() {
+    if run_lease_test_in_child(
+        "immutable_blob_receipts_isolate_roots_and_only_cache_verified_bytes",
+    ) {
+        return;
+    }
+    use serde_json::{Value, json};
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let other = root.join("other");
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry","remote":"origin",
+        "git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "immutable_input_limits":{"a file":6},"timeout_seconds":30,
+        "output_limit_bytes":4096,"report_directory":"reports/"});
+    let next = "b".repeat(40);
+    let metadata = |cwd: &Path, oid: &str, len: usize| {
+        json!({"call":{"cwd":cwd,
+        "argv":["--no-replace-objects","cat-file","--batch-check","-z"],
+        "stdin":format!("{oid}:a file\0")},"stdout":format!("{CONTENT} blob {len}\n"),"exit":0})
+    };
+    let payload = |cwd: &Path, data: &str| {
+        json!({"call":{"cwd":cwd,
+        "argv":["--no-replace-objects","cat-file","blob",CONTENT],"stdin":""},
+        "stdout":data,"stderr":"note","exit":0})
+    };
+    let plan = [
+        json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+        metadata(&root, COMMIT, 7),
+        metadata(&root, COMMIT, 6),
+        payload(&root, "hello\n!"),
+        metadata(&root, COMMIT, 6),
+        payload(&root, "HELLO\n"),
+        metadata(&root, COMMIT, 6),
+        payload(&root, "hello\n"),
+        metadata(&other, COMMIT, 6),
+        payload(&other, "hello\n"),
+        metadata(&root, &next, 6),
+        payload(&root, "hello\n"),
+        json!({"call":{"cwd":root,"argv":["--no-replace-objects","show",format!("{COMMIT}:other")],
+            "stdin":""},"stdout":"unbounded path","exit":0}),
+    ];
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let report = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "inspect",
+        "observed",
+        |runner, _, _| {
+            assert_eq!(
+                runner.blob(&root, COMMIT, "a file").unwrap_err(),
+                "immutable input a file has 7 bytes; declared limit is 6"
+            );
+            assert!(
+                runner
+                    .blob(&root, COMMIT, "a file")
+                    .unwrap_err()
+                    .contains("stdout bound (6 B)")
+            );
+            assert!(runner.blob(&root, COMMIT, "a file").is_err());
+            for (cwd, oid) in [
+                (&root, COMMIT),
+                (&root, COMMIT),
+                (&other, COMMIT),
+                (&root, next.as_str()),
+                (&root, COMMIT),
+            ] {
+                assert_eq!(runner.blob(cwd, oid, "a file")?, b"hello\n");
+            }
+            assert_eq!(runner.blob(&root, COMMIT, "other")?, b"unbounded path");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(report["status"], "observed", "{report}");
+    let calls = fs::read_to_string(root.join("git-trace")).unwrap();
+    let actual: Vec<Value> = calls
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        actual,
+        plan.iter()
+            .map(|row| row["call"].clone())
+            .collect::<Vec<_>>()
+    );
+    let records = report["processes"].as_array().unwrap();
+    assert_eq!(records.len(), plan.len() - 1);
+    for (i, record) in records.iter().enumerate() {
+        let call = &plan[i + 1]["call"];
+        assert_eq!(record["root"], call["cwd"]);
+        assert_eq!(record["argv"], call["argv"]);
+        assert_eq!(
+            record["process"]["stdin_sha256"],
+            hex::encode(Sha256::digest(call["stdin"].as_str().unwrap().as_bytes()))
+        );
+        assert!(record.get("index_observation_transport").is_none());
+        if [2, 4, 6, 8, 10].contains(&i) {
+            assert_eq!(
+                record["immutable_input_transport"],
+                json!({"stdout_limit_bytes":6,"stderr_limit_bytes":4096})
+            );
+            assert_eq!(record["process"]["stdout_length"], 6);
+            assert_eq!(record["process"]["stderr_length"], 4);
+            assert_eq!(record["process"]["stdout_complete"], i != 2);
+            assert_eq!(record["process"]["failure"].is_string(), i == 2);
+        } else {
+            assert!(record.get("immutable_input_transport").is_none());
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn immutable_reads_verify_exact_git_identity_and_keep_data_limit_separate() {
     let mut calls = 0;
     let run = acquire_immutable_input(COMMIT, "a file", 6, |argv, stdin, limit| {
