@@ -327,7 +327,7 @@ fn explicit_read<F>(declared:bool, read:F) -> (out:Result<(),String>)
     if declared { read() } else { Ok(()) }
 }
 
-fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, failed:B) -> (out:Result<T,String>)
+pub fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, failed:B) -> (out:Result<T,String>)
     where A:FnOnce(S,&T)->Result<Option<String>,String>, B:FnOnce(S,&String),
     requires process.is_ok() ==> record.requires((records,&process->Ok_0,)),
         process.is_err() ==> failed.requires((records,&process->Err_0,)),
@@ -350,6 +350,17 @@ fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, failed
 
 
 pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize) }
+
+fn attach_transport<T,F>(record:T, receipt:Option<(&'static str,usize)>,stderr:usize,attach:F)
+    -> (out:T)
+    where F:FnOnce(T,&'static str,usize,usize)->T,
+    requires forall|key:&'static str,n:usize| attach.requires((record,key,n,stderr)),
+    ensures match receipt {
+        None=>out==record,Some((key,n))=>attach.ensures((record,key,n,stderr),out),
+    },
+{
+    match receipt {None=>record,Some((key,n))=>attach(record,key,n,stderr)}
+}
 
 fn read_limit(read:&GitRead) -> (limit:Option<usize>)
     ensures limit == match read {
@@ -934,7 +945,7 @@ impl Runner {
             self.config.timeout_seconds,
         )
     }
-    // verus-boundary ac2d92c4d7590874f6d3fbca0b21a77fe29519daf58c05272de095cf9b91f084 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
+    // verus-boundary 00ccf0f4ddb118721537bfa7eed6b371f741389db740a90e60cef6e764b17900 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
     fn observe(
         &mut self,
         root: &Path,
@@ -976,11 +987,16 @@ impl Runner {
             |records, process| {
                 let mut record = value!({"root":root,"argv":argv});
                 record["process"] = process.compact()?;
-                if let Some((key, limit)) = transport_receipt(&read, process.failure.is_some()) {
-                    record[key] = value!({"stdout_limit_bytes":limit,
-                    "stderr_limit_bytes":self.config.output_limit_bytes});
-                }
-                records.push(record);
+                records.push(attach_transport(
+                    record,
+                    transport_receipt(&read, process.failure.is_some()),
+                    self.config.output_limit_bytes,
+                    |mut record, key, stdout, stderr| {
+                        record[key] =
+                            value!({"stdout_limit_bytes":stdout,"stderr_limit_bytes":stderr});
+                        record
+                    },
+                ));
                 Ok(process.failure.clone())
             },
             |records, error| {
@@ -1081,8 +1097,8 @@ impl Runner {
             },
         )
     }
-    // verus-boundary d314aa23190a8311542ccda902e6693debf546c22d2ff90ac144d21d0cb609a8 Bind cached_input and select_blob to immutable transport limits, Git object reads and the native cache.
-    pub(crate) fn blob(&mut self, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
+    // verus-boundary eb82b5d3f4b5441d7f5ab319ccd09f4b86f1d2c26a44bc94399171ae2c5582cf Bind cached_input and select_blob to immutable transport limits, Git object reads and the native cache.
+    pub fn blob(&mut self, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned(), path.to_owned());
         // Only successful immutable reads can be reused within this operation.

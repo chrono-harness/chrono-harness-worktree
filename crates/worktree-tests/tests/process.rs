@@ -606,6 +606,33 @@ fn bounded_process_records_raw_streams_actual_pid_and_checked_compaction() {
     assert!(compact.get("stdout_bytes").is_none());
     assert_eq!(compact["stdout_length"], input.len());
     assert_eq!(compact["encoding"], "chrono-retained-process/v2");
+    for (name, bytes) in [("stdout", input.as_slice()), ("stderr", &[255u8, 254][..])] {
+        assert_eq!(compact[format!("{name}_length")], bytes.len());
+        let encoded = hex::decode(compact[format!("{name}_zlib_hex")].as_str().unwrap()).unwrap();
+        assert_eq!(
+            policy::decompress_to_vec_zlib_with_limit(&encoded, bytes.len()).unwrap(),
+            bytes
+        );
+        assert_eq!(compact[format!("{name}_sha256")], digest(bytes));
+        for key in [name.to_string(), format!("{name}_sha256")] {
+            let mut broken = p.clone();
+            broken[key] = json!("different");
+            let original: chrono_worktree::process::ProcessResult =
+                serde_json::from_value(broken).unwrap();
+            let mut records = Vec::new();
+            let failure = policy::process_record(
+                &mut records,
+                Ok(original),
+                |records, receipt| {
+                    records.push(receipt.compact()?);
+                    Ok(None)
+                },
+                |_, _| panic!("successful capture"),
+            );
+            assert_eq!(failure.unwrap_err(), "inconsistent original process stream");
+            assert!(records.is_empty());
+        }
+    }
     assert!(run(dir.path(), vec!["streams".into()], &input, 8, 2, 5, true).is_err());
 }
 
