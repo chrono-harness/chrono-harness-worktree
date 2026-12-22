@@ -16,6 +16,14 @@ serde_json = "1"
 serde_yaml = { package = "serde_yaml_ng", version = "=0.10.0" }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 chrono-worktree = { path = "../worktree", features = ["remote-observation-test", "producer-birth-test"] }
+tracing-tunnel = { version = "=0.1.0", default-features = false, features = ["sender"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "worktree-cli-under-test"
+path = "../worktree/src/main.rs"
+test = false
+bench = false
 
 [[test]]
 name = "verified_attention"

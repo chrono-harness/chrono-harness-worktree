@@ -116,6 +116,181 @@ fn git_selection_reads_platform_data_only() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cli_closes_the_diagnostic_pipe_before_returning_the_observed_exit() {
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+        process::{Command, Stdio},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_mock-worktree-child"),
+        root.join("chrono-diagnostics"),
+    )
+    .unwrap();
+    let receipt = root.join("observed.json");
+    let invoke = |mode: &str, args: &[&OsStr]| {
+        if receipt.exists() {
+            fs::remove_file(&receipt).unwrap();
+        }
+        let child = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"))
+            .args(args)
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root)
+            .env("WORKTREE_TEST_LOGGER", mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let result = child.wait_with_output().unwrap();
+        let observed = if receipt.exists() {
+            let observed: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+            assert_eq!(observed["pid"], pid);
+            observed
+        } else {
+            Value::Null
+        };
+        (result, observed)
+    };
+    let version = OsStr::new("--version");
+    let bad = OsStr::from_bytes(&[0xff, 0xfe]);
+    let (out, seen) = invoke("normal", &[bad]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(seen.is_null());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        error["error"]["context"]["argument_bytes"],
+        json!([255, 254])
+    );
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/logging.json"), b"{}").unwrap();
+    for (mode, code) in [("normal", 0), ("2", 2), ("7", 2)] {
+        let (out, seen) = invoke(mode, &[version]);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.starts_with(b"chrono-worktree "));
+        assert_eq!(seen["operation"], "--version");
+        assert_eq!(seen["frames"], json!([{"exit_code":0}]));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("after worktree exit 0"),
+            mode == "7"
+        );
+    }
+    for mode in ["extra", "bad"] {
+        let (out, seen) = invoke(mode, &[version]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+        assert_eq!(seen["frames"], json!([]));
+    }
+    let (out, seen) = invoke("normal", &[OsStr::new("start"), bad, bad]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        seen["frames"],
+        json!([{"invalid_argument":{"argv_index":2,"bytes":[255,254]}},{"exit_code":2}])
+    );
+    let (out, seen) = invoke(
+        "normal",
+        &[
+            OsStr::new("start"),
+            OsStr::new("--host-root"),
+            &root.as_os_str(),
+            OsStr::new("--host-root"),
+            OsStr::new("other"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+    let frames = seen["frames"].as_array().unwrap();
+    assert!(
+        frames[..frames.len() - 1]
+            .iter()
+            .any(|x| x.get("event").is_some())
+    );
+    assert_eq!(frames.last(), Some(&json!({"exit_code":2})));
+    let (out, seen) = invoke("normal", &[OsStr::new("require-common-dir"), bad]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(seen.is_null());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn creation_checks_argument_pairs_and_immutable_inputs_in_order() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join(".chrono-harness");
+    fs::create_dir(&dir).unwrap();
+    let mut args = [
+        "start",
+        "--path",
+        "target",
+        "--name",
+        "task",
+        "--host-root",
+        root.to_str().unwrap(),
+        "--kind",
+        "invalid",
+        "--config",
+        ".chrono-harness/test.json",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let check = |args: &[String], expected: &str| {
+        let result = chrono_worktree::run(args);
+        assert_eq!(result.exit_code, 2);
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+        assert!(!root.join("target").exists());
+    };
+    for (at, bad) in [(9, "--name"), (9, "--plan"), (10, "")] {
+        let mut invalid = args.clone();
+        invalid[at] = bad.into();
+        check(&invalid, "E_WORKTREE_ARGUMENT");
+    }
+    check(&args, "invalid worktree branch kind/name");
+    args[0] = "reconstruct".into();
+    args.extend(["--plan".into(), "missing".into()]);
+    check(&args, "invalid worktree branch kind/name");
+    args[8] = "feature".into();
+    let config = |limits: Value| {
+        json!({"schema":"chrono-worktree-config/v1","host_config":".chrono-harness/config.json",
+        "remote":"origin","git":{"program":"git"},"environment":{"inherit":[],"values":{}},
+        "timeout_seconds":1,"output_limit_bytes":10,"immutable_input_limits":limits,
+        "report_directory":".chrono-harness/state/../bad/"})
+    };
+    for (limits, error) in [
+        (
+            json!({"../bad":0,"b":67108865}),
+            "invalid relative path: \"../bad\"",
+        ),
+        (
+            json!({"a":0,"z/../bad":1}),
+            "invalid declared immutable input limit",
+        ),
+        (
+            json!({"a":1,"z":67108865}),
+            "invalid declared immutable input limit",
+        ),
+        (
+            json!({"a":1,"z":67108864}),
+            "invalid relative path: \".chrono-harness/state/../bad\"",
+        ),
+    ] {
+        fs::write(
+            dir.join("test.json"),
+            serde_json::to_vec(&config(limits)).unwrap(),
+        )
+        .unwrap();
+        check(&args, error);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn git_execution_binds_each_probe_and_rejects_in_flight_replacement() {
     use chrono_worktree::{identity_reads, observe_git};
     use std::fs;

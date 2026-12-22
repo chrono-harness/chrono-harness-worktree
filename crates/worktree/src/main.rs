@@ -25,6 +25,47 @@ fn logging_enabled<E>(metadata: Result<(),E>, missing: bool) -> (out: Result<boo
     match metadata { Ok(()) => Ok(true), Err(_) if missing => Ok(false), Err(e) => Err(e) }
 }
 
+fn ready_session<T,E,F:FnOnce()->E>(session:T, reply:Result<bool,E>, unexpected:F)
+    -> (out:Result<Option<T>,E>)
+    requires reply==Ok(false) ==> unexpected.requires(()),
+    ensures match reply {
+        Err(e)=>out==Err(e),
+        Ok(true)=>out==Ok(Some(session)),
+        Ok(false)=>out.is_err() && unexpected.ensures((),out->Err_0),
+    },
+{
+    if reply? {Ok(Some(session))} else {Err(unexpected())}
+}
+
+/// A rejected argument still finishes a live session with exit 2.
+fn route_cli<S,A,E,P,D,I,F>(session:Option<S>, decoded:Result<A,usize>,
+    plain:P, logged:D, invalid:I, finish:F) -> (out:Result<u8,E>)
+    where P:FnOnce(Result<A,usize>)->Result<u8,E>, D:FnOnce(S,A)->Result<(S,u8),E>,
+        I:FnOnce(S,usize)->Result<S,E>, F:FnOnce(S,u8)->Result<u8,E>,
+    requires plain.requires((decoded,)),
+        forall|s:S,a:A| logged.requires((s,a)),
+        forall|s:S,i:usize| invalid.requires((s,i)),
+        forall|s:S,c:u8| finish.requires((s,c)),
+    ensures match session {
+        None=>plain.ensures((decoded,),out),
+        Some(s)=>match decoded {
+            Ok(args)=>(out.is_err() && logged.ensures((s,args),Err(out->Err_0))) ||
+                exists|next:S,c:u8| #[trigger] logged.ensures((s,args),Ok((next,c))) &&
+                    finish.ensures((next,c),out),
+            Err(i)=>(out.is_err() && invalid.ensures((s,i),Err(out->Err_0))) ||
+                exists|next:S| #[trigger] invalid.ensures((s,i),Ok(next)) &&
+                    finish.ensures((next,2u8),out),
+        },
+    },
+{
+    let Some(s)=session else {return plain(decoded);};
+    let (next,code)=match decoded {
+        Ok(args)=>logged(s,args)?,
+        Err(i)=>(invalid(s,i)?,2u8),
+    };
+    finish(next,code)
+}
+
 fn next_event<E,W: FnOnce() -> Result<(),E>>(previous: Result<(),E>, write: W)
     -> (out: Result<(),E>)
     requires previous.is_ok() ==> write.requires(()),
@@ -128,6 +169,24 @@ pub(crate) fn published_exit<E>(code: u8, stdout: Result<(), E>, stderr: Result<
     stderr?;
     Ok(code)
 }
+
+/// Attempt both writes even if stdout fails, retaining the first error.
+fn publish_cli<E,D:FnOnce(),O:FnOnce()->Result<(),E>,R:FnOnce()->Result<(),E>>(
+    code:u8, has_error:bool, diagnostic:D, stdout:O, stderr:R,
+) -> (result:Result<u8,E>)
+    requires has_error ==> diagnostic.requires(()), stdout.requires(()), stderr.requires(()),
+    ensures has_error ==> diagnostic.ensures((),()),
+        exists|a:Result<(),E>,b:Result<(),E>| #[trigger] stdout.ensures((),a) &&
+            #[trigger] stderr.ensures((),b) && result==match a {
+                Err(e)=>Err(e), Ok(())=>match b { Err(e)=>Err(e), Ok(())=>Ok(code) }
+            },
+{
+    if has_error {diagnostic();}
+    let a=stdout();
+    let b=stderr();
+    assert(stdout.ensures((),a) && stderr.ensures((),b));
+    published_exit(code,a,b)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -158,7 +217,7 @@ impl Drop for Diagnostics {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Diagnostics {
-    // verus-boundary 8dc17c5bf2251e2a0293181ec09d60792854d8efc95db9782121c0212527daa5 Use logging_enabled on native metadata, spawn the configured diagnostics child and check its exact JSON readiness reply.
+    // verus-boundary 9c3c95bc7f3a9177b71c106d6100b2a2e49ab8008c1282fa47e87607229a7aff Use logging_enabled on native metadata, spawn the configured diagnostics child and check its exact JSON readiness reply.
     fn open(root: &Path, operation: &str) -> io::Result<Option<Self>> {
         let metadata = std::fs::symlink_metadata(root.join(".chrono-harness/logging.json"));
         let missing = matches!(&metadata,Err(e) if e.kind()==io::ErrorKind::NotFound);
@@ -181,10 +240,12 @@ impl Diagnostics {
         };
         let mut reply = String::new();
         BufReader::new(output).read_line(&mut reply)?;
-        if serde_json::from_str::<Value>(&reply)? != json!({"ready":true}) {
-            return Err(io::Error::other("unexpected cli-events-v1 ready reply"));
-        }
-        Ok(Some(session))
+        let ready = serde_json::from_str::<Value>(&reply)
+            .map(|value| value == json!({"ready":true}))
+            .map_err(io::Error::from);
+        ready_session(session, ready, || {
+            io::Error::other("unexpected cli-events-v1 ready reply")
+        })
     }
     // verus-boundary 9ffa389ec2a546101b487c537bea331151090cd5f20404b9459f914e59fea8cc Forward native tracing events through next_event and apply session_result after joining the shared writer.
     fn execute(&mut self, args: &[String]) -> io::Result<u8> {
@@ -226,54 +287,61 @@ fn write_bytes(destination: impl AsFd, bytes: &[u8]) -> io::Result<()> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0b8f05f500cc02b0e6d2339d09e97c0b9990852e3741de5a664bf6d008ee23ea Emit the diagnostic event for nonempty stderr and provide both native stream outcomes to published_exit in order.
+// verus-boundary 484ba0ca2e596e9cd3e09476c14bcbd4a9fb4665d5ff8d016a218bf5703491c5 Emit the diagnostic event for nonempty stderr and provide both native stream outcomes to published_exit in order.
 fn execute(args: &[String]) -> io::Result<u8> {
     let CliOutput {
         exit_code,
         stdout,
         stderr,
     } = chrono_worktree::run(args);
-    if !stderr.is_empty() {
-        tracing::error!(event_id="cli.diagnostic",message=%stderr);
-    }
-    let first = write_bytes(io::stdout().lock(), stdout.as_bytes());
-    let second = write_bytes(io::stderr().lock(), stderr.as_bytes());
-    published_exit(exit_code, first, second)
+    publish_cli(
+        exit_code,
+        !stderr.is_empty(),
+        || tracing::error!(event_id="cli.diagnostic",message=%stderr),
+        || write_bytes(io::stdout().lock(), stdout.as_bytes()),
+        || write_bytes(io::stderr().lock(), stderr.as_bytes()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0b0914b5ec71607a0e80498f430c66366e4008dab94c8737a4c6488b7e320829 Use host_argument, use_diagnostics and decode_cli with native OS arguments before routing the first malformed argument or executing the command.
+// verus-boundary 34c28e666785683549ff41805c3c005b1e6f721105b9cc2d2e271468efa32e03 Use host_argument, use_diagnostics and decode_cli with native OS arguments before routing the first malformed argument or executing the command.
 fn run(args: Vec<OsString>) -> io::Result<u8> {
     let root = host_argument(args.len(), |i| args[i] == "--host-root")
         .map(|i| Ok(PathBuf::from(&args[i])))
         .unwrap_or_else(std::env::current_dir)?;
     let operation = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
     // Identity checks run before a caller can trust a checkout or start its logger.
-    let mut session = if !use_diagnostics(operation) {
+    let session = if !use_diagnostics(operation) {
         None
     } else {
         Diagnostics::open(&root, operation)?
     };
-    let decoded = match decode_cli(args.len(), |i| args[i].to_str()) {
-        Ok(decoded) => decoded,
-        Err(index) => {
-            let raw = args[index].as_encoded_bytes();
-            if let Some(mut sink) = session {
-                line(
-                    sink.writer.as_mut().unwrap(),
-                    &json!({"invalid_argument":{"argv_index":index,"bytes":raw}}),
-                )?;
-                return sink.finish(2);
+    let decoded = decode_cli(args.len(), |i| args[i].to_str());
+    route_cli(
+        session,
+        decoded,
+        |result| match result {
+            Ok(decoded) => execute(&decoded),
+            Err(index) => {
+                let raw = args[index].as_encoded_bytes();
+                let error = json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::cli","code":"E_USAGE","message":"arguments must be valid UTF-8.","context":{"argv_index":index,"argument_index":index.checked_sub(1),"argument_bytes":raw},"source":null}});
+                write_bytes(io::stderr(), format!("{error}\n").as_bytes())?;
+                Ok(2)
             }
-            let error = json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::cli","code":"E_USAGE","message":"arguments must be valid UTF-8.","context":{"argv_index":index,"argument_index":index.checked_sub(1),"argument_bytes":raw},"source":null}});
-            write_bytes(io::stderr(), format!("{error}\n").as_bytes())?;
-            return Ok(2);
-        }
-    };
-    let Some(mut sink) = session.take() else {
-        return execute(&decoded);
-    };
-    let code = sink.execute(&decoded)?;
-    sink.finish(code)
+        },
+        |mut sink, decoded| {
+            let code = sink.execute(&decoded)?;
+            Ok((sink, code))
+        },
+        |mut sink, index| {
+            let raw = args[index].as_encoded_bytes();
+            line(
+                sink.writer.as_mut().unwrap(),
+                &json!({"invalid_argument":{"argv_index":index,"bytes":raw}}),
+            )?;
+            Ok(sink)
+        },
+        Diagnostics::finish,
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 0202cc7c3d0d3e59d922e52a6d8821bdde1128ac374dcec159112566f639e90a Apply cli_exit to native execution and report IO failures to the process stderr.
