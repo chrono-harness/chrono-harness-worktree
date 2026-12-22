@@ -645,7 +645,8 @@ fn fetch_cleanup_distinguishes_a_conflict_from_an_explicit_absent_retry() {
 
 #[cfg(verus_keep_ghost)]
 fn cli_diagnostic_and_write_failures(code: u8) {
-    use policy::cli::{diagnostic_exit, write_progress, session_result};
+    use policy::cli::{diagnostic_exit, session_result};
+    use policy::write_progress;
     let unexpected = || -> (n:u8) ensures n == 7u8, { 7u8 };
     let same = diagnostic_exit(code,Some(code as i32),unexpected);
     let failed = diagnostic_exit(code,Some(2),unexpected);

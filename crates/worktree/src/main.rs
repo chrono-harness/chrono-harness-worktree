@@ -38,21 +38,6 @@ pub(crate) fn session_result<E>(events: Result<(),E>, command: Result<u8,E>) -> 
     ensures out == match events { Ok(()) => command, Err(e) => Err(e) },
 { events?; command }
 
-pub(crate) fn write_progress<E>(remaining: usize, result: Result<usize,E>, interrupted: bool, stalled: E)
-    -> (out: Result<usize,E>)
-    ensures out == match result {
-        Err(e) => if interrupted { Ok(0usize) } else { Err(e) },
-        Ok(n) => if n == 0 || n > remaining { Err(stalled) } else { Ok(n) },
-    },
-{
-    match result {
-        Err(_) if interrupted => Ok(0),
-        Err(e) => Err(e),
-        Ok(n) if n == 0 || n > remaining => Err(stalled),
-        Ok(n) => Ok(n),
-    }
-}
-
 fn host_argument<F: Fn(usize) -> bool>(len: usize, key: F) -> (pos: Option<usize>)
     requires forall|i:usize| 1 <= i && i+1 < len ==> key.requires((i,)),
     ensures match pos {
@@ -234,20 +219,11 @@ impl Diagnostics {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fa7acb84191cf5f93abb8f46ec206aaf97385ad18b8296806170774bd9ae87cb Use write_progress on each native descriptor write, advancing only by accepted bytes and retrying interrupted writes.
-fn write_bytes(destination: impl AsFd, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let result = rustix::io::write(&destination, bytes);
-        let interrupted = matches!(result, Err(rustix::io::Errno::INTR));
-        let n = write_progress(
-            bytes.len(),
-            result.map_err(io::Error::from),
-            interrupted,
-            io::ErrorKind::WriteZero.into(),
-        )?;
-        bytes = &bytes[n..];
-    }
-    Ok(())
+// verus-boundary 12696134e91ea3f735721cbad088932794760056fa5dd4ccfad98aa240935ee9 Supply the native descriptor write to write_stream at each verified offset.
+fn write_bytes(destination: impl AsFd, bytes: &[u8]) -> io::Result<()> {
+    chrono_worktree::write_stream(bytes, |tail| {
+        rustix::io::write(&destination, tail).map_err(io::Error::from)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 0b8f05f500cc02b0e6d2339d09e97c0b9990852e3741de5a664bf6d008ee23ea Emit the diagnostic event for nonempty stderr and provide both native stream outcomes to published_exit in order.

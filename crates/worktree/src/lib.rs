@@ -504,6 +504,35 @@ pub mod verified_lifecycle;
 
 #[cfg(not(verus_keep_ghost))]
 #[doc(hidden)]
+pub struct NativeAttempts<F>(pub F);
+
+#[cfg(not(verus_keep_ghost))]
+impl<A, T, F: FnMut(A) -> T> verified_lifecycle::AttemptSource<A, T> for NativeAttempts<F> {
+    // verus-boundary 7c348fc118e54d2ff62d52b120a4129278d1538916e70cd4ec122c2b463ce5d1 Invoke one native observation with the input selected by the verified loop.
+    fn attempt(&mut self, arg: A) -> T {
+        (self.0)(arg)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+// verus-boundary a584622033a840f11bcc29f6d684335bf9287dad120bb878991af45f20e0dfbe Supply the remaining slice and native interruption flag to write_complete and translate the stall error.
+pub fn write_stream(
+    bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let mut source = NativeAttempts(|at: usize| {
+        let result = write(&bytes[at..]);
+        let interrupted = matches!(&result, Err(e) if e.kind() == ErrorKind::Interrupted);
+        (result, interrupted)
+    });
+    verified_lifecycle::write_complete(bytes.len(), &mut source)
+        .map_err(|error| error.unwrap_or_else(|| ErrorKind::WriteZero.into()))
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
 // verus-boundary 36de503e00ff648ddcd5d65d135b3ed3bd0b9bc17661ec910d62b0aad86f94ee Bind JSON serialization, newline write and flush on the diagnostic pipe to diagnostic_frame.
 pub fn diagnostic_line(
     writer: &mut impl std::io::Write,

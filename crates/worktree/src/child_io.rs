@@ -109,9 +109,18 @@ pub(crate) fn finish_capture<T,E>(reaped:Result<T,E>,transfer:Result<(),E>,
     Ok((status,!lineage_open))
 }
 
-fn exit_pending(status:i32,interrupted:bool) -> (again:bool)
-    ensures again==(status!=0 && interrupted),
-{ status!=0 && interrupted }
+pub fn exit_observation<E,F:FnOnce()->(bool,E)>(status:i32, error:F)
+    -> (reply:Option<Result<(),E>>)
+    requires status!=0 ==> error.requires(()),
+    ensures if status==0 { reply==Some(Ok(())) } else {
+        exists|intr:bool,e:E| #[trigger] error.ensures((),(intr,e)) &&
+            reply==if intr { None } else { Some(Err(e)) }
+    },
+{
+    if status==0 { return Some(Ok(())); }
+    let (intr,e)=error();
+    if intr { None } else { Some(Err(e)) }
+}
 
 fn cancel_owned<T,F>(child:Option<T>,kill:F)
     where F:FnOnce(T),
@@ -198,6 +207,28 @@ pub(crate) fn poll_reply(count: i32, interrupted: bool) -> (reply: PollReply)
     else if count == 0 || interrupted { PollReply::Again }
     else { PollReply::Failed }
 }
+
+/// A zero poll result may be a clamped timeout. Recheck the absolute
+/// deadline on the next attempt instead of reporting a premature expiry.
+pub fn poll_observation<E,F:FnOnce(i32)->(i32,bool,E)>(nanos:u128, poll:F)
+    -> (out:Option<Result<bool,E>>)
+    requires forall|ms:i32| ms>0 ==> poll.requires((ms,)),
+    ensures if nanos==0 { out==Some(Ok(false)) } else {
+        exists|ms:i32,count:i32,intr:bool,e:E|
+            #[trigger] poll.ensures((ms,),(count,intr,e)) &&
+            ms==if nanos>2147483647000000 { i32::MAX as int } else { (nanos as int-1)/1000000+1 } &&
+            out==if count>0 { Some(Ok(true)) } else if count==0 || intr { None } else { Some(Err(e)) }
+    },
+{
+    let ms=poll_millis(nanos);
+    if ms==0 {return Some(Ok(false));}
+    let (count,intr,e)=poll(ms);
+    match poll_reply(count,intr) {
+        PollReply::Ready=>Some(Ok(true)),
+        PollReply::Again=>None,
+        PollReply::Failed=>Some(Err(e)),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -224,9 +255,9 @@ fn nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 36866e894ddf328fda3096686f697dda23f830eafabf26031de2c307322d9d72 Use exit_pending on waitid WNOWAIT and the native interrupted error. Kernel delivery determines when waiting ends.
+// verus-boundary 5d8312b2f9a4ce61e22cffda0ebf890da835a399f1de8af0950b35a296a4786f Bind waitid WNOWAIT and native errno to exit_observation and first_reply.
 fn observe_exit(pid: u32) -> io::Result<()> {
-    loop {
+    crate::verified_lifecycle::first_reply(&mut crate::NativeAttempts(|()| {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         let status = unsafe {
             libc::waitid(
@@ -236,14 +267,11 @@ fn observe_exit(pid: u32) -> io::Result<()> {
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if status == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if !exit_pending(status, error.kind() == io::ErrorKind::Interrupted) {
-            return Err(error);
-        }
-    }
+        exit_observation(status, || {
+            let error = io::Error::last_os_error();
+            (error.kind() == io::ErrorKind::Interrupted, error)
+        })
+    }))
 }
 #[cfg(not(verus_keep_ghost))]
 struct OwnedChild(Option<Child>);
@@ -321,26 +349,21 @@ fn descriptor(fd: Option<RawFd>, events: libc::c_short) -> libc::pollfd {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 519bb39e0d0982cd96cac4eefad5a2ac4131e4e9f99f31df202611967f78c184 Feed the monotonic deadline and poll observations to poll_millis and poll_reply before retrying or returning.
+// verus-boundary 5d6599ca1d9fa77a5d79816748e7309db5b543f81e42464854ce68cc9c5e4135 Sample the monotonic deadline and bind one poll and errno to poll_observation under first_reply.
 fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
-    loop {
+    crate::verified_lifecycle::first_reply(&mut crate::NativeAttempts(|()| {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = poll_millis(remaining.as_nanos());
-        if timeout == 0 {
-            return Ok(false);
-        }
-        let result =
-            unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
-        let error = (result < 0).then(io::Error::last_os_error);
-        let interrupted = error
-            .as_ref()
-            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted);
-        match poll_reply(result, interrupted) {
-            PollReply::Ready => return Ok(true),
-            PollReply::Again => continue,
-            PollReply::Failed => return Err(error.expect("negative poll result")),
-        }
-    }
+        poll_observation(remaining.as_nanos(), |timeout| {
+            let result =
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
+            let error = (result < 0).then(io::Error::last_os_error);
+            let interrupted = error
+                .as_ref()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted);
+            (result, interrupted, error)
+        })
+    }))
+    .map_err(|error| error.expect("negative poll result"))
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 94a08818b2ad9ddeb5207d4461b6383519ad8ff4431bb41cce44eb74f278d25d Apply open_streams, start_cancellation, after_wait, write_failure, ready_stream and first_bound to kernel events. Use finish_capture after joining the observer and reaping the child.

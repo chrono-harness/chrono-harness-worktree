@@ -350,23 +350,56 @@ fn frame<'a>(data:&'a [u8], header:&[u8], size:usize)
     Ok((body,tail))
 }
 
-fn read_size(total:u64, read:Result<usize,(bool,String)>)
-    -> (out:Result<Option<(usize,u64)>,String>)
-    ensures match read {
-        Ok(0)=>out==Ok::<Option<(usize,u64)>,String>(None),
-        Ok(n)=>if total+n>u64::MAX {
-            out.is_err() && out->Err_0@=="Git blob length overflow"@
-        } else { out==Ok::<Option<(usize,u64)>,String>(Some((n,(total+n) as u64))) },
-        Err((true,_))=>out==Ok::<Option<(usize,u64)>,String>(Some((0usize,total))),
-        Err((false,e))=>out==Err::<Option<(usize,u64)>,String>(e),
-    },
+#[verifier::prophetic]
+spec fn hashed_prefix<S,R,H>(initial:S,state:S,total:u64,read:R,hash:H) -> bool
+    where R:Fn(S)->Result<(S,usize),String>, H:Fn(S,usize)->S,
+    decreases total,
 {
-    match read {
-        Ok(0)=>Ok(None),
-        Ok(n)=>if n as u64>u64::MAX-total { Err("Git blob length overflow".to_string()) }
-            else { Ok(Some((n,total+n as u64))) },
-        Err((true,_))=>Ok(Some((0,total))),
-        Err((false,e))=>Err(e),
+    if total==0 { initial==state }
+    else {
+        exists|prior:S,block:S,n:usize| 0<n<=total &&
+            #[trigger] read.ensures((prior,),Ok((block,n))) &&
+            #[trigger] hash.ensures((block,n),state) &&
+            hashed_prefix(initial,prior,(total-n) as u64,read,hash)
+    }
+}
+
+/// Digest only admitted chunks. Require EOF at the advertised size before
+/// comparing the digest, even when that size was reached on an earlier read.
+fn hash_blob<S,R,H,F>(initial:S,len:u64,read:R,hash:H,finish:F) -> (out:Result<bool,String>)
+    where R:Fn(S)->Result<(S,usize),String>, H:Fn(S,usize)->S, F:FnOnce(S)->bool,
+    requires forall|s:S| read.requires((s,)) && finish.requires((s,)),
+        forall|s:S,n:usize| n>0 ==> hash.requires((s,n)),
+    ensures exists|s:S,total:u64| #[trigger] hashed_prefix(initial,s,total,read,hash) &&
+        match out {
+            Ok(ok)=>total==len && exists|end:S| #[trigger] read.ensures((s,),Ok((end,0usize))) &&
+                finish.ensures((end,),ok),
+            Err(e)=>read.ensures((s,),Err(e)) ||
+                (total!=len && e@=="checkout file changed while hashing"@ &&
+                    exists|end:S| #[trigger] read.ensures((s,),Ok((end,0usize)))) ||
+                (e@=="Git blob length overflow"@ && exists|block:S,n:usize|
+                    #[trigger] read.ensures((s,),Ok((block,n))) && total+n>u64::MAX),
+        },
+{
+    let mut state=initial;
+    let mut size=0u64;
+    loop
+        invariant hashed_prefix(initial,state,size,read,hash),
+            forall|s:S| read.requires((s,)) && finish.requires((s,)),
+            forall|s:S,n:usize| n>0 ==> hash.requires((s,n)),
+        decreases u64::MAX-size,
+    {
+        let ghost prior=state;
+        let (block,n)=read(state)?;
+        if n==0 {
+            if size!=len { return Err("checkout file changed while hashing".to_string()); }
+            return Ok(finish(block));
+        }
+        if n as u64>u64::MAX-size { return Err("Git blob length overflow".to_string()); }
+        let ghost chunk=block;
+        state=hash(block,n);
+        assert(hashed_prefix(initial,state,(size+n) as u64,read,hash));
+        size+=n as u64;
     }
 }
 
@@ -714,37 +747,36 @@ pub fn parse_tree(raw: &[u8]) -> Result<Tree, String> {
     Ok(tree)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5febea54c4cf8f70713f5b6488a43bc280f68c646d08cea47558db8787db2f08 Bind OS reads to read_size and hash the Git length header and admitted slices through the native digest provider.
+// verus-boundary a2cbceaa5ba6cc1092ed4638409ed358dbd5c92fbe0cfafb50781efcf7636437 Bind read_block and the native Git header, digest update and comparison to hash_blob.
 fn blob_matches<D: Digest>(oid: &str, len: u64, mut source: impl Read) -> Result<bool, String> {
     let mut hash = D::new();
     hash.update(format!("blob {len}\0").as_bytes());
     let mut buffer = [0u8; 64 * 1024];
-    let mut size = 0u64;
-    while let Some((n, next)) = read_size(
-        size,
-        source
-            .read(&mut buffer)
-            .map_err(|error| (error.kind() == ErrorKind::Interrupted, error.to_string())),
-    )? {
-        if n == 0 {
-            continue;
-        }
-        size = next;
-        hash.update(&buffer[..n]);
-    }
-    if len != size {
-        return Err("checkout file changed while hashing".into());
-    }
-    let actual: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(actual == oid)
+    hash_blob(
+        (&mut source, &mut buffer, hash),
+        len,
+        |(reader, buf, digest)| {
+            let n = crate::document::read_block(reader, buf)?;
+            Ok(((reader, buf, digest), n))
+        },
+        |(reader, buf, mut digest), n| {
+            digest.update(&buf[..n]);
+            (reader, buf, digest)
+        },
+        |(_, _, digest)| {
+            let actual: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            actual == oid
+        },
+    )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6153008f4a5af47a249b0af29523dac1dcbd50821a519b9f2baaaf8856cf07e6 Use blob_digest to route the input to the Git hash provider selected by OID width.
-fn matches_blob(oid: &str, len: u64, source: impl Read) -> Result<bool, String> {
+#[doc(hidden)]
+// verus-boundary 4783a112ced262533adab41f1ff4c1bd1093e08bd06382f3b11b7d446ffbe874 Use blob_digest to route the input to the Git hash provider selected by OID width.
+pub fn matches_blob(oid: &str, len: u64, source: impl Read) -> Result<bool, String> {
     blob_digest(
         oid.len(),
         source,
