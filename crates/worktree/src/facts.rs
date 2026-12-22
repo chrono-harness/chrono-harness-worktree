@@ -674,6 +674,80 @@ fn git_metadata(width:usize, expected:usize, size:&str, canonical:&str) -> (ok:b
     ensures ok == (width==expected && size@==canonical@),
 { width==expected && size==canonical }
 
+fn blob_length<F:FnOnce()->Option<(usize,String)>>(oid:&str, kind:&str, size:&str,
+    width:usize, expected:usize, parse:F) -> (out:Result<usize,String>)
+    requires parse.requires(()),
+    ensures if kind@!="blob"@ {out.is_err() && out->Err_0@=="expected Git blob metadata"@}
+        else if !git_oid(oid.spec_bytes()) {
+            out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@
+        } else {
+            (parse.ensures((),None) && out.is_err() && out->Err_0@=="invalid blob byte count"@) ||
+            exists|n:usize,canonical:String| #[trigger] parse.ensures((),Some((n,canonical))) &&
+                if width==expected && size@==canonical@ {out==Ok::<usize,String>(n)}
+                else {out.is_err() && out->Err_0@=="invalid Git object metadata width or byte count"@}
+        },
+{
+    if kind!="blob" {return Err("expected Git blob metadata".to_string());}
+    full_oid(oid)?;
+    let Some((length,canonical))=parse() else {return Err("invalid blob byte count".to_string());};
+    if !git_metadata(width,expected,size,&canonical) {
+        return Err("invalid Git object metadata width or byte count".to_string());
+    }
+    Ok(length)
+}
+
+fn metadata_text<'a,F:FnOnce(&'a str)->&'a str>(text:Option<&'a str>,batch:bool,strip:F)
+    -> (out:Result<&'a str,String>)
+    requires forall|s:&'a str| s.spec_bytes().len()>0 && s.spec_bytes().last()==10 ==> strip.requires((s,)),
+    ensures match text {
+        None=>out.is_err() && out->Err_0@==if batch {"invalid Git batch metadata"@} else {"invalid Git blob metadata"@},
+        Some(s)=>if s.spec_bytes().len()>0 && s.spec_bytes().last()==10 {
+            out.is_ok() && strip.ensures((s,),out->Ok_0)
+        } else {
+            out.is_err() && out->Err_0@==if batch {"incomplete Git batch metadata"@} else {"incomplete Git blob metadata"@}
+        },
+    },
+{
+    let Some(s)=text else {
+        return Err(if batch {"invalid Git batch metadata".to_string()} else {"invalid Git blob metadata".to_string()});
+    };
+    let bytes=s.as_bytes();
+    if bytes.len()==0 || bytes[bytes.len()-1]!=10 {
+        return Err(if batch {"incomplete Git batch metadata".to_string()} else {"incomplete Git blob metadata".to_string()});
+    }
+    Ok(strip(s))
+}
+
+fn input_budget(limit:usize) -> (out:Result<(),String>)
+    ensures if 1<=limit<=67108864 {out.is_ok()}
+        else {out.is_err() && out->Err_0@=="invalid immutable input limit"@},
+{
+    if valid_input_limit(limit) {Ok(())} else {Err("invalid immutable input limit".to_string())}
+}
+
+/// Only the checked bytes may escape. Even an empty object needs a positive
+/// transport bound. Its declared length is still checked by the verifier.
+fn checked_payload<B,R,V,E>(length:usize,limit:usize,read:R,verify:V,excess:E)
+    -> (out:Result<B,String>)
+    where R:FnOnce(usize)->Result<B,String>, V:FnOnce(&B)->Result<(),String>, E:FnOnce()->String,
+    requires forall|n:usize| n>0 ==> read.requires((n,)),
+        forall|b:&B| verify.requires((b,)), excess.requires(()),
+    ensures if length>limit {out.is_err() && excess.ensures((),out->Err_0)}
+        else {
+            let n=if length==0 {1usize} else {length};
+            match out {
+                Ok(b)=>read.ensures((n,),Ok(b)) && verify.ensures((&b,),Ok(())),
+                Err(e)=>read.ensures((n,),Err(e)) || exists|b:B| read.ensures((n,),Ok(b)) &&
+                    #[trigger] verify.ensures((&b,),Err(e)),
+            }
+        },
+{
+    let Some(bound)=object_transport(length,limit) else {return Err(excess());};
+    let bytes=read(bound)?;
+    verify(&bytes)?;
+    Ok(bytes)
+}
+
 fn verify_object<F>(observed:usize, declared:usize, digest:F) -> (out:Result<(),String>)
     where F:FnOnce()->Result<bool,String>,
     requires observed==declared ==> digest.requires(()),
@@ -692,6 +766,17 @@ fn use_batch(count:usize, limit:usize) -> (batch:bool)
     ensures batch == (count>=3 && (count*91<=limit || limit==usize::MAX)),
 {
     count>=3 && (limit==usize::MAX || count<=limit/91)
+}
+
+fn registry_transport<S,T,A,B>(source:S,count:usize,limit:usize,show:A,batch:B)
+    -> (out:Result<T,String>)
+    where A:FnOnce(S)->Result<T,String>, B:FnOnce(S)->Result<T,String>,
+    requires show.requires((source,)), batch.requires((source,)),
+    ensures if count>=3 && (count*91<=limit || limit==usize::MAX) {
+        batch.ensures((source,),out)
+    } else {show.ensures((source,),out)},
+{
+    if use_batch(count,limit) {batch(source)} else {show(source)}
 }
 
 fn frame_budget(budget:usize, header:usize, size:usize) -> (left:Option<usize>)
@@ -1367,21 +1452,21 @@ struct Blob {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Blob {
-    // verus-boundary 40ed2fbf2451086476ccc51b78beb8231282b2f5300ea4193295fa9e5eb990c2 Bind the native three-field parser and canonical decimal format to full_oid and git_metadata.
+    // verus-boundary 8900702483e847e4550fd0058e0eebc073eaf4fb4cfe1a610640c36f92ff0097 Supply literal space fields to metadata_fields and bind checked decimal parsing and rendering to blob_length.
     fn metadata(line: &str, hash_width: usize) -> Result<Self, String> {
-        let fields = line.split(' ').collect::<Vec<_>>();
-        let [oid, "blob", size] = fields.as_slice() else {
-            return Err("expected Git blob metadata".into());
-        };
-        full_oid(oid)?;
-        let length = size
-            .parse::<usize>()
-            .map_err(|_| "invalid blob byte count")?;
-        if !git_metadata(oid.len(), hash_width, size, &length.to_string()) {
-            return Err("invalid Git object metadata width or byte count".into());
-        }
+        let mut fields = line.split(' ');
+        let [oid, kind, size] = metadata_fields(
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            || "expected Git blob metadata".to_string(),
+        )?;
+        let length = blob_length(oid, kind, size, oid.len(), hash_width, || {
+            size.parse::<usize>().ok().map(|n| (n, n.to_string()))
+        })?;
         Ok(Self {
-            oid: (*oid).into(),
+            oid: oid.into(),
             length,
         })
     }
@@ -1398,7 +1483,7 @@ impl Blob {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 567c72217a2350b6918328af8f8b5786292fb55f6633c02ba5672ecdbd637230 Use valid_input_limit, object_transport and verify_object to bound and check the original Git payload.
+// verus-boundary c4c431e11e4f173c0ab69ba1964e9d56ea942f94c4106822c8e734e025aecfd6 Bind input_budget, metadata_text and checked_payload to Git metadata, the bounded original read and digest comparison.
 pub fn acquire_immutable_input(
     oid: &str,
     path: &str,
@@ -1407,32 +1492,31 @@ pub fn acquire_immutable_input(
 ) -> Result<Vec<u8>, String> {
     full_oid(oid)?;
     relative_path(path)?;
-    if !valid_input_limit(limit) {
-        return Err("invalid immutable input limit".into());
-    }
+    input_budget(limit)?;
     let input = format!("{oid}:{path}\0");
     let bytes = git(&["cat-file", "--batch-check", "-z"], input.as_bytes(), None)?;
-    let meta = std::str::from_utf8(&bytes).map_err(|_| "invalid Git blob metadata")?;
-    let blob = Blob::metadata(
-        meta.strip_suffix('\n')
-            .ok_or("incomplete Git blob metadata")?,
-        oid.len(),
-    )?;
-    let Some(bound) = object_transport(blob.length, limit) else {
-        return Err(format!(
-            "immutable input {path} has {} bytes; declared limit is {limit}",
-            blob.length
-        ));
-    };
-    let bytes = git(&["cat-file", "blob", &blob.oid], &[], Some(bound))?;
-    blob.verify(&bytes)?;
-    Ok(bytes)
+    let line = metadata_text(std::str::from_utf8(&bytes).ok(), false, |text| {
+        &text[..text.len() - 1]
+    })?;
+    let blob = Blob::metadata(line, oid.len())?;
+    checked_payload(
+        blob.length,
+        limit,
+        |bound| git(&["cat-file", "blob", &blob.oid], &[], Some(bound)),
+        |bytes| blob.verify(bytes),
+        || {
+            format!(
+                "immutable input {path} has {} bytes; declared limit is {limit}",
+                blob.length
+            )
+        },
+    )
 }
 
 /// Use independent show calls for very small sets. Otherwise partition complete
 /// cat-file frames under the same stdout bound as the caller's original Git observations.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a521f50bf8ae216b76f12187867b45f652a48a294f4313bd921a470771975598 Bind ordered path and frame replay, batch_count, read_batches, batch_range and finish_batch to Git and original object verification.
+// verus-boundary eb4d84af0cae0e7143ecbf098feb3979c7d98948322cf5fd1a82219c345e173e Bind registry_transport, metadata_text, ordered replay, batch_count and read_batches to Git and original frame verification.
 pub fn acquire_registry_blobs(
     oid: &str,
     paths: &[String],
@@ -1447,75 +1531,91 @@ pub fn acquire_registry_blobs(
         unique_entry(seen.insert(path), "duplicate registered blob path")?;
         Ok::<_, String>(seen)
     })?;
-    if !use_batch(paths.len(), limit) {
-        let (_, result) = replay_entries(
-            (&mut git, Vec::with_capacity(paths.len())),
-            paths.len(),
-            |(git, mut result), i| {
-                let path = &paths[i];
-                let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
-                result.push((path.clone(), bytes));
-                Ok::<_, String>((git, result))
-            },
-        )?;
-        return Ok(result);
-    }
-    let input = paths
-        .iter()
-        .map(|path| format!("{oid}:{path}\n"))
-        .collect::<String>();
-    let bytes = git(&["cat-file", "--batch-check"], input.as_bytes())?;
-    let metadata = std::str::from_utf8(&bytes).map_err(|_| "invalid Git batch metadata")?;
-    let blobs = metadata
-        .strip_suffix('\n')
-        .ok_or("incomplete Git batch metadata")?
-        .split('\n')
-        .map(|line| Blob::metadata(line, oid.len()))
-        .collect::<Result<Vec<_>, _>>()?;
-    batch_count(paths.len(), blobs.len())?;
-    let (_, result) = read_batches(
-        (&mut git, Vec::with_capacity(paths.len())),
+    registry_transport(
+        &mut git,
         paths.len(),
         limit,
-        |first, i| {
-            let blob = &blobs[first + i];
-            (blob.header().len(), blob.length)
-        },
-        |state, first, end| {
-            batch_range(
-                state,
-                first,
-                end,
-                |(git, mut result), first| {
-                    let path = &paths[first];
+        |git| {
+            let (_, result) = replay_entries(
+                (git, Vec::with_capacity(paths.len())),
+                paths.len(),
+                |(git, mut result), i| {
+                    let path = &paths[i];
                     let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
-                    blobs[first].verify(&bytes)?;
                     result.push((path.clone(), bytes));
-                    Ok((git, result))
+                    Ok::<_, String>((git, result))
                 },
-                |(git, result), first, end| {
-                    let input = blobs[first..end]
-                        .iter()
-                        .map(|blob| format!("{}\n", blob.oid))
-                        .collect::<String>();
-                    let original = git(&["cat-file", "--batch"], input.as_bytes())?;
-                    let (tail, result) = replay_entries(
-                        (original.as_slice(), result),
-                        end - first,
-                        |(cursor, mut result), offset| {
-                            let i = first + offset;
-                            let blob = &blobs[i];
-                            let (bytes, tail) =
-                                frame(cursor, blob.header().as_bytes(), blob.length)?;
-                            blob.verify(bytes)?;
-                            result.push((paths[i].clone(), bytes.to_vec()));
-                            Ok::<_, String>((tail, result))
-                        },
-                    )?;
-                    finish_batch(tail, (git, result))
-                },
-            )
+            )?;
+            Ok(result)
         },
-    )?;
-    Ok(result)
+        |git| {
+            let input = replay_entries(String::new(), paths.len(), |mut input, i| {
+                input.push_str(oid);
+                input.push(':');
+                input.push_str(&paths[i]);
+                input.push('\n');
+                Ok::<_, String>(input)
+            })?;
+            let bytes = git(&["cat-file", "--batch-check"], input.as_bytes())?;
+            let text = metadata_text(std::str::from_utf8(&bytes).ok(), true, |text| {
+                &text[..text.len() - 1]
+            })?;
+            let lines = text.split('\n');
+            let count = lines.clone().count();
+            let (_, blobs) =
+                replay_entries((lines, Vec::new()), count, |(mut lines, mut blobs), _| {
+                    let line = lines.next().ok_or("incomplete Git batch metadata")?;
+                    blobs.push(Blob::metadata(line, oid.len())?);
+                    Ok::<_, String>((lines, blobs))
+                })?;
+            batch_count(paths.len(), blobs.len())?;
+            let (_, result) = read_batches(
+                (git, Vec::with_capacity(paths.len())),
+                paths.len(),
+                limit,
+                |first, i| {
+                    let blob = &blobs[first + i];
+                    (blob.header().len(), blob.length)
+                },
+                |state, first, end| {
+                    batch_range(
+                        state,
+                        first,
+                        end,
+                        |(git, mut result), first| {
+                            let path = &paths[first];
+                            let bytes = git(&["show", &format!("{oid}:{path}")], &[])?;
+                            blobs[first].verify(&bytes)?;
+                            result.push((path.clone(), bytes));
+                            Ok((git, result))
+                        },
+                        |(git, result), first, end| {
+                            let input =
+                                replay_entries(String::new(), end - first, |mut input, i| {
+                                    input.push_str(&blobs[first + i].oid);
+                                    input.push('\n');
+                                    Ok::<_, String>(input)
+                                })?;
+                            let original = git(&["cat-file", "--batch"], input.as_bytes())?;
+                            let (tail, result) = replay_entries(
+                                (original.as_slice(), result),
+                                end - first,
+                                |(cursor, mut result), offset| {
+                                    let i = first + offset;
+                                    let blob = &blobs[i];
+                                    let (bytes, tail) =
+                                        frame(cursor, blob.header().as_bytes(), blob.length)?;
+                                    blob.verify(bytes)?;
+                                    result.push((paths[i].clone(), bytes.to_vec()));
+                                    Ok::<_, String>((tail, result))
+                                },
+                            )?;
+                            finish_batch(tail, (git, result))
+                        },
+                    )
+                },
+            )?;
+            Ok(result)
+        },
+    )
 }

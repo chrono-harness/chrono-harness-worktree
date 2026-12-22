@@ -300,29 +300,40 @@ pub fn registered_nonartifact_paths(
 }
 /// Build the registration command's snapshot from the selected commit's documents and modes.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9f41b039b97d99f07ebb162cb4b472b6c731f93201450f5205b55e5f9c440535 Supply the reserved_files key observation and the native Git mode map to snapshot_tree and JSON serialization.
+// verus-boundary c0d9225406af6c311209606b9d52093053d3c636be6c369281cd92329150ef76 Bind snapshot_reserved and snapshot_tree to the selected FILEMAP, then project_snapshot and replay_entries to the exact ordered mode map.
 pub fn registered_snapshot_request(
     entry: &str,
     selected: &str,
     documents: &BTreeMap<String, Value>,
     read_tree: impl FnOnce() -> Result<Arc<crate::facts::Tree>, String>,
 ) -> Result<Value, String> {
-    let mut request = json!({"operation": "snapshot", "entry": entry, "documents": documents});
-    let filemap = documents
-        .get(selected)
-        .and_then(|config| config["registries"]["filemap"].as_str())
-        .and_then(|path| documents.get(path));
-    let reserved = filemap
-        .and_then(|document| document.get("reserved_files"))
-        .is_some();
-    if let Some(tree) = policy::snapshot_tree(reserved, read_tree)? {
-        request["tree"] = tree
-            .iter()
-            .map(|(path, entry)| (path.clone(), Value::String(entry.mode.clone())))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-    }
-    Ok(request)
+    let request = json!({"operation": "snapshot", "entry": entry, "documents": documents});
+    let reserved = policy::snapshot_reserved(
+        selected,
+        |name| documents.get(name),
+        |config| config["registries"]["filemap"].as_str(),
+        |map| map.get("reserved_files"),
+    );
+    policy::project_snapshot(
+        request,
+        policy::snapshot_tree(reserved, read_tree),
+        |tree| {
+            let (_, modes) = policy::replay_entries(
+                (tree.iter(), serde_json::Map::new()),
+                tree.len(),
+                |(mut entries, mut modes), _| {
+                    let (path, entry) = entries.next().ok_or("incomplete snapshot tree")?;
+                    modes.insert(path.clone(), Value::String(entry.mode.clone()));
+                    Ok::<_, String>((entries, modes))
+                },
+            )?;
+            Ok(modes)
+        },
+        |mut request, modes| {
+            request["tree"] = Value::Object(modes);
+            request
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
