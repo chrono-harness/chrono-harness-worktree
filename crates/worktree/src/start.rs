@@ -109,6 +109,90 @@ fn need_registry(loaded:bool, pending:bool) -> (read:bool)
     ensures read==(!loaded && !pending),
 { !loaded && !pending }
 
+fn registry_roles() -> (roles:[&'static str;4])
+    ensures roles@ == seq!["judges","projects","filemap","workflow"],
+{ ["judges","projects","filemap","workflow"] }
+
+fn registry_path<'a,F:FnOnce(&'a str)->Result<(),String>>(role:&str,path:Option<&'a str>,check:F)
+    -> (out:Result<&'a str,String>)
+    requires path.is_some() ==> check.requires((path.unwrap(),)),
+    ensures match path {
+        None=>out.is_err() && out->Err_0@=="missing "@ + role@ + " registry"@,
+        Some(p)=>match out {
+            Ok(s)=>s==p && check.ensures((p,),Ok(())),
+            Err(e)=>check.ensures((p,),Err(e)),
+        },
+    },
+{
+    let Some(p)=path else {
+        let mut e="missing ".to_string();
+        e.push_str(role);
+        e.push_str(" registry");
+        return Err(e);
+    };
+    check(p)?;
+    Ok(p)
+}
+
+fn queued_registry(paths:&[String],path:&str) -> (found:bool)
+    ensures found == exists|i:int| 0<=i<paths.len() && (#[trigger] paths@[i])@==path@,
+{
+    let mut i=0;
+    while i<paths.len()
+        invariant i<=paths.len(), forall|j:int| 0<=j<i ==> (#[trigger] paths@[j])@!=path@,
+        decreases paths.len()-i,
+    {
+        if paths[i].as_str()==path {return true;}
+        i+=1;
+    }
+    false
+}
+
+fn queue_registry(mut paths:Vec<String>,path:&str,loaded:bool) -> (out:Vec<String>)
+    ensures if loaded || (exists|i:int| 0<=i<paths.len() && (#[trigger] paths@[i])@==path@) {
+        out@==paths@
+    } else {out.len()==paths.len()+1 && out@.drop_last()==paths@ && out@.last()@==path@},
+{
+    if need_registry(loaded,queued_registry(&paths,path)) {
+        paths.push(path.to_string());
+    }
+    paths
+}
+
+/// Decode each fixed document before inserting it. The caller replays these
+/// steps in acquisition order and never digests a partial result.
+fn insert_registry<S,D,F:FnOnce(S,String,D)->S>(state:S,path:String,decoded:Result<D,String>,insert:F)
+    -> (out:Result<S,String>)
+    requires forall|d:D| insert.requires((state,path,d)),
+    ensures match decoded {
+        Err(e)=>out.is_err() && out->Err_0@==path@ + ": "@ + e@,
+        Ok(d)=>out.is_ok() && insert.ensures((state,path,d),out->Ok_0),
+    },
+{
+    match decoded {
+        Err(e)=>{
+            let mut message=path;
+            message.push_str(": ");
+            message.push_str(e.as_str());
+            Err(message)
+        }
+        Ok(doc)=>Ok(insert(state,path,doc)),
+    }
+}
+
+fn finish_registries<S,D,T,H,L>(state:S,digest:H,load:L) -> (out:Result<(T,D),String>)
+    where H:FnOnce(&S)->Result<D,String>, L:FnOnce(S)->Result<T,String>,
+    requires digest.requires((&state,)), load.requires((state,)),
+    ensures match out {
+        Ok((v,d))=>digest.ensures((&state,),Ok(d)) && load.ensures((state,),Ok(v)),
+        Err(e)=>digest.ensures((&state,),Err(e)) ||
+            (exists|d:D| #[trigger] digest.ensures((&state,),Ok(d)) && load.ensures((state,),Err(e))),
+    },
+{
+    let hash=digest(&state)?;
+    Ok((load(state)?,hash))
+}
+
 fn inherited_name<F>(empty:bool, forbidden:bool, insert:F) -> (valid:bool)
     where F:FnOnce()->bool,
     requires !empty && !forbidden ==> insert.requires(()),
@@ -1919,7 +2003,7 @@ pub fn registrations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 26f2475511c535eefaeb55f0e965ccb5b2825ffc1d39ff8909bd814e437cc535 Use registered to request sibling paths, replay_entries and need_registry for roles. Git reads and the digest are native.
+// verus-boundary 7bab570e762643118f6894d164eaa05536c1c8c5b2fa4fbd02c13356d1d0a28a Supply fixed Git documents to registry_path, queue_registry, registration_route and pending_paths. Replay insert_registry before finish_registries binds the digest.
 pub(crate) fn fixed_registrations(
     r: &mut Runner,
     root: &Path,
@@ -1927,42 +2011,60 @@ pub(crate) fn fixed_registrations(
     config_path: &str,
     historical: bool,
 ) -> Result<(Registrations, String), String> {
+    use crate::verified_lifecycle::{registration_route, replay_entries};
     let resolved =
         crate::host_config::read_policy(config_path, historical, |path| r.blob(root, head, path))?;
-    let mut values = resolved.values;
+    let values = resolved.values;
     let client = r.registration()?;
-    let roles = ["judges", "projects", "filemap", "workflow"];
-    let mut pending =
-        crate::verified_lifecycle::replay_entries(Vec::new(), roles.len(), |mut pending, i| {
-            let role = roles[i];
-            let path = values[&resolved.selected]["registries"][role]
+    let roles = registry_roles();
+    let registries = &values[&resolved.selected]["registries"];
+    let mut pending = replay_entries(Vec::new(), roles.len(), |pending, i| {
+        let role = roles[i];
+        let path = registry_path(
+            role,
+            registries[role].as_str(),
+            crate::document::relative_path,
+        )?;
+        Ok::<_, String>(queue_registry(pending, path, values.contains_key(path)))
+    })?;
+    let siblings = registration_route(
+        client.registered(),
+        || Ok(Vec::new()),
+        |_| {
+            let filemap = registries["filemap"]
                 .as_str()
-                .ok_or_else(|| format!("missing {role} registry"))?;
-            crate::document::relative_path(path)?;
-            if need_registry(values.contains_key(path), pending.iter().any(|p| p == path)) {
-                pending.push(path.to_owned());
-            }
-            Ok::<_, String>(pending)
-        })?;
-    if client.registered().is_some() {
-        let filemap = values[&resolved.selected]["registries"]["filemap"]
-            .as_str()
-            .ok_or("missing filemap registry")?;
-        let tree = r.tree(root, head)?;
-        let mut siblings = facts::filemap_siblings(filemap, &tree)?;
-        siblings.retain(|path| need_registry(values.contains_key(path), pending.contains(path)));
-        pending.extend(siblings);
-    }
-    for (path, raw) in r.registry_blobs(root, head, &pending)? {
-        let document = crate::document::json(&raw).map_err(|error| format!("{path}: {error}"))?;
-        values.insert(path, document);
-    }
-    let digest = crate::document::digest(&values)?;
-    let registrations =
+                .ok_or("missing filemap registry")?;
+            let tree = r.tree(root, head)?;
+            facts::filemap_siblings(filemap, &tree)
+        },
+    )?;
+    pending.extend(pending_paths(&siblings, |path| {
+        !need_registry(values.contains_key(path), queued_registry(&pending, path))
+    }));
+    let rows = r.registry_blobs(root, head, &pending)?;
+    let count = rows.len();
+    let (values, _) = replay_entries(
+        (values, rows.into_iter()),
+        count,
+        |(values, mut rows), _| {
+            let (path, raw) = rows.next().ok_or("incomplete registry batch")?;
+            let values = insert_registry(
+                values,
+                path,
+                crate::document::json(&raw),
+                |mut values, path, value| {
+                    values.insert(path, value);
+                    values
+                },
+            )?;
+            Ok::<_, String>((values, rows))
+        },
+    )?;
+    finish_registries(values, crate::document::digest, |values| {
         Registrations::load(client, values, config_path, &resolved.selected, || {
             r.tree(root, head)
-        })?;
-    Ok((registrations, digest))
+        })
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]

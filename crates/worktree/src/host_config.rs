@@ -59,6 +59,24 @@ pub(crate) fn selector_schema<F>(schema: Option<Option<&str>>, unsupported: F)
     }
 }
 
+fn select_document<T,C,D,P>(schema:Result<bool,String>,check:C,decode:D,pick:P)
+    -> (out:Result<Option<String>,String>)
+    where C:FnOnce()->Result<(),String>, D:FnOnce()->Result<T,String>,
+        P:FnOnce(T)->Result<Option<String>,String>,
+    requires check.requires(()), decode.requires(()), forall|t:T| pick.requires((t,)),
+    ensures match schema {
+        Err(e)=>out==Err::<Option<String>,String>(e),
+        Ok(false)=>out==Ok::<Option<String>,String>(None),
+        Ok(true)=>(out.is_err() && check.ensures((),Err(out->Err_0))) ||
+            (check.ensures((),Ok(())) && ((out.is_err() && decode.ensures((),Err(out->Err_0))) ||
+                exists|t:T| #[trigger] decode.ensures((),Ok(t)) && pick.ensures((t,),out))),
+    },
+{
+    if !schema? {return Ok(None);}
+    check()?;
+    pick(decode()?)
+}
+
 pub(crate) fn platform_row<F>(name: &str, literal: &str, check: F) -> (out: Result<(),String>)
     where F: FnOnce() -> Result<(),String>,
     requires check.requires(()),
@@ -232,29 +250,31 @@ impl Platforms for PlatformEntries {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c97601044f8c94a27f50d6e6e8b61d501d0104f44da95de180af381749c9ec85 Supply the JSON schema, platform map, OS and architecture, name trimming and path validation to selector_schema, select_platform and platform_row.
+// verus-boundary e4f8e1596b5502a95e64e8c399634ef7bd1ba16f04909e2d63968e825ab722bc Bind selector_schema and select_document to the native decode before select_platform and platform_row inspect each entry.
 fn select(entry: &str, policy: &Value) -> Result<Option<String>, String> {
-    if !selector_schema(policy.get("schema").map(Value::as_str), || {
+    let schema = selector_schema(policy.get("schema").map(Value::as_str), || {
         format!(
             "{entry}: unsupported schema {}, use chrono-git-configs/v1 with platform paths",
             policy["schema"]
         )
-    })? {
-        return Ok(None);
-    }
-    host_path(entry, None)?;
-    let selector: Selector =
-        serde_json::from_value(policy.clone()).map_err(|e| format!("{entry}: {e}"))?;
-    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    select_platform(
-        PlatformEntries(selector.platforms.into_iter()),
-        &platform,
-        |name, path| platform_row(name, name.trim(), || host_path(path, Some(entry))),
+    });
+    select_document(
+        schema,
+        || host_path(entry, None),
+        || serde_json::from_value::<Selector>(policy.clone()).map_err(|e| format!("{entry}: {e}")),
+        |selector| {
+            let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+            select_platform(
+                PlatformEntries(selector.platforms.into_iter()),
+                &platform,
+                |name, path| platform_row(name, name.trim(), || host_path(path, Some(entry))),
+            )
+        },
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f92b568b6b4858cb4434fde814e6671cd7dfaf18b740a6c07a56c048e7d8bb6a Read and decode the entry and optional policy_target document, store their JSON values and supply the selected schema to direct_policy.
+// verus-boundary 570512facf33475746138f53c091f97e7cfa51b0becd9c34767cabbf897fd9d6 Bind policy_target and with_pending to the fixed document read and insertion, then supply the selected schema to direct_policy.
 pub fn read_policy(
     entry: &str,
     historical: bool,
@@ -266,9 +286,10 @@ pub fn read_policy(
     let target = select(entry, &original)?;
     let mut values = BTreeMap::from([(entry.to_owned(), original)]);
     let (selected, extra) = policy_target(entry, target, document)?;
-    if let Some(value) = extra {
+    crate::verified_lifecycle::with_pending(extra, (), |value| {
         values.insert(selected.clone(), value);
-    }
+        Ok::<_, String>(())
+    })?;
     let policy = &values[&selected];
     direct_policy(
         policy.get("schema").is_some(),
