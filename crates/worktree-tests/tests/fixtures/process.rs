@@ -24,6 +24,41 @@ fn main() {
         return;
     }
     match args.next().as_deref() {
+        Some("cli-events-v1") => {
+            use std::io::BufRead;
+            let root = std::path::PathBuf::from(args.next().unwrap());
+            assert_eq!(args.next().unwrap(), "chrono-worktree");
+            let operation = args.next().unwrap();
+            let pid = args.next().unwrap().parse::<u32>().unwrap();
+            assert!(args.next().is_none());
+            let mode = env::var("WORKTREE_TEST_LOGGER").unwrap();
+            match mode.as_str() {
+                "extra" => println!(r#"{{"ready":true,"extra":1}}"#),
+                "bad" => println!("invalid"),
+                _ => println!(r#"{{"ready":true}}"#),
+            }
+            std::io::stdout().flush().unwrap();
+            let frames = std::io::stdin()
+                .lock()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            std::fs::write(
+                root.join("observed.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "operation":operation,"pid":pid,"frames":frames
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let code = mode.parse::<i32>().unwrap_or_else(|_| {
+                frames
+                    .last()
+                    .and_then(|frame| frame["exit_code"].as_i64())
+                    .unwrap_or(0) as i32
+            });
+            std::process::exit(code);
+        }
         Some("retained-artifacts-v1") => {
             use std::io::BufRead;
             assert!(args.next().is_none());

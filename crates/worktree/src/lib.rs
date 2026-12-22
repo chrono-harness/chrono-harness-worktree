@@ -96,6 +96,19 @@ fn immutable_limit(limit: usize) -> (ok: bool)
     ensures ok == (1 <= limit <= 67108864),
 { limit > 0 && limit <= 64 * 1024 * 1024 }
 
+fn immutable_entry(path:Result<(),String>,limit:usize) -> (out:Result<(),String>)
+    ensures match path {
+        Err(e)=>out==Err(e),
+        Ok(())=>if 1<=limit<=67108864 {out.is_ok()} else {
+            out.is_err() && out->Err_0@=="invalid declared immutable input limit"@
+        },
+    },
+{
+    path?;
+    if immutable_limit(limit) {Ok(())}
+    else {Err("invalid declared immutable input limit".to_string())}
+}
+
 fn installed_path<T,F: FnOnce() -> Option<T>>(name: T, on_path: bool, adjacent: F) -> (out: T)
     requires !on_path ==> adjacent.requires(()),
     ensures if on_path { out == name } else {
@@ -752,22 +765,28 @@ pub struct Start {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6b83e077f5c46030b6af1b48186c95c9d5fe99733478907cd73c6a73f05d7dd9 Bind start_mode and start_option to decoded arguments and map the checked pairs to canonical native paths.
+// verus-boundary 1338109af98526aeca57fa6a71f3c815eb74d29ebfc53b2905a992cc24db3275 Bind start_mode and start_option to decoded arguments and map the checked pairs to canonical native paths.
 fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     let Some(reconstruction) = start_mode(args.first().map(String::as_str), args.len()) else {
         return Err("usage: chrono-worktree start|reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--plan STATE_PATH (required for reconstruct)]".into());
     };
-    let mut values = BTreeMap::new();
-    for pair in args[1..].chunks_exact(2) {
-        if !start_option(
-            reconstruction,
-            &pair[0],
-            &pair[1],
-            values.insert(pair[0].as_str(), pair[1].as_str()).is_some(),
-        ) {
-            return Err("E_WORKTREE_ARGUMENT: unknown, repeated or empty argument".into());
-        }
-    }
+    let pairs = args[1..].chunks_exact(2);
+    let values =
+        verified_lifecycle::replay_entries(BTreeMap::new(), pairs.len(), |mut values, i| {
+            let key = args[1 + 2 * i].as_str();
+            let value = args[2 + 2 * i].as_str();
+            if !start_option(
+                reconstruction,
+                key,
+                value,
+                values.insert(key, value).is_some(),
+            ) {
+                return Err(String::from(
+                    "E_WORKTREE_ARGUMENT: unknown, repeated or empty argument",
+                ));
+            }
+            Ok(values)
+        })?;
     let root = fs::canonicalize(values["--host-root"]).map_err(|e| e.to_string())?;
     Ok((
         Start {
@@ -920,7 +939,7 @@ fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), St
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 21078d44690971dd4d2f0fd757204113fc08e37f15938d9006a33c6601d86e26 Use configured_inputs on raw and decoded presence, policy_fields on schema and native path observations, cleanup_input and immutable_limit before resolving registered paths.
+// verus-boundary ad02165eb2dd1e19d3b15c4cb5b1e953e7ace003bfe4be5de7550ce64a142ff4 Use configured_inputs on raw and decoded presence, policy_fields on schema and native path observations, cleanup_input and immutable_limit before resolving registered paths.
 fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
     let config: Config = decode(&bytes)?;
     if let Some(p) = &config.check_inputs {
@@ -953,12 +972,16 @@ fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
             return Err("automatic cleanup policy must be a tracked .chrono-harness input".into());
         }
     }
-    for (path, limit) in &config.immutable_input_limits {
-        relative_path(path)?;
-        if !immutable_limit(*limit) {
-            return Err("invalid declared immutable input limit".into());
-        }
-    }
+    let entries = config.immutable_input_limits.iter();
+    verified_lifecycle::recover_entries(
+        entries,
+        config.immutable_input_limits.len(),
+        |mut entries, _| {
+            let (path, limit) = entries.next().expect("one entry for each immutable input");
+            immutable_entry(relative_path(path), *limit)?;
+            Ok::<_, String>(entries)
+        },
+    )?;
     relative_path(&config.host_config)?;
     relative_path(config.report_directory.trim_end_matches('/'))?;
     Ok((config, bytes))
