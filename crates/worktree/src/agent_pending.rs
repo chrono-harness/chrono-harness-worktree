@@ -117,6 +117,110 @@ fn hint_token<'a>(path:Option<&'a str>,name:Option<&'a str>) -> (out:Option<(boo
         Some(rest)=>Some((false,rest)),None=>None}},
 { match path {Some(rest)=>Some((true,rest)),None=>match name {Some(rest)=>Some((false,rest)),None=>None}} }
 
+/// The native adapter only escapes embedded single quotes.
+fn quote_word<F:FnOnce()->String>(value:&str, escape:F) -> (out:String)
+    requires escape.requires(()),
+    ensures if value.spec_bytes().len()>0 && forall|i:int| 0<=i<value.spec_bytes().len()
+        ==> plain_byte(value.spec_bytes()[i]) {out@==value@} else {
+        exists|s:String| #[trigger] escape.ensures((),s) && out@=="'"@+s@+"'"@
+    },
+{
+    if plain_word(value.as_bytes()) {return value.to_string();}
+    let escaped=escape();
+    assert(escape.ensures((),escaped));
+    let mut result="'".to_string();
+    result.push_str(escaped.as_str());
+    result.push_str("'");
+    result
+}
+
+/// Each segment follows an original opening brace. Never scan a substitution.
+fn append_segment<F:FnOnce(bool)->String>(mut text:String, token:&str,
+    path:Option<&str>, name:Option<&str>, render:F) -> (out:String)
+    requires forall|b:bool| render.requires((b,)),
+    ensures match path {
+        Some(rest)=>exists|s:String| #[trigger] render.ensures((true,),s) && out@==text@+s@+rest@,
+        None=>match name {
+            Some(rest)=>exists|s:String| #[trigger] render.ensures((false,),s) && out@==text@+s@+rest@,
+            None=>out@==text@+"{"@+token@,
+        }
+    },
+{
+    if let Some((use_path,rest))=hint_token(path,name) {
+        let replacement=render(use_path);
+        assert(render.ensures((use_path,),replacement));
+        text.push_str(replacement.as_str());
+        text.push_str(rest);
+    } else {
+        text.push_str("{");
+        text.push_str(token);
+    }
+    text
+}
+
+spec fn hint_line(hint:Option<&str>) -> Seq<char> {
+    match hint {Some(h)=>"  "@+h@+"\n"@,None=>Seq::empty()}
+}
+
+fn append_hint(mut text:String,hint:Option<&str>) -> (out:String)
+    ensures out@==text@+hint_line(hint),
+{
+    if let Some(h)=hint {
+        text.push_str("  ");
+        text.push_str(h);
+        text.push_str("\n");
+    }
+    text
+}
+
+spec fn tree_lines(rows:Seq<(String,Option<String>)>) -> Seq<char>
+    decreases rows.len(),
+{
+    if rows.len()==0 {Seq::empty()} else {
+        let (row,hint)=rows.last();
+        tree_lines(rows.drop_last())+"WORKTREE_AGENT_TREE "@+row@+"\n"@+
+            match hint {Some(h)=>"  "@+h@+"\n"@,None=>Seq::empty()}
+    }
+}
+
+fn pending_output<F:Fn(usize)->(String,Option<String>)>(
+    header:String,count:usize,complete:bool,incomplete:Option<&str>,general:Option<&str>,render:F,
+) -> (out:String)
+    requires forall|j:usize| j<count ==> render.requires((j,)),
+    ensures exists|rows:Seq<(String,Option<String>)>| rows.len()==count &&
+        (forall|j:usize| j<count ==> #[trigger] render.ensures((j,),rows[j as int])) &&
+        out@==header@+#[trigger] tree_lines(rows)+
+            (if !complete {hint_line(incomplete)} else {Seq::empty()})+
+            (if !complete || count>0 {hint_line(general)} else {Seq::empty()}),
+{
+    let mut text=header;
+    let mut i=0usize;
+    let ghost mut rows=Seq::<(String,Option<String>)>::empty();
+    while i<count
+        invariant i<=count,rows.len()==i,text@==header@+tree_lines(rows),
+            forall|j:usize| j<count ==> render.requires((j,)),
+            forall|j:usize| j<i ==> #[trigger] render.ensures((j,),rows[j as int]),
+        decreases count-i,
+    {
+        let (row,hint)=render(i);
+        assert(render.ensures((i,),(row,hint)));
+        text.push_str("WORKTREE_AGENT_TREE ");
+        text.push_str(row.as_str());
+        text.push_str("\n");
+        if let Some(h)=hint {text=append_hint(text,Some(h.as_str()));}
+        proof {
+            let next=rows.push((row,hint));
+            assert(next.drop_last() =~= rows);
+            rows=next;
+        }
+        i+=1;
+    }
+    let (show,partial)=summary_hints(complete,count);
+    if partial {text=append_hint(text,incomplete);}
+    if show {text=append_hint(text,general);}
+    text
+}
+
 fn identified_scan<T,E,F>(identity:Option<T>,scan:F) -> (out:Result<(),E>)
     where F:FnOnce(T)->Result<(),E>,
     requires identity.is_some() ==> scan.requires((identity->Some_0,)),
@@ -244,6 +348,37 @@ fn first_identity<T,F>(selected:Option<T>,candidate:F) -> (out:Option<T>)
     ensures if selected.is_some() {out==selected} else {candidate.ensures((),out)},
 { match selected {Some(t)=>Some(t),None=>candidate()} }
 
+fn select_identity<T,F:FnOnce()->Option<T>>(selected:Option<T>,name:&str,candidate:F)
+    -> (out:Result<Option<T>,&'static str>)
+    requires selected.is_none() ==> candidate.requires(()),
+    ensures if !valid_field(IdentityField::Environment,name.spec_bytes()) {
+        out==Err::<Option<T>,&str>("invalid identity environment name")
+    } else if selected.is_some() {out==Ok::<Option<T>,&str>(selected)}
+    else {out.is_ok() && candidate.ensures((),out->Ok_0)},
+{
+    if !identity_field(IdentityField::Environment,name.as_bytes()) {
+        return Err("invalid identity environment name");
+    }
+    Ok(first_identity(selected,candidate))
+}
+
+fn marker_entry<'a,F:FnOnce(&'a str)->Option<&'a str>>(
+    pair:Option<(&'a str,&'a str)>,branch:F,
+) -> (out:Result<(&'a str,&'a str),&'static str>)
+    requires forall|n:&'a str| branch.requires((n,)),
+    ensures match pair {
+        None=>out==Err::<(&str,&str),&str>("invalid_stale_marker"),
+        Some((n,v))=>match out {
+            Ok((b,value))=>value==v && branch.ensures((n,),Some(b)),
+            Err(e)=>e=="invalid_stale_marker" && branch.ensures((n,),None),
+        }
+    },
+{
+    let Some((n,v))=pair else {return Err("invalid_stale_marker");};
+    let Some(b)=branch(n) else {return Err("invalid_stale_marker");};
+    Ok((b,v))
+}
+
 pub enum PendingOption { Root, Key, TreeHint, Incomplete, Hint, Identity, Invalid }
 
 pub fn pending_option(flag:&str,root:bool,key:bool,valid:bool,tree:bool,incomplete:bool,hint:bool)
@@ -262,6 +397,45 @@ pub fn pending_option(flag:&str,root:bool,key:bool,valid:bool,tree:bool,incomple
     else if flag=="--hint" && !hint {PendingOption::Hint}
     else if flag=="--identity-env" {PendingOption::Identity}
     else {PendingOption::Invalid}
+}
+
+struct Options<'a> {
+    root:Option<&'a str>,key:Option<&'a str>,identities:Vec<&'a str>,
+    tree:Option<&'a str>,incomplete:Option<&'a str>,hint:Option<&'a str>,
+}
+
+fn set_option<'a>(mut args:Options<'a>,flag:&str,value:&'a str,valid:bool)
+    -> (out:Option<Options<'a>>)
+    ensures ({
+        let root=flag@=="--host-root"@ && args.root.is_none();
+        let key=flag@=="--stale-key"@ && args.key.is_none() && valid;
+        let tree=flag@=="--tree-hint"@ && args.tree.is_none();
+        let partial=flag@=="--incomplete-hint"@ && args.incomplete.is_none();
+        let general=flag@=="--hint"@ && args.hint.is_none();
+        let identity=flag@=="--identity-env"@;
+        match out {
+            None=>!(root || key || tree || partial || general || identity),
+            Some(o)=>(root || key || tree || partial || general || identity) &&
+                o.root==(if root {Some(value)} else {args.root}) &&
+                o.key==(if key {Some(value)} else {args.key}) &&
+                o.tree==(if tree {Some(value)} else {args.tree}) &&
+                o.incomplete==(if partial {Some(value)} else {args.incomplete}) &&
+                o.hint==(if general {Some(value)} else {args.hint}) &&
+                o.identities@==(if identity {args.identities@.push(value)} else {args.identities@}),
+        }
+    }),
+{
+    match pending_option(flag,args.root.is_some(),args.key.is_some(),valid,
+        args.tree.is_some(),args.incomplete.is_some(),args.hint.is_some()) {
+        PendingOption::Root=>args.root=Some(value),
+        PendingOption::Key=>args.key=Some(value),
+        PendingOption::TreeHint=>args.tree=Some(value),
+        PendingOption::Incomplete=>args.incomplete=Some(value),
+        PendingOption::Hint=>args.hint=Some(value),
+        PendingOption::Identity=>args.identities.push(value),
+        PendingOption::Invalid=>return None,
+    }
+    Some(args)
 }
 
 fn scan_budget<T>(remaining:Option<T>) -> (out:Result<T,&'static str>)
@@ -630,12 +804,11 @@ pub(crate) use native::{record_allocation, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::{CliOutput, verified_attention as policy};
+    use crate::{CliOutput, verified_attention as policy, verified_lifecycle::replay_entries};
     use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
-        fmt::Write as _,
         fs::{self, File},
         io::{Read, Write},
         os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
@@ -658,19 +831,14 @@ mod native {
         incomplete_hint: Option<&'a str>,
     }
 
-    // verus-boundary a4e3b361359bf65d1b650ba3869c368b779e8b18004edeccc0d63789bb4356cf Apply identity_field and first_identity to ordered native environment lookups. Keep the first malformed value and validate it with valid_id.
-    fn caller<'a>(
-        variables: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Result<String, String>, Error> {
-        let mut selected = None;
-        for choice in variables {
+    // verus-boundary b5e8f1d591de4aca80b446852ab65ccaebcb3167c7dca88c792a482a52a69072 Supply ordered native environment selectors to replay_entries and select_identity, validating observed bytes with valid_id.
+    fn caller(variables: &[impl AsRef<str>]) -> Result<Result<String, String>, Error> {
+        let selected = replay_entries(None, variables.len(), |selected, i| {
+            let choice = variables[i].as_ref();
             let (name, scope) = choice
                 .split_once('=')
                 .map_or((choice, None), |(n, s)| (n, Some(s)));
-            if !super::identity_field(super::IdentityField::Environment, name.as_bytes()) {
-                return Err("invalid identity environment name".into());
-            }
-            let candidate = || {
+            super::select_identity(selected, name, || {
                 std::env::var_os(name).map(|raw| {
                     let id = raw.into_string().ok().map(|value| match scope {
                         Some(n) => format!("{n}:{value}"),
@@ -679,58 +847,39 @@ mod native {
                     id.filter(|id| super::valid_id(id.as_bytes()))
                         .ok_or_else(|| format!("malformed:{name}"))
                 })
-            };
-            selected = super::first_identity(selected, candidate);
-        }
+            })
+        })?;
         Ok(selected.unwrap_or_else(|| Err("identity_absent".into())))
     }
 
     impl<'a> Request<'a> {
-        // verus-boundary 5b3709cc3ef29cda20e3068878aa72de9a5de3ea53d306143ee13dfd2030d474 Apply pending_option to each argument pair and duplicate state before selecting the caller and required native paths.
+        // verus-boundary 30fa497df70d081637064c3e152f6791b9f393b87392ae2400e18ef9831b5516 Use replay_entries, valid_stale_key and set_option on the native argument pairs before resolving required paths and caller identity.
         fn parse(args: &'a [String]) -> Result<Self, Error> {
-            let mut root = None;
-            let mut key = None;
-            let mut identity_vars = Vec::new();
-            let mut hint = None;
-            let mut tree_hint = None;
-            let mut incomplete_hint = None;
-            for pair in args.chunks(2) {
-                let [flag, value] = pair else {
-                    return Err("missing agent-pending option value".into());
-                };
-                use super::PendingOption;
-                let valid = flag == "--stale-key"
-                    && !value.is_empty()
-                    && value
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-');
-                match super::pending_option(
-                    flag,
-                    root.is_some(),
-                    key.is_some(),
-                    valid,
-                    tree_hint.is_some(),
-                    incomplete_hint.is_some(),
-                    hint.is_some(),
-                ) {
-                    PendingOption::Root => root = Some(Path::new(value)),
-                    PendingOption::Key => key = Some(value.as_str()),
-                    PendingOption::TreeHint => tree_hint = Some(value.as_str()),
-                    PendingOption::Incomplete => incomplete_hint = Some(value.as_str()),
-                    PendingOption::Hint => hint = Some(value.as_str()),
-                    PendingOption::Identity => identity_vars.push(value.as_str()),
-                    PendingOption::Invalid => {
-                        return Err(format!("invalid agent-pending option {flag}").into());
-                    }
-                }
-            }
+            let empty = super::Options {
+                root: None,
+                key: None,
+                identities: Vec::new(),
+                tree: None,
+                incomplete: None,
+                hint: None,
+            };
+            let options = replay_entries(empty, args.chunks(2).len(), |options, i| {
+                let flag = &args[2 * i];
+                let value = args
+                    .get(2 * i + 1)
+                    .ok_or("missing agent-pending option value")?;
+                let valid =
+                    flag == "--stale-key" && crate::allocation::valid_stale_key(value.as_bytes());
+                super::set_option(options, flag, value, valid)
+                    .ok_or_else(|| format!("invalid agent-pending option {flag}"))
+            })?;
             Ok(Self {
-                root: root.ok_or("missing --host-root")?,
-                key: key.ok_or("missing --stale-key")?,
-                identity: caller(identity_vars)?,
-                hint,
-                tree_hint,
-                incomplete_hint,
+                root: Path::new(options.root.ok_or("missing --host-root")?),
+                key: options.key.ok_or("missing --stale-key")?,
+                identity: caller(&options.identities)?,
+                hint: options.hint,
+                tree_hint: options.tree,
+                incomplete_hint: options.incomplete,
             })
         }
     }
@@ -966,7 +1115,7 @@ mod native {
         Ok(state)
     }
 
-    // verus-boundary 2bc22022fbd8469fe34b5455d852bf1dc28d578bef74411b3fb2646054633db6 Check the branch before reading attribution, apply update_record, and recheck the branch in publish_state.
+    // verus-boundary 2e37229a453453408cf2a803f6d44b7266e4709755973f35ec45a34f04248c36 Check the branch before reading attribution, apply update_record, and recheck the branch in publish_state.
     pub(crate) fn record_allocation(
         path: &Path,
         common: &Path,
@@ -989,7 +1138,7 @@ mod native {
             Ok(())
         };
         check()?;
-        let identity = caller(identity_vars.iter().map(String::as_str))?;
+        let identity = caller(identity_vars)?;
         let id = identity.as_ref().ok();
         let prior = read_at(&registration.dir, RECORD)?;
         let state = match prior.as_deref() {
@@ -1018,7 +1167,7 @@ mod native {
         Ok(json!({"recorded":true,"identity_reason":identity.err()}))
     }
 
-    // verus-boundary e1b80f3e1dc3734c208a9f88d581bd1af6f0f360151bac488dcfd69abf931153 Use inventory for the required worktree list, scan_linked for native rows and include_pending for branch observations.
+    // verus-boundary c7b66a8cb64d463e72aff3103b5f2f1fb922df28fcce93aa80f994245b5ad081 Use inventory, replay_entries and marker_entry on native Git replies, then scan_linked and include_pending on observed registrations.
     fn scan(
         req: &Request<'_>,
         agent: &str,
@@ -1043,29 +1192,33 @@ mod native {
             .trim_end_matches('\n'),
         )
         .canonicalize()?;
-        let mut markers = BTreeMap::new();
         let key = req.key.to_ascii_lowercase();
-        for entry in scan
-            .git(
-                &root,
-                &[
-                    "config",
-                    "--local",
-                    "--null",
-                    "--get-regexp",
-                    &format!("^branch\\..*\\.{key}$"),
-                ],
-                true,
-            )?
-            .split_terminator('\0')
-        {
-            let (name, value) = entry.split_once('\n').ok_or("invalid_stale_marker")?;
-            let branch = name
-                .strip_prefix("branch.")
-                .and_then(|v| v.strip_suffix(&format!(".{key}")))
-                .ok_or("invalid_stale_marker")?;
-            markers.insert(format!("refs/heads/{branch}"), value.trim().to_owned());
-        }
+        let raw = scan.git(
+            &root,
+            &[
+                "config",
+                "--local",
+                "--null",
+                "--get-regexp",
+                &format!("^branch\\..*\\.{key}$"),
+            ],
+            true,
+        )?;
+        let suffix = format!(".{key}");
+        let entries = raw.split_terminator('\0');
+        let count = entries.clone().count();
+        let (_, markers) = replay_entries(
+            (entries, BTreeMap::new()),
+            count,
+            |(mut entries, mut markers), _| {
+                let entry = entries.next().expect("counted marker");
+                let (branch, value) = super::marker_entry(entry.split_once('\n'), |name| {
+                    name.strip_prefix("branch.")?.strip_suffix(&suffix)
+                })?;
+                markers.insert(format!("refs/heads/{branch}"), value.trim().to_owned());
+                Ok::<_, Error>((entries, markers))
+            },
+        )?;
         super::scan_linked((pending, unknown), rows.len(), |(pending, unknown), i| {
             let row = &rows[i];
             scan.remaining()?;
@@ -1159,39 +1312,36 @@ mod native {
         })
     }
 
-    // verus-boundary c8d9f18b3887a9392a5e67bfe794d37e8050013151a4a72dc2fd88eb1c84c546 Use plain_word on UTF-8 bytes before applying native POSIX single-quote escaping.
+    // verus-boundary 7f5b6c1b30ce0e391cdc75c72ee1796041b691aff20c97854847a9a5fc037143 Let quote_word select plain text or wrap the result of the native POSIX single-quote replacement.
     fn shell_word(value: &str) -> String {
-        if super::plain_word(value.as_bytes()) {
-            return value.to_owned();
-        }
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
+        super::quote_word(value, || value.replace('\'', "'\"'\"'"))
     }
 
-    // verus-boundary 91c2fe8539ee2fceaec994dcd3843dcc6f6b6dfb22af0cbcd2dc1626b5c57c67 Use hint_token on both native placeholder prefixes and quote substituted values once.
+    // verus-boundary fd7b0954917a7f49f6f263b3a1d22502ed50d97bd76248c92c8044bbd2463afa Supply split template segments and path observations to replay_entries and append_segment without expanding replacements.
     fn tree_hint(template: &str, path: &str) -> String {
         let name = Path::new(path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let mut text = template;
-        let mut output = String::new();
-        while let Some((prefix, token)) = text.split_once('{') {
-            output.push_str(prefix);
-            if let Some((use_path, rest)) =
-                super::hint_token(token.strip_prefix("path}"), token.strip_prefix("name}"))
-            {
-                output.push_str(&shell_word(if use_path { path } else { name }));
-                text = rest;
-            } else {
-                output.push('{');
-                text = token;
-            }
-        }
-        output.push_str(text);
+        let mut parts = template.split('{');
+        let prefix = parts.next().unwrap_or_default().to_owned();
+        let count = parts.clone().count();
+        let (_, output) = replay_entries((parts, prefix), count, |(mut parts, output), _| {
+            let token = parts.next().expect("counted segment");
+            let text = super::append_segment(
+                output,
+                token,
+                token.strip_prefix("path}"),
+                token.strip_prefix("name}"),
+                |use_path| shell_word(if use_path { path } else { name }),
+            );
+            Ok::<_, std::convert::Infallible>((parts, text))
+        })
+        .unwrap();
         output
     }
 
-    // verus-boundary c9022f6b7c9a4475b907590c1055d49c0c9cfcbb97aa3add29cbd28d1fbe5098 Apply identified_scan, complete_pending_view and summary_hints to the request and observed records before native rendering.
+    // verus-boundary a78015b7dc49d3de4af5c3a4dfca7d4f81514376c1fa115e57d6eec9a11d1f43 Apply identified_scan and complete_pending_view, then supply JSON rows and optional tree hints to pending_output.
     pub(crate) fn run(args: &[String]) -> CliOutput {
         let req = match Request::parse(args) {
             Ok(req) => req,
@@ -1211,21 +1361,22 @@ mod native {
             unknown.push(json!({"reason":e.to_string()}));
         }
         let complete = super::complete_pending_view(req.identity.is_ok(), unknown.len());
-        let (show_hint, show_incomplete) = super::summary_hints(complete, pending.len());
         let mut result = json!({"event":"worktree_agent_pending","agent":req.identity.as_ref().ok(),"identity_reason":req.identity.as_ref().err(),"complete":complete,"pending":pending.len(),"unknown":unknown});
-        let mut stderr = format!("WORKTREE_AGENT_PENDING {result}\n");
-        for row in &pending {
-            writeln!(stderr, "WORKTREE_AGENT_TREE {row}").unwrap();
-            if let (Some(template), Some(path)) = (req.tree_hint, row["path"].as_str()) {
-                writeln!(stderr, "  {}", tree_hint(template, path)).unwrap();
-            }
-        }
-        if let Some(hint) = req.incomplete_hint.filter(|_| show_incomplete) {
-            writeln!(stderr, "  {hint}").unwrap();
-        }
-        if let Some(hint) = req.hint.filter(|_| show_hint) {
-            writeln!(stderr, "  {hint}").unwrap();
-        }
+        let stderr = super::pending_output(
+            format!("WORKTREE_AGENT_PENDING {result}\n"),
+            pending.len(),
+            complete,
+            req.incomplete_hint,
+            req.hint,
+            |i| {
+                let row = &pending[i];
+                let hint = req
+                    .tree_hint
+                    .zip(row["path"].as_str())
+                    .map(|(template, path)| tree_hint(template, path));
+                (row.to_string(), hint)
+            },
+        );
         result["pending"] = json!(pending);
         CliOutput {
             exit_code: 0,
