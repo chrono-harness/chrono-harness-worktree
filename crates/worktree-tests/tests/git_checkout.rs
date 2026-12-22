@@ -388,8 +388,8 @@ fn origin_publication_preserves_first_birth_and_refuses_conflicting_replays() {
     let birth = format!("{state}/origins/{hash}.json");
     fs::create_dir_all(source.join(state)).unwrap();
     fs::write(source.join(&report), &raw).unwrap();
-    let resume = |doc| policy::publish_resumed_origin(source, doc, &settings);
-    let publish = |doc| policy::publish_origin(source, doc, &settings);
+    let resume = |doc: &Value| policy::publish_resumed_origin(source, doc, &settings);
+    let publish = |doc: &Value| policy::publish_origin(source, doc, &settings);
     let mut changed = first.clone();
     changed["status"] = json!("failed");
     assert!(publish(&changed).unwrap_err().contains("differs"));
