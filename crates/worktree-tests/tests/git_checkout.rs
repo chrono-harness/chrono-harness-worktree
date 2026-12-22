@@ -13615,6 +13615,220 @@ fn registration_batches_reject_wrong_count_body_and_framing() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn path_walk_checks_each_parent_and_leaves_checkout_links_literal() {
+    use policy::no_symlink_parents;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("top/real")).unwrap();
+    fs::write(root.join("top/real/file"), b"hello\n").unwrap();
+    symlink("real", root.join("top/alias")).unwrap();
+    symlink("file", root.join("top/real/leaf")).unwrap();
+    assert_eq!(
+        no_symlink_parents(root, "top/missing/item"),
+        Ok(root.join("top/missing/item"))
+    );
+    assert!(no_symlink_parents(root, "top/../file").is_err());
+    for (path, first) in [
+        ("top/alias/leaf", "top/alias"),
+        ("top/real/leaf", "top/real/leaf"),
+    ] {
+        assert_eq!(
+            no_symlink_parents(root, path),
+            Err(format!(
+                "symlink path is not allowed: {}",
+                root.join(first).display()
+            ))
+        );
+    }
+    let invalid = "top/real/file/nested";
+    assert_eq!(
+        no_symlink_parents(root, invalid),
+        Err(fs::symlink_metadata(root.join(invalid))
+            .unwrap_err()
+            .to_string())
+    );
+    let link_id = hex::encode(Sha256::digest(b"blob 4\0file"));
+    for (name, mode, oid, clean) in [
+        ("top/real/file", "100644", CONTENT, true),
+        ("top/real/leaf", "120000", link_id.as_str(), true),
+        ("top/alias/file", "100644", CONTENT, false),
+        ("top/alias/leaf", "120000", link_id.as_str(), false),
+        ("top/real/file/nested", "100644", CONTENT, false),
+        ("top/missing/file", "100644", CONTENT, false),
+        ("top/real/missing", "100644", CONTENT, false),
+    ] {
+        let tree = parse_tree(format!("{mode} blob {oid}\t{name}\0").as_bytes()).unwrap();
+        let index = format!("{mode} {oid} 0\t{name}\0");
+        let result = checkout_changes(root, &tree, index.as_bytes()).unwrap();
+        if clean {
+            assert!(result.is_empty());
+        } else {
+            assert_eq!(result, [name]);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn checkout_leaf_preserves_first_error_before_hashing() {
+    use chrono_worktree::facts::checkout_leaf;
+    let id = (1u64, 2u64, 3u64, 4u32);
+    let observed = Ok((id, true, false, false));
+    let link = || -> Result<bool, String> { panic!("regular files cannot read links") };
+    let hash = |_: (), _: u64| -> Result<bool, String> {
+        panic!("identity mismatch or error must stop before hashing")
+    };
+    for (actual, regular) in [
+        ((5, 2, 3, 4), true),
+        ((1, 5, 3, 4), true),
+        ((1, 2, 5, 4), true),
+        ((1, 2, 3, 5), true),
+        (id, false),
+    ] {
+        assert_eq!(
+            checkout_leaf(
+                "100644",
+                observed.clone(),
+                link,
+                || Ok(((), actual, regular)),
+                hash,
+                || "changed".into()
+            ),
+            Err("changed".into())
+        );
+    }
+    assert_eq!(
+        checkout_leaf(
+            "100644",
+            Err((false, "metadata".into())),
+            link,
+            || panic!("opened after failed metadata"),
+            hash,
+            || panic!()
+        ),
+        Err("metadata".into())
+    );
+    assert_eq!(
+        checkout_leaf(
+            "100644",
+            observed.clone(),
+            link,
+            || Err("open".into()),
+            hash,
+            || panic!()
+        ),
+        Err("open".into())
+    );
+    assert_eq!(
+        checkout_leaf(
+            "100644",
+            observed,
+            link,
+            || Ok(((), id, true)),
+            |(), n| {
+                assert_eq!(n, 3);
+                Err("digest".into())
+            },
+            || panic!()
+        ),
+        Err("digest".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn gitlink_observation_stops_at_the_first_dirty_or_invalid_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let name = "vendor/lib";
+    let path = root.join(name);
+    fs::create_dir_all(path.join(".git")).unwrap();
+    symlink("vendor", root.join("alias")).unwrap();
+    symlink("lib", root.join("vendor/link")).unwrap();
+    for other in ["alias/lib", "vendor/link", "missing/lib", "vendor/none"] {
+        assert_eq!(
+            gitlink_checkout_matches(&root, other, COMMIT, |_, _| panic!(
+                "Git before directory admission"
+            )),
+            Ok(false)
+        );
+    }
+    let identity = format!("{}\n{COMMIT}\n", path.display()).into_bytes();
+    let row = format!("H 100644 {CONTENT} 0\ta\0");
+    let run = |responses: Vec<Result<Vec<u8>, String>>| {
+        let total = responses.len();
+        let mut replies = responses.into_iter();
+        let answer = gitlink_checkout_matches(&root, name, COMMIT, |dir, argv| {
+            assert_eq!(dir, path);
+            assert_eq!(
+                argv[0],
+                ["rev-parse", "ls-files", "--no-optional-locks"][total - replies.len()]
+            );
+            replies.next().expect("queried Git past first stop")
+        });
+        assert_eq!(replies.len(), 0);
+        answer
+    };
+    assert_eq!(run(vec![Err("identity".into())]), Err("identity".into()));
+    assert_eq!(
+        run(vec![Ok(vec![255])]),
+        Err("invalid Git submodule identity".into())
+    );
+    assert_eq!(
+        run(vec![Ok(b"incomplete".to_vec())]),
+        Err("incomplete Git submodule identity".into())
+    );
+    assert_eq!(
+        run(vec![Ok(b"wrong\nbad\n".to_vec())]),
+        Err("expected full nonzero lowercase commit OID".into())
+    );
+    assert_eq!(
+        run(vec![Ok(identity.clone()), Err("index".into())]),
+        Err("index".into())
+    );
+    for (suffix, result) in [
+        ("h ignored\0H malformed\0", Ok(false)),
+        (
+            "H malformed\0h ignored\0",
+            Err("invalid Git submodule index row".into()),
+        ),
+        ("H 100644 abc 2\tb\0H malformed\0", Ok(false)),
+        ("H 160000 abc 0\tb\0H malformed\0", Ok(false)),
+        (
+            "h ignored\0incomplete",
+            Err("incomplete Git inventory".into()),
+        ),
+    ] {
+        assert_eq!(
+            run(vec![
+                Ok(identity.clone()),
+                Ok(format!("{row}{suffix}").into_bytes())
+            ]),
+            result
+        );
+    }
+    assert_eq!(
+        run(vec![
+            Ok(identity.clone()),
+            Ok(row.repeat(2).into_bytes()),
+            Err("status".into())
+        ]),
+        Err("status".into())
+    );
+    assert_eq!(
+        run(vec![Ok(identity), Ok(Vec::new()), Ok(Vec::new())]),
+        Ok(true)
+    );
+    fs::remove_dir(path.join(".git")).unwrap();
+    symlink("other", path.join(".git")).unwrap();
+    assert_eq!(
+        gitlink_checkout_matches(&root, name, COMMIT, |_, _| panic!("followed marker link")),
+        Ok(false)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("file with spaces");

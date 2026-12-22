@@ -95,7 +95,7 @@ fn next_segment(bytes:&[u8], pair:bool, start:usize) -> (out:(usize,usize))
 }
 
 #[verifier::prophetic]
-pub(crate) open spec fn consumed<S,F:Fn(S,usize,usize)->Result<S,String>>(bytes:Seq<u8>,pair:bool,skip:bool,
+pub(crate) open spec fn consumed<S,E,F:Fn(S,usize,usize)->Result<S,E>>(bytes:Seq<u8>,pair:bool,skip:bool,
     initial:S, visit:F, trace:Seq<(usize,usize,S)>) -> bool
 {
     trace.len()>0 && trace[0]==(0usize,0usize,initial) &&
@@ -109,9 +109,9 @@ pub(crate) open spec fn consumed<S,F:Fn(S,usize,usize)->Result<S,String>>(bytes:
 }
 
 /// Visit every row through the first error, without materializing a second inventory.
-pub(crate) fn walk_nul<S,F:Fn(S,usize,usize)->Result<S,String>>(
+pub(crate) fn walk_nul<S,E,F:Fn(S,usize,usize)->Result<S,E>>(
     bytes:&[u8], pair:bool, skip:bool, initial:S, visit:F,
-) -> (out:Result<S,String>)
+) -> (out:Result<S,E>)
     requires forall|s:S,a:usize,b:usize| a<=b<=bytes.len() ==> visit.requires((s,a,b)),
     ensures match out {
         Ok(s)=>exists|trace:Seq<(usize,usize,S)>|
@@ -247,6 +247,31 @@ fn physical_directory(observed:Result<bool,(bool,String)>) -> (out:Result<bool,S
     match observed { Ok(dir)=>Ok(dir), Err((true,_))=>Ok(false), Err((false,e))=>Err(e) }
 }
 
+/// None as the stop reason means a clean mismatch, distinct from an I/O error.
+fn checkout_parent<F:FnOnce()->Result<bool,(bool,String)>>(i:usize,count:usize,read:F)
+    -> (out:Result<(),Option<String>>)
+    requires i<count, read.requires(()),
+    ensures if i+1==count { out==Ok(()) } else {
+        exists|r:Result<bool,(bool,String)>| #[trigger] read.ensures((),r) &&
+            out==match r {
+                Ok(true)=>Ok(()), Err((false,e))=>Err(Some(e)), _=>Err(None),
+            }
+    },
+{
+    if i+1==count {return Ok(());}
+    match physical_directory(read()) {
+        Ok(true)=>Ok(()), Ok(false)=>Err(None), Err(e)=>Err(Some(e)),
+    }
+}
+
+fn checkout_path<P,T>(walk:Result<(P,T),Option<String>>) -> (out:Result<Option<P>,String>)
+    ensures out==match walk {
+        Ok((path,_))=>Ok(Some(path)), Err(None)=>Ok(None), Err(Some(e))=>Err(e),
+    },
+{
+    match walk { Ok((p,_))=>Ok(Some(p)), Err(None)=>Ok(None), Err(Some(e))=>Err(e) }
+}
+
 fn checkout_type(mode:&str, regular:bool, executable:bool, link:bool) -> (matches:bool)
     ensures matches==if mode@=="120000"@ {link} else {regular && executable==(mode@=="100755"@)},
 {
@@ -259,6 +284,53 @@ fn opened_identity(before:(u64,u64,u64,u32), after:(u64,u64,u64,u32), regular:bo
         before.2==after.2 && before.3==after.3),
 {
     regular && before.0==after.0 && before.1==after.1 && before.2==after.2 && before.3==after.3
+}
+
+fn checkout_target<P,F,V>(kind:&str, mode:&str, locate:F, visit:V) -> (out:Result<bool,String>)
+    where F:FnOnce()->Result<Option<P>,String>, V:FnOnce(P)->Result<bool,String>,
+    requires locate.requires(()), forall|p:P| visit.requires((p,)),
+    ensures if kind@!="blob"@ || !(mode@=="100644"@ || mode@=="100755"@ || mode@=="120000"@) {
+        out==Ok::<bool,String>(false)
+    } else {
+        (out.is_err() && locate.ensures((),Err(out->Err_0))) ||
+        (locate.ensures((),Ok(None)) && out==Ok::<bool,String>(false)) ||
+        exists|p:P| #[trigger] locate.ensures((),Ok(Some(p))) && visit.ensures((p,),out)
+    },
+{
+    if !regular_blob(kind,mode) && !(kind=="blob" && mode=="120000") {return Ok(false);}
+    match locate()? {None=>Ok(false),Some(path)=>visit(path)}
+}
+
+type CheckoutId = (u64,u64,u64,u32);
+
+#[doc(hidden)]
+pub fn checkout_leaf<F,L,O,H,C>(mode:&str, before:Result<(CheckoutId,bool,bool,bool),(bool,String)>,
+    link:L, open:O, hash:H, changed:C) -> (out:Result<bool,String>)
+    where L:FnOnce()->Result<bool,String>, O:FnOnce()->Result<(F,CheckoutId,bool),String>,
+        H:FnOnce(F,u64)->Result<bool,String>, C:FnOnce()->String,
+    requires link.requires(()), open.requires(()), changed.requires(()),
+        forall|f:F,n:u64| hash.requires((f,n)),
+    ensures match before {
+        Err((missing,e))=>out==if missing {Ok(false)} else {Err(e)},
+        Ok((id,file,exec,symlink))=>if mode@=="120000"@ {
+            if symlink {link.ensures((),out)} else {out==Ok::<bool,String>(false)}
+        } else if !file || exec!=(mode@=="100755"@) {out==Ok::<bool,String>(false)}
+        else {
+            (out.is_err() && open.ensures((),Err(out->Err_0))) ||
+            exists|f:F,new:CheckoutId,regular:bool| #[trigger] open.ensures((),Ok((f,new,regular))) &&
+                if regular && id==new {hash.ensures((f,new.2),out)}
+                else {out.is_err() && changed.ensures((),out->Err_0)}
+        },
+    },
+{
+    let (id,file,exec,symlink)=match before {
+        Err((true,_))=>return Ok(false), Err((false,e))=>return Err(e), Ok(v)=>v,
+    };
+    if !checkout_type(mode,file,exec,symlink) {return Ok(false);}
+    if mode=="120000" {return link();}
+    let (f,new,regular)=open()?;
+    if !opened_identity(id,new,regular) {return Err(changed());}
+    hash(f,new.2)
 }
 
 fn match_stage<G,F>(stage_zero:bool, mode:&str, kind:&str, differs:bool, gitlink:G, file:F)
@@ -301,6 +373,89 @@ fn gitlink_stage(mode:&str, stage:&str) -> (valid:bool)
     ensures valid==(mode@!="160000"@ && stage@=="0"@),
 { mode!="160000" && stage=="0" }
 
+
+fn module_path<P,V:FnOnce(P)->Result<bool,String>>(path:Option<P>, visit:V)
+    -> (out:Result<bool,String>)
+    requires forall|p:P| visit.requires((p,)),
+    ensures match path {None=>out==Ok::<bool,String>(false),Some(p)=>visit.ensures((p,),out)},
+{
+    match path {None=>Ok(false),Some(p)=>visit(p)}
+}
+
+fn module_checkout<M,D,G>(dir:Result<bool,(bool,String)>, marker:M, empty:D, observe:G)
+    -> (out:Result<bool,String>)
+    where M:FnOnce()->Result<(bool,bool),(bool,String)>, D:FnOnce()->Result<bool,String>,
+        G:FnOnce()->Result<bool,String>,
+    requires marker.requires(()), empty.requires(()), observe.requires(()),
+    ensures match dir {
+        Err((false,e))=>out==Err::<bool,String>(e),
+        Ok(true)=>exists|m:Result<(bool,bool),(bool,String)>| #[trigger] marker.ensures((),m) &&
+            match m {
+                Err((true,_))=>empty.ensures((),out),
+                Err((false,e))=>out==Err::<bool,String>(e),
+                Ok((file,directory))=>if file || directory {observe.ensures((),out)}
+                    else {out==Ok::<bool,String>(false)},
+            },
+        _=>out==Ok::<bool,String>(false),
+    },
+{
+    if !physical_directory(dir)? {return Ok(false);}
+    match gitlink_state(marker())? {
+        GitlinkState::Reject=>Ok(false),
+        GitlinkState::EmptyDirectory=>empty(),
+        GitlinkState::Observe=>observe(),
+    }
+}
+
+fn module_tip<F:FnOnce()->Result<bool,String>>(identity:Option<(bool,&str)>, oid:&str, next:F)
+    -> (out:Result<bool,String>)
+    requires next.requires(()),
+    ensures match identity {
+        None=>out.is_err() && out->Err_0@=="incomplete Git submodule identity"@,
+        Some((top,head))=>if !git_oid(head.spec_bytes()) {
+            out.is_err() && out->Err_0@=="expected full nonzero lowercase commit OID"@
+        } else if !top || head@!=oid@ {out==Ok::<bool,String>(false)}
+        else {next.ensures((),out)},
+    },
+{
+    let Some((top,head))=identity else {return Err("incomplete Git submodule identity".to_string());};
+    full_oid(head)?;
+    if !gitlink_identity(top,head,oid) {return Ok(false);}
+    next()
+}
+
+/// A dirty row stops the walk just like a malformed row, but is not an I/O error.
+fn module_row<'a,F:FnOnce(&'a str)->Result<(&'a str,&'a str),String>>(visible:Option<&'a str>, parse:F)
+    -> (out:Result<(),Option<String>>)
+    requires forall|row:&'a str| parse.requires((row,)),
+    ensures match visible {
+        None=>out==Err::<(),Option<String>>(None),
+        Some(row)=>exists|r:Result<(&str,&str),String>| #[trigger] parse.ensures((row,),r) &&
+            match r {
+                Err(e)=>out==Err::<(),Option<String>>(Some(e)),
+                Ok((mode,stage))=>if mode@!="160000"@ && stage@=="0"@ {out==Ok(())}
+                    else {out==Err::<(),Option<String>>(None)},
+            },
+    },
+{
+    let Some(row)=visible else {return Err(None);};
+    match parse(row) {
+        Err(e)=>Err(Some(e)),
+        Ok((mode,stage))=>if gitlink_stage(mode,stage) {Ok(())} else {Err(None)},
+    }
+}
+
+fn module_status<F:FnOnce()->Result<Vec<u8>,String>>(rows:Result<(),Option<String>>, status:F)
+    -> (out:Result<bool,String>)
+    requires status.requires(()),
+    ensures match rows {
+        Err(None)=>out==Ok::<bool,String>(false), Err(Some(e))=>out==Err::<bool,String>(e),
+        Ok(())=>exists|r:Result<Vec<u8>,String>| #[trigger] status.ensures((),r) &&
+            match r {Ok(v)=>out==Ok::<bool,String>(v.len()==0), Err(e)=>out==Err::<bool,String>(e)},
+    },
+{
+    match rows {Err(None)=>Ok(false), Err(Some(e))=>Err(e), Ok(())=>Ok(status()?.len()==0)}
+}
 
 fn batch_count(expected:usize, actual:usize) -> (out:Result<(),&'static str>)
     ensures if actual==expected { out.is_ok() } else {
@@ -785,68 +940,69 @@ pub fn matches_blob(oid: &str, len: u64, source: impl Read) -> Result<bool, Stri
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8cd2d09e669d03f4c6230c95d45d957c536520dcac4d4e0800cb68c626defb63 Supply literal parent metadata and NotFound observations to physical_directory.
+// verus-boundary 786aa66c170a172bcd1330fe58ad4c795224460063b46e204ed28228bc7df3c0 Bind the literal components to replay_entries and checkout_parent, leaving the leaf to the caller.
 fn physical(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    let mut path = root.to_owned();
-    let mut parts = Path::new(name).components().peekable();
-    while let Some(component) = parts.next() {
-        path.push(component);
-        if parts.peek().is_some() {
-            if !physical_directory(
+    let parts = Path::new(name).components();
+    let count = parts.clone().count();
+    checkout_path(crate::verified_lifecycle::replay_entries(
+        (root.to_owned(), parts),
+        count,
+        |(mut path, mut parts), i| {
+            path.push(
+                parts
+                    .next()
+                    .ok_or_else(|| Some("missing path component".to_string()))?,
+            );
+            checkout_parent(i, count, || {
                 fs::symlink_metadata(&path)
                     .map(|m| m.is_dir())
-                    .map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string())),
-            )? {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(path))
+                    .map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string()))
+            })?;
+            Ok((path, parts))
+        },
+    ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 33cf5878803c54e5438ddf6c45b3aa756e5e2196e5c3f31cc62f4359550c570e Bind regular_blob, checkout_type and opened_identity to no-follow native file opens and raw link targets.
+// verus-boundary 795b9a10f17b7351059033b93fabfedeacf1598f607c4e3b3917eb98c22251d1 Bind checkout_target and checkout_leaf to literal link bytes, no-follow opens and Git blob verification.
 pub(crate) fn matches(root: &Path, name: &str, entry: &Entry) -> Result<bool, String> {
-    if !regular_blob(&entry.kind, &entry.mode) && !(entry.kind == "blob" && entry.mode == "120000")
-    {
-        return Ok(false);
-    }
-    let Some(path) = physical(root, name)? else {
-        return Ok(false);
-    };
-    let before = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !checkout_type(
+    let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mode());
+    checkout_target(
+        &entry.kind,
         &entry.mode,
-        before.is_file(),
-        before.mode() & 0o100 != 0,
-        before.is_symlink(),
-    ) {
-        return Ok(false);
-    }
-    if entry.mode == "120000" {
-        let target = fs::read_link(path).map_err(|e| e.to_string())?;
-        let bytes = target.as_os_str().as_bytes();
-        return matches_blob(&entry.oid, bytes.len() as u64, bytes);
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let opened = file.metadata().map_err(|e| e.to_string())?;
-    if !opened_identity(
-        (before.dev(), before.ino(), before.len(), before.mode()),
-        (opened.dev(), opened.ino(), opened.len(), opened.mode()),
-        opened.is_file(),
-    ) {
-        return Err(format!(
-            "checkout file identity changed while opening: {name}"
-        ));
-    }
-    matches_blob(&entry.oid, opened.len(), file)
+        || physical(root, name),
+        |path| {
+            let before = fs::symlink_metadata(&path)
+                .map(|m| {
+                    (
+                        identity(&m),
+                        m.is_file(),
+                        m.mode() & 0o100 != 0,
+                        m.is_symlink(),
+                    )
+                })
+                .map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string()));
+            checkout_leaf(
+                &entry.mode,
+                before,
+                || {
+                    let target = fs::read_link(&path).map_err(|e| e.to_string())?;
+                    let bytes = target.as_os_str().as_bytes();
+                    matches_blob(&entry.oid, bytes.len() as u64, bytes)
+                },
+                || {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)
+                        .map_err(|e| e.to_string())?;
+                    let opened = file.metadata().map_err(|e| e.to_string())?;
+                    Ok((file, identity(&opened), opened.is_file()))
+                },
+                |file, len| matches_blob(&entry.oid, len, file),
+                || format!("checkout file identity changed while opening: {name}"),
+            )
+        },
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 9f635a58a1936b9667a33233126028edcdf5bc84c626c18f18409797d3aeabb7 Run checkout_changes_with_gitlinks without authority to admit separate Git repositories.
@@ -855,7 +1011,7 @@ pub fn checkout_changes(root: &Path, expected: &Tree, index: &[u8]) -> Result<Ve
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4db13fb80d92782de66ae55bbf8b5a136c624d4ac3b34d3a1a33a6450916d7b1 Use walk_nul for the index and replay_entries for the ordered tree. Bind stage identity, match_stage and mark_change to native sets and observers.
+// verus-boundary fa3e4f5f39bb92a36200ff6043bba125122ccf1162c32b892304c6ef6ca6e9fe Use walk_nul for the index and replay_entries for the ordered tree. Bind stage identity, match_stage and mark_change to native sets and observers.
 pub fn checkout_changes_with_gitlinks(
     root: &Path,
     expected: &Tree,
@@ -879,7 +1035,7 @@ pub fn checkout_changes_with_gitlinks(
                 .map(|entry| (entry.mode.as_str(), entry.oid.as_str()));
             let differs = crate::verified_lifecycle::index_entry_changed(stage, mode, oid, tree)?;
             unique_entry(stages.insert((path, stage)), "duplicate Git index stage")?;
-            Ok((
+            Ok::<_, String>((
                 stages,
                 mark_change(changed, differs, |mut changed| {
                     changed.insert(path.to_owned());
@@ -931,7 +1087,7 @@ pub(crate) fn gitmodule_paths(config: &[u8]) -> Result<BTreeSet<&str>, String> {
 
 /// Observe a declared gitlink as a separate checkout at the pinned commit.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4e27b6e6ccdc7dcb75e2007f1e850b6aa0f186f329d8b918b67a656739036c9f Bind physical_directory, gitlink_state, gitlink_identity and gitlink_stage to raw Git and filesystem observations.
+// verus-boundary 06e44a698fa9b7fec52097712b7036f93f0161f5f6c4d68b2dfd7b99948463cf Bind module_path, module_checkout and module_tip to native metadata and Git. Feed the complete index to walk_nul and module_row before module_status.
 pub fn gitlink_checkout_matches(
     root: &Path,
     name: &str,
@@ -939,68 +1095,65 @@ pub fn gitlink_checkout_matches(
     mut git: impl FnMut(&Path, &[&str]) -> Result<Vec<u8>, String>,
 ) -> Result<bool, String> {
     relative_path(name)?;
-    let Some(path) = physical(root, name)? else {
-        return Ok(false);
-    };
-    if !physical_directory(
-        fs::symlink_metadata(&path)
-            .map(|m| m.is_dir())
-            .map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string())),
-    )? {
-        return Ok(false);
-    }
-    match gitlink_state(
-        fs::symlink_metadata(path.join(".git"))
-            .map(|m| (m.is_file(), m.is_dir()))
-            .map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string())),
-    )? {
-        GitlinkState::Observe => (),
-        GitlinkState::Reject => return Ok(false),
-        GitlinkState::EmptyDirectory => {
-            return Ok(fs::read_dir(&path)
-                .map_err(|e| e.to_string())?
-                .next()
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .is_none());
-        }
-    }
-    let identity = git(&path, &["rev-parse", "--show-toplevel", "HEAD^{commit}"])?;
-    let identity = std::str::from_utf8(&identity).map_err(|_| "invalid Git submodule identity")?;
-    let Some((top, head)) = identity.strip_suffix('\n').and_then(|s| s.split_once('\n')) else {
-        return Err("incomplete Git submodule identity".into());
-    };
-    full_oid(head)?;
-    if !gitlink_identity(path == Path::new(top), head, oid) {
-        return Ok(false);
-    }
-    // Hidden index entries can suppress dirt in status. Nested gitlinks have
-    // their own checkout boundary and are outside this observation.
-    let index = git(&path, &["ls-files", "-v", "--stage", "-z"])?;
-    for row in records(&index)? {
-        let Some(entry) = row.strip_prefix("H ") else {
-            return Ok(false);
-        };
-        let ([mode, _, stage], _) = fields(entry, "submodule index")?;
-        if !gitlink_stage(mode, stage) {
-            return Ok(false);
-        }
-    }
-    let status = git(
-        &path,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-        ],
-    )?;
-    Ok(status.is_empty())
+    module_path(physical(root, name)?, |path| {
+        let classify = |e: std::io::Error| (e.kind() == ErrorKind::NotFound, e.to_string());
+        module_checkout(
+            fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .map_err(classify),
+            || {
+                fs::symlink_metadata(path.join(".git"))
+                    .map(|m| (m.is_file(), m.is_dir()))
+                    .map_err(classify)
+            },
+            || {
+                Ok(fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .is_none())
+            },
+            || {
+                let identity = git(&path, &["rev-parse", "--show-toplevel", "HEAD^{commit}"])?;
+                let identity =
+                    std::str::from_utf8(&identity).map_err(|_| "invalid Git submodule identity")?;
+                let tip = identity
+                    .strip_suffix('\n')
+                    .and_then(|s| s.split_once('\n'))
+                    .map(|(top, head)| (path == Path::new(top), head));
+                module_tip(tip, oid, || {
+                    // Hidden or nested entries can suppress dirt in status.
+                    let index = git(&path, &["ls-files", "-v", "--stage", "-z"])?;
+                    let text = inventory_text(&index, |bytes| {
+                        std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git inventory".into())
+                    })?;
+                    let rows = walk_nul(&index, false, false, (), |(), start, end| {
+                        module_row(text[start..end].strip_prefix("H "), |entry| {
+                            let ([mode, _, stage], _) = fields(entry, "submodule index")?;
+                            Ok((mode, stage))
+                        })
+                    });
+                    module_status(rows, || {
+                        git(
+                            &path,
+                            &[
+                                "--no-optional-locks",
+                                "-c",
+                                "core.fsmonitor=false",
+                                "status",
+                                "--porcelain=v1",
+                                "-z",
+                                "--untracked-files=normal",
+                                "--ignored=matching",
+                                "--ignore-submodules=none",
+                            ],
+                        )
+                    })
+                })
+            },
+        )
+    })
 }
 
 /// The ls-tree, cat-file and index transports use the host's bound Git executable.
