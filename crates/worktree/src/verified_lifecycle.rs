@@ -3261,6 +3261,26 @@ pub fn registration_route<R,T,L,Q>(registered: Option<R>, local: L, query: Q)
     match registered { Some(r) => query(r), None => local() }
 }
 
+/// Only the filemap named by the selected configuration can request modes.
+pub fn snapshot_reserved<'a,D,T,F,P,M>(selected:&'a str, document:F, filemap:P, marker:M)
+    -> (reserved:bool)
+    where F:Fn(&'a str)->Option<D>, P:FnOnce(D)->Option<&'a str>, M:FnOnce(D)->Option<T>,
+    requires forall|name:&'a str| document.requires((name,)),
+        forall|d:D| filemap.requires((d,)) && marker.requires((d,)),
+    ensures (!reserved && document.ensures((selected,),None)) ||
+        exists|c:D| #[trigger] document.ensures((selected,),Some(c)) &&
+            ((!reserved && filemap.ensures((c,),None)) ||
+                exists|p:&'a str| #[trigger] filemap.ensures((c,),Some(p)) &&
+                    ((!reserved && document.ensures((p,),None)) ||
+                        exists|d:D| #[trigger] document.ensures((p,),Some(d)) &&
+                            exists|v:Option<T>| #[trigger] marker.ensures((d,),v) && reserved==v.is_some())),
+{
+    let Some(config)=document(selected) else {return false;};
+    let Some(path)=filemap(config) else {return false;};
+    let Some(map)=document(path) else {return false;};
+    marker(map).is_some()
+}
+
 pub fn snapshot_tree<T,F>(reserved: bool, read: F) -> (out: Result<Option<T>,String>)
     where F: FnOnce() -> Result<T,String>,
     requires reserved ==> read.requires(()),
@@ -3269,6 +3289,27 @@ pub fn snapshot_tree<T,F>(reserved: bool, read: F) -> (out: Result<Option<T>,Str
     } },
 {
     if reserved { Ok(Some(read()?)) } else { Ok(None) }
+}
+
+/// Preserve the plain request exactly. A failed tree observation or mode
+/// projection must never produce a request with an omitted or partial tree.
+pub fn project_snapshot<R,T,M,P,A>(request:R,tree:Result<Option<T>,String>,project:P,attach:A)
+    -> (out:Result<R,String>)
+    where P:FnOnce(T)->Result<M,String>, A:FnOnce(R,M)->R,
+    requires forall|t:T| project.requires((t,)), forall|m:M| attach.requires((request,m)),
+    ensures match tree {
+        Err(e)=>out==Err::<R,String>(e),
+        Ok(None)=>out==Ok::<R,String>(request),
+        Ok(Some(t))=>match out {
+            Err(e)=>project.ensures((t,),Err(e)),
+            Ok(r)=>exists|m:M| #[trigger] project.ensures((t,),Ok(m)) && attach.ensures((request,m),r),
+        },
+    },
+{
+    match tree? {
+        None=>Ok(request),
+        Some(t)=>Ok(attach(request,project(t)?)),
+    }
 }
 
 pub fn checked_batch(paths: &[String], reply: Result<Vec<String>,String>)

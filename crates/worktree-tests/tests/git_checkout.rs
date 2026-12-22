@@ -13287,6 +13287,155 @@ fn immutable_reads_verify_exact_git_identity_and_keep_data_limit_separate() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn immutable_input_rejects_bad_metadata_before_payload_and_checks_empty_blobs() {
+    for limit in [0, 67_108_865] {
+        assert_eq!(
+            acquire_immutable_input(COMMIT, "doc", limit, |_, _, _| panic!(
+                "read despite invalid limit"
+            )),
+            Err("invalid immutable input limit".into())
+        );
+    }
+    let width_error = "invalid Git object metadata width or byte count";
+    for (raw, error) in [
+        (vec![0xff], "invalid Git blob metadata"),
+        (Vec::new(), "incomplete Git blob metadata"),
+        (
+            format!("{CONTENT} blob 6").into_bytes(),
+            "incomplete Git blob metadata",
+        ),
+        (
+            format!("{CONTENT} blob 6 extra\n").into_bytes(),
+            "expected Git blob metadata",
+        ),
+        (b"bad tree x\n".to_vec(), "expected Git blob metadata"),
+        (
+            b"bad blob x\n".to_vec(),
+            "expected full nonzero lowercase commit OID",
+        ),
+        (
+            format!("{CONTENT} blob x\n").into_bytes(),
+            "invalid blob byte count",
+        ),
+        (
+            format!("{} blob 6\n", "b".repeat(64)).into_bytes(),
+            width_error,
+        ),
+        (format!("{CONTENT} blob 06\n").into_bytes(), width_error),
+        (
+            format!("{CONTENT} blob 6\n").into_bytes(),
+            "immutable input doc has 6 bytes; declared limit is 5",
+        ),
+    ] {
+        let mut response = Some(raw);
+        let result = acquire_immutable_input(COMMIT, "doc", 5, |args, input, limit| {
+            assert_eq!(args, ["cat-file", "--batch-check", "-z"]);
+            assert_eq!(input, format!("{COMMIT}:doc\0").as_bytes());
+            assert_eq!(limit, None);
+            Ok(response.take().unwrap())
+        });
+        assert_eq!(result.unwrap_err(), error);
+        assert!(response.is_none());
+    }
+    for (payload, expected) in [
+        (Ok(vec![]), Ok(vec![])),
+        (
+            Ok(vec![0]),
+            Err("Git blob content differs from metadata".into()),
+        ),
+        (Err("payload failed".into()), Err("payload failed".into())),
+    ] {
+        let mut replies = [Ok(format!("{EMPTY} blob 0\n").into_bytes()), payload].into_iter();
+        let result = acquire_immutable_input(COMMIT, "doc", 67_108_864, |args, input, bound| {
+            if replies.len() == 1 {
+                assert_eq!(args, ["cat-file", "blob", EMPTY]);
+                assert!(input.is_empty());
+                assert_eq!(bound, Some(1));
+            }
+            replies.next().unwrap()
+        });
+        assert_eq!(replies.len(), 0);
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registry_metadata_stops_on_first_error_before_count_or_frame_reads() {
+    let paths = ["one", "two", "three"].map(String::from);
+    for (response, error) in [
+        (Err("metadata unavailable".into()), "metadata unavailable"),
+        (Ok(vec![0xff]), "invalid Git batch metadata"),
+        (
+            Ok(format!("{EMPTY} blob 0").into_bytes()),
+            "incomplete Git batch metadata",
+        ),
+        (
+            Ok(format!("{EMPTY} blob 0\n\n").into_bytes()),
+            "expected Git blob metadata",
+        ),
+        (
+            Ok(format!("{EMPTY} blob x\nbad tree 0\n").into_bytes()),
+            "invalid blob byte count",
+        ),
+    ] {
+        let mut response = Some(response);
+        let result = acquire_registry_blobs(COMMIT, &paths, 273, |args, input| {
+            assert_eq!(args, ["cat-file", "--batch-check"]);
+            assert_eq!(
+                input,
+                format!("{COMMIT}:one\n{COMMIT}:two\n{COMMIT}:three\n").as_bytes()
+            );
+            response.take().unwrap()
+        });
+        assert_eq!(result.unwrap_err(), error);
+        assert!(response.is_none());
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn snapshot_projection_follows_selected_filemap_and_marker_presence() {
+    use chrono_worktree::registered_snapshot_request;
+    use serde_json::json;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let mut docs = BTreeMap::from([
+        ("other".into(), json!({"reserved_files": []})),
+        ("blank".into(), json!({})),
+        ("cfg".into(), json!({"registries":{"filemap":"own"}})),
+    ]);
+    for selected in ["missing", "blank", "cfg"] {
+        let request = registered_snapshot_request("entry", selected, &docs, || {
+            panic!("unselected tree read")
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            json!({"operation":"snapshot","entry":"entry","documents":docs})
+        );
+    }
+    for marker in [json!(null), json!(false)] {
+        docs.insert("own".into(), json!({"reserved_files":marker}));
+        let request = registered_snapshot_request("entry", "cfg", &docs, || {
+            Ok(Arc::new(parse_tree(
+                format!("100755 blob {CONTENT}\ta file\0").as_bytes(),
+            )?))
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            json!({"operation":"snapshot","entry":"entry","documents":docs,"tree":{"a file":"100755"}})
+        );
+        assert_eq!(
+            registered_snapshot_request("entry", "cfg", &docs, || Err("read failed".into())),
+            Err("read failed".into())
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn checkout_cache_never_publishes_a_failed_read_or_reopens_a_hit() {
     use policy::{cached_input, select_blob};
     assert_eq!(
