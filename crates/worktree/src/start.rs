@@ -459,6 +459,18 @@ pub fn check_untracked<F>(snapshot:Result<(),String>, inspect:F) -> (out:Result<
     inspect()
 }
 
+fn declaration_blob(entry:Option<(&str,&str)>) -> (regular:bool)
+    ensures match entry {
+        None=>!regular,
+        Some((kind,mode))=>regular==(kind@=="blob"@ && (mode@=="100644"@ || mode@=="100755"@)),
+    },
+{
+    match entry {
+        Some((kind,mode))=>super::facts::regular_blob(kind,mode),
+        None=>false,
+    }
+}
+
 fn empty_declarations(code:i32, empty_stdout:bool, empty_stderr:bool) -> (empty:bool)
     ensures empty==(code==1 && empty_stdout && empty_stderr),
 { code==1 && empty_stdout && empty_stderr }
@@ -541,14 +553,53 @@ fn snapshot_inputs<S,T,I,L,G>(state:S, tree:&str, load:L, git:G) -> (out:Result<
     Ok((expected,index))
 }
 
-fn clean_paths<T,F>(first:Option<T>, error:F) -> (out:Result<(),String>)
-    where F:FnOnce(T)->String,
-    requires first.is_some() ==> error.requires((first->Some_0,)),
-    ensures match first {
-        None=>out.is_ok(),Some(path)=>out.is_err() && error.ensures((path,),out->Err_0),
+fn clean_paths<F>(changes:Result<Vec<String>,String>, error:F) -> (out:Result<(),String>)
+    where F:FnOnce(&String)->String,
+    requires forall|p:&String| error.requires((p,)),
+    ensures match changes {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(paths)=>if paths.len()==0 {out.is_ok()}
+            else {out.is_err() && error.ensures((&paths@[0],),out->Err_0)},
     },
 {
-    match first { None=>Ok(()),Some(path)=>Err(error(path)) }
+    let paths=changes?;
+    if paths.is_empty() { Ok(()) } else { Err(error(&paths[0])) }
+}
+
+/// A malformed terminator rejects the whole inventory before any path is admitted.
+fn path_inventory<S,F:Fn(S,usize,usize)->Result<S,String>>(bytes:&[u8],initial:S,visit:F)
+    -> (out:Result<S,String>)
+    requires forall|s:S,a:usize,b:usize| a<=b<=bytes.len() ==> visit.requires((s,a,b)),
+    ensures if bytes.len()>0 && bytes@.last()!=0 {
+        out.is_err() && out->Err_0@=="incomplete Git path inventory"@
+    } else { match out {
+        Ok(s)=>exists|trace:Seq<(usize,usize,S)>|
+            #[trigger] super::facts::consumed(bytes@,false,true,initial,visit,trace) &&
+            trace.last().0==bytes.len() && trace.last().2==s,
+        Err(e)=>exists|trace:Seq<(usize,usize,S)>,b:usize,n:usize|
+            #[trigger] super::facts::consumed(bytes@,false,true,initial,visit,trace) &&
+            #[trigger] super::facts::segment(bytes@,false,trace.last().0,b,n) &&
+            trace.last().0<b && visit.ensures((trace.last().2,trace.last().0,b),Err(e)),
+    } },
+{
+    if !super::facts::complete_inventory(bytes) {return Err("incomplete Git path inventory".to_string());}
+    super::facts::walk_nul(bytes,false,true,initial,visit)
+}
+
+fn inventory_member<F:FnOnce()->bool>(relative:Result<(),String>,insert:F) -> (out:Result<(),String>)
+    requires relative.is_ok() ==> insert.requires(()),
+    ensures match relative {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>match out {
+            Ok(())=>insert.ensures((),true),
+            Err(e)=>insert.ensures((),false) && e@=="duplicate Git path"@,
+        },
+    },
+{
+    relative?;
+    match super::facts::unique_entry(insert(),"duplicate Git path") {
+        Ok(())=>Ok(()), Err(e)=>Err(e.to_string()),
+    }
 }
 
 
@@ -846,8 +897,8 @@ impl Runner {
         )
     }
 
-    // verus-boundary 955ad74007fb6e956f31b94276a01256a15929735f4f40ed3719ec46774892f1 Bind registration client creation and operation-local Arc reuse to cached_input.
-    pub(crate) fn registration(&mut self) -> Result<Arc<crate::registration::Client>, String> {
+    // verus-boundary aa3aa4df67a019ea4b8ae6930fab8a90fa0cc1ab81f845ee9f7d19d6103bcc0a Bind registration client creation and operation-local Arc reuse to cached_input.
+    pub fn registration(&mut self) -> Result<Arc<crate::registration::Client>, String> {
         let hit = self.registration_client.clone();
         cached_input(
             self,
@@ -1338,18 +1389,16 @@ pub(crate) fn ensure_identity(
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8549358ee8f27d9e0a9ae934aaaf5368565388b12cdf2253f5a9150b339f4564 Bind UTF-8 and relative path conversion to complete_inventory and unique_entry.
+// verus-boundary 8659665f3b0cb7a1945ec9935834341e73ab41855fbcba778bad5ec442ede493 Bind UTF-8 slicing and native set insertion to path_inventory and inventory_member.
 pub fn paths(bytes: Vec<u8>) -> Result<BTreeSet<String>, String> {
     let text = String::from_utf8(bytes).map_err(|_| "Git path is not UTF-8")?;
-    if !facts::complete_inventory(text.as_bytes()) {
-        return Err("incomplete Git path inventory".into());
-    }
-    let mut paths = BTreeSet::new();
-    for path in text.split('\0').filter(|p| !p.is_empty()) {
-        crate::document::relative_path(path)?;
-        facts::unique_entry(paths.insert(path.to_string()), "duplicate Git path")?;
-    }
-    Ok(paths)
+    path_inventory(text.as_bytes(), BTreeSet::new(), |mut paths, start, end| {
+        let path = &text[start..end];
+        inventory_member(crate::document::relative_path(path), || {
+            paths.insert(path.to_owned())
+        })?;
+        Ok(paths)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary fb2a871f451c024eaedd2b1dbc04f415b8e101d6d1c2f505a47090d5d00876dc Bind the live HEAD resolution and cleanliness_at to live_snapshot.
@@ -1381,8 +1430,8 @@ pub(crate) fn exact_checkout(r: &mut Runner, target: &Path, tree: &str) -> Resul
     observe_checkout(r, target, tree, false)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8572b26eacc989bbe4efe740ced2d4018fb24c75cb475ff055602f39a63743b0 Use check_untracked after a snapshot that observes declared submodules.
-pub(crate) fn check_input_cleanliness(
+// verus-boundary 0fdbc04f107213f71beac7f07260b3f10f96f6eaaa326141c0352895bcb592d8 Use check_untracked after a snapshot that observes declared submodules.
+pub fn check_input_cleanliness(
     r: &mut Runner,
     target: &Path,
     candidate: &str,
@@ -1393,7 +1442,7 @@ pub(crate) fn check_input_cleanliness(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c70ca8945522cf9f33ac64f0676651986f5f9287fa432acf1b3e45ccad0b0400 Use snapshot_inputs before gitlink admission, lazy declaration reads and clean_paths.
+// verus-boundary cd9a707b09d61b161adc370ae85a8abe8d3b62e0709d2d9dfe3a7aefad03ee2e Use snapshot_inputs before gitlink admission, lazy declaration reads and clean_paths.
 fn observe_checkout(
     r: &mut Runner,
     target: &Path,
@@ -1419,9 +1468,11 @@ fn observe_checkout(
                     r,
                     declarations.take(),
                     || {
-                        expected
-                            .get(".gitmodules")
-                            .is_some_and(|entry| facts::regular_blob(&entry.kind, &entry.mode))
+                        declaration_blob(
+                            expected
+                                .get(".gitmodules")
+                                .map(|entry| (entry.kind.as_str(), entry.mode.as_str())),
+                        )
                     },
                     BTreeSet::new(),
                     |r| {
@@ -1463,15 +1514,15 @@ fn observe_checkout(
         result.map_err(|error: String| {
             format!("E_SNAPSHOT_DIRTY: cannot verify submodule {path:?}: {error}")
         })
-    })?;
-    clean_paths(changes.first(), |path| {
+    });
+    clean_paths(changes, |path| {
         format!(
             "E_SNAPSHOT_DIRTY: index or working tree differs from the requested snapshot at {path:?}; preserve it for recovery"
         )
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f3d011e0b63923d95dc3a14eadf005d86af864b8c6c69404af9192df1340246f Use literal registered exclusions and feed registration results to clean_paths.
+// verus-boundary 6cf241cbf3097bb06da08aeebe12c89edc04d93373472ee2c2478a878e898746 Use literal registered exclusions and feed registration results to clean_paths.
 pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result<(), String> {
     let artifacts = facts::artifact_directories(config)?;
     let exclusions = facts::artifact_exclusions(&artifacts);
@@ -1491,8 +1542,8 @@ pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result
     let observed: Vec<_> = paths(r.literal_inventory(target, &args)?)?
         .into_iter()
         .collect();
-    let unexpected = r.registration()?.nonartifact_paths(config, &observed)?;
-    clean_paths(unexpected.first(), |path| {
+    let unexpected = r.registration()?.nonartifact_paths(config, &observed);
+    clean_paths(unexpected, |path| {
         format!(
             "E_SNAPSHOT_DIRTY: untracked path {path:?} is outside the registered artifact directories; preserve it for recovery"
         )

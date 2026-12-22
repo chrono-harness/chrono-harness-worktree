@@ -202,8 +202,8 @@ pub use crate::start::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::start::{
-    after_intent, cleanliness, prepare_report, publication_result, registered_policy,
-    registered_policy_inputs, registrations, with_report, write_report,
+    after_intent, check_input_cleanliness, cleanliness, prepare_report, publication_result,
+    registered_policy, registered_policy_inputs, registrations, with_report, write_report,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};
