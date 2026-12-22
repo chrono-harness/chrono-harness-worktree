@@ -465,6 +465,90 @@ fn pending_reply_keeps_capture_failures() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn agent_context_preserves_unknown_and_rejects_invalid_known_reports() {
+    use chrono_worktree::{AgentIdentity, Config};
+    use serde_json::json;
+    use std::{env, process::Command};
+    const NAME: &str = "CHRONO_TEST_AGENT";
+    if env::var_os("CHRONO_TEST_OBSERVE_CHILD").is_none() {
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent_context_preserves_unknown_and_rejects_invalid_known_reports",
+            ])
+            .env_clear()
+            .env("CHRONO_TEST_OBSERVE_CHILD", "1")
+            .env(NAME, "é".repeat(128))
+            .env("BAD", "bad\u{85}id")
+            .env("LARGE", "x".repeat(257))
+            .env("EMPTY", "")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    let mut config: Config = serde_json::from_value(json!({
+        "schema":"chrono-worktree-config/v1","host_config":".chrono-harness/config.json",
+        "remote":"origin","git":{"program":"git"},"environment":{"inherit":[],"values":{}},
+        "timeout_seconds":1,"output_limit_bytes":10,"report_directory":".chrono-harness/state/"
+    }))
+    .unwrap();
+    assert_eq!(
+        AgentIdentity::context(&config),
+        json!({"status":"unknown","reason":"agent identity input is not configured"})
+    );
+    config.agent_identity_env = Some("BAD-NAME".into());
+    assert_eq!(
+        AgentIdentity::context(&config),
+        json!({"status":"unknown","reason":"configured agent environment name is invalid"})
+    );
+    for key in ["MISSING", "BAD", "LARGE", "EMPTY"] {
+        config.agent_identity_env = Some(key.into());
+        let mut unknown = AgentIdentity::context(&config);
+        assert_eq!(
+            unknown,
+            json!({"status":"unknown","environment":key,"reason":"configured agent identity is missing or invalid"})
+        );
+        unknown["identity"] = json!({"id":"forged","environment":NAME});
+        assert!(
+            AgentIdentity::from_report(&json!({"agent":unknown}))
+                .unwrap()
+                .is_none()
+        );
+    }
+    config.agent_identity_env = Some(NAME.into());
+    let mut report = json!({"agent":AgentIdentity::context(&config)});
+    let identity = json!({"id":"é".repeat(128),"environment":NAME});
+    assert_eq!(
+        report["agent"],
+        json!({"status":"known","identity":identity})
+    );
+    assert_eq!(
+        json!(AgentIdentity::from_report(&report).unwrap().unwrap()),
+        identity
+    );
+    for malformed in [
+        json!({"id":"a\nb","environment":NAME}),
+        json!({"id":"ok","environment":"A-B"}),
+    ] {
+        report["agent"]["identity"] = malformed;
+        assert_eq!(
+            AgentIdentity::from_report(&report).err().as_deref(),
+            Some("current agent identity is invalid")
+        );
+    }
+    report["agent"]["identity"] = json!({"id":"x","environment":NAME,"extra":1});
+    assert!(
+        AgentIdentity::from_report(&report)
+            .err()
+            .unwrap()
+            .contains("unknown field")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     use serde_json::{Value, json};
     use std::{
@@ -644,6 +728,47 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
     assert!(!advisory().contains("  cd "));
     assert_eq!(missing["unknown"].as_array().unwrap().len(), 1);
     assert_eq!(missing["unknown"][0]["reason"], "creator_unknown");
+    let pointer = topic.join(".git");
+    let backlink = admin.join("gitdir");
+    let reject = |reason: &str| {
+        let rejected = view(None, Some("creator"));
+        assert_eq!(rejected["complete"], false);
+        assert_eq!(rejected["pending"], json!([]));
+        assert_eq!(rejected["unknown"][0]["reason"], reason);
+    };
+    let original = fs::read(&pointer).unwrap();
+    fs::write(&pointer, b"not a git pointer\n").unwrap();
+    reject("git_pointer_identity");
+    fs::write(&pointer, format!("gitdir: {}\n", common.display())).unwrap();
+    reject("repository_identity");
+    fs::write(&pointer, original).unwrap();
+    let original = fs::read(&backlink).unwrap();
+    fs::write(&backlink, root.to_str().unwrap()).unwrap();
+    reject("registration_changed");
+    fs::write(&backlink, original).unwrap();
+    assert!(!record.exists());
+    for (field, value, reason) in [
+        ("creator", json!("invalid"), "malformed_agent_state"),
+        ("registration", json!([0, 0]), "malformed_agent_state"),
+        (
+            "allocation",
+            json!({"agent":"invalid","branch":"refs/heads/topic"}),
+            "malformed_agent_allocation",
+        ),
+        (
+            "allocation",
+            json!({"agent":null,"branch":"topic"}),
+            "malformed_agent_allocation",
+        ),
+    ] {
+        let mut invalid = state.clone();
+        invalid["allocation"] = json!({});
+        invalid[field] = value;
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&record, &bytes).unwrap();
+        reject(reason);
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
     fs::write(&record, vec![b'x'; 16385]).unwrap();
     assert_eq!(
         view(None, Some("creator"))["unknown"][0]["reason"],

@@ -215,6 +215,23 @@ fn allocation_record(null:bool,fields:Option<usize>,agent:bool,branch:bool) -> (
     ensures ok==(null || (fields==Some(2usize) && agent && branch)),
 { null || (fields==Some(2) && agent && branch) }
 
+fn validate_record<F:FnOnce()->Option<bool>>(header:bool, allocation:F)
+    -> (out:Result<(), &'static str>)
+    requires header ==> allocation.requires(()),
+    ensures if !header {out == Err::<(),&str>("malformed_agent_state")} else {
+        (allocation.ensures((),None) && out == Err::<(),&str>("malformed_agent_state")) ||
+        (allocation.ensures((),Some(false)) && out == Err::<(),&str>("malformed_agent_allocation")) ||
+        (allocation.ensures((),Some(true)) && out.is_ok())
+    },
+{
+    if !header {return Err("malformed_agent_state");}
+    match allocation() {
+        None => Err("malformed_agent_state"),
+        Some(false) => Err("malformed_agent_allocation"),
+        Some(true) => Ok(()),
+    }
+}
+
 fn branch_matches(actual:&str,expected:&str) -> (same:bool)
     ensures same==(actual@==expected@),
 { actual==expected }
@@ -303,6 +320,50 @@ pub fn agent_input(name: Option<&str>) -> (action: AgentInput<'_>)
     }
 }
 
+pub(crate) enum AgentContext<'a> {
+    Unconfigured,
+    InvalidName,
+    Unavailable(&'a str),
+    Known(&'a str, String),
+}
+
+pub open spec fn admissible_id(id:Seq<u8>) -> bool {
+    1 <= id.len() <= 256 && forall|i:int| 0 <= i < id.len() ==> !control_at(id,i)
+}
+
+pub(crate) fn observe_agent<'a,F:FnOnce(&'a str)->Option<String>>(name:Option<&'a str>,read:F)
+    -> (out:AgentContext<'a>)
+    requires forall|s:&'a str| name == Some(s) ==> read.requires((s,)),
+    ensures match name {
+        None => out is Unconfigured,
+        Some(s) => if s.spec_bytes().len() > 128 || !valid_field(IdentityField::Environment,s.spec_bytes()) {
+            out is InvalidName
+        } else { match out {
+            AgentContext::Known(key,id) => key == s && read.ensures((s,),Some(id))
+                && exists|text:&str| text@ == id@ && admissible_id(#[trigger] text.spec_bytes()),
+            AgentContext::Unavailable(key) => key == s && (read.ensures((s,),None) ||
+                exists|id:String| #[trigger] read.ensures((s,),Some(id)) &&
+                    exists|text:&str| text@ == id@ && !admissible_id(#[trigger] text.spec_bytes())),
+            _ => false,
+        }},
+    },
+{
+    match agent_input(name) {
+        AgentInput::Unconfigured => AgentContext::Unconfigured,
+        AgentInput::InvalidName => AgentContext::InvalidName,
+        AgentInput::Read(key) => match read(key) {
+            Some(id) => {
+                assert(read.ensures((key,),Some(id)));
+                let text = id.as_str();
+                assert(text@ == id@);
+                if agent_identifier(text.as_bytes()) {AgentContext::Known(key,id)}
+                else {AgentContext::Unavailable(key)}
+            },
+            None => AgentContext::Unavailable(key),
+        },
+    }
+}
+
 /// Only a known report may introduce a recorded agent, and malformed known
 /// identities must fail rather than being silently demoted to unknown.
 pub fn reported_agent<T, E, F: FnOnce() -> Result<(T, bool), E>>(
@@ -344,7 +405,7 @@ pub open spec fn control_at(id: Seq<u8>, i: int) -> bool {
 }
 
 pub fn agent_identifier(id: &[u8]) -> (ok: bool)
-    ensures ok == (1 <= id.len() <= 256 && forall|i:int| 0 <= i < id.len() ==> !control_at(id@,i)),
+    ensures ok == admissible_id(id@),
 {
     if id.len() == 0 || id.len() > 256 { return false; }
     let mut i = 0;
@@ -540,6 +601,23 @@ pub fn replace_allocation(identified: bool, matching_branch: bool) -> (replace: 
     ensures replace == (identified || !matching_branch),
 {
     identified || !matching_branch
+}
+
+fn update_record<S,C:FnOnce(S)->S,A:FnOnce(S)->S>(
+    prior:S, created:bool, existing:bool, identified:bool, matching:bool, creator:C, allocation:A,
+) -> (out:S)
+    requires created && !existing && identified ==> creator.requires((prior,)),
+        forall|s:S| (identified || !matching) ==> allocation.requires((s,)),
+    ensures if created && !existing && identified {
+        exists|s:S| #[trigger] creator.ensures((prior,),s) && allocation.ensures((s,),out)
+    } else if identified || !matching { allocation.ensures((prior,),out) } else {out == prior},
+{
+    let mut state = prior;
+    if assign_creator(created,existing,identified) {
+        state = creator(state);
+        assert(creator.ensures((prior,),state));
+    }
+    if replace_allocation(identified,matching) {allocation(state)} else {state}
 }
 
 }
@@ -864,33 +942,31 @@ mod native {
         super::nullable_agent(value.is_null(), value.as_str())
     }
 
-    // verus-boundary 7ff29e5b9327db097607313966eea20a388e116083d3bbc477f1c5d0911cf116 Use agent_state and allocation_record on decoded JSON, owner stamp, nullable IDs and branch prefix.
+    // verus-boundary f1d4f79d8acbffa85d8e4574de9079eded7021b1664507ea52a41c28c0743f43 Check native JSON fields and the registration stamp with validate_record, agent_state and allocation_record.
     fn record(raw: &str, stamp: [u64; 2]) -> Result<Value, Error> {
         let state: Value = serde_json::from_str(raw)?;
         let fields = state.as_object().ok_or("malformed_agent_state")?;
-        if !super::agent_state(
+        let header = super::agent_state(
             fields.len(),
             fields.get("creator").is_some_and(valid_nullable_id),
             state["version"].as_u64(),
             state["registration"] == json!(stamp),
-        ) {
-            return Err("malformed_agent_state".into());
-        }
-        let allocation = fields.get("allocation").ok_or("malformed_agent_state")?;
-        if !super::allocation_record(
-            allocation.is_null(),
-            allocation.as_object().map(|o| o.len()),
-            allocation.get("agent").is_some_and(valid_nullable_id),
-            allocation["branch"]
-                .as_str()
-                .is_some_and(|b| b.starts_with("refs/heads/")),
-        ) {
-            return Err("malformed_agent_allocation".into());
-        }
+        );
+        super::validate_record(header, || {
+            let allocation = fields.get("allocation")?;
+            Some(super::allocation_record(
+                allocation.is_null(),
+                allocation.as_object().map(|o| o.len()),
+                allocation.get("agent").is_some_and(valid_nullable_id),
+                allocation["branch"]
+                    .as_str()
+                    .is_some_and(|b| b.starts_with("refs/heads/")),
+            ))
+        })?;
         Ok(state)
     }
 
-    // verus-boundary 4d70d3fc1be4a0686cf720f1a71bd5c2ddb54d14a6d78dd93aa594c0fdf5d9d1 Apply branch_matches before and during publish_state and use assign_creator and replace_allocation on prior attribution and caller.
+    // verus-boundary 2bc22022fbd8469fe34b5455d852bf1dc28d578bef74411b3fb2646054633db6 Check the branch before reading attribution, apply update_record, and recheck the branch in publish_state.
     pub(crate) fn record_allocation(
         path: &Path,
         common: &Path,
@@ -916,19 +992,28 @@ mod native {
         let identity = caller(identity_vars.iter().map(String::as_str))?;
         let id = identity.as_ref().ok();
         let prior = read_at(&registration.dir, RECORD)?;
-        let mut state = match prior.as_deref() {
+        let state = match prior.as_deref() {
             Some(raw) => record(raw, registration.stamp)?,
             None => {
                 json!({"version":1,"registration":registration.stamp,"creator":null,"allocation":null})
             }
         };
-        if super::assign_creator(created, prior.is_some(), id.is_some()) {
-            state["creator"] = json!(id);
-        }
         let matches = state["allocation"]["branch"].as_str() == Some(branch);
-        if super::replace_allocation(id.is_some(), matches) {
-            state["allocation"] = json!({"agent":id,"branch":branch});
-        }
+        let state = super::update_record(
+            state,
+            created,
+            prior.is_some(),
+            id.is_some(),
+            matches,
+            |mut state| {
+                state["creator"] = json!(id);
+                state
+            },
+            |mut state| {
+                state["allocation"] = json!({"agent":id,"branch":branch});
+                state
+            },
+        );
         registration.publish(&state, check)?;
         Ok(json!({"recorded":true,"identity_reason":identity.err()}))
     }
