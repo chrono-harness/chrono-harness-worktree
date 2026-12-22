@@ -273,6 +273,34 @@ pub fn validate_activation_sequence<S, T, Q, E, A, M, U, B, D>(source: S,
 }
 
 pub enum Hint { Received, Interrupted, Empty, Failed(String) }
+
+pub fn peek_result<E,F:FnOnce()->E>(count:isize, failure:F) -> (out:Result<(),E>)
+    requires failure.requires(()),
+    ensures if count >= 0 { out == Ok::<(),E>(()) }
+        else { out.is_err() && failure.ensures((),out->Err_0) },
+{
+    if count >= 0 { Ok(()) } else { Err(failure()) }
+}
+
+pub fn read_socket<E,P,R>(peek:bool, inspect:P, receive:R) -> (out:Result<(),E>)
+    where P:FnOnce()->Result<(),E>, R:FnOnce()->Result<(),E>,
+    requires inspect.requires(()), receive.requires(()),
+    ensures if peek { inspect.ensures((),out) } else { receive.ensures((),out) },
+{
+    if peek { inspect() } else { receive() }
+}
+
+pub fn socket_failure<F:FnOnce()->String>(blocked:bool, interrupted:bool, describe:F) -> (out:Hint)
+    requires describe.requires(()),
+    ensures if blocked { out == Hint::Empty }
+        else if interrupted { out == Hint::Interrupted }
+        else { out is Failed && describe.ensures((),out->Failed_0) },
+{
+    if blocked { Hint::Empty }
+    else if interrupted { Hint::Interrupted }
+    else { Hint::Failed(describe()) }
+}
+
 #[cfg(verus_keep_ghost)]
 pub enum QueueOp { Read(bool,Hint), Execute(usize,Result<(),String>) }
 #[cfg(verus_keep_ghost)]
@@ -589,6 +617,18 @@ pub fn physical_retention(root: Result<bool,(bool,String)>) -> (out: Result<bool
     }
 }
 
+pub fn round_configuration<'a,T,E,F,D>(frozen:Option<&'a Vec<u8>>, parse:F, disk:D)
+    -> (out:Result<T,E>)
+    where F:FnOnce(&'a Vec<u8>)->Result<T,E>, D:FnOnce()->Result<T,E>,
+    requires forall|bytes:&'a Vec<u8>| parse.requires((bytes,)), disk.requires(()),
+    ensures match frozen {
+        Some(bytes) => parse.ensures((bytes,),out),
+        None => disk.ensures((),out),
+    },
+{
+    match frozen { Some(bytes) => parse(bytes), None => disk() }
+}
+
 pub fn scoped_coordinator(scoped: bool, primary: bool) -> (out: Result<(),String>)
     ensures if scoped && !primary { out.is_err() && (out->Err_0)@ == "scoped maintenance requires a physical primary"@ }
         else { out == Ok(()) },
@@ -852,8 +892,8 @@ use std::os::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c5cab098e968ad8d60ef52b8512521ca8c444df04bce7304cc6469c11cb14ea5 Render the request-only JSON envelope with the coordinator path and caller reason.
-pub(super) fn handoff(inputs: &PolicyInputs, reason: &str) -> Value {
+// verus-boundary a599753b223c89cb549498f2dbc2f341dfc7d19c18fb1caa3d3bdd5449313a96 Render the request-only JSON envelope with the coordinator path and caller reason.
+pub fn handoff(inputs: &PolicyInputs, reason: &str) -> Value {
     value!({"schema":"chrono-maintenance-handoff/v1","reason":reason,
         "coordinator_root":inputs.policy.coordinator_root,"responsibility":"existing-owner-state",
         "activation":"after-original-publication","accepted":false,
@@ -900,8 +940,8 @@ fn singleton_path(root: &Path, directory: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5d38853ec3be456822e6f3ad326d0190dd7e38cc536adf71e2848e98d5bb6b59 Forward the explicit caller's root, trigger and optional consumer to round.
-pub(super) fn maintain(
+// verus-boundary 382a7644c40170b9374880a3ea7a0336158f2ccd3523bddddafa2286c355d7c9 Forward the explicit caller's root, trigger and optional consumer to round.
+pub fn maintain(
     root: &Path,
     config_path: &str,
     trigger: &str,
@@ -911,8 +951,8 @@ pub(super) fn maintain(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c94b34938293019e310936f60496e97c2a19001f9ee2029707e8f8037b5876d1 Forward the frozen scoped owner, scan and configuration bytes to round.
-pub(super) fn scoped_round(
+// verus-boundary 372217b3c928154fb26df838c58d96ab24138c24831fcfce7878fc3eb6515656 Forward the frozen scoped owner, scan and configuration bytes to round.
+pub fn scoped_round(
     root: &Path,
     config_path: &str,
     config: Vec<u8>,
@@ -930,7 +970,7 @@ pub(super) fn scoped_round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 10b49618ead69614866f4dd164edb0e1c40342128ddb40b48400ddc8e43ceef4 Bind report callbacks, native lease storage and scope paths to round_executor, wake_result and recover_entries.
+// verus-boundary a3964d7f0c08174b8bed108e1610838a7f5fb88dc7c69b1ab508fc4a5d388330 Bind report callbacks, native lease storage and scope paths to round_configuration, round_executor, wake_result and recover_entries.
 fn round(
     root: &Path,
     config_path: &str,
@@ -940,11 +980,11 @@ fn round(
     scoped: Option<(&scope::Owner, &scope::Scan, Vec<u8>)>,
 ) -> Result<Value, String> {
     let _internal = RoundGuard::enter();
-    let (config, bytes) = if let Some((_, _, raw)) = &scoped {
-        crate::parse_configuration(raw.clone())?
-    } else {
-        crate::configuration(root, config_path)?
-    };
+    let (config, bytes) = round_configuration(
+        scoped.as_ref().map(|(_, _, raw)| raw),
+        |raw| crate::parse_configuration(raw.clone()),
+        || crate::configuration(root, config_path),
+    )?;
     // Keep executor ownership through the final parent publication and recovery handoff.
     let executor = std::cell::RefCell::new(None);
     start::with_report_for_consumer(
@@ -1786,31 +1826,31 @@ struct SocketQueue<'a> {
 
 #[cfg(all(unix, not(verus_keep_ghost)))]
 impl QueueIo for SocketQueue<'_> {
-    // verus-boundary 79e91f10d929eed3a9a4723efd6774eec0352afd2180ce07fda4fd01bcc0af4a Translate one kernel peek or receive and its errno to a Hint. Finite input is an external assumption.
+    // verus-boundary 717fa2866bfc98393c363c28cf83d3cef5b3e5244d51141a8c2b39b152a68a6e Use read_socket, peek_result and socket_failure with the native descriptor and errno. Finite input is an external assumption.
     fn read_hint(&mut self, peek: bool) -> Hint {
-        let result = if peek {
-            let mut byte = 0u8;
-            let count = unsafe {
-                libc::recv(
-                    self.socket.as_raw_fd(),
-                    (&mut byte as *mut u8).cast(),
-                    1,
-                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                )
-            };
-            if count >= 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        } else {
-            self.socket.recv(&mut [0u8; 64]).map(|_| ())
-        };
+        let result = read_socket(
+            peek,
+            || {
+                let mut byte = 0u8;
+                let count = unsafe {
+                    libc::recv(
+                        self.socket.as_raw_fd(),
+                        (&mut byte as *mut u8).cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                peek_result(count, std::io::Error::last_os_error)
+            },
+            || self.socket.recv(&mut [0u8; 64]).map(|_| ()),
+        );
         match result {
             Ok(()) => Hint::Received,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Hint::Empty,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Hint::Interrupted,
-            Err(error) => Hint::Failed(error.to_string()),
+            Err(error) => socket_failure(
+                error.kind() == std::io::ErrorKind::WouldBlock,
+                error.kind() == std::io::ErrorKind::Interrupted,
+                || error.to_string(),
+            ),
         }
     }
     // verus-boundary 7defcf389e537da48ff4d583607d1b91d84d2deeaad676a13ba8079d5f17f1fa Invoke the synchronous native owner once and return its original result.

@@ -249,7 +249,7 @@ pub(crate) const CONTEXT_ENV: &str = "CHRONO_MAINTENANCE_CONTEXT";
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RequestContext {
+pub struct RequestContext {
     source_root: PathBuf,
     owner_root: PathBuf,
 }
@@ -280,8 +280,8 @@ impl RequestContext {
         )
     }
 
-    // verus-boundary 2cd0e820ed386c68b92341ec652302dafe504497cd86d9ff49154e153b29b1ce Own both native PathBuf values and validate the source through destination before serialization.
-    pub(crate) fn new(source_root: &Path, owner_root: &Path) -> Result<Self, String> {
+    // verus-boundary a162af7e1f0bf12758ffba32accc4d4333579e1c7c7306768074fbe8480a9f2e Own both native PathBuf values and validate the source through destination before serialization.
+    pub fn new(source_root: &Path, owner_root: &Path) -> Result<Self, String> {
         let context = Self {
             source_root: source_root.into(),
             owner_root: owner_root.into(),
