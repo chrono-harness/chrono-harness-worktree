@@ -651,15 +651,15 @@ impl<T, I: Iterator<Item = T>> super::retirement::DirectoryRows<T> for AgeRows<I
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 371f4774d16adcee907c7b24020d4fcb9b42923b67ca847d7682deb0860e20e8 Use walk_directory and index_record with parsed Git fields, full_oid and actual duplicate detection.
+// verus-boundary 9d9756763c803885f3878d5b7b67d05a817a75854b1a94024d612c2a4966cd54 Use walk_directory and index_record with parsed Git fields, full_oid and actual duplicate detection.
 pub fn read_index(raw: &[u8]) -> Result<facts::Tree, String> {
     super::retirement::walk_directory(
-        AgeRows(facts::records(raw)?),
+        AgeRows(facts::records(raw)?.split_terminator('\0')),
         facts::Tree::new(),
         |mut tree, row| {
             let ([mode, oid, stage], name) = facts::fields(row, "index")?;
             facts::full_oid(oid)?;
-            if !index_record(stage, mode, || {
+            let accepted = index_record(stage, mode, || {
                 tree.insert(
                     name.into(),
                     facts::Entry {
@@ -669,9 +669,11 @@ pub fn read_index(raw: &[u8]) -> Result<facts::Tree, String> {
                     },
                 )
                 .is_none()
-            }) {
-                return Err("unresolved or unsupported index; preserve original checkout".into());
-            }
+            });
+            facts::unique_entry(
+                accepted,
+                "unresolved or unsupported index; preserve original checkout",
+            )?;
             Ok(tree)
         },
     )

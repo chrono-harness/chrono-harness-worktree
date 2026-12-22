@@ -13615,6 +13615,162 @@ fn registration_batches_reject_wrong_count_body_and_framing() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn commit_header_stops_at_body_and_preserves_order_and_first_error() {
+    use chrono_worktree::facts::commit_parents;
+    let long = "b".repeat(64);
+    let mut raw = format!(
+        "tree x\nparent {COMMIT}\n parent ignored\nparent {long}\nparent {COMMIT}\n\nparent bad\n"
+    )
+    .into_bytes();
+    raw.push(255);
+    assert_eq!(
+        commit_parents(&raw).unwrap(),
+        [COMMIT, long.as_str(), COMMIT]
+    );
+    assert_eq!(
+        commit_parents(format!("parent {long}").as_bytes()).unwrap(),
+        [long]
+    );
+    for bytes in [b"".as_slice(), b"\nparent bad", b"parent", b"tree \xff\n"] {
+        assert!(commit_parents(bytes).unwrap().is_empty());
+    }
+    assert_eq!(
+        commit_parents(b"parent \xff\nparent BAD\n").unwrap_err(),
+        "invalid parent OID"
+    );
+    assert_eq!(
+        commit_parents(b"parent BAD\nparent \xff\n").unwrap_err(),
+        "expected full nonzero lowercase commit OID"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ordered_declarations_reject_duplicates_and_preserve_validation_order() {
+    use chrono_worktree::facts::{artifact_directories, gitmodule_paths};
+    let config = serde_json::json!({"artifacts":[{"path":"z/"},{"path":"a/"},{"path":"z/"}]});
+    assert_eq!(artifact_directories(&config).unwrap(), ["z/", "a/", "z/"]);
+    assert!(
+        artifact_directories(&serde_json::json!({"artifacts":[]}))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        artifact_directories(&serde_json::json!({})).unwrap_err(),
+        "missing artifact declarations"
+    );
+    assert_eq!(
+        artifact_directories(&serde_json::json!({"artifacts":[{"path":"ok/"},{"path":1}]}))
+            .unwrap_err(),
+        "missing artifact path"
+    );
+    let paths = gitmodule_paths(b"b\nvendor/two\0a\nvendor/one\0").unwrap();
+    assert_eq!(
+        paths.into_iter().collect::<Vec<_>>(),
+        ["vendor/one", "vendor/two"]
+    );
+    assert!(gitmodule_paths(b"").unwrap().is_empty());
+    for (input, error) in [
+        (
+            b"a\nfoo\0a\nbar\0bad\0".as_slice(),
+            "duplicate Git submodule declaration",
+        ),
+        (
+            b"a\nfoo\0b\nfoo\0bad\0",
+            "duplicate Git submodule declaration",
+        ),
+        (b"a\nfoo\0a\n../bar\0", "invalid relative path: \"../bar\""),
+        (
+            b"bad\0a\nfoo\0a\nbar\0",
+            "invalid Git submodule declaration",
+        ),
+        (b"bad\0\xff\0", "non-UTF8 Git inventory"),
+        (b"bad\0\xff", "incomplete Git inventory"),
+    ] {
+        assert_eq!(gitmodule_paths(input).unwrap_err(), error);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn git_tree_framing_precedes_rows_and_filemap_stops_in_git_order() {
+    use chrono_worktree::read_index;
+    let valid = format!("100644 {COMMIT} 0\tfile\0");
+    for row in [
+        valid.clone(),
+        format!("100755 {COMMIT} 2\tconflict\0"),
+        format!("160000 {COMMIT} 0\tmodule\0"),
+    ] {
+        assert_eq!(
+            read_index(format!("{valid}{row}bad\0").as_bytes()).unwrap_err(),
+            "unresolved or unsupported index; preserve original checkout"
+        );
+    }
+    assert_eq!(
+        read_index(b"bad\0\xff\0").unwrap_err(),
+        "non-UTF8 Git inventory"
+    );
+    assert_eq!(
+        read_index(b"bad\0\xff").unwrap_err(),
+        "incomplete Git inventory"
+    );
+    assert_eq!(
+        read_index(format!("{valid}120000 {COMMIT} 0\tlink\0").as_bytes())
+            .unwrap()
+            .len(),
+        2
+    );
+    use chrono_worktree::facts::filemap_siblings;
+    let row = format!("100644  blob   {COMMIT}\tfile with spaces\0");
+    assert!(parse_tree(b"").unwrap().is_empty());
+    assert!(
+        parse_tree(row.as_bytes())
+            .unwrap()
+            .contains_key("file with spaces")
+    );
+    for (suffix, error) in [
+        ("malformed\0", "invalid Git tree row"),
+        ("a b\t../x\0", "invalid Git tree metadata"),
+        ("a b c d\t../x\0", "invalid Git tree metadata"),
+        ("a b c\t../x\0", "invalid relative path: \"../x\""),
+        (
+            "a b c\tfile with spaces\0",
+            "expected full nonzero lowercase commit OID",
+        ),
+        ("\0", "invalid Git tree row"),
+    ] {
+        assert_eq!(
+            parse_tree(format!("{row}{suffix}").as_bytes()).unwrap_err(),
+            error
+        );
+    }
+    assert_eq!(
+        parse_tree(format!("{row}{row}bad\0").as_bytes()).unwrap_err(),
+        "duplicate Git tree path"
+    );
+    assert_eq!(
+        parse_tree(b"bad\0\xff").unwrap_err(),
+        "incomplete Git inventory"
+    );
+    assert_eq!(
+        parse_tree(b"bad\0\xff\0").unwrap_err(),
+        "non-UTF8 Git inventory"
+    );
+    let tree = parse_tree(
+        format!(
+            "120000 blob {COMMIT}\td/filemap.z.json\x00160000 commit {COMMIT}\td/filemap.a.json\0"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        filemap_siblings("d/filemap.root.json", &tree).unwrap_err(),
+        "FILEMAP sibling is not a regular file: d/filemap.a.json"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn path_walk_checks_each_parent_and_leaves_checkout_links_literal() {
     use policy::no_symlink_parents;
     let temp = tempfile::tempdir().unwrap();
