@@ -169,6 +169,22 @@ fn git_execution_binds_each_probe_and_rejects_in_flight_replacement() {
     assert_eq!(failure["version"]["exit_code"], 23);
     assert_eq!(failure["version"]["stderr"], "probe failed\n");
     env.insert("VERSION".into(), "git version 2.50".into());
+    fs::create_dir_all(root.join("skip/probe")).unwrap();
+    fs::create_dir(root.join("later")).unwrap();
+    fs::write(root.join("later/probe"), b"wrong choice").unwrap();
+    env.insert("PATH".into(), "skip::later".into());
+    let selected = observe_git(&root, "probe", &env).unwrap();
+    assert_eq!(selected["path"], json!(program));
+    assert_eq!(selected["basename"], "probe");
+    assert_eq!(selected["version"]["stdout"], "git version 2.50\n");
+    assert_eq!(
+        observe_git(&root, "absent", &env).unwrap_err(),
+        "executable not found: absent"
+    );
+    assert_eq!(
+        observe_git(&root, "missing/probe", &env).unwrap_err(),
+        "executable not found: missing/probe"
+    );
     fs::write(&other, b"replacement").unwrap();
     env.insert("REPLACE_WITH".into(), other.to_str().unwrap().into());
     let result = observe_git(&root, program.to_str().unwrap(), &env).unwrap();
@@ -177,6 +193,20 @@ fn git_execution_binds_each_probe_and_rejects_in_flight_replacement() {
             .as_str()
             .unwrap()
             .contains("changed")
+    );
+    fs::copy(fixture, &other).unwrap();
+    fs::rename(&other, &program).unwrap();
+    fs::write(&other, b"replacement").unwrap();
+    env.insert("VERSION".into(), "x".repeat(1025));
+    let combined = observe_git(&root, "probe", &env).unwrap();
+    let errors = combined["version"]["failure"].as_str().unwrap();
+    assert!(
+        errors.starts_with("worktree command exceeded its stdout bound (1024 B)"),
+        "{errors}"
+    );
+    assert!(
+        errors.ends_with("; Git executable changed during execution"),
+        "{errors}"
     );
 }
 #[cfg(not(verus_keep_ghost))]
@@ -963,6 +993,117 @@ fn report_json_preserves_the_exact_bytes_and_no_replace_policy() {
     assert_eq!(fs::read(&file).unwrap(), b"true\n");
     assert!(policy::write_json(&tmp.path().join("missing/report"), &json!(0), false).is_err());
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installed_tool_uses_path_before_the_adjacent_binary() {
+    use std::{env, fs, process::Command};
+    let name = "chrono-test-tool";
+    if let Some(expected) = env::var_os("WORKTREE_TEST_TOOL_PATH") {
+        assert_eq!(chrono_worktree::installed_tool(name), Path::new(&expected));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    let exe = env::current_exe().unwrap();
+    for found in [false, true] {
+        if found {
+            fs::write(&path, b"present").unwrap();
+        }
+        let expected = if found {
+            Path::new(name).to_owned()
+        } else {
+            exe.parent().unwrap().join(name)
+        };
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "installed_tool_uses_path_before_the_adjacent_binary",
+            ])
+            .env("PATH", dir.path())
+            .env("WORKTREE_TEST_TOOL_PATH", expected)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_compile_binds_the_pair_only_for_the_complete_request() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = env!("CARGO_BIN_EXE_mock-worktree-child");
+    for case in [
+        "valid",
+        "nested",
+        "different",
+        "flags",
+        "suffix",
+        "prefix",
+        "short",
+    ] {
+        let mut report = json!({"source_root":root,"report_path":case});
+        let originals = policy::ManagedProcessOriginals::begin(&mut report).unwrap();
+        let original = root.join(format!("{case}.process"));
+        let output = match case {
+            "nested" => "{operation_state}/sub/a.rlib",
+            "suffix" => "{operation_state}/a.o",
+            "prefix" => "other/a.rlib",
+            _ => "{operation_state}/a.rlib",
+        };
+        let emit = format!("--emit=link={output},dep-info={output}.d");
+        let mut args = [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            &emit,
+            "root.rs",
+            "-o",
+            output,
+            "-Zchecksum-hash-algorithm=sha256",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        match case {
+            "different" => args[7].push_str(".wrong"),
+            "flags" => args[4] = "1".into(),
+            "short" => args.truncate(2),
+            _ => (),
+        }
+        let mut expected = args.clone();
+        if case == "valid" {
+            let base = original.display();
+            expected[7] = format!("--emit=link={base}/a.rlib,dep-info={base}/a.rlib.d");
+            expected[10] = format!("{base}/a.rlib");
+        }
+        let cmd = CommandSpec {
+            program: program.into(),
+            args,
+            env: BTreeMap::new(),
+            timeout_seconds: 5,
+            output_limit_bytes: 8192,
+        };
+        originals.run(&root, cmd, &mut report).unwrap();
+        let read = |name: &str| {
+            serde_json::from_slice::<Value>(&fs::read(original.join(name)).unwrap()).unwrap()
+        };
+        assert_eq!(read("intent.json")["argv"], json!(expected), "{case}");
+        assert_eq!(read("stdout"), json!(expected), "{case}");
+        expected.insert(0, program.into());
+        assert_eq!(read("launch.json")["argv"], json!(expected), "{case}");
+        assert_eq!(read("result.json")["argv"], json!(expected), "{case}");
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

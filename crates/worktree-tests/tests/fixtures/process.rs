@@ -89,6 +89,11 @@ fn main() {
             );
             std::fs::write("exchanges-complete", b"joined").unwrap();
         }
+        Some("--crate-type=lib") => {
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            serde_json::to_writer(std::io::stdout(), &env::args().skip(1).collect::<Vec<_>>())
+                .unwrap();
+        }
         Some("--version") => {
             assert!(args.next().is_none());
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
