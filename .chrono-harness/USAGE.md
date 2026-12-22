@@ -22,7 +22,11 @@ For a build of this revision, run `chrono-worktree --help` for English or `chron
 
 ## Choose tool versions
 
-The default `pinned` policy reads [the mise recipe](../.config/mise/conf.d/chrono-harness.toml). The `tool_versions` template answer selects stable, preview or an exact tag for each tool. To try each selected organization tool's latest prerelease, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. Replace `preview` with `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the repository selection. Branches, tags and detached HEAD follow the same rules.
+Each `mise run harness-setup` selects the latest public stable release of every selected Chrono tool. The installer verifies the downloads and records the versions and platform digests in `.chrono-harness/state/tool-selection/versions.toml`. [Mise](../.config/mise/conf.d/selected-chrono-harness.toml) reads this receipt for subsequent commands. The [base recipe](../.config/mise/conf.d/chrono-harness.toml) supplies defaults before installation and keeps Rust paired with Verus.
+
+For a persistent exception, keep `tool_versions` in [template answers](template-answers.yml) and the corresponding [installer selectors](installer/request.json) in sync. To try prereleases once, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. The override also accepts `stable` or a `v` tag available for all selected tools. Run ordinary setup again to restore the repository selection. Branches, tags and detached HEAD follow the same rules.
+
+If resolution or verification fails, the previous receipt may still be active. Inspect the error and check `mise which chrono-worktree` and `mise which chrono-inputs` before retrying. Commit any refreshed guide before checking the candidate. The [fixed CI components](ci/fixed-components/action.yml) and [maintenance worker](maintenance-worker.toml) have separate version selections.
 
 <a id="本仓验证"></a>
 ## Verify changes

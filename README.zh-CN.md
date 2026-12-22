@@ -82,7 +82,7 @@
 
 ## 开发与待办提示
 
-在仓库根目录运行 `mise exec -- ./check.sh`。检查脚本通过 mise 安装并选择仓库固定版本的 Verus，再运行本次变更涉及的检查。[工具版本](.config/mise/conf.d/chrono-harness.toml) · [安装脚本](.chrono-harness/ci/install.sh)
+在仓库根目录运行 `mise exec -- ./check.sh`。检查脚本通过 mise 安装并选择仓库固定版本的 Verus，再运行本次变更涉及的检查。[工具版本](.chrono-harness/USAGE.zh-CN.md#安装工具与选择版本) · [安装脚本](.chrono-harness/ci/install.sh)
 
 `agent-pending` 可用 `--tree-hint TEMPLATE` 为每个检出指定提示，`--incomplete-hint TEXT` 指定观察不完整时的提示。模板中的 `{path}` 和 `{name}` 分别展开为检出路径和末级名称，均使用 POSIX shell 引号。存在待办或报告不完整时 `--hint TEXT` 提供一条通用消息。
 
@@ -188,13 +188,13 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 本地单元、汇总使用 `chrono-inputs capture-delta` 采集固定 DELTA 的两端原件。显式单元与该 DELTA 的已选单元合并后再采集。原生完整检查使用其完整输入合同。
 
-为单元或收集操作复用已有上下文时，worktree 调用已安装的 `chrono-judge-workflow check-observation-age`。请在工作树外安装本仓 mise 声明的固定发行，使可执行文件在 worktree 的 PATH 上可用。宿主有单独安装位置时，可在 worktree 配置的 `check_inputs.observation_age_program` 填写可执行文件路径。
+为单元或收集操作复用已有上下文时，worktree 调用已安装的 `chrono-judge-workflow check-observation-age`。请在工作树外安装宿主所选的发行版，使可执行文件在 worktree 的 PATH 上可用。宿主有单独安装位置时，可在 worktree 配置的 `check_inputs.observation_age_program` 填写可执行文件路径。
 
 本机检查可在同一份已提交的 worktree 配置中设置 `check_inputs.optional_input_file`。例如，宿主将安装器选定的工具版本保存在 `.chrono-harness/state/tool-selection/versions.toml` 时，可将该字段设为这个相对路径。省略字段可使用原有检查。该文件可以缺席；存在时，专用目录只能包含该名称的普通文件。准备开始和结束时分别读取文件，比较 SHA-256 和字节数，并在准备报告中记录观察。
 
 workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文相同且仍有效时，worktree 保留原观察时间。过期时生成本轮上下文。无效时间、无效阈值或命令失败时，准备操作报告原始原因。
 
-工作树读取宿主登记时，通过已安装的 `chrono-judge-registration worktree-inputs-v1` 校验固定 Git 输入。默认从 PATH 解析判官；宿主可以在工作树配置中用 `registration_program` 绑定自己的安装路径。调用方管理 Git 读取和工作树状态，判官从 stdin 接收登记数据并返回选定的配置、FILEMAP 或路径。当选定的 FILEMAP 含有 `reserved_files` 时，Worktree 将同一提交的路径和 Git 文件模式一并交给 Registration，以便展开命中的登记。使用 mise 的宿主分别固定两个命令的发行。
+工作树读取宿主登记时，通过已安装的 `chrono-judge-registration worktree-inputs-v1` 校验固定 Git 输入。默认从 PATH 解析判官；宿主可以在工作树配置中用 `registration_program` 绑定自己的安装路径。调用方管理 Git 读取和工作树状态，判官从 stdin 接收登记数据并返回选定的配置、FILEMAP 或路径。当选定的 FILEMAP 含有 `reserved_files` 时，Worktree 将同一提交的路径和 Git 文件模式一并交给 Registration，以便展开命中的登记。mise 分别选择 Worktree 和 Registration 的版本。
 
 单独选装工作树可以使用 `chrono-worktree-config/v3`，省略 `registration_program`，由工作树读取固定 Git 提交中登记的业务目录、文件路径和分支。配置了判官路径的宿主使用同一工作树操作并交给已安装的判官校验完整登记。v1/v2 的安装选择仍按已有配置解析。原件保管和文件日志分别由宿主的 retention.json 和 logging.json 启用。
 
