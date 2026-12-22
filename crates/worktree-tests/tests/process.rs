@@ -831,6 +831,58 @@ fn maintenance_records_failure_and_still_runs_later_host_operations() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn capture_rejects_sentinel_payload_and_propagates_original_write_failure() {
+    use std::{
+        io::Write,
+        os::unix::{net::UnixStream, process::CommandExt},
+        process::{Command, Stdio},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (captured, _) = run(
+        dir.path(),
+        vec!["sentinel-payload".into()],
+        b"",
+        8,
+        8,
+        4,
+        false,
+    )
+    .unwrap();
+    assert!(
+        captured["failure"]
+            .as_str()
+            .unwrap()
+            .starts_with("unexpected bytes on ownership descriptor;")
+    );
+    assert_eq!(captured["owned_work_joined"], true);
+    let path = dir.path().join("original");
+    std::fs::write(&path, b"keep").unwrap();
+    let mut readonly = std::fs::File::open(&path).unwrap();
+    let expected = readonly.write_all(b"x").unwrap_err().raw_os_error();
+    let (read, send) = UnixStream::pair().unwrap();
+    drop(send);
+    let failure = policy::capture(
+        Command::new(env!("CARGO_BIN_EXE_mock-worktree-child"))
+            .arg("burst")
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+        read,
+        &[],
+        Duration::from_secs(4),
+        [8, 8],
+        [Some(readonly), None],
+    )
+    .err()
+    .unwrap();
+    assert!(expected.is_some());
+    assert_eq!(failure.raw_os_error(), expected);
+    assert_eq!(std::fs::read(path).unwrap(), b"keep");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn early_capture_error_cancels_and_reaps_only_a_held_child() {
     use std::{
         cell::RefCell,

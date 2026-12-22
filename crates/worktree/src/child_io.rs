@@ -58,6 +58,21 @@ fn start_cancellation(failed:bool,cancelled:bool) -> (cancel:bool)
     ensures cancel==(failed && !cancelled),
 { failed && !cancelled }
 
+enum CaptureAction { Finish, Cancel, Wait }
+
+fn capture_action(input:bool,output:bool,error:bool,lineage:bool,terminal:bool,
+    failed:bool,cancelled:bool) -> (action:CaptureAction)
+    ensures ({
+        let open=input || output || error || lineage || terminal;
+        (action is Finish)==!open && (action is Cancel)==(open && failed && !cancelled)
+            && (action is Wait)==(open && (!failed || cancelled))
+    }),
+{
+    if !open_streams(input,output,error,lineage,terminal) { CaptureAction::Finish }
+    else if start_cancellation(failed,cancelled) { CaptureAction::Cancel }
+    else { CaptureAction::Wait }
+}
+
 pub(crate) enum Deadline { Ready, Timeout, Stop }
 
 pub(crate) fn after_wait(ready:bool,cancelled:bool) -> (next:Deadline)
@@ -84,6 +99,41 @@ fn ready_stream<E,F>(ready:bool,receive:F) -> (close:Result<bool,E>)
     requires ready ==> receive.requires(()),
     ensures if ready {receive.ensures((),close)} else {close==Ok::<bool,E>(false)},
 { if ready {receive()} else {Ok(false)} }
+
+/// Return the unconsumed suffix offset and whether to close stdin.
+fn sent<E,Z:FnOnce()->E>(size:usize, write:Result<usize,(bool,bool,bool,E)>, zero:Z)
+    -> (out:Result<(usize,bool),E>)
+    requires zero.requires(()),
+    ensures match write {
+        Ok(n)=>if n==0 {out.is_err() && zero.ensures((),out->Err_0)} else {out==Ok((n,n==size))},
+        Err((intr,blocked,broken,e))=>out==if intr || blocked {Ok((0usize,size==0))}
+            else if broken {Ok((0usize,true))} else {Err(e)},
+    },
+{
+    match write {
+        Ok(0)=>Err(zero()),
+        Ok(n)=>Ok((n,n==size)),
+        Err((intr,blocked,broken,e))=>match write_failure(intr,blocked,broken) {
+            WriteAction::Again=>Ok((0,size==0)),
+            WriteAction::Close=>Ok((0,true)),
+            WriteAction::Fail=>Err(e),
+        },
+    }
+}
+
+/// A sentinel carries lifetime only. Data is a failure, not EOF.
+fn lineage_read<E>(read:Result<usize,(bool,bool,E)>, failed:bool)
+    -> (out:Result<(bool,bool),E>)
+    ensures out==match read {
+        Ok(n)=>Ok((n==0,n>0 && !failed)),
+        Err((intr,blocked,e))=>if intr || blocked {Ok((false,false))} else {Err(e)},
+    },
+{
+    match read {
+        Ok(n)=>Ok((n==0,n>0 && !failed)),
+        Err((intr,blocked,e))=>if retry_read(intr,blocked) {Ok((false,false))} else {Err(e)},
+    }
+}
 
 pub(crate) fn first_bound(failed:bool,output:bool,error:bool) -> (name:Option<&'static str>)
     ensures name==if failed {None} else if output {Some("stdout")} else if error {Some("stderr")} else {None},
@@ -155,32 +205,55 @@ impl Stream {
         Self {bytes:Vec::new(), complete:false, limit, exceeded:false}
     }
 
-    fn store<E,W:FnOnce(&[u8])->Result<(),E>>(&mut self, data:&[u8], write:W)
-        -> (out:Result<(),E>)
-        requires forall|b:&[u8]| write.requires((b,)),
-        ensures ({
+    fn read_result<E,W:FnOnce(&[u8])->Result<(),E>>(
+        &mut self, read:Result<&[u8],(bool,bool,E)>, original:Option<W>,
+    ) -> (out:Result<bool,E>)
+        requires original.is_some() ==> forall|b:&[u8]| original.unwrap().requires((b,)),
+        ensures match read {
+            Err((intr,blocked,e))=>*final(self)==*old(self) &&
+                out==if intr || blocked {Ok(false)} else {Err(e)},
+            Ok(data)=>if data.len()==0 {
+                out==Ok(true) && final(self).complete==!old(self).exceeded &&
+                final(self).bytes==old(self).bytes && final(self).limit==old(self).limit &&
+                final(self).exceeded==old(self).exceeded
+            } else {
             let before=old(self).bytes@;
             let room=if before.len()<=old(self).limit {old(self).limit-before.len()} else {0int};
             let n=if data.len()<=room {data.len() as int} else {room};
-            (exists|b:&[u8]| #[trigger] write.ensures((b,),out) && b@==data@.take(n)) &&
+            (match original {
+                None=>out==Ok(false),
+                Some(write)=>exists|b:&[u8],r:Result<(),E>| #[trigger] write.ensures((b,),r)
+                    && b@==data@.take(n) && out==match r {Ok(())=>Ok(false),Err(e)=>Err(e)},
+            }) &&
             if out.is_err() { *final(self)==*old(self) } else {
-                final(self).bytes@==before+data@.take(n) &&
+                out==Ok(false) && final(self).bytes@==before+data@.take(n) &&
                 final(self).limit==old(self).limit && final(self).complete==old(self).complete &&
                 final(self).exceeded==(old(self).exceeded || before.len()+data.len()>old(self).limit)
             }
-        }),
+            },
+        },
     {
+        let data=match read {
+            Err((intr,blocked,e))=>return if retry_read(intr,blocked) {Ok(false)} else {Err(e)},
+            Ok(data)=>data,
+        };
+        if data.is_empty() {
+            self.complete=!self.exceeded;
+            return Ok(true);
+        }
         let (count,exceeded)=stream_chunk(self.limit,self.bytes.len(),data.len(),self.exceeded);
         let ghost room=if self.bytes.len()<=self.limit {self.limit-self.bytes.len()} else {0int};
         assert(count==if data.len()<=room {data.len() as int} else {room});
         let chunk=data.split_at(count).0;
         assert(chunk@ =~= data@.take(count as int));
-        let result=write(chunk);
-        assert(write.ensures((chunk,),result));
-        result?;
+        if let Some(write)=original {
+            let result=write(chunk);
+            assert(write.ensures((chunk,),result));
+            result?;
+        }
         self.bytes.extend_from_slice(chunk);
         self.exceeded=exceeded;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -299,35 +372,26 @@ impl Drop for OwnedChild {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Stream {
-    // verus-boundary c1a1e907b18c1b5ecab7837bbc3ed854562ff8515962e12f3a107b126d696bd3 Feed native reads and optional original writes to store and classify read errors with retry_read.
+    // verus-boundary 96f02eaee451e4ffbb1b0a4db01d1cbce2e0d5984fa4d7355ea2cb637262a2dc Bind one native read, errno kinds and optional file write to read_result.
     fn receive(
         &mut self,
         input: &mut impl Read,
         original: &mut Option<std::fs::File>,
     ) -> io::Result<bool> {
         let mut buffer = [0; 65536];
-        match input.read(&mut buffer) {
-            Ok(0) => {
-                self.complete = !self.exceeded;
-                Ok(true)
-            }
-            Ok(n) => {
-                self.store(&buffer[..n], |chunk| match original {
-                    Some(file) => file.write_all(chunk),
-                    None => Ok(()),
-                })?;
-                Ok(false)
-            }
-            Err(e)
-                if retry_read(
-                    e.kind() == io::ErrorKind::Interrupted,
-                    e.kind() == io::ErrorKind::WouldBlock,
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(e) => Err(e),
-        }
+        let read = input.read(&mut buffer).map(|n| &buffer[..n]).map_err(|e| {
+            (
+                e.kind() == io::ErrorKind::Interrupted,
+                e.kind() == io::ErrorKind::WouldBlock,
+                e,
+            )
+        });
+        self.read_result(
+            read,
+            original
+                .as_mut()
+                .map(|file| move |chunk: &[u8]| file.write_all(chunk)),
+        )
     }
 }
 
@@ -366,7 +430,7 @@ fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool>
     .map_err(|error| error.expect("negative poll result"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 94a08818b2ad9ddeb5207d4461b6383519ad8ff4431bb41cce44eb74f278d25d Apply open_streams, start_cancellation, after_wait, write_failure, ready_stream and first_bound to kernel events. Use finish_capture after joining the observer and reaping the child.
+// verus-boundary caca555c6eba44f4d5908ebd26219c65d60618eded9f40afd341e6398ac95d93 Bind descriptor setup and sync to recover_entries. Drive first_reply with capture_action, after_wait, sent, ready_stream, lineage_read and first_bound, then join and reap for finish_capture.
 pub fn capture(
     child: Child,
     lineage: UnixStream,
@@ -392,17 +456,16 @@ pub fn capture(
     let mut captured_out = Stream::new(limits[0]);
     let mut captured_err = Stream::new(limits[1]);
     let mut failure = None;
-    for fd in [
+    let handles = [
         stdin.as_ref().map(AsRawFd::as_raw_fd),
         stdout.as_ref().map(AsRawFd::as_raw_fd),
         stderr.as_ref().map(AsRawFd::as_raw_fd),
         lineage.as_ref().map(AsRawFd::as_raw_fd),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        nonblocking(fd)?;
-    }
+    ];
+    use crate::verified_lifecycle::{first_reply, optional_check, recover_entries};
+    recover_entries((), handles.len(), |(), i| {
+        optional_check(handles[i].map(|fd| move || nonblocking(fd)))
+    })?;
     let pid = direct.id();
     let notified = thread::Builder::new()
         .name("worktree-child-exit".into())
@@ -413,19 +476,25 @@ pub fn capture(
         })?;
     let mut cancelled = false;
     let result = (|| -> io::Result<()> {
-        while open_streams(
-            stdin.is_some(),
-            stdout.is_some(),
-            stderr.is_some(),
-            lineage.is_some(),
-            terminal.is_some(),
-        ) {
-            if start_cancellation(failure.is_some(), cancelled) {
-                cancel_owned(child.0.as_ref(), OwnedChild::cancel);
-                cancelled = true;
-                // Reap the direct child even if a detached descendant retains an original.
-                deadline = Instant::now() + Duration::from_secs(2);
-                stdin.take();
+        let mut turn = || -> io::Result<Option<()>> {
+            match capture_action(
+                stdin.is_some(),
+                stdout.is_some(),
+                stderr.is_some(),
+                lineage.is_some(),
+                terminal.is_some(),
+                failure.is_some(),
+                cancelled,
+            ) {
+                CaptureAction::Finish => return Ok(Some(())),
+                CaptureAction::Wait => (),
+                CaptureAction::Cancel => {
+                    cancel_owned(child.0.as_ref(), OwnedChild::cancel);
+                    cancelled = true;
+                    // Reap the direct child even if a detached descendant retains an original.
+                    deadline = Instant::now() + Duration::from_secs(2);
+                    stdin.take();
+                }
             }
             let mut fds = [
                 descriptor(stdin.as_ref().map(AsRawFd::as_raw_fd), libc::POLLOUT),
@@ -436,32 +505,27 @@ pub fn capture(
             ];
             match after_wait(wait(&mut fds, deadline)?, cancelled) {
                 Deadline::Ready => (),
-                Deadline::Stop => break,
+                Deadline::Stop => return Ok(Some(())),
                 Deadline::Timeout => {
                     failure.get_or_insert_with(|| {
                         format!("worktree command exceeded its timeout ({timeout:?})")
                     });
-                    continue;
+                    return Ok(None);
                 }
             }
             if fds[0].revents != 0 {
                 let writer = stdin.as_mut().unwrap();
-                match writer.write(input) {
-                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                    Ok(n) => input = &input[n..],
-                    Err(e) => match write_failure(
+                let write = writer.write(input).map_err(|e| {
+                    (
                         e.kind() == io::ErrorKind::Interrupted,
                         e.kind() == io::ErrorKind::WouldBlock,
                         e.kind() == io::ErrorKind::BrokenPipe,
-                    ) {
-                        WriteAction::Again => (),
-                        WriteAction::Close => {
-                            stdin.take();
-                        }
-                        WriteAction::Fail => return Err(e),
-                    },
-                }
-                if input.is_empty() {
+                        e,
+                    )
+                });
+                let (count, close) = sent(input.len(), write, || io::ErrorKind::WriteZero.into())?;
+                input = &input[count..];
+                if close {
                     stdin.take();
                 }
             }
@@ -477,21 +541,19 @@ pub fn capture(
             }
             if fds[3].revents != 0 {
                 let mut buffer = [0; 256];
-                match lineage.as_mut().unwrap().read(&mut buffer) {
-                    Ok(0) => {
-                        lineage.take();
-                    }
-                    Ok(_) => {
-                        failure.get_or_insert_with(|| {
-                            "unexpected bytes on ownership descriptor".into()
-                        });
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(e) => return Err(e),
+                let read = lineage.as_mut().unwrap().read(&mut buffer).map_err(|e| {
+                    (
+                        e.kind() == io::ErrorKind::Interrupted,
+                        e.kind() == io::ErrorKind::WouldBlock,
+                        e,
+                    )
+                });
+                let (close, unexpected) = lineage_read(read, failure.is_some())?;
+                if close {
+                    lineage.take();
+                }
+                if unexpected {
+                    failure = Some("unexpected bytes on ownership descriptor".into());
                 }
             }
             if fds[4].revents != 0 {
@@ -511,11 +573,13 @@ pub fn capture(
                     "worktree command exceeded its {name} bound ({limit} B)"
                 ));
             }
-        }
-        for original in originals.into_iter().flatten() {
-            original.sync_all()?;
-        }
-        Ok(())
+            Ok(None)
+        };
+        first_reply(&mut crate::NativeAttempts(|()| turn().transpose()))?;
+        let files = originals;
+        recover_entries((), files.len(), |(), i| {
+            optional_check(files[i].as_ref().map(|file| move || file.sync_all()))
+        })
     })();
     if result.is_err() {
         cancel_owned(child.0.as_ref(), OwnedChild::cancel);

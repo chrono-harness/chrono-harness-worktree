@@ -2288,6 +2288,80 @@ pub fn descriptor_environment(text: Option<Option<&str>>) -> (out: Result<Option
     }
 }
 
+/// Each observation is either end of list, a malformed field, or a parsed
+/// number. Preserve the input order and stop at the first bad field.
+pub fn inherited_descriptors<I:AttemptSource<(),Option<Option<i32>>>>(source:&mut I)
+    -> (out:Result<Vec<i32>,String>)
+    requires forall|fd:i32| I::retry(Some(Some(fd))),
+    ensures ({
+        let start=old(source).history().len() as int;
+        let h=final(source).history();
+        let end=h.len()-1;
+        start<=end && h.take(start)==old(source).history() &&
+        (forall|i:int| start<=i<end ==> ((#[trigger] h[i]).1 matches Some(Some(fd)) && fd>=3 &&
+            forall|j:int| start<=j<i ==> (#[trigger] h[j]).1!=Some(Some(fd)))) &&
+        match out {
+            Ok(fds)=>h.last().1.is_none() && fds.len()==end-start &&
+                forall|i:int| 0<=i<fds.len() ==> h[start+i].1==Some(Some(#[trigger] fds@[i])),
+            Err(e)=>match h.last().1 {
+                None=>false,
+                Some(None)=>e@=="invalid ownership descriptor"@,
+                Some(Some(fd))=>e@=="invalid or duplicate ownership descriptor"@ &&
+                    (fd<3 || exists|i:int| start<=i<end && (#[trigger] h[i]).1==Some(Some(fd))),
+            },
+        }
+    }),
+{
+    let mut seen=process_fds::descriptor_set();
+    let mut fds=Vec::<i32>::new();
+    let ghost start=source.history().len() as int;
+    assert(source.history().take(start) =~= source.history());
+    loop
+        invariant
+            forall|fd:i32| I::retry(Some(Some(fd))),
+            start==old(source).history().len(), source.history().take(start)==old(source).history(),
+            source.history().len()==start+fds.len(),
+            vstd::std_specs::btree::btree_set_inv(&seen),
+            forall|fd:i32| seen@.contains(fd) <==>
+                exists|i:int| start<=i<source.history().len() &&
+                    (#[trigger] source.history()[i]).1==Some(Some(fd)),
+            forall|i:int| 0<=i<fds.len() ==> source.history()[start+i].1==Some(Some(#[trigger] fds@[i])),
+            forall|i:int| start<=i<source.history().len() ==>
+                ((#[trigger] source.history()[i]).1 matches Some(Some(fd)) && fd>=3 &&
+                forall|j:int| start<=j<i ==> (#[trigger] source.history()[j]).1!=Some(Some(fd))),
+        decreases source.remaining(),
+    {
+        let ghost prior=source.history();
+        let item=source.attempt(());
+        assert(source.history().take(start) =~= prior.take(start));
+        assert(source.history().last().1==item);
+        let Some(parsed)=item else {return Ok(fds);};
+        let Some(fd)=parsed else {return Err("invalid ownership descriptor".to_string());};
+        let ghost before=seen@;
+        if !process_fds::insert_descriptor(&mut seen,fd) {
+            proof {
+                if fd>=3 {
+                    assert(before.contains(fd));
+                    let i=choose|i:int| start<=i<prior.len() && (#[trigger] prior[i]).1==Some(Some(fd));
+                    assert(source.history()[i].1==Some(Some(fd)));
+                }
+            }
+            return Err("invalid or duplicate ownership descriptor".to_string());
+        }
+        assert(!before.contains(fd));
+        fds.push(fd);
+        assert forall|n:i32| seen@.contains(n) <==>
+            exists|i:int| start<=i<source.history().len() &&
+                (#[trigger] source.history()[i]).1==Some(Some(n)) by {
+            if n==fd { assert(source.history()[prior.len() as int].1==Some(Some(n))); }
+            else if before.contains(n) {
+                let i=choose|i:int| start<=i<prior.len() && (#[trigger] prior[i]).1==Some(Some(n));
+                assert(source.history()[i].1==Some(Some(n)));
+            }
+        }
+    }
+}
+
 pub fn unbound_descriptors(bound: bool) -> (out: Result<(),String>)
     ensures out.is_ok() == !bound,
         out.is_err() ==> out->Err_0@ == "ownership descriptors already bound"@,
@@ -2428,6 +2502,14 @@ pub fn forward_carrier<C,S,T,F,R>(command: C, copies: Vec<S>, install: F, remove
         remove(command);
         None
     } else { Some(install(command,copies)) }
+}
+
+pub fn search_scopes<F:FnOnce()->Result<bool,String>>(inherited:Result<bool,String>, local:F)
+    -> (out:Result<bool,String>)
+    requires inherited==Ok(false) ==> local.requires(()),
+    ensures if inherited==Ok(false) {local.ensures((),out)} else {out==inherited},
+{
+    if inherited? { Ok(true) } else { local() }
 }
 
 pub fn carried_directory<F>(count: usize, inspect: F) -> (out: Result<bool,String>)
