@@ -431,6 +431,33 @@ fn pending_command_rejects_duplicates_and_invalid_keys_before_scanning() {
             .contains("invalid agent-pending option --host-root")
     );
     assert_eq!(run(&["--identity-env"]).exit_code, 2);
+    for option in ["--tree-hint", "--incomplete-hint", "--hint"] {
+        let error = run(&[option, "first", option, "again", "--identity-env"]);
+        assert_eq!(error.exit_code, 2);
+        assert!(
+            error
+                .stderr
+                .contains(&format!("invalid agent-pending option {option}"))
+        );
+    }
+    let invalid_name = run(&["--identity-env", "PATH", "--identity-env", "BAD-NAME"]);
+    assert_eq!(invalid_name.exit_code, 2);
+    assert!(
+        invalid_name
+            .stderr
+            .contains("invalid identity environment name")
+    );
+    for (args, missing) in [
+        (vec!["agent-pending"], "missing --host-root"),
+        (
+            vec!["agent-pending", "--host-root", "."],
+            "missing --stale-key",
+        ),
+    ] {
+        let error = chrono_worktree::run(&args.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(error.exit_code, 2);
+        assert!(error.stderr.contains(missing));
+    }
     let invalid = chrono_worktree::run(
         &[
             "agent-pending",
@@ -559,7 +586,9 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         time::{Duration, Instant},
     };
     const ROOT: &str = "CHRONO_TEST_PENDING_CHECKOUT";
+    const TEMPLATE: &str = "CHRONO_TEST_PENDING_TEMPLATE";
     if let Some(root) = env::var_os(ROOT) {
+        let template = env::var(TEMPLATE).unwrap();
         let args = [
             "agent-pending",
             "--host-root",
@@ -573,7 +602,7 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
             "--hint",
             "Maintain the selected checkout.",
             "--tree-hint",
-            "cd {path} or select {name}.",
+            &template,
             "--incomplete-hint",
             "Inspect incomplete registrations.",
         ]
@@ -665,7 +694,7 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         )
         .unwrap();
     };
-    let view = |explicit: Option<&str>, session: Option<&str>| -> Value {
+    let render = |explicit: Option<&str>, session: Option<&str>, template: &str| -> Value {
         let mut child = Command::new(env::current_exe().unwrap());
         child
             .args([
@@ -675,6 +704,7 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
             ])
             .env_clear()
             .env(ROOT, &root)
+            .env(TEMPLATE, template)
             .env("TMPDIR", &base)
             .env("PATH", &bin)
             .env("HOME", &base)
@@ -699,6 +729,7 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         );
         serde_json::from_slice(&fs::read(&report).unwrap()).unwrap()
     };
+    let view = |explicit, session| render(explicit, session, "cd {path} or select {name}.");
     let meta = fs::metadata(&admin).unwrap();
     let record = admin.join("agent-state.json");
     let state = json!({"version":1,"registration":[meta.dev(),meta.ino()],"creator":"codex:creator","allocation":{"agent":"codex:claimant","branch":"refs/heads/topic"}});
@@ -804,6 +835,89 @@ fn pending_view_reads_existing_records_and_preserves_branch_attribution() {
         "malformed:CHRONO_TEST_PENDING_EXPLICIT"
     );
     assert_eq!(view(None, None)["identity_reason"], "identity_absent");
+    // Invalid markers stop the scan before any branch query or registration write.
+    for invalid in [
+        "no separator",
+        "other.topic.worktreestalehead\nx",
+        "branch.topic.bad\nx",
+    ] {
+        let mut script_rows = replies[..3].to_vec();
+        script_rows[2]["code"] = json!(0);
+        script_rows[2]["stdout"] =
+            json!(format!("branch.topic.worktreestalehead\nold\0{invalid}\0"));
+        fs::write(&script, serde_json::to_vec(&script_rows).unwrap()).unwrap();
+        let before = fs::read(&record).unwrap();
+        reject("invalid_stale_marker");
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+    let mut duplicate = replies.clone();
+    duplicate[2]["code"] = json!(0);
+    duplicate[2]["stdout"] = json!(format!(
+        "branch.topic.worktreestalehead\nold\0branch.topic.worktreestalehead\n{head}\0"
+    ));
+    fs::write(&script, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+    let released = view(None, Some("creator"));
+    assert_eq!(released["complete"], true);
+    assert_eq!(released["pending"], json!([]));
+    assert_eq!(advisory().lines().count(), 1);
+
+    // A row without a registration cannot hide either of its valid neighbours.
+    let plain = base.join("plain-2");
+    let second = common.join("worktrees/plain-2");
+    fs::create_dir(&plain).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(
+        plain.join(".git"),
+        format!("gitdir: {}\n", second.display()),
+    )
+    .unwrap();
+    fs::write(
+        second.join("gitdir"),
+        format!("{}\n", plain.join(".git").display()),
+    )
+    .unwrap();
+    let stamp = fs::metadata(&second).unwrap();
+    let mut next = state.clone();
+    next["registration"] = json!([stamp.dev(), stamp.ino()]);
+    next["allocation"] = Value::Null;
+    fs::write(
+        second.join("agent-state.json"),
+        serde_json::to_vec(&next).unwrap(),
+    )
+    .unwrap();
+    let mut multi = replies.clone();
+    multi[0]["stdout"] = json!(format!(
+        "{}worktree {}\0HEAD {head}\0detached\0\0worktree {}\0HEAD {head}\0branch refs/heads/plain\0\0",
+        replies[0]["stdout"].as_str().unwrap(),
+        base.join("missing").display(),
+        plain.display()
+    ));
+    for mut response in replies[3..].iter().cloned() {
+        response["cwd"] = json!(plain);
+        if response["args"][0] == "symbolic-ref" {
+            response["stdout"] = json!("refs/heads/plain");
+        }
+        multi.push(response);
+    }
+    fs::write(&script, serde_json::to_vec(&multi).unwrap()).unwrap();
+    let combined = render(None, Some("creator"), "{name}/{name} {{other} {");
+    assert_eq!(combined["complete"], false);
+    assert_eq!(combined["unknown"].as_array().unwrap().len(), 1);
+    assert_eq!(combined["pending"][0]["path"], json!(topic));
+    assert_eq!(combined["pending"][1]["path"], json!(plain));
+    let text = advisory();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 7, "{text}");
+    for (i, at) in [(0, 1), (1, 3)] {
+        assert_eq!(
+            lines[at],
+            format!("WORKTREE_AGENT_TREE {}", combined["pending"][i])
+        );
+    }
+    assert_eq!(lines[2], format!("  {quoted}/{quoted} {{{{other}} {{"));
+    assert_eq!(lines[4], "  plain-2/plain-2 {{other} {");
+    assert_eq!(lines[5], "  Inspect incomplete registrations.");
+    assert_eq!(lines[6], "  Maintain the selected checkout.");
     configure_git(&head, attached);
     assert_eq!(view(None, Some("creator"))["pending"], json!([]));
     configure_git("bad", attached);
