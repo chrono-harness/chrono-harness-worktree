@@ -118,6 +118,17 @@ fn main() {
             std::fs::write(marker, receipt.to_string()).unwrap();
             std::process::exit(37);
         }
+        Some("manager") => {
+            assert_eq!(args.next().as_deref(), Some("unload"));
+            let code: i32 = args.next().unwrap().parse().unwrap();
+            assert!(args.next().is_none());
+            assert_eq!(env::var("LC_ALL").unwrap(), "C");
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            assert_eq!(std::fs::read("owner").unwrap(), b"fixture");
+            println!("not the diagnostic");
+            eprintln!("manager diagnostic");
+            std::process::exit(code);
+        }
         Some("streams") => {
             let mut bytes = vec![];
             std::io::stdin().read_to_end(&mut bytes).unwrap();

@@ -264,8 +264,12 @@ mod native {
         scope_sha256: Option<String>,
     }
 
-    // verus-boundary 582e1e7248083e3122127b958d5b863fe774d912e5317d3e18a32db03c83c8d6 Construct native CommandSpec from the manager environment, run it and return its exit and stderr.
-    fn manager_call(root: &Path, program: &str, args: &[&str]) -> Result<(i32, String), String> {
+    // verus-boundary efc036fd2bf5b69dc66c84697c8550a101ffc94e0971e0432518fb157ef5edb1 Construct native CommandSpec from the manager environment, run it and return its exit and stderr.
+    pub fn manager_call(
+        root: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(i32, String), String> {
         let mut environment = [
             "PATH",
             "HOME",
@@ -287,8 +291,8 @@ mod native {
         Ok((result.exit_code, result.stderr))
     }
 
-    // verus-boundary 60ffe61eeb590825d46f76c11822d22753f16859172b27a7ac70de9ade01e85e Format the original manager diagnostic for service_process.
-    fn stop(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+    // verus-boundary beb7a07677dc58131ed6b87c95f86409419fbc5d84110333caedfdd9fae28ac9 Format the original manager diagnostic for service_process.
+    pub fn stop(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
         let (code, reason) = manager_call(root, program, args)?;
         super::service_process(code, (), |code| {
             format!("{program} exited {code}: {}", reason.trim())
@@ -473,6 +477,6 @@ mod native {
     }
 }
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-pub use native::enroll;
+pub use native::{enroll, manager_call, stop};
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{install, uninstall};

@@ -757,8 +757,8 @@ fn check_member(directory: &Path, member: &Member) -> Result<bool, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 52e793a733efbf47a3bddf16fe99429878cf23923164ea32b2334c7b8270f6f6 Initialize the requested JSON array on first use and append its native report row.
-fn note(report: &mut Value, field: &str, value: Value) {
+// verus-boundary 5853e93935b399840948e0468bce687aa493ba5c8fa91e052e18b2e609f35c1f Initialize the requested JSON array on first use and append its native report row.
+pub fn note(report: &mut Value, field: &str, value: Value) {
     if report[field].is_null() {
         report[field] = value!([]);
     }
@@ -906,8 +906,8 @@ impl Manager {
         )
     }
 
-    // verus-boundary 94cd0b89892c4eeb3b6bb01d2f63fa401652fb0b5ce34e1bde2bd27f7be8cfd6 Forward this manager's held namespace and admission leases to address recovery.
-    fn resume_address(
+    // verus-boundary a5e870e6883453783f1f96be25f3b4617fe2be8efdc5f6fe0d059276fffb5b7d Forward this manager's held namespace and admission leases to address recovery.
+    pub fn resume_address(
         &self,
         r: &mut Runner,
         directory: &Path,

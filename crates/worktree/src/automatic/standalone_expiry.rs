@@ -87,6 +87,19 @@ pub fn managed_result(address:bool,joined:bool) -> (ok:bool)
     address && joined
 }
 
+fn authenticated_result<T,E,F:FnOnce()->Result<T,E>>(same_digest:bool,decode:F)
+    -> (out:Result<Option<T>,E>)
+    requires decode.requires(()),
+    ensures if !same_digest { out==Ok(None) } else { match out {
+        Ok(Some(data)) => decode.ensures((),Ok(data)),
+        Err(e) => decode.ensures((),Err(e)),
+        Ok(None) => false,
+    } },
+{
+    if !same_digest { return Ok(None); }
+    Ok(Some(decode()?))
+}
+
 pub fn result_bytes<T,E>(read:Result<T,(bool,E)>) -> (out:Result<Option<T>,E>)
     ensures out == match read {
         Ok(bytes)=>Ok(Some(bytes)), Err((true,_))=>Ok(None), Err((false,e))=>Err(e),
@@ -223,23 +236,23 @@ fn recognized_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary de42b8677ea98565bf4e4d9426cf4323bc55329f050fbf888f9dcb15e0caac2b Decode required managed-process fields for binds_use_intent.
+// verus-boundary 9b2d79c2557718b6e3b10b32559658e9c1a3bc0aefd8e1a3d07860807964f420 Use managed_use_fields for the six inputs to binds_use_intent.
 fn use_binding(value: &Value) -> Option<crate::verified_lifecycle::ManagedUseBinding<'_>> {
     let process = &value["managed_process_original"];
-    Some(crate::verified_lifecycle::ManagedUseBinding {
-        schema: value["schema"].as_str()?,
-        checkout: value["path"].as_str()?,
-        operation: value["operation"].as_str()?,
-        report_path: value["report_path"].as_str()?,
-        process_path: process["path"].as_str()?,
-        joined: process["joined"].as_bool()?,
-    })
+    crate::verified_lifecycle::managed_use_fields(
+        value["schema"].as_str(),
+        value["path"].as_str(),
+        value["operation"].as_str(),
+        value["report_path"].as_str(),
+        process["path"].as_str(),
+        process["joined"].as_bool(),
+    )
 }
 
 /// A sidecar has the report's actual receipt, or its own identity-bound operation record.
 /// Undeclared foreign files in either business directory never enter the disposal set.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 62cc407356bcacfe664665b6f80bc3d68afd434597290438ad1375cfc6ff91a6 Bind inventory_binding, recognized_attachment, loaded_index, managed_result, result_bytes and binds_use_intent to exact paths, original bytes and receipts.
+// verus-boundary 472004087da999c66d6947bab544a44c13ea0ef27ca08644a37bdc5c2458274f Bind inventory_binding, recognized_attachment, loaded_index, managed_result, result_bytes, authenticated_result and binds_use_intent to exact paths, original bytes and receipts.
 pub fn related_file(
     root: &Path,
     report_path: &str,
@@ -311,10 +324,13 @@ pub fn related_file(
         else {
             return Ok(false);
         };
-        if result["sha256"] != crate::document::sha256(&bytes) {
+        let Some(original) =
+            authenticated_result(result["sha256"] == crate::document::sha256(&bytes), || {
+                crate::document::json(&bytes)
+            })?
+        else {
             return Ok(false);
-        }
-        let original = crate::document::json(&bytes)?;
+        };
         let (Some(intent), Some(completed)) = (use_binding(&value), use_binding(&original)) else {
             return Ok(false);
         };

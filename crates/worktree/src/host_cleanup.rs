@@ -1041,6 +1041,23 @@ pub fn age_retention(now:u64,stamp:u64,floor:u64,maximum:u64) -> (reason:Option<
     None
 }
 
+pub fn removal_age<C,H>(named:bool,clock:C,head:H,floor:u64,maximum:u64)
+    -> (out:Result<Option<&'static str>,String>)
+    where C:FnOnce()->Result<u64,String>, H:FnOnce()->Result<u64,String>,
+    requires clock.requires(()),head.requires(()),
+    ensures if named { out==Ok(None) } else { match out {
+        Err(e) => clock.ensures((),Err(e)) || (exists|now:u64| #[trigger] clock.ensures((),Ok(now)) && head.ensures((),Err(e))),
+        Ok(reason) => exists|now:u64,stamp:u64| clock.ensures((),Ok(now)) && head.ensures((),Ok(stamp)) &&
+            (if floor!=0 && now>stamp+floor && now<=stamp+maximum {
+                reason==Some("HEAD age below configured host removal threshold")
+            } else if now<=stamp+floor || now<=stamp+maximum { reason==Some("HEAD age below removal threshold") }
+            else { reason.is_none() }),
+    } },
+{
+    if named { return Ok(None); }
+    Ok(age_retention(clock()?,head()?,floor,maximum))
+}
+
 pub fn observation_limit(limit:usize) -> (out:Result<usize,String>)
     ensures if 0<limit<=67108864 { out==Ok(limit) }
         else { out.is_err() && out->Err_0@=="invalid Git index observation limit"@ },
@@ -1158,6 +1175,34 @@ pub fn preserve_history<'a,S,V,Q,R>(initial:S, tips:&[&'a str], head:&'a str,
         i += 1;
     }
     Ok(s)
+}
+
+pub fn intent_directories<T,E,F:FnOnce()->Result<T,E>>(checkout:Result<T,E>,admin:F)
+    -> (out:Result<(T,T),E>)
+    requires admin.requires(()),
+    ensures match checkout {
+        Err(e) => out == Err::<(T,T),E>(e),
+        Ok(a) => match out {
+            Err(e) => admin.ensures((),Err(e)),
+            Ok((first,second)) => first==a && admin.ensures((),Ok(second)),
+        },
+    },
+{
+    Ok((checkout?,admin()?))
+}
+
+pub fn persist_intent<T,E,S,P>(written:Result<T,E>,sync:S,publish:P) -> (out:Result<(),E>)
+    where S:FnOnce(&T)->Result<(),E>, P:FnOnce(T)->Result<(),E>,
+    requires forall|t:&T| sync.requires((t,)), forall|t:T| publish.requires((t,)),
+    ensures match written {
+        Err(e) => out == Err::<(),E>(e),
+        Ok(file) => (out.is_err() && sync.ensures((&file,),out)) ||
+            (sync.ensures((&file,),Ok(())) && publish.ensures((file,),out)),
+    },
+{
+    let file = written?;
+    sync(&file)?;
+    publish(file)
 }
 
 /// Do not even attempt native removal unless persistence returned success.
@@ -1525,9 +1570,9 @@ pub use native::select_exact;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use native::{
-    Decision, consume_request, explicit_item, guarded_disposal, legacy_delete, legacy_due,
-    maintenance_output, manifest_dispatch, manifest_input, manifest_root, registered_entry,
-    removal_confirmed, remove_entry, repair_pointer, settle_requests,
+    Decision, RemovalIntent, consume_request, explicit_item, guarded_disposal, legacy_delete,
+    legacy_due, maintenance_output, manifest_dispatch, manifest_input, manifest_root, now_seconds,
+    registered_entry, removal_confirmed, remove_entry, repair_pointer, settle_requests,
 };
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{
@@ -2275,8 +2320,8 @@ mod native {
         }
     }
 
-    // verus-boundary b04453c7a38595afcdd360af6429c22fda25ebc37488187fdfc6ef9b6f9c0259 Read the system clock and convert elapsed Unix time to whole seconds.
-    fn now_seconds() -> Result<u64, String> {
+    // verus-boundary 3ee00efd052f75536fc2efd0189c4bef68c45d6d3662eff3017cc9b33669b441 Read the system clock and convert elapsed Unix time to whole seconds.
+    pub fn now_seconds() -> Result<u64, String> {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -2478,7 +2523,7 @@ mod native {
         )
     }
 
-    // verus-boundary e36201a0e9a5603dcfbe0922aaf36473a7b218cb02bca8ad07049a61a07d39d0 Bind Git, leases and journal I/O to removal_route, unfinished, age_retention, source_status, preview_or_store, preserve_history, unchanged_source, removal_gate, recorded_removal and confirm_removal.
+    // verus-boundary cc12da8bb3555d8c65c6953e381b59807f95e87c5daa1ff81c1afca994570053 Bind Git, leases and journal I/O to removal_route, unfinished, removal_age, source_status, preview_or_store, preserve_history, unchanged_source, removal_gate, recorded_removal and confirm_removal.
     fn remove(
         r: &mut Runner,
         root: &Path,
@@ -2557,17 +2602,18 @@ mod native {
                 "unfinished operation: {ALLOCATION_PENDING}"
             )));
         }
-        let age_reason = if named {
-            None
-        } else {
-            let now = now_seconds()?;
-            let timestamp = r
-                .text(path, &["show", "-s", "--format=%ct", &id.head])?
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| e.to_string())?;
-            super::age_retention(now, timestamp, age_floor, policy.maximum_age_seconds)
-        };
+        let age_reason = super::removal_age(
+            named,
+            now_seconds,
+            || {
+                r.text(path, &["show", "-s", "--format=%ct", &id.head])?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())
+            },
+            age_floor,
+            policy.maximum_age_seconds,
+        )?;
         if let Some(reason) = age_reason {
             return Ok(Outcome::Retained(reason.into()));
         }
@@ -2726,7 +2772,7 @@ mod native {
 
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct RemovalIntent {
+    pub struct RemovalIntent {
         path: PathBuf,
         head: String,
         retained_head: String,
@@ -2742,32 +2788,40 @@ mod native {
     }
 
     impl RemovalIntent {
-        // verus-boundary c64a92688044a2cc0dc34775f6f50488676b1f1e392260394cfbf00723252001 Copy native removal intent fields with both directory_identity observations.
-        fn new(
+        // verus-boundary cc9cd1277d9d4cab779d7643c944b7d70d794f3c3881c11be745fa9ec9c8b8aa Copy native removal intent fields with intent_directories and both directory_identity observations.
+        pub fn new(
             path: &Path,
             metadata: &Path,
             head: &str,
             retained_head: &str,
             ignored_ref: Option<&str>,
         ) -> Result<Self, String> {
+            let (checkout_identity, registration_identity) =
+                super::intent_directories(directory_identity(path), || {
+                    directory_identity(metadata)
+                })?;
             Ok(Self {
                 path: path.to_owned(),
                 head: head.to_owned(),
                 retained_head: retained_head.to_owned(),
                 ignored_ref: ignored_ref.map(str::to_owned),
-                checkout_identity: directory_identity(path)?,
-                registration_identity: directory_identity(metadata)?,
+                checkout_identity,
+                registration_identity,
             })
         }
 
-        // verus-boundary aa0239ef3d01e851401caa14ce9367272045cc5da49acc560da2b9df1e0e6981 Serialize, sync and persist the intent via a temporary file beside its target.
-        fn save(&self, metadata: &Path) -> Result<(), String> {
+        // verus-boundary da518adf543c96c7adc4e66fc44822c6b4bb0c2c960440eeef8004925bc3053e Bind persist_intent to serialization, sync and publication via a temporary file beside its target.
+        pub fn save(&self, metadata: &Path) -> Result<(), String> {
             let path = crate::document::no_symlink_parents(metadata, INTENT)?;
             let mut file = tempfile::NamedTempFile::new_in(metadata).map_err(|e| e.to_string())?;
-            serde_json::to_writer(file.as_file_mut(), self).map_err(|e| e.to_string())?;
-            file.as_file().sync_all().map_err(|e| e.to_string())?;
-            file.persist(path).map_err(|e| e.to_string())?;
-            Ok(())
+            let written = serde_json::to_writer(file.as_file_mut(), self)
+                .map(|()| file)
+                .map_err(|e| e.to_string());
+            super::persist_intent(
+                written,
+                |file| file.as_file().sync_all().map_err(|e| e.to_string()),
+                |file| file.persist(path).map(drop).map_err(|e| e.to_string()),
+            )
         }
     }
 

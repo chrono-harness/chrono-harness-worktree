@@ -331,8 +331,8 @@ pub(crate) struct Scope<'a> {
     pub expected: &'a Expected,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1829ee93c920b9a52e3bed729f4c627111fc88ff957cc82a8ceccea4b8d0a50e Use the platform path UTF-8 conversion and keep the original Git argument error.
-fn text(path: &Path) -> Result<&str, String> {
+// verus-boundary fb8a240a9b9e0c7e97148672757482dcf0d2106eea8c26929dd88833a44aac55 Use the platform path UTF-8 conversion and keep the original Git argument error.
+pub fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "rebind path is not UTF-8".into())
 }

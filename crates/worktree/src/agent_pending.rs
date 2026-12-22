@@ -544,6 +544,9 @@ pub fn replace_allocation(identified: bool, matching_branch: bool) -> (replace: 
 
 }
 
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub use native::{read_at, stamp};
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{record_allocation, run};
 
@@ -733,8 +736,8 @@ mod native {
         )
     }
 
-    // verus-boundary ecf36e3b642cee09ac4d848806a2f25803af4d1b0c5c5c45bc30b0a1a3093a32 Use optional_record to distinguish missing entries from open errors on a no-follow directory descriptor.
-    fn read_at(dir: &File, name: &str) -> Result<Option<String>, Error> {
+    // verus-boundary 77f13b77ffd71c76466b105995a1aa947d152efb196ca8d824ac41db81205f78 Use optional_record to distinguish missing entries from open errors on a no-follow directory descriptor.
+    pub fn read_at(dir: &File, name: &str) -> Result<Option<String>, Error> {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let opened =
             openat(dir, name, flags, Mode::empty()).map_err(|e| (e == rustix::io::Errno::NOENT, e));
@@ -750,8 +753,8 @@ mod native {
         stamp: [u64; 2],
     }
 
-    // verus-boundary ffdeb1abf24abb426281895f70130175cdf232f111189ba77913b76dafd5c308 Project the device and inode of the native metadata into the registration identity.
-    fn stamp(meta: &fs::Metadata) -> [u64; 2] {
+    // verus-boundary 1bd2c40f3347e2e552acd822e36246294cb3389f6473dd9a726f7f4bb339e431 Project the device and inode of the native metadata into the registration identity.
+    pub fn stamp(meta: &fs::Metadata) -> [u64; 2] {
         [meta.dev(), meta.ino()]
     }
 
