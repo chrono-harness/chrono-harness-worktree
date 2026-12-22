@@ -221,6 +221,25 @@ pub(crate) fn context_originals<'a>(
     [context, origin, birth]
 }
 
+/// An absent optional path consumes its slot without reading or appending.
+fn append_original<'a,T,F>(mut rows:Vec<T>, path:Option<&'a str>, read:F)
+    -> (out:Result<Vec<T>,String>)
+    where F:FnOnce(&'a str)->Result<T,String>,
+    requires rows.len()<usize::MAX, forall|p:&'a str| read.requires((p,)),
+    ensures match path {
+        None=>out==Ok(rows),
+        Some(p)=>match out {
+            Err(e)=>read.ensures((p,),Err(e)),
+            Ok(next)=>exists|row:T| #[trigger] read.ensures((p,),Ok(row)) && next@==rows@.push(row),
+        },
+    },
+{
+    if let Some(p)=path {
+        rows.push(read(p)?);
+    }
+    Ok(rows)
+}
+
 pub fn accepts_input_entry(expected: &str, observed: &str, regular: bool) -> (valid: bool)
     ensures valid == (regular && expected@ == observed@),
 {
@@ -570,7 +589,21 @@ pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8], replace: bool) -> R
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 993b224cbedb824da4641c912aaebbe8c5008de7bb25873d3f4f9a8601f72d14 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Native code owns JSON, locks and artifact paths.
+// verus-boundary 949f93335145b79a5f704653ac219a80cc9a1ec672fc96d15ffe4ee50079880d Read the mandatory report then replay context_originals through append_original with the native artifact reader.
+pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::Original>, String> {
+    let first = prepared::original(root, report["report_path"].as_str().ok_or("report path")?)?;
+    let paths = context_originals(
+        report["check_context"]["path"].as_str(),
+        report["origin"]["path"].as_str(),
+        report["origin"]["birth_report"].as_str(),
+    );
+    crate::verified_lifecycle::replay_entries(vec![first], paths.len(), |rows, i| {
+        append_original(rows, paths[i], |path| prepared::original(root, path))
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2ad6f0705251371710556f0e47db400400bab24cc49f72b4f40bf37208f8f536 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Native code owns JSON, locks and artifact paths.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -889,20 +922,7 @@ fn produce(
     if !facts::identity_text(report["status"].as_str(), "prepared") {
         return Err(serde_json::to_string(&report).map_err(|e| e.to_string())?);
     }
-    let mut originals = vec![prepared::original(
-        &req.host_root,
-        report["report_path"].as_str().ok_or("report path")?,
-    )?];
-    for path in context_originals(
-        report["check_context"]["path"].as_str(),
-        report["origin"]["path"].as_str(),
-        report["origin"]["birth_report"].as_str(),
-    )
-    .into_iter()
-    .flatten()
-    {
-        originals.push(prepared::original(&req.host_root, path)?);
-    }
+    let originals = prepared_originals(&req.host_root, &report)?;
     let mut evidence = json!({"report_path":report["report_path"],"report_sha256":file_identity(&no_symlink_parents(&req.host_root,report["report_path"].as_str().ok_or("report path")?)?)?.0,"origin":report["origin"],"remote":report["remote"],"target_ref":report["target_ref"]});
     if let Some(observation) = report.get("current_observation") {
         evidence["current_observation"] = observation.clone();

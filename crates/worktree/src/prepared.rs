@@ -80,7 +80,7 @@ pub(crate) struct Context {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Original {
+pub struct Original {
     pub(crate) path: String,
     pub(crate) sha256: String,
 }
@@ -211,15 +211,15 @@ impl InputRequest {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Action {
-    pub(crate) operation: String,
+pub struct Action {
+    pub operation: String,
     #[serde(rename = "tool")]
     _tool: String,
-    pub(crate) argv: Vec<String>,
+    pub argv: Vec<String>,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 92e99a67aea1889845707180ad1f41b1e03a9540b2a51a20e4514ef3bb4ee8d8 Serialize the participation mode and forward the configured limits and environment to query.
-pub(crate) fn participation(
+// verus-boundary 6962050fb84f0f1f4430915c13e1e9762c638ac7d6f216237ab264d950bb4a8e Serialize the participation mode and forward the configured limits and environment to query.
+pub fn participation(
     root: &Path,
     config: &Value,
     cmd: &crate::process::CommandSpec,

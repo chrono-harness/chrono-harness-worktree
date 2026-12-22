@@ -146,13 +146,13 @@ pub(crate) fn published_exit<E>(code: u8, stdout: Result<(), E>, stderr: Result<
 }
 
 #[cfg(not(verus_keep_ghost))]
-use chrono_worktree::CliOutput;
+use chrono_worktree::{CliOutput, diagnostic_line as line, verified_lifecycle::close_diagnostic};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{
     ffi::OsString,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader},
     os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitCode, Stdio},
@@ -160,23 +160,15 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3304346a99ddbaecec0de4f5747f13fd1c5425c01100f6e8086be48f0ed3adca Encode one native JSON value, append its newline and flush the diagnostic pipe, propagating each writer failure.
-fn line(writer: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-#[cfg(not(verus_keep_ghost))]
 struct Diagnostics {
     child: Child,
     writer: Option<ChildStdin>,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Drop for Diagnostics {
-    // verus-boundary 40e04099881ea36972d2157c015e42f8235cb814d17d3498a4c9bf2523ea84d1 Release the native child stdin handle before waiting for the diagnostic child on every drop path.
+    // verus-boundary d6ee8c388420a1e8a44d688bb34685ead9affe98b0dd6bbbf1c896c0a152c596 Supply the remaining child stdin and native wait to close_diagnostic on drop.
     fn drop(&mut self) {
-        self.writer.take();
-        let _ = self.child.wait();
+        let _ = close_diagnostic(&mut self.writer, &mut self.child, Child::wait);
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -230,11 +222,10 @@ impl Diagnostics {
         self.writer = Some(writer);
         session_result(written, code)
     }
-    // verus-boundary 63c19ad946583e49ceaec4e024abac024f166577007cf87612031d991f18c82f Send the native exit message, close stdin and wait before reconciling the observed child status with diagnostic_exit.
+    // verus-boundary 19b2c98ab0cbe03e09a9c5cf6d286b7138dde866ba7867b608a0fa9e6eca7129 Send the native exit message, close stdin and wait before reconciling the observed child status with diagnostic_exit.
     fn finish(mut self, code: u8) -> io::Result<u8> {
         line(self.writer.as_mut().unwrap(), &json!({"exit_code":code}))?;
-        self.writer.take();
-        let status = self.child.wait()?;
+        let status = close_diagnostic(&mut self.writer, &mut self.child, Child::wait)?;
         diagnostic_exit(code, status.code(), || {
             io::Error::other(format!(
                 "cli-events-v1 returned {status} after worktree exit {code}"
