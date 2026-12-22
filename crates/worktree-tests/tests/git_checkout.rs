@@ -6199,6 +6199,11 @@ fn local_admission_and_prepared_original_fallback_are_fail_closed() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
+    if run_lease_test_in_child(
+        "fixed_registration_uses_the_selected_documents_and_the_effective_filemap",
+    ) {
+        return;
+    }
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
@@ -6947,23 +6952,25 @@ fn observe_fixed_registration(
         [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
         before
     );
-    let released = |expected: bool| -> Result<(), String> {
+    let released = |phase: &str, expected: bool| -> Result<(), String> {
         for path in [
             directory.join("deployment.lease"),
             primary.join("metadata.lease"),
         ] {
             assert_eq!(
                 Lease::acquire(&path, None, false, true, None)?.is_some(),
-                expected
+                expected,
+                "{phase} file lease at {path:?}"
             );
         }
         assert_eq!(
             DirectoryLease::acquire(&primary, true, None)?.is_some(),
-            expected
+            expected,
+            "{phase} directory lease at {primary:?}"
         );
         Ok(())
     };
-    released(false)?;
+    released("original manager", false)?;
     let mut sample = lifecycle_row();
     sample["path"] = json!(target);
     sample["attachment"]["metadata"] = json!(root.join(".git"));
@@ -6971,7 +6978,7 @@ fn observe_fixed_registration(
     let entry = |v: &Value| serde_json::from_value::<policy::LifecycleEntry>(v.clone()).unwrap();
     assert_eq!(manager.age_eligible(&entry(&sample), true), Ok(false));
     let mut fixed = manager.into_inputs();
-    released(true)?;
+    released("after original manager handoff", true)?;
     assert!(Arc::ptr_eq(&fixed.registrations, &registrations));
     assert_eq!(fixed.registry_digest, digest);
     assert_eq!(fixed.config_bytes, b"source");
@@ -6989,7 +6996,7 @@ fn observe_fixed_registration(
         false,
         false,
     )?;
-    released(false)?;
+    released("reopened manager", false)?;
     let age = |row: &Value| reopened.age_eligible(&entry(row), false);
     let marker = root.join(".git/MERGE_HEAD");
     let lock = root.join(".git/index.lock");
@@ -7024,7 +7031,7 @@ fn observe_fixed_registration(
         &reopened.into_inputs().registrations,
         &registrations
     ));
-    released(true)?;
+    released("after reopened manager handoff", true)?;
     assert_eq!(
         [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
         before
@@ -8163,8 +8170,7 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
 #[cfg(not(verus_keep_ghost))]
 fn run_lease_test_in_child(name: &str) -> bool {
     use std::{env, process::Command};
-    // Another test can fork while a lock is held. Keep the last-close
-    // assertions in a process that never spawns a child while holding a lock.
+    // Isolate last-close assertions from concurrent forks by unrelated tests.
     if env::var("CHRONO_LEASE_TEST").as_deref() == Ok(name) {
         return false;
     }
