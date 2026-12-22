@@ -1,4 +1,8 @@
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::{replay_entries, visited_prefix};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::replay_entries;
 use vstd::prelude::*;
 
 verus! {
@@ -39,7 +43,7 @@ pub(crate) fn single_value<T,E,F>(parsed:Result<T,E>, end:F) -> (out:Result<T,E>
     Ok(value)
 }
 
-pub(crate) fn bound_file<T,F,N,C>(regular:bool, device:u64, inode:u64, open:F, invalid:N, changed:C)
+pub fn bound_file<T,F,N,C>(regular:bool, device:u64, inode:u64, open:F, invalid:N, changed:C)
     -> (out:Result<T,String>)
     where F:FnOnce()->Result<(T,bool,u64,u64),String>, N:FnOnce()->String, C:FnOnce()->String,
     requires regular ==> open.requires(()), !regular ==> invalid.requires(()), regular ==> changed.requires(()),
@@ -169,6 +173,59 @@ pub fn checked_component<F>(read:Result<bool,(bool,String)>,rejected:F)
         Err((false,e))=>Err(e),
         _=>Ok(()),
     }
+}
+
+/// Both physical checkout resolution and literal Git pointers use the same
+/// component order, with different root, parent and name operations.
+pub(crate) enum PathPart { Root, Here, Parent, Name, Prefix }
+
+pub(crate) fn component_step<S,E,R,P,N,X>(state:S, part:PathPart,
+    root:R, parent:P, name:N, prefix:X) -> (out:Result<S,E>)
+    where R:FnOnce(S)->Result<S,E>, P:FnOnce(S)->Result<S,E>,
+        N:FnOnce(S)->Result<S,E>, X:FnOnce(S)->Result<S,E>,
+    requires part is Root ==> root.requires((state,)),
+        part is Parent ==> parent.requires((state,)),
+        part is Name ==> name.requires((state,)),
+        part is Prefix ==> prefix.requires((state,)),
+    ensures match part {
+        PathPart::Root => root.ensures((state,),out),
+        PathPart::Here => out == Ok::<S,E>(state),
+        PathPart::Parent => parent.ensures((state,),out),
+        PathPart::Name => name.ensures((state,),out),
+        PathPart::Prefix => prefix.ensures((state,),out),
+    },
+{
+    match part {
+        PathPart::Root => root(state),
+        PathPart::Here => Ok(state),
+        PathPart::Parent => parent(state),
+        PathPart::Name => name(state),
+        PathPart::Prefix => prefix(state),
+    }
+}
+
+/// An existing path needs no component scan. On fallback each observation
+/// receives the preceding path and remaining iterator, stopping on first error.
+pub(crate) fn resolve_components<T,I,E,C,F>(canonical:Option<T>, start:T, parts:I, count:C, visit:F)
+    -> (out:Result<T,E>)
+    where C:FnOnce(&I)->usize, F:Fn((T,I),usize)->Result<(T,I),E>,
+    requires count.requires((&parts,)), forall|s:(T,I),i:usize| visit.requires((s,i)),
+    ensures match canonical {
+        Some(path) => out == Ok::<T,E>(path),
+        None => exists|n:usize| #[trigger] count.ensures((&parts,),n) && match out {
+            Ok(path) => exists|states:Seq<(T,I)>|
+                #[trigger] visited_prefix((start,parts),visit,states,n) && states[n as int].0 == path,
+            Err(e) => exists|states:Seq<(T,I)>,i:usize| i < n &&
+                #[trigger] visited_prefix((start,parts),visit,states,i) &&
+                visit.ensures((states[i as int],i),Err(e)),
+        },
+    },
+{
+    if let Some(path) = canonical { return Ok(path); }
+    let n = count(&parts);
+    assert(count.ensures((&parts,),n));
+    let (path,_) = replay_entries((start,parts),n,visit)?;
+    Ok(path)
 }
 
 pub fn path_segment<T,E,L,F,B>(current:T,resolved:Result<T,(bool,E)>,depth:usize,
@@ -304,47 +361,64 @@ pub fn physical_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fb441f9d1fe8ec1b097befbad5ddc4e462827fab695fc4aa9566ba9e5b44fc87 Bind platform path components, canonicalization and symbolic link reads to path_segment and its bounded depth checks.
-fn resolve_from(mut current: PathBuf, path: &Path, depth: usize) -> io::Result<PathBuf> {
-    if let Ok(physical) = current.join(path).canonicalize() {
-        return Ok(physical);
+// verus-boundary 1caf9b9d8967f04175fbd276582f2c1dcab625af99039666a85bfc37fdef7d07 Translate each native std::path::Component into its corresponding PathPart without consuming or changing its bytes.
+pub(crate) fn path_part(item: Component<'_>) -> PathPart {
+    match item {
+        Component::RootDir => PathPart::Root,
+        Component::CurDir => PathPart::Here,
+        Component::ParentDir => PathPart::Parent,
+        Component::Normal(_) => PathPart::Name,
+        Component::Prefix(_) => PathPart::Prefix,
     }
-    for item in path.components() {
-        use std::path::Component::*;
-        match item {
-            RootDir => current = PathBuf::from("/"),
-            CurDir => (),
-            ParentDir => {
-                current.pop();
-            }
-            Normal(part) => {
-                current.push(part);
-                let resolved = current.canonicalize().map_err(|e| {
-                    (
-                        matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ),
-                        e,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary fd6142a7266644b604abadf464ac8da3ba4c9ccd773dc7e2d0dcff2c83ee47b9 Bind canonicalization and native components to resolve_components and component_step. Supply path_segment with OS errors, symlink observations and recursive reads at the granted depth.
+fn resolve_from(current: PathBuf, path: &Path, depth: usize) -> io::Result<PathBuf> {
+    resolve_components(
+        current.join(path).canonicalize().ok(),
+        current,
+        path.components(),
+        |parts| parts.clone().count(),
+        |(current, mut parts), _| {
+            let item = parts.next().expect("fixed component count");
+            let next = component_step(
+                current,
+                path_part(item),
+                |_| Ok(PathBuf::from("/")),
+                |mut path| {
+                    path.pop();
+                    Ok(path)
+                },
+                |mut path| {
+                    path.push(item.as_os_str());
+                    let resolved = path.canonicalize().map_err(|e| {
+                        (
+                            matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ),
+                            e,
+                        )
+                    });
+                    path_segment(
+                        path,
+                        resolved,
+                        depth,
+                        |p| p.is_symlink(),
+                        |mut link, next| {
+                            let target = fs::read_link(&link)?;
+                            link.pop();
+                            resolve_from(link, &target, next)
+                        },
+                        || io::Error::other("too many symbolic links"),
                     )
-                });
-                current = path_segment(
-                    current,
-                    resolved,
-                    depth,
-                    |p| p.is_symlink(),
-                    |mut link, next| {
-                        let target = fs::read_link(&link)?;
-                        link.pop();
-                        resolve_from(link, &target, next)
-                    },
-                    || io::Error::other("too many symbolic links"),
-                )?;
-            }
-            Prefix(_) => return Err(io::Error::other("unsupported path prefix")),
-        }
-    }
-    Ok(current)
+                },
+                |_| Err(io::Error::other("unsupported path prefix")),
+            )?;
+            Ok((next, parts))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

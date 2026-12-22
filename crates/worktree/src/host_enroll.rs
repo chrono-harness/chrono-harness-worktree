@@ -629,8 +629,8 @@ fn path_text(path: &Path) -> Result<&str, String> {
 
 // The service reads the primary checkout's committed profile, including when installed from a linked checkout.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16c0e0d4f69a2a4054a0f878ac50ebe04635efde43769550c149cfcd00619ce3 Install the committed snapshot with chrono-distribution and supply receipt fields and digest validation to release_fields.
-fn released_worker(
+// verus-boundary 69afca8c3bb607b13225a105c09d85f7a8f9fd20119cf463e690acbd61a57fd4 Install the committed snapshot with chrono-distribution and supply receipt fields and digest validation to release_fields.
+pub fn released_worker(
     snapshot: &Path,
     runtime: &Path,
     config: &[u8],
