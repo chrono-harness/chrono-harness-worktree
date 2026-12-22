@@ -426,12 +426,20 @@ pub fn unbound_link(reverse:Option<bool>) -> (unknown:bool)
 {
     reverse != Some(true)
 }
+
+pub fn observed_identity<E,F:FnOnce()->E>(matches:Option<bool>, changed:F) -> (out:Result<(),E>)
+    requires changed.requires(()),
+    ensures if matches == Some(true) { out == Ok::<(),E>(()) }
+        else { out.is_err() && changed.ensures((),out->Err_0) },
+{
+    if matches == Some(true) { Ok(()) } else { Err(changed()) }
+}
 }
 
-#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-pub use native::exercise_scope;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+pub use native::{Owner, Scan, exercise_scope};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
@@ -459,7 +467,7 @@ mod native {
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Owner {
+    pub struct Owner {
         root: PathBuf,
         root_id: String,
         common_id: String,
@@ -618,7 +626,7 @@ mod native {
     }
 
     #[derive(Default)]
-    pub(crate) struct Scan {
+    pub struct Scan {
         seen: BTreeSet<(u64, u64)>,
         requested: BTreeSet<PathBuf>,
         roots: BTreeSet<PathBuf>,
@@ -679,7 +687,7 @@ mod native {
         Ok((m.dev(), m.ino()))
     }
     impl Scan {
-        // verus-boundary 9f687fd9673aa31b127210af01c4ff4c731b5df5bff225b13952153cc1c86c81 Bind address_admission and absent_address to JSON and physical path identity.
+        // verus-boundary 586deb58703a1ea8cd7d21a42d04bbf31e1dcc6fae448d853c42b31c104590b6 Bind address_admission, absent_address and observed_identity to JSON and physical path identity.
         pub(crate) fn admit(&self, root: &Path, path: &Path) -> Result<(), String> {
             let row = self.rows.get(path);
             match address_admission(
@@ -703,11 +711,9 @@ mod native {
                 }
                 Admission::Verify => {
                     let current = crate::automatic::directory_id(path)?;
-                    if row.is_some_and(|r| r["id"] == current) {
-                        Ok(())
-                    } else {
-                        Err(format!("unverified attachment: {}", path.display()))
-                    }
+                    observed_identity(row.map(|r| r["id"] == current), || {
+                        format!("unverified attachment: {}", path.display())
+                    })
                 }
                 Admission::Unverified => Err(format!("unverified attachment: {}", path.display())),
             }

@@ -339,6 +339,97 @@ fn overlapping_roots_partition_paths_and_preserve_replaced_entries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn maintenance_round_uses_the_frozen_scope_or_the_explicit_disk_input() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let config = ".chrono-harness/worktree.json";
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(config), b"{}").unwrap();
+    let owner: policy::ScopeOwner = serde_json::from_value(json!({
+        "root":root,"root_id":"1","common_id":"2","config_sha256":"frozen","cleanup_sha256":"policy"
+    }))
+    .unwrap();
+    let disk = policy::maintain(&root, config, "explicit", Some("reader")).unwrap_err();
+    assert!(disk.contains("missing field"), "{disk}");
+    let frozen = policy::scoped_round(
+        &root,
+        config,
+        b"[]".to_vec(),
+        &owner,
+        &policy::ScopeScan::default(),
+    )
+    .unwrap_err();
+    assert_ne!(frozen, disk);
+    fs::write(root.join(config), b"[]").unwrap();
+    assert_eq!(
+        policy::maintain(&root, config, "explicit", None).unwrap_err(),
+        frozen
+    );
+    assert!(!root.join(".chrono-harness/state").exists());
+    let raw = vec![0, 0xff];
+    assert_eq!(
+        policy::round_configuration(Some(&raw), |bytes| Ok::<_, ()>(bytes.clone()), || panic!()),
+        Ok(raw.clone())
+    );
+    assert_eq!(
+        policy::round_configuration(None, |_| panic!(), || Err::<(), _>("disk")),
+        Err("disk")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scope_requires_physical_roots_and_retains_each_failed_address() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("scope");
+    let observe = |path: &Path| {
+        fs::write(
+            &file,
+            json!({"schema":"chrono-worktree-scope/v1","roots":[path],"owners":[]}).to_string(),
+        )
+        .unwrap();
+        chrono_worktree::exercise_scope(&file, None, &root, |_, _| panic!())
+    };
+    for path in [Path::new("relative"), Path::new("/"), &root.join("..")] {
+        assert_eq!(
+            observe(path).unwrap_err(),
+            "invalid maintenance scope or root"
+        );
+    }
+    let physical = root.join("physical");
+    fs::create_dir(&physical).unwrap();
+    let item = physical.join("evidence");
+    fs::write(&item, b"protected").unwrap();
+    let alias = root.join("alias");
+    symlink(&physical, &alias).unwrap();
+    for path in [&alias, &item, &root.join("missing")] {
+        let report = observe(path).unwrap();
+        assert_eq!(report["complete"], false);
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["path"], json!(path));
+        assert_eq!(errors[0]["action"], "preserved");
+        assert!(!errors[0]["error"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(fs::read(&item).unwrap(), b"protected");
+    assert_eq!(fs::read_link(&alias).unwrap(), physical);
+    for identity in [None, Some(false)] {
+        assert_eq!(
+            policy::observed_identity(identity, || "changed"),
+            Err("changed")
+        );
+    }
+    assert_eq!(
+        policy::observed_identity(Some(true), || panic!()),
+        Ok::<_, String>(())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_round_observes_foreign_and_missing_trees_without_running_them() {
     use std::{
         fs,
@@ -948,6 +1039,42 @@ fn process_binding_and_completion_preserve_the_first_failure() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn maintenance_probe_resets_even_when_the_observed_operation_unwinds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("scope");
+    std::fs::write(
+        &file,
+        json!({"schema":"chrono-worktree-scope/v1","roots":[root],"owners":[]}).to_string(),
+    )
+    .unwrap();
+    let run = || chrono_worktree::exercise_scope(&file, None, &root, |_, _| panic!()).unwrap();
+    let observed = std::panic::catch_unwind(|| {
+        chrono_worktree::with_maintenance_observer(
+            |kind, _| {
+                if kind == "scope-entry" {
+                    std::panic::panic_any(71u32);
+                }
+            },
+            run,
+        )
+    });
+    assert_eq!(observed.unwrap_err().downcast_ref::<u32>(), Some(&71));
+    assert_eq!(run()["complete"], true);
+    let expected = file.clone();
+    let second = chrono_worktree::with_maintenance_observer(
+        move |kind, path| {
+            assert_eq!(kind, "scope-entry");
+            assert_eq!(path, expected);
+        },
+        run,
+    );
+    assert_eq!(second["complete"], true);
+    assert_eq!(run()["complete"], true);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn socket_batches_events_and_retains_new_events_after_owner_failure() {
     use std::os::unix::net::UnixDatagram;
     let (executor, sender) = UnixDatagram::pair().unwrap();
@@ -971,6 +1098,13 @@ fn socket_batches_events_and_retains_new_events_after_owner_failure() {
     })
     .unwrap();
     assert_eq!(rounds, 3);
+    sender.send(b"").unwrap();
+    chrono_worktree::serve_maintenance_socket(&executor, || {
+        rounds += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rounds, 4);
 }
 
 #[test]
@@ -1003,11 +1137,13 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
     let (arrived, before_lease) = mpsc::channel();
     let (resume, finish) = mpsc::channel();
     let worker_root = root.clone();
+    let worker_lease = state.join("owner/maintenance.lease");
     let inherited = service();
     let worker = thread::spawn(move || {
         chrono_worktree::with_maintenance_observer(
-            move |kind, _| {
+            move |kind, path| {
                 if kind == "service-before-lease" {
+                    assert_eq!(path, worker_lease);
                     let contender = fs::File::open("/").unwrap();
                     let excluded =
                         matches!(contender.try_lock(), Err(fs::TryLockError::WouldBlock));
@@ -1078,6 +1214,25 @@ fn activated_service_preserves_queue_while_competing_for_the_same_lease() {
     )
     .unwrap_err();
     assert!(error.contains("No such file"), "{error}");
+    assert!(
+        matches!(socket.recv(&mut original),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+    );
+    fs::rename(state.join("owner"), state.join("kept")).unwrap();
+    std::os::unix::fs::symlink(state.join("kept"), state.join("owner")).unwrap();
+    UnixDatagram::unbound()
+        .unwrap()
+        .send_to(b"held", state.join("socket"))
+        .unwrap();
+    let error = chrono_worktree::run_maintenance_service_socket(
+        &root,
+        ".chrono-harness/missing",
+        service(),
+    )
+    .unwrap_err();
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(socket.recv(&mut original).unwrap(), 4);
+    assert_eq!(&original, b"held");
+    assert!(state.join("kept/maintenance.lease").is_file());
     let root_lock = fs::File::open("/").unwrap();
     root_lock.lock().unwrap();
 }

@@ -1123,6 +1123,28 @@ fn removal_preserves_the_record_until_every_unit_succeeds() {
 #[test]
 fn wake_context_validates_both_shapes_before_physical_lookups() {
     use policy::context_owner;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("linked");
+    fs::create_dir(&target).unwrap();
+    let context = policy::RequestContext::new(&target, &root).unwrap();
+    assert_eq!(
+        serde_json::to_value(context).unwrap(),
+        serde_json::json!({"source_root":target,"owner_root":root})
+    );
+    let alias = root.join("alias");
+    symlink(&target, &alias).unwrap();
+    for (a, b) in [(&root, &alias), (&alias, &root), (&root, &root.join(".."))] {
+        assert_eq!(
+            policy::RequestContext::new(a, b).err().unwrap(),
+            "maintenance context requires physical absolute roots"
+        );
+    }
+    let absent = root.join("absent");
+    assert_eq!(
+        policy::RequestContext::new(&target, &absent).err().unwrap(),
+        fs::canonicalize(&absent).unwrap_err().to_string()
+    );
     let shape = (true, false);
     let invalid = Err("maintenance context requires physical absolute roots".to_string());
     for bad in [(false, false), (true, true), (false, true)] {
@@ -4325,6 +4347,30 @@ fn retirement_walk_stops_on_enumeration_error_and_rechecks_under_lock() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn service_reads_only_the_selected_socket_operation_and_preserves_errno() {
+    use policy::{Hint, peek_result, read_socket, socket_failure};
+    assert_eq!(read_socket(true, || Ok::<_, ()>(()), || panic!()), Ok(()));
+    assert_eq!(
+        read_socket(false, || panic!(), || Err::<(), _>("receive")),
+        Err("receive")
+    );
+    assert_eq!(peek_result(0, || panic!()), Ok::<_, String>(()));
+    assert_eq!(peek_result(-1, || "peek"), Err("peek"));
+    assert!(matches!(
+        socket_failure(true, false, || panic!()),
+        Hint::Empty
+    ));
+    assert!(matches!(
+        socket_failure(false, true, || panic!()),
+        Hint::Interrupted
+    ));
+    assert!(
+        matches!(socket_failure(false,false,||"read error".into()),Hint::Failed(e) if e=="read error")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn service_queue_retries_interruptions_and_stops_at_the_first_failure() {
     use policy::{Hint::*, service_queue};
     struct Socket {
@@ -6185,6 +6231,17 @@ fn observe_fixed_registration(
         "lifecycle_coordinator_root":root})
     );
     observe_producer_drain(&inputs, runner, root)?;
+    for reason in ["birth", "finish", "use-completed"] {
+        assert_eq!(
+            policy::handoff(&inputs, reason),
+            json!({
+                "schema":"chrono-maintenance-handoff/v1","reason":reason,
+                "coordinator_root":root,"responsibility":"existing-owner-state",
+                "activation":"after-original-publication","accepted":false,
+                "round_completion":"not-established","disposal":"not-attempted"
+            })
+        );
+    }
     let manager = Manager::from_inputs(
         runner,
         inputs,
