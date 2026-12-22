@@ -646,6 +646,39 @@ fn document_keys_and_canonical_bytes_bind_one_complete_value() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn registration_reads_the_held_directory_and_refuses_replacement_evidence() {
+    use chrono_worktree::verified_attention::agent_pending::{read_at, stamp};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let admin = root.join("admin");
+    fs::create_dir(&admin).unwrap();
+    let dir = fs::File::open(&admin).unwrap();
+    let metadata = dir.metadata().unwrap();
+    let old = stamp(&metadata);
+    assert_eq!(old, [metadata.dev(), metadata.ino()]);
+    let read = || read_at(&dir, "record");
+    assert_eq!(read().unwrap(), None);
+    fs::write(admin.join("record"), "original").unwrap();
+    let retained = root.join("retained");
+    fs::rename(&admin, &retained).unwrap();
+    fs::create_dir(&admin).unwrap();
+    fs::write(admin.join("record"), "new").unwrap();
+    assert_ne!(old, stamp(&admin.metadata().unwrap()));
+    assert_eq!(read().unwrap().as_deref(), Some("original"));
+    let record = retained.join("record");
+    fs::write(&record, vec![b'a'; 16384]).unwrap();
+    assert_eq!(read().unwrap().unwrap().len(), 16384);
+    fs::write(&record, vec![b'a'; 16385]).unwrap();
+    assert_eq!(read().unwrap_err().to_string(), "agent_state_too_large");
+    fs::remove_file(&record).unwrap();
+    symlink(admin.join("record"), &record).unwrap();
+    assert!(read().is_err());
+    assert_eq!(fs::read(admin.join("record")).unwrap(), b"new");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn rebind_snapshot_keeps_raw_link_targets_and_skips_only_root_gitfile() {
     use serde_json::json;
     let temp = tempfile::tempdir().unwrap();
@@ -666,6 +699,13 @@ fn rebind_snapshot_keeps_raw_link_targets_and_skips_only_root_gitfile() {
             .starts_with("not a regular input file")
     );
     let snapshot = policy::snapshot(root, true).unwrap();
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    assert_eq!(policy::rebind_text(root).unwrap(), root.to_str().unwrap());
+    let raw = root.join(OsStr::from_bytes(b"\xff"));
+    assert_eq!(
+        policy::rebind_text(&raw).unwrap_err(),
+        "rebind path is not UTF-8"
+    );
     let rows = snapshot["entries"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0]["path_bytes"], json!([]));
@@ -729,6 +769,26 @@ fn worker_identity_and_source_lock_precede_publication() {
         persist_unit::<(), _, _>(|| Err("write".into()), |_| panic!()),
         Err("write".into())
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn service_manager_keeps_the_actual_exit_and_original_diagnostic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("owner"), b"fixture").unwrap();
+    let program = env!("CARGO_BIN_EXE_mock-worktree-child");
+    let call = |code| policy::manager_call(root, program, &["manager", "unload", code]);
+    assert_eq!(call("0"), Ok((0, "manager diagnostic\n".into())));
+    assert_eq!(call("37"), Ok((37, "manager diagnostic\n".into())));
+    let stop = |code| policy::stop_manager(root, program, &["manager", "unload", code]);
+    assert_eq!(stop("0"), Ok(()));
+    assert_eq!(
+        stop("37").unwrap_err(),
+        format!("{program} exited 37: manager diagnostic")
+    );
+    let absent = root.join("missing").to_str().unwrap().to_string();
+    assert!(policy::manager_call(root, &absent, &[]).is_err());
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1893,6 +1953,54 @@ fn expiry_keeps_shared_originals_across_cycles_and_restores_guard_on_error() {
         Err("lease".into())
     );
     assert!(policy::directory_effect(Ok(()), || Ok(false)).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_expiry_requires_all_fields_and_authenticates_before_decode() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("state")).unwrap();
+    let report_path = "reports/use.json";
+    let name = "state/use-intent-use.json";
+    let result = "state/use-use.json";
+    let mut intent = json!({"schema":"chrono-worktree-managed-use-intent/v2","path":"checkout",
+        "operation":"compile","report_path":report_path,
+        "managed_process_original":{"path":"reports/use.json.process","joined":false}});
+    let mut completed = intent.clone();
+    completed["schema"] = json!("chrono-worktree-managed-use-result/v1");
+    completed["managed_process_original"]["joined"] = json!(true);
+    let check = |request: &Value, bytes: &[u8], digest: &[u8]| {
+        fs::write(root.join(name), request.to_string()).unwrap();
+        fs::write(root.join(result), bytes).unwrap();
+        let report = json!({"managed_use_receipt":{"path":result,"sha256":hex::encode(Sha256::digest(digest))},
+            "managed_process_original":completed["managed_process_original"]});
+        policy::related_file(&root, report_path, &report, "state/", name)
+    };
+    let bytes = serde_json::to_vec(&completed).unwrap();
+    assert_eq!(check(&intent, &bytes, &bytes), Ok(true));
+    for field in [
+        "/schema",
+        "/path",
+        "/operation",
+        "/report_path",
+        "/managed_process_original/path",
+        "/managed_process_original/joined",
+    ] {
+        let mut broken = intent.clone();
+        *broken.pointer_mut(field).unwrap() = Value::Null;
+        assert_eq!(check(&broken, &bytes, &bytes), Ok(false), "{field}");
+        let mut other = completed.clone();
+        *other.pointer_mut(field).unwrap() = Value::Null;
+        let corrupt = serde_json::to_vec(&other).unwrap();
+        assert_eq!(check(&intent, &corrupt, &corrupt), Ok(false), "{field}");
+    }
+    assert_eq!(check(&intent, b"{", &bytes), Ok(false));
+    assert!(check(&intent, b"{", b"{").is_err());
+    intent["operation"] = json!("changed");
+    assert_eq!(check(&intent, &bytes, &bytes), Ok(false));
+    assert_eq!(fs::read(root.join(result)).unwrap(), bytes);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -6265,6 +6373,38 @@ fn observe_fixed_registration(
     let before = [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()];
     let missing = directory.join("enrollments/retiring");
     fs::create_dir(&missing).unwrap();
+    {
+        let gate = DirectoryLease::shared(&missing)?;
+        let mut recovery = json!({"unchanged":true});
+        let declaration = missing.join("retirement.json");
+        let mut resume =
+            |out: &mut Value| manager.resume_address(runner, &missing, &gate, None, out);
+        assert_eq!(
+            resume(&mut recovery).unwrap_err(),
+            fs::read(&declaration).unwrap_err().to_string()
+        );
+        let wrong=json!({"schema":"chrono-worktree-address-retirement/v1","coordinator_root":target,
+            "common":root.join(".git"),"path":target,"directory_identity":"wrong","admission_id":"x","members":[]}).to_string();
+        fs::write(&declaration, &wrong).unwrap();
+        assert_eq!(
+            resume(&mut recovery).unwrap_err(),
+            "enrollment retirement ownership mismatch; preserve metadata"
+        );
+        assert_eq!(fs::read_to_string(&declaration).unwrap(), wrong);
+        assert_eq!(recovery, json!({"unchanged":true}));
+        for (field, step) in [
+            ("address_retirement", 1),
+            ("lease_retirement", 2),
+            ("address_retirement", 3),
+        ] {
+            policy::retirement_note(&mut recovery, field, json!(step));
+        }
+        assert_eq!(
+            recovery,
+            json!({"unchanged":true,"address_retirement":[1,3],"lease_retirement":[2]})
+        );
+        fs::remove_file(declaration).unwrap();
+    }
     assert_eq!(manager.enrollment_paths()?, [target]);
     manager.observe_attention(runner, &mut report, false)?;
     let status = &report["worktree_status"];
@@ -11732,6 +11872,118 @@ fn cleanup_rechecks_identity_before_resolving_or_writing() {
     assert!(check_retained(0, "head", || panic!()).is_err());
     assert!(check_retained(1, "head", || Ok("other".into())).is_err());
     assert_eq!(check_retained(1, "head", || Ok("head".into())), Ok(()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn removal_keeps_the_clock_and_first_observation_error_before_intent() {
+    use policy::{intent_directories, persist_intent, removal_age};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = seconds();
+    let now = policy::now_seconds().unwrap();
+    assert!((before..=seconds()).contains(&now));
+    assert_eq!(removal_age(true, || panic!(), || panic!(), 2, 7), Ok(None));
+    assert_eq!(
+        removal_age(false, || Err("clock".into()), || panic!(), 2, 7),
+        Err("clock".into())
+    );
+    assert_eq!(
+        removal_age(false, || Ok(12), || Err("git".into()), 2, 7),
+        Err("git".into())
+    );
+    let age = |n| removal_age(false, || Ok(n), || Ok(10), 2, 7).unwrap();
+    assert_eq!(age(12), Some("HEAD age below removal threshold"));
+    assert_eq!(
+        age(17),
+        Some("HEAD age below configured host removal threshold")
+    );
+    assert_eq!(age(18), None);
+    assert_eq!(
+        intent_directories(Err::<usize, _>("checkout"), || panic!()),
+        Err("checkout")
+    );
+    assert_eq!(intent_directories(Ok(1), || Err("admin")), Err("admin"));
+    assert_eq!(
+        persist_intent(Err::<u8, _>("write"), |_| panic!(), |_| panic!()),
+        Err("write")
+    );
+    assert_eq!(
+        persist_intent(
+            Ok(4),
+            |f| {
+                assert_eq!(*f, 4);
+                Err("sync")
+            },
+            |_| panic!()
+        ),
+        Err("sync")
+    );
+    assert_eq!(
+        persist_intent(
+            Ok(3),
+            |_| Ok(()),
+            |f| {
+                assert_eq!(f, 3);
+                Err("publish")
+            }
+        ),
+        Err("publish")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn removal_intent_publishes_both_physical_identities_before_any_disposal() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("checkout");
+    let admin = root.join("registration");
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(&admin).unwrap();
+    let intent = admin.join("chrono-worktree-host-removal.json");
+    let id = |p: &std::path::Path| {
+        let meta = p.metadata().unwrap();
+        [meta.dev(), meta.ino()]
+    };
+    let capture = || policy::RemovalIntent::new(&path, &admin, COMMIT, "kept", Some("ignored"));
+    let saved = capture().unwrap();
+    let expected = json!({"path":path,"head":COMMIT,"retained_head":"kept","ignored_ref":"ignored",
+                        "checkout_identity":id(&path),"registration_identity":id(&admin)});
+    policy::recorded_removal(
+        || saved.save(&admin),
+        || {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&intent).unwrap()).unwrap(),
+                expected
+            );
+            Err("remove".into())
+        },
+    )
+    .unwrap_err();
+    let before = fs::read(&intent).unwrap();
+    let retained = admin.join("retained");
+    fs::rename(&intent, &retained).unwrap();
+    symlink(&retained, &intent).unwrap();
+    assert!(policy::recorded_removal(|| saved.save(&admin), || panic!()).is_err());
+    assert_eq!(fs::read(&retained).unwrap(), before);
+    fs::remove_file(&intent).unwrap();
+    fs::create_dir(&intent).unwrap();
+    assert!(policy::recorded_removal(|| saved.save(&admin), || panic!()).is_err());
+    assert_eq!(fs::read_dir(&admin).unwrap().count(), 2);
+    fs::rename(&path, root.join("old")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_ne!(expected["checkout_identity"], json!(id(&path)));
+    assert!(capture().is_ok());
+    assert!(policy::RemovalIntent::new(&retained, &admin, COMMIT, "kept", None).is_err());
+    assert!(policy::RemovalIntent::new(&path, &retained, COMMIT, "kept", None).is_err());
 }
 
 #[cfg(not(verus_keep_ghost))]

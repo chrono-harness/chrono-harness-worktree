@@ -439,10 +439,10 @@ pub use automatic_verification::producer::{
 #[doc(hidden)]
 pub use crate::automatic::retirement::{
     DirectoryRows, Entries, address_vacant, checked_member, child_batch, finish_address,
-    member_effect, member_read, registered_address, remove_capability, resume_candidate,
-    resume_locked, retire_members, retired_pass, retired_suffix, retirement_admission,
-    retirement_candidate, retirement_owner, retirement_snapshot, save_retirement,
-    stable_retirement, walk_directory,
+    member_effect, member_read, note as retirement_note, registered_address, remove_capability,
+    resume_candidate, resume_locked, retire_members, retired_pass, retired_suffix,
+    retirement_admission, retirement_candidate, retirement_owner, retirement_snapshot,
+    save_retirement, stable_retirement, walk_directory,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::retirement::{expired_original, retire_cache_history, retire_history};
@@ -585,16 +585,17 @@ pub use crate::evidence_retirement::{signature as evidence_signature, unlink_ali
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_cleanup::{
-    Decision, Selection, age_retention, allocation_queue, bare_directories, bare_fields,
-    blob_count, check_retained, cleanup_modes, cleanup_policy, cleanup_request, complete_round,
-    confirm_removal, consume_request, custody_identity, event_candidate, event_identity,
-    event_name, event_pass, explicit_item, finish_events, guarded_disposal, host_argument,
-    ignored_mode, intent_matches, lane_action, lane_dispatch, lane_request, legacy_delete,
-    legacy_due, legacy_request, maintenance_output, manifest_dispatch, manifest_input,
-    manifest_root, metadata_copy, move_residue, name_batch, name_outcome, observation_limit,
-    open_queue, physical_directory, prepare_retained, preserve_history, preserve_residue,
-    preview_admin, preview_item, preview_or_store, receipt_error, recorded_removal, recovery_path,
-    registered_entry, removal_confirmed, remove_entry, repair_pointer, request_id, round_items,
+    Decision, RemovalIntent, Selection, age_retention, allocation_queue, bare_directories,
+    bare_fields, blob_count, check_retained, cleanup_modes, cleanup_policy, cleanup_request,
+    complete_round, confirm_removal, consume_request, custody_identity, event_candidate,
+    event_identity, event_name, event_pass, explicit_item, finish_events, guarded_disposal,
+    host_argument, ignored_mode, intent_directories, intent_matches, lane_action, lane_dispatch,
+    lane_request, legacy_delete, legacy_due, legacy_request, maintenance_output, manifest_dispatch,
+    manifest_input, manifest_root, metadata_copy, move_residue, name_batch, name_outcome,
+    now_seconds, observation_limit, open_queue, persist_intent, physical_directory,
+    prepare_retained, preserve_history, preserve_residue, preview_admin, preview_item,
+    preview_or_store, receipt_error, recorded_removal, recovery_path, registered_entry,
+    removal_age, removal_confirmed, remove_entry, repair_pointer, request_id, round_items,
     saved_ancestry, settle_requests, source_status, stored_tree, submit_request, tree_insert,
     unchanged_source, unfinished, unregister_checkout, verify_ignored_ref,
 };
@@ -604,9 +605,9 @@ pub use crate::host_service::enroll;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::host_service::{
-    bootout_result, manage_service, queue_trigger, remove_units, retire_service, service_arguments,
-    service_output, service_platform, service_process, service_state, systemd_units, trigger_args,
-    unlink_result,
+    bootout_result, manage_service, manager_call, queue_trigger, remove_units, retire_service,
+    service_arguments, service_output, service_platform, service_process, service_state,
+    stop as stop_manager, systemd_units, trigger_args, unlink_result,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::host_service::{service_record_matches, service_update_allowed};
@@ -623,6 +624,7 @@ pub use crate::rebind_resume::resume_attempt;
 #[doc(hidden)]
 pub use crate::rebind_steps::{
     RetainedDirectory, digest as rebind_digest, entries, pointer as rebind_pointer,
+    text as rebind_text,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -5719,6 +5721,21 @@ pub struct ManagedUseBinding<'a> {
     pub report_path: &'a str,
     pub process_path: &'a str,
     pub joined: bool,
+}
+
+pub fn managed_use_fields<'a>(schema:Option<&'a str>,checkout:Option<&'a str>,operation:Option<&'a str>,
+    report_path:Option<&'a str>,process_path:Option<&'a str>,joined:Option<bool>)
+    -> (out:Option<ManagedUseBinding<'a>>)
+    ensures match out {
+        None => schema.is_none() || checkout.is_none() || operation.is_none() ||
+            report_path.is_none() || process_path.is_none() || joined.is_none(),
+        Some(b) => schema==Some(b.schema) && checkout==Some(b.checkout) &&
+            operation==Some(b.operation) && report_path==Some(b.report_path) &&
+            process_path==Some(b.process_path) && joined==Some(b.joined),
+    },
+{
+    Some(ManagedUseBinding { schema:schema?,checkout:checkout?,operation:operation?,
+        report_path:report_path?,process_path:process_path?,joined:joined? })
 }
 
 pub fn binds_use_intent(intent: &ManagedUseBinding, result: &ManagedUseBinding,
