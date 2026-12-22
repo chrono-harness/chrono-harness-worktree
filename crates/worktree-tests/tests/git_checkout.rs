@@ -235,7 +235,9 @@ fn diagnostic_frames_stop_on_the_first_error_and_close_before_wait() {
     policy::close_diagnostic(&mut writer, &mut reader, |input| {
         let mut bytes = Vec::new();
         assert_eq!(
-            std::io::Read::read_to_end(input, &mut bytes).unwrap_err().kind(),
+            std::io::Read::read_to_end(input, &mut bytes)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::WouldBlock
         );
         assert_eq!(bytes, b"{\"exit_code\":37}\n");
