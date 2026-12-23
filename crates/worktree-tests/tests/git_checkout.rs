@@ -7559,6 +7559,7 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     }
     let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
     for reply in [None, Some(selected), Some(entry)] {
+        let mut copy_host = None;
         let mut settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,
             "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
             "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":"reports/"});
@@ -7845,6 +7846,77 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
             }
             // Recheck HEAD for the second copy. Both immutable blobs are cached.
             plan.push(at_head());
+            // A real, randomly allocated path binds every Git invocation in the copy checks.
+            let copy_policy = copy_cleanup_policy(&root);
+            let dir = root.join(
+                copy_policy["retained_producers"][0]["directory"]
+                    .as_str()
+                    .unwrap(),
+            );
+            let host = chrono_worktree::TemporaryHost::allocate(
+                &dir,
+                "copies",
+                &["target/".into()],
+                "run-",
+            )
+            .unwrap();
+            let checkout = host.path().join("checkout");
+            copy_host = Some(host);
+            let at_copy = |args: &[&str], stdout: &str| {
+                let mut row = step(args, "", stdout);
+                row["call"]["cwd"] = json!(checkout);
+                row
+            };
+            let checkout_head = |top: &std::path::Path, oid: &str| {
+                at_copy(
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--show-toplevel",
+                        "--git-common-dir",
+                        "--absolute-git-dir",
+                        "HEAD",
+                        "--symbolic-full-name",
+                        "HEAD",
+                    ],
+                    &format!(
+                        "{}\n.git\n{}/.git\n{oid}\n{branch}\n",
+                        top.display(),
+                        top.display()
+                    ),
+                )
+            };
+            let tree = |oid: &str, files: &str| {
+                at_copy(
+                    &["--no-replace-objects", "ls-tree", "-rz", "--full-tree", oid],
+                    files,
+                )
+            };
+            let index = |files: &str| at_copy(&["--no-replace-objects", "ls-files", "-z"], files);
+            let mut failed_tree = tree(&historical, "");
+            failed_tree["stderr"] = json!("tree unavailable");
+            failed_tree["exit"] = json!(128);
+            let mut failed_index = index("");
+            failed_index["stderr"] = json!("index unavailable");
+            failed_index["exit"] = json!(128);
+            // Wrong root and read failures must preserve the same enrolled member.
+            // Reuse successful immutable trees only. Read the live index every time.
+            plan.extend([
+                checkout_head(&root, &head),
+                checkout_head(&checkout, &historical),
+                failed_tree,
+                checkout_head(&checkout, &head),
+                tree(&head, &format!("100644 blob {missing}\tbody\0")),
+                index("other\0"),
+                checkout_head(&checkout, &historical),
+                tree(&historical, &format!("100644 blob {missing}\tother\0")),
+                failed_index,
+                checkout_head(&checkout, &historical),
+                index("body\0"),
+                checkout_head(&checkout, &historical),
+                index("other\0"),
+                at_head(),
+            ]);
             let inventory = [
                 "--no-replace-objects",
                 "worktree",
@@ -7953,7 +8025,7 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     assert_eq!(command.env["BASE"],"kept");
                     assert_eq!(command.env["CHRONO_WORKTREE_BOOTSTRAP"],root.to_str().unwrap());
                     assert_eq!((command.timeout_seconds,command.output_limit_bytes),(17,8192));
-                    observe_fixed_registration(runner, snapshot, digest, &root, &target)?;
+                    observe_fixed_registration(runner, snapshot, digest, &root, &target, copy_host.unwrap())?;
                 }
                 Ok(())
             }).unwrap();
@@ -7973,6 +8045,7 @@ fn observe_producer_drain(
     inputs: &policy::PolicyInputs,
     runner: &mut policy::Runner,
     root: &std::path::Path,
+    host: chrono_worktree::TemporaryHost,
 ) -> Result<(), String> {
     use chrono_worktree::RetainedArtifact;
     use serde_json::json;
@@ -8038,7 +8111,7 @@ fn observe_producer_drain(
         policy::drain_records(8, None, |_, _| panic!(), |state| Ok::<_, ()>(state)),
         Ok(8)
     );
-    observe_copy_drain(inputs, runner, root)?;
+    observe_copy_drain(inputs, runner, root, host)?;
     Ok(())
 }
 
@@ -8047,13 +8120,13 @@ fn observe_copy_drain(
     inputs: &policy::PolicyInputs,
     runner: &mut policy::Runner,
     root: &std::path::Path,
+    host: chrono_worktree::TemporaryHost,
 ) -> Result<(), String> {
     use chrono_worktree::TemporaryHost;
     use serde_json::{Value, json};
     let declaration = &copy_cleanup_policy(root)["retained_producers"][0];
     let producer: policy::ProducerPolicy = serde_json::from_value(declaration.clone()).unwrap();
     let dir = root.join(declaration["directory"].as_str().unwrap());
-    let host = TemporaryHost::allocate(&dir, "copies", &["target/".into()], "run-")?;
     let source = root.join("source");
     let member = host.path().join("body");
     fs::write(&source, b"one").unwrap();
@@ -8133,6 +8206,37 @@ fn observe_copy_drain(
         "verified-absent"
     );
     assert!(!nested.exists());
+    // Recreate the exact enrolled bytes in the same allocation with a physical marker.
+    fs::copy(&retained, &nested).unwrap();
+    fs::create_dir(&marker).unwrap();
+    for reason in [
+        "copied body Git root differs",
+        "Git ls-tree exited 128: tree unavailable",
+        "copied body is committed or staged source",
+        "Git ls-files exited 128: index unavailable",
+        "copied body is committed or staged source",
+    ] {
+        let denied = drain(Some(reason));
+        let row = &denied["members"][1];
+        assert_eq!(row["path"], "checkout/body");
+        let failure = receipt(&row["receipt"]);
+        assert_eq!(failure["status"], "failed");
+        assert!(
+            failure["error"].as_str().unwrap().contains(reason),
+            "{failure}"
+        );
+        assert_eq!(failure["intent"], row["intent"]);
+        assert_eq!(receipt(&row["intent"])["member"], "checkout/body");
+        assert_eq!(fs::read(&nested).unwrap(), b"one");
+        assert_eq!(fs::read(&retained).unwrap(), b"one");
+    }
+    let untracked = drain(None);
+    assert_eq!(
+        receipt(&untracked["members"][1]["receipt"])["status"],
+        "verified-absent"
+    );
+    assert!(!nested.exists());
+    assert!(marker.is_dir());
     assert_eq!(fs::read(retained).unwrap(), b"one");
     assert_eq!(fs::read(original).unwrap(), b"one");
     assert_eq!(fs::read(source).unwrap(), b"one");
@@ -8146,6 +8250,7 @@ fn observe_fixed_registration(
     digest: String,
     root: &std::path::Path,
     target: &std::path::Path,
+    host: chrono_worktree::TemporaryHost,
 ) -> Result<(), String> {
     use policy::{DirectoryLease, EnrollmentAccess, Lease, Manager};
     use serde_json::{Value, json};
@@ -8203,7 +8308,7 @@ fn observe_fixed_registration(
         "policy_source_commit":"a".repeat(64),"source_commit":"b".repeat(64),
         "lifecycle_coordinator_root":root})
     );
-    observe_producer_drain(&inputs, runner, root)?;
+    observe_producer_drain(&inputs, runner, root, host)?;
     for reason in ["birth", "finish", "use-completed"] {
         assert_eq!(
             policy::handoff(&inputs, reason),

@@ -86,6 +86,32 @@ pub(crate) fn protected_source(committed: bool, staged: bool) -> (keep: bool)
     committed || staged
 }
 
+/// Protect the copy before the removal callback can unlink it.
+/// Only the declared root can supply tree and index membership.
+pub(crate) fn allow_untracked<F:FnOnce()->Result<(bool,bool),String>>(
+    same_root:bool, read:F,
+) -> (out:Result<(),String>)
+    requires same_root ==> read.requires(()),
+    ensures if !same_root {
+        out matches Err(e) && e@ == "copied body Git root differs"@
+    } else {
+        exists|seen:Result<(bool,bool),String>| #[trigger] read.ensures((),seen) &&
+            match seen {
+                Err(e) => out == Err(e),
+                Ok((in_tree,in_index)) => if in_tree || in_index {
+                    out matches Err(e) && e@ == "copied body is committed or staged source; preserve it"@
+                } else { out == Ok(()) },
+            }
+    },
+{
+    if !same_root { return Err("copied body Git root differs".to_string()); }
+    let (committed,staged) = read()?;
+    if protected_source(committed,staged) {
+        return Err("copied body is committed or staged source; preserve it".to_string());
+    }
+    Ok(())
+}
+
 pub fn copy_member(bound:bool, disposed:bool, evidence:bool) -> (ok:bool)
     ensures ok == (bound && !disposed && !evidence),
 {
@@ -1062,7 +1088,7 @@ impl Manager {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f198e2fd4dc08a4fb03a3c82a4236edf8fff998ec3e8e7244da61befdf6f498e Supply non-following marker metadata to root_checkout and observed tree and index membership to protected_source.
+// verus-boundary 9de897b7dd14a3cd7118dea0598f9866875f54d1dabbae3a4d81ab4227d77fd7 Supply physical marker metadata to root_checkout and the checkout root match with tree and live index membership to allow_untracked.
 fn protect_source(
     r: &mut Runner,
     allocation: &Path,
@@ -1086,21 +1112,18 @@ fn protect_source(
             return Ok(());
         }
         let observed = r.checkout_identity(&directory)?;
-        if observed.top != directory {
-            return Err("copied body Git root differs".into());
-        }
-        let relative = allocation
-            .join(member)
-            .strip_prefix(&directory)
-            .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("copied body source path UTF-8")?
-            .to_owned();
-        let tree = r.tree(&directory, &observed.head)?;
-        let index = start::paths(r.git(&directory, &["ls-files", "-z"])?)?;
-        if protected_source(tree.contains_key(&relative), index.contains(&relative)) {
-            return Err("copied body is committed or staged source; preserve it".into());
-        }
+        allow_untracked(observed.top == directory, || {
+            let relative = allocation
+                .join(member)
+                .strip_prefix(&directory)
+                .map_err(|e| e.to_string())?
+                .to_str()
+                .ok_or("copied body source path UTF-8")?
+                .to_owned();
+            let tree = r.tree(&directory, &observed.head)?;
+            let index = start::paths(r.git(&directory, &["ls-files", "-z"])?)?;
+            Ok((tree.contains_key(&relative), index.contains(&relative)))
+        })?;
     }
     Ok(())
 }
