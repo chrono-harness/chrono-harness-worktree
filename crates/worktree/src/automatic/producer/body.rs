@@ -32,6 +32,25 @@ pub(crate) fn copied_content_matches(digest: &str, length: u64, wanted: &str, wa
     digest == wanted && length == wanted_length
 }
 
+/// First copies establish their own content. Moves and custody transfers must
+/// still match their earlier observation at the point of original selection.
+pub(crate) fn selected_input(read: Result<(String,u64),String>, expected: Option<(&str,u64)>)
+    -> (out: Result<(String,u64),String>)
+    ensures match (read,expected) {
+        (Ok((digest,n)),Some((wanted,size))) if digest@ != wanted@ || n != size =>
+            out matches Err(e) && e@ == "copied input no longer matches the enrolled content"@,
+        _ => out == read,
+    },
+{
+    let (digest,n) = read?;
+    if let Some((wanted,size)) = expected {
+        if !copied_content_matches(digest.as_str(),n,wanted,size) {
+            return Err("copied input no longer matches the enrolled content".to_string());
+        }
+    }
+    Ok((digest,n))
+}
+
 /// A changed member takes precedence. Only an unchanged member needs its retained original rechecked.
 pub(crate) fn admit_copy<M: FnOnce() -> Result<bool, String>, O: FnOnce() -> Result<bool, String>>(
     same_identity: bool, member: M, original: O,
@@ -353,13 +372,17 @@ fn input_observed(path: &Path, observed: impl FnOnce()) -> Result<(String, u64),
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fcda40c89a5cffbd269f9a7792d2322b8b43b92b994263c3b749a46941e2fe4e Supply retained_original with native staging, no-clobber publication and winner rechecks through check_original and publish_original.
+// verus-boundary a6c96b8226f67af6e1f50336ac87763afa6c17411d793bfcc900bb2dcf56ab56 Supply retained_original with native staging, no-clobber publication and winner rechecks through check_original and publish_original.
 fn original(
     directory: &Path,
     source: &Path,
+    expected: Option<(&str, u64)>,
     observer: &mut impl FnMut(&str),
 ) -> Result<(String, String, u64, String), String> {
-    let (digest, length) = input_observed(source, || observer("copy-source-metadata"))?;
+    let (digest, length) = selected_input(
+        input_observed(source, || observer("copy-source-metadata")),
+        expected,
+    )?;
     let name = format!("body-inputs/{digest}.bin");
     let path = no_symlink_parents(directory, &name)?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -402,12 +425,13 @@ fn original(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4a0149f9d0043e3903ec1bddb399e7d8bb6329f8be910e9506fadcd83a4ddbb3 Bind copy_member, hook_allowed, transfer_binding and same_registration to the original custody transfer and native registration.
+// verus-boundary 9882774edd207fb26032d657778fea3bb9a6523aafd3c478c1a818fe1a8e8d39 Bind copy_member, hook_allowed, transfer_binding and same_registration to the original custody transfer and native registration.
 fn register(
     store: Store,
     i: usize,
     member: &str,
     source: &Path,
+    expected: Option<(&str, u64)>,
     git_root: Option<String>,
     leases: Vec<CacheLease>,
     nested_consumers: Vec<NestedConsumer>,
@@ -471,7 +495,8 @@ fn register(
     lease.stable()?;
     drop(store);
     observer("copy-original-entered");
-    let (name, digest, length, original_identity) = original(&directory, source, &mut observer)?;
+    let (name, digest, length, original_identity) =
+        original(&directory, source, expected, &mut observer)?;
     observer("copy-original-prepared");
     lease.stable()?;
     let mut store = Store::open(&directory, &producer, false)?;
@@ -544,12 +569,36 @@ fn register(
 impl TemporaryHost {
     /// A real fixture move carries only its already enrolled copy members.
     /// Publish destination membership before rename; originals and old intents survive.
-    // verus-boundary ad980bb162afdd546d433bc305dbe568a2d492ff18bea84995de8deca1d9a4c8 Use replay_entries and relocate_source to re-enroll only unchanged native copies in the declared allocation.
+    // verus-boundary 774f756d1d29d594c9ec170ec85792f3291f7e3f45b013141df661110efd449e Forward the declared move to relocate_observed without a test observer.
     pub fn relocate_copies(
         directory: &Path,
         producer: &str,
         old_root: &Path,
         new_root: &Path,
+    ) -> Result<(), String> {
+        Self::relocate_observed(directory, producer, old_root, new_root, |_| {})
+    }
+
+    #[cfg(feature = "producer-birth-test")]
+    #[doc(hidden)]
+    // verus-boundary b8382dab004a6ab0cb48ce03a6f3f716151af7b1f5305a106728a7ca885da2bb Supply a deterministic test observer after the enrolled source check.
+    pub fn relocate_copies_with_observer(
+        directory: &Path,
+        producer: &str,
+        old_root: &Path,
+        new_root: &Path,
+        observer: impl Fn(&Path),
+    ) -> Result<(), String> {
+        Self::relocate_observed(directory, producer, old_root, new_root, observer)
+    }
+
+    // verus-boundary 06df794b384506ed321cfd74ca496f3980ca8608f3af063b29709450c88d8729 Project the native record and paths into replay_entries and relocate_source before registering the copy.
+    fn relocate_observed(
+        directory: &Path,
+        producer: &str,
+        old_root: &Path,
+        new_root: &Path,
+        observed: impl Fn(&Path),
     ) -> Result<(), String> {
         let old = old_root
             .strip_prefix(directory)
@@ -610,13 +659,16 @@ impl TemporaryHost {
                     Err(_) => relative,
                 })
             });
-            Self::register_copy(
+            observed(&source);
+            Self::register_copy_observed(
                 directory,
                 producer,
                 &source,
                 &new_root.join(tail),
                 root.as_deref(),
                 "actual enrolled fixture copy relocation",
+                Some((&body.sha256, body.length)),
+                |_| {},
             )?;
             Ok(entries)
         })?;
@@ -626,7 +678,7 @@ impl TemporaryHost {
     /// Declare a real copy before it is produced. The returned original is retained
     /// independently of this allocation and can be used by the existing copy route.
     /// No outcome or diagnostic consumer is released by this operation.
-    // verus-boundary 7b01eb69a3e38dab6400a1bdab994ad67966bc1c40c1478fa707a36025a6f470 Forward the real copy arguments to register_copy_observed without an observer.
+    // verus-boundary 599662f44302c883e3875b4922304ba56d3b50775d4b8e4c146f751b050ea299 Forward the real copy arguments to register_copy_observed without an observer.
     pub fn register_copy(
         directory: &Path,
         producer: &str,
@@ -642,6 +694,7 @@ impl TemporaryHost {
             destination,
             git_root,
             recipe,
+            None,
             |_| {},
         )
     }
@@ -649,7 +702,7 @@ impl TemporaryHost {
     /// Deterministic scheduling of the real copy transfer in dedicated tests.
     #[cfg(feature = "producer-birth-test")]
     #[doc(hidden)]
-    // verus-boundary 8ff7b357aec2199af5309dce8673d4af8c1a17506b1e70d19d8bc2d8e353e517 Forward the same real copy arguments with a deterministic test observer.
+    // verus-boundary 4b7218ea1fb03f44e27b46a4847893c5e36e64ad607d3a8e47270fed0ba3a49a Forward the same real copy arguments with a deterministic test observer.
     pub fn register_copy_with_observer(
         directory: &Path,
         producer: &str,
@@ -666,11 +719,12 @@ impl TemporaryHost {
             destination,
             git_root,
             recipe,
+            None,
             observer,
         )
     }
 
-    // verus-boundary f895e290c95750f53b3eb127bf3862a2db9287e2f18c5037e8efeca713fe5124 Use copy_recipe, loaded_index and copy_lease for the native allocation and check whole-directory source files with regular_input before lease release.
+    // verus-boundary 8dcde39de124579689b3ca216e79df17aee0160744597b29d9df6b4fef952d07 Use copy_recipe, loaded_index and copy_lease for the native allocation and check whole-directory source files with regular_input before lease release.
     fn register_copy_observed(
         directory: &Path,
         producer: &str,
@@ -678,6 +732,7 @@ impl TemporaryHost {
         destination: &Path,
         git_root: Option<&Path>,
         recipe: &str,
+        expected: Option<(&str, u64)>,
         mut observer: impl FnMut(&str),
     ) -> Result<PathBuf, String> {
         copy_recipe(recipe.trim())?;
@@ -740,6 +795,7 @@ impl TemporaryHost {
             i,
             member,
             source,
+            expected,
             git_root,
             vec![],
             vec![],
@@ -790,7 +846,7 @@ struct Member {
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
-    // verus-boundary 530b217d58bfb1f4c16cc372b8e5adb2a3f3b9dc5fe3b62eb67b364db5a42800 Bind custody_plan, custody_selection, inventory_pass, replay_entries and drain_result to current policy, exact leases and original member IO.
+    // verus-boundary e6b4a5d9631ea657939525efdc29e31b2e62f773fa19cf6f13192f850e145f2b Bind custody_plan, custody_selection, inventory_pass, replay_entries and drain_result to current policy, exact leases and original member IO.
     pub(in crate::automatic) fn adopt_fixture_bodies(
         &self,
         r: &mut Runner,
@@ -946,6 +1002,7 @@ impl Manager {
                                 i,
                                 &member.path,
                                 &physical,
+                                Some((&member.sha256, member.length)),
                                 member.git_root,
                                 member.leases,
                                 member.nested_consumers,
