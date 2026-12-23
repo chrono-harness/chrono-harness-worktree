@@ -7828,7 +7828,7 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
             copy_config["automatic_cleanup"] = json!(".chrono-harness/copy-policy.json");
             copy_config["report_directory"] = json!(".chrono-harness/state/copy-reports/");
             fs::create_dir_all(root.join(".chrono-harness")).unwrap();
-            let mut recheck = vec![at_head()];
+            plan.push(at_head());
             for (file, bytes) in [
                 (".chrono-harness/copy-config.json", copy_config.to_string()),
                 (
@@ -7837,14 +7837,14 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
             ] {
                 fs::write(root.join(file), &bytes).unwrap();
-                recheck.push(step(
+                plan.push(step(
                     &["--no-replace-objects", "show", &format!("{head}:{file}")],
                     "",
                     &bytes,
                 ));
             }
-            plan.extend_from_slice(&recheck);
-            plan.extend(recheck);
+            // Recheck HEAD for the second copy. Both immutable blobs are cached.
+            plan.push(at_head());
             let inventory = [
                 "--no-replace-objects",
                 "worktree",
