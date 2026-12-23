@@ -839,6 +839,23 @@ fn full_batch_then_final_batch() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn original_selection_binds_both_measures(digest: String, other: &str, n: u64, size: u64, error: String)
+    requires digest@ != other@, n != size,
+{
+    use policy::copied_body::selected_input;
+    let first = selected_input(Ok((digest.clone(),n)),None);
+    assert(first == Ok::<(String,u64),String>((digest,n)));
+    let same = selected_input(Ok((digest.clone(),n)),Some((digest.as_str(),n)));
+    assert(same == first);
+    let replaced = selected_input(Ok((digest.clone(),n)),Some((other,n)));
+    assert(replaced matches Err(e) && e@ == "copied input no longer matches the enrolled content"@);
+    let resized = selected_input(Ok((digest.clone(),n)),Some((digest.as_str(),size)));
+    assert(resized matches Err(e) && e@ == "copied input no longer matches the enrolled content"@);
+    let unreadable = selected_input(Err(error.clone()),Some((other,size)));
+    assert(unreadable == Err::<(String,u64),String>(error));
+}
+
+#[cfg(verus_keep_ghost)]
 fn copied_members_require_both_observations_before_unlink(digest: &str, other: &str, n: u64, size: u64)
     requires digest@ != other@, n != size,
 {

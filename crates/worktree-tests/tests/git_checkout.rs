@@ -3366,6 +3366,50 @@ fn copied_member_rechecks_winner_and_changed_original_before_registration() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn relocation_does_not_enroll_changed_content_after_the_source_check() {
+    use chrono_worktree::TemporaryHost;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let host = TemporaryHost::allocate(&dir, "tests", &["target/".into()], "run-").unwrap();
+    let source = dir.join("input");
+    let old = host.path().join("old");
+    let new = host.path().join("new");
+    let member = old.join("member");
+    fs::write(&source, b"one").unwrap();
+    let retained =
+        TemporaryHost::register_copy(&dir, "tests", &source, &member, None, "fixture").unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::copy(&retained, &member).unwrap();
+    let record = fs::read_dir(dir.join("producer-records"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let enrolled = fs::read(&record).unwrap();
+    let result = TemporaryHost::relocate_copies_with_observer(&dir, "tests", &old, &new, |path| {
+        assert_eq!(path, member);
+        fs::write(path, b"two").unwrap();
+    });
+    let after = fs::read(&record).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(fs::read(&member).unwrap(), b"two");
+    assert_eq!(fs::read(&retained).unwrap(), b"one");
+    assert!(
+        actual["object"]["bodies"].get("new/member").is_none(),
+        "{result:?} {}",
+        actual["object"]["bodies"]["new/member"]
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "copied input no longer matches the enrolled content"
+    );
+    assert_eq!(after, enrolled);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn directory_scan_rejects_nested_git_and_does_not_follow_links() {
     use std::{fs, os::unix::fs::symlink};
     let tmp = tempfile::tempdir().unwrap();
