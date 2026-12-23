@@ -839,6 +839,29 @@ fn full_batch_then_final_batch() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn declared_copy_source_requires_a_physical_marker_or_confirmed_absence(error: String) {
+    use policy::copied_body::root_checkout;
+    let root = root_checkout(false, || -> Result<(bool,bool),(bool,String)>
+        requires false, { Ok((false,false)) });
+    assert(root matches Err(e) && e@ == "copied body source root is unavailable"@);
+    let missing = root_checkout(true, || -> (r: Result<(bool,bool),(bool,String)>)
+        ensures r matches Err((absent,_)) && absent, { Err((true,"missing".to_string())) });
+    assert(missing == Ok::<bool,String>(false));
+    let denied = root_checkout(true, || -> (r: Result<(bool,bool),(bool,String)>)
+        ensures r matches Err((absent,e)) && !absent && e == error, { Err((false,error.clone())) });
+    assert(denied == Err::<bool,String>(error));
+    let link = root_checkout(true, || -> (r: Result<(bool,bool),(bool,String)>)
+        ensures r == Ok::<(bool,bool),(bool,String)>((false,false)), { Ok((false,false)) });
+    assert(link matches Err(e) && e@ == "nonphysical Git marker"@);
+    let linked = root_checkout(true, || -> (r: Result<(bool,bool),(bool,String)>)
+        ensures r == Ok::<(bool,bool),(bool,String)>((false,true)), { Ok((false,true)) });
+    assert(linked == Ok::<bool,String>(true));
+    let primary = root_checkout(true, || -> (r: Result<(bool,bool),(bool,String)>)
+        ensures r == Ok::<(bool,bool),(bool,String)>((true,false)), { Ok((true,false)) });
+    assert(primary == Ok::<bool,String>(true));
+}
+
+#[cfg(verus_keep_ghost)]
 fn original_selection_binds_both_measures(digest: String, other: &str, n: u64, size: u64, error: String)
     requires digest@ != other@, n != size,
 {
