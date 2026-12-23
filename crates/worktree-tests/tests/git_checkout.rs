@@ -7823,13 +7823,12 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
                 at_head(),
             ]);
-            // Only the intact member gets as far as checking the committed
-            // coordinator configuration immediately before unlink.
+            // Only the two admitted copies reach the coordinator recheck.
             let mut copy_config = settings.clone();
             copy_config["automatic_cleanup"] = json!(".chrono-harness/copy-policy.json");
             copy_config["report_directory"] = json!(".chrono-harness/state/copy-reports/");
             fs::create_dir_all(root.join(".chrono-harness")).unwrap();
-            plan.push(at_head());
+            let mut recheck = vec![at_head()];
             for (file, bytes) in [
                 (".chrono-harness/copy-config.json", copy_config.to_string()),
                 (
@@ -7838,12 +7837,14 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 ),
             ] {
                 fs::write(root.join(file), &bytes).unwrap();
-                plan.push(step(
+                recheck.push(step(
                     &["--no-replace-objects", "show", &format!("{head}:{file}")],
                     "",
                     &bytes,
                 ));
             }
+            plan.extend_from_slice(&recheck);
+            plan.extend(recheck);
             let inventory = [
                 "--no-replace-objects",
                 "worktree",
@@ -8058,11 +8059,20 @@ fn observe_copy_drain(
     fs::write(&source, b"one").unwrap();
     let original = TemporaryHost::register_copy(&dir, "copies", &source, &member, None, "fixture")?;
     fs::copy(&original, &member).unwrap();
+    let checkout = host.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let nested = checkout.join("body");
+    let retained =
+        TemporaryHost::register_copy(&dir, "copies", &source, &nested, Some(&checkout), "fixture")?;
     let mut drain = |error: Option<&str>| {
         let mut report = json!({"producer_objects":[]});
         let result = producer.drain(inputs, runner, &mut report);
         match error {
-            Some(message) => assert!(result.unwrap_err().contains(message), "{report}"),
+            Some(message) => assert!(
+                result.is_err_and(|e| e.contains(message)),
+                "{report} nested_exists={}",
+                nested.exists()
+            ),
             None => assert_eq!(result, Ok(()), "{report}"),
         }
         report["producer_objects"][0]["fixture_bodies"].clone()
@@ -8099,6 +8109,31 @@ fn observe_copy_drain(
     );
     assert!(!member.exists());
     assert_eq!(drain(None)["members"][0]["status"], "already-absent");
+    fs::copy(&retained, &nested).unwrap();
+    let marker = checkout.join(".git");
+    for target in ["missing", ".git"] {
+        std::os::unix::fs::symlink(target, &marker).unwrap();
+        let rejected = drain(Some("nonphysical Git marker"));
+        let row = &rejected["members"][1];
+        assert_eq!(row["path"], "checkout/body");
+        let failure = receipt(&row["receipt"]);
+        assert_eq!(failure["status"], "failed");
+        assert_eq!(failure["intent"], row["intent"]);
+        assert_eq!(receipt(&row["intent"])["member"], "checkout/body");
+        assert_eq!(fs::read(&nested).unwrap(), b"one");
+        assert_eq!(
+            fs::read_link(&marker).unwrap(),
+            std::path::Path::new(target)
+        );
+        fs::remove_file(&marker).unwrap();
+    }
+    let cleared = drain(None);
+    assert_eq!(
+        receipt(&cleared["members"][1]["receipt"])["status"],
+        "verified-absent"
+    );
+    assert!(!nested.exists());
+    assert_eq!(fs::read(retained).unwrap(), b"one");
     assert_eq!(fs::read(original).unwrap(), b"one");
     assert_eq!(fs::read(source).unwrap(), b"one");
     Ok(())

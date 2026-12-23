@@ -1,5 +1,9 @@
 //! Copied fixture inputs have a cache lifetime; their original bytes have evidence custody.
 //! Membership comes from the actual copy producer or a finite current-custodian plan.
+#[cfg(verus_keep_ghost)]
+use super::automatic_verification::scope::{GitMarker, git_marker};
+#[cfg(not(verus_keep_ghost))]
+use crate::automatic::scope::{GitMarker, git_marker};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -190,13 +194,30 @@ pub fn custody_selection(fresh:bool, members:usize) -> (ok:bool)
     fresh && members > 0
 }
 
-pub fn root_checkout<F:FnOnce()->bool>(directory:bool,git:F) -> (out:Result<bool,&'static str>)
-    requires git.requires(()),
-    ensures if directory {out.is_ok() && git.ensures((),out->Ok_0)}
-        else {out == Err("copied body source root is unavailable")},
+/// Only a missing marker permits disposal without checking the tree and index.
+pub fn root_checkout<F:FnOnce()->Result<(bool,bool),(bool,String)>>(
+    directory:bool, git:F,
+) -> (out:Result<bool,String>)
+    requires directory ==> git.requires(()),
+    ensures if directory {
+        exists|obs:Result<(bool,bool),(bool,String)>| #[trigger] git.ensures((),obs) &&
+            match obs {
+                Err((missing,e)) => if missing {out == Ok(false)} else {out == Err(e)},
+                Ok((dir,file)) => if dir || file {out == Ok(true)}
+                    else {out matches Err(e) && e@ == "nonphysical Git marker"@},
+            }
+    } else {out matches Err(e) && e@ == "copied body source root is unavailable"@},
 {
-    if !directory { return Err("copied body source root is unavailable"); }
-    Ok(git())
+    if !directory { return Err("copied body source root is unavailable".to_string()); }
+    let observation = git();
+    assert(git.ensures((),observation));
+    match observation {
+        Err((missing,e)) => if missing { Ok(false) } else { Err(e) },
+        Ok((dir,file)) => match git_marker(dir,file) {
+            GitMarker::Invalid => Err("nonphysical Git marker".to_string()),
+            GitMarker::Primary | GitMarker::Linked => Ok(true),
+        },
+    }
 }
 
 pub fn body_intent(digest:bool,schema:&str,allocation:bool,identity:bool,producer:bool,
@@ -1041,7 +1062,7 @@ impl Manager {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b833cb56a632afe686fc6f2c2bf282cdfbd305804f4dcce403e7c5a2d931e44 Use root_checkout and protected_source with the declared native Git identity and observed tree and index.
+// verus-boundary f198e2fd4dc08a4fb03a3c82a4236edf8fff998ec3e8e7244da61befdf6f498e Supply non-following marker metadata to root_checkout and observed tree and index membership to protected_source.
 fn protect_source(
     r: &mut Runner,
     allocation: &Path,
@@ -1057,7 +1078,11 @@ fn protect_source(
         let metadata = fs::symlink_metadata(&directory).map_err(|e| e.to_string())?;
         // The producer explicitly names this possible Git root. Absence here
         // does not discover a parent or import any other worktree.
-        if !root_checkout(metadata.is_dir(), || directory.join(".git").exists())? {
+        if !root_checkout(metadata.is_dir(), || {
+            fs::symlink_metadata(directory.join(".git"))
+                .map(|m| (m.is_dir(), m.is_file()))
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
+        })? {
             return Ok(());
         }
         let observed = r.checkout_identity(&directory)?;
