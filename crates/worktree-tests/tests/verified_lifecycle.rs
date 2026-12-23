@@ -839,6 +839,25 @@ fn full_batch_then_final_batch() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn git_copy_requires_a_matching_root_and_absence_from_both_sources(error:String) {
+    use policy::copied_body::allow_untracked;
+    let wrong = allow_untracked(false, || -> Result<(bool,bool),String> requires false, {Ok((false,false))});
+    assert(wrong matches Err(e) && e@ == "copied body Git root differs"@);
+    let unreadable = allow_untracked(true, || -> (v:Result<(bool,bool),String>)
+        ensures v == Err::<(bool,bool),String>(error), {Err(error.clone())});
+    assert(unreadable == Err::<(),String>(error));
+    let committed = allow_untracked(true, || -> (v:Result<(bool,bool),String>)
+        ensures v == Ok::<(bool,bool),String>((true,false)), {Ok((true,false))});
+    let staged = allow_untracked(true, || -> (v:Result<(bool,bool),String>)
+        ensures v == Ok::<(bool,bool),String>((false,true)), {Ok((false,true))});
+    assert(committed matches Err(e) && e@ == "copied body is committed or staged source; preserve it"@);
+    assert(staged matches Err(e) && e@ == "copied body is committed or staged source; preserve it"@);
+    let ordinary = allow_untracked(true, || -> (v:Result<(bool,bool),String>)
+        ensures v == Ok::<(bool,bool),String>((false,false)), {Ok((false,false))});
+    assert(ordinary == Ok::<(),String>(()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn declared_copy_source_requires_a_physical_marker_or_confirmed_absence(error: String) {
     use policy::copied_body::root_checkout;
     let root = root_checkout(false, || -> Result<(bool,bool),(bool,String)>
