@@ -1096,6 +1096,21 @@ pub fn recovery_read<'a,G,T,E,C,O,R>(consumer: Option<&'a str>, scoped: C, ordin
     read()
 }
 
+/// An empty original is still a publication and cannot stand in for absence.
+pub(crate) fn same_original(actual: Option<&[u8]>, expected: Option<&[u8]>) -> (same: bool)
+    ensures same == match (actual, expected) {
+        (Some(a), Some(b)) => a@ == b@,
+        (None, None) => true,
+        _ => false,
+    },
+{
+    match (actual, expected) {
+        (Some(a), Some(b)) => facts::equal_bytes(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub fn original_file<T,F>(metadata: Result<bool,(bool,String)>, read: F)
     -> (out: Result<Option<T>,String>)
     where F: FnOnce() -> Result<T,String>,

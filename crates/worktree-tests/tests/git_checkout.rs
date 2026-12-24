@@ -9129,6 +9129,115 @@ fn retained_receipts_bind_original_bytes_and_reject_the_first_invalid_input() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn nested_retained_rows(field: &str, invalid: &str) {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let path = ".chrono-harness/state/nested";
+    let leaf = ".chrono-harness/state/leaf";
+    let verify = |rows| {
+        let bytes = serde_json::to_vec(&json!({(field):rows})).unwrap();
+        fs::write(root.join(path), &bytes).unwrap();
+        let input = policy::retained_input(root, path, &bytes, "receipt");
+        let result = policy::verify_inputs(root, &json!({"prior_report":{"input":input}}));
+        assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
+        result
+    };
+    // A committed migration blob or a preserved drain row need not carry a copy.
+    let unreferenced = json!({"path":"unreferenced"});
+    let input = policy::retained_input(root, leaf, b"{ }", "receipt");
+    let rows = json!([unreferenced, {"input":input}]);
+    fs::write(root.join(leaf), b"{ }").unwrap();
+    verify(rows.clone()).unwrap();
+    fs::write(root.join(leaf), b"{}\n").unwrap();
+    assert_eq!(
+        verify(rows).unwrap_err(),
+        "original lifecycle receipt changed: retained input mismatch"
+    );
+    assert_eq!(fs::read(root.join(leaf)).unwrap(), b"{}\n");
+    let malformed = json!([unreferenced, {"input":false}]);
+    assert!(verify(malformed).unwrap_err().starts_with(invalid));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn nested_migration_reads_its_own_retained_input() {
+    nested_retained_rows("migration_inputs", "invalid retained migration input:");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn nested_drain_reads_its_own_retained_input() {
+    nested_retained_rows("drain", "invalid retained drain input:");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_rows_preserve_the_first_decode_error_before_inline_drain() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut report = json!({
+        "migration_inputs":[{"input":false}],
+        "drain":[{"report":{}},{"input":false}]
+    });
+    let error = |value: &serde_json::Value| policy::verify_inputs(tmp.path(), value).unwrap_err();
+    assert!(error(&report).starts_with("invalid retained migration input:"));
+    report["migration_inputs"] = json!([]);
+    assert!(error(&report).starts_with("invalid retained drain input:"));
+    report["drain"][1] = json!({});
+    assert_eq!(
+        error(&report),
+        "inline lifecycle drain reports are not the current contract"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_identity_distinguishes_each_field_and_rechecks_duplicate_bindings() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    let path = ".chrono-harness/state/row";
+    let bytes = br#"{"drain":[{"report":{}}]}"#;
+    fs::write(root.join(path), bytes).unwrap();
+    let valid = policy::retained_input(root, path, bytes, "bytes");
+    // The worklist pops the last input first. Its valid bytes must not vouch for another row.
+    let verify = |other| {
+        policy::verify_inputs(
+            root,
+            &json!({"terminal_input":other,"prior_report":{"input":valid}}),
+        )
+    };
+    verify(valid.clone()).unwrap();
+    let missing = ".chrono-harness/state/absent";
+    let mismatch = "original lifecycle receipt changed: retained input mismatch";
+    let binding = "invalid retained lifecycle input binding";
+    for (field, value, error) in [
+        ("sha256", json!("wrong"), mismatch),
+        ("byte_length", json!(bytes.len() + 1), mismatch),
+        ("source_root", json!("foreign"), binding),
+        ("schema", json!("foreign"), binding),
+        (
+            "format",
+            json!("receipt"),
+            "inline lifecycle drain reports are not the current contract",
+        ),
+    ] {
+        let mut other = valid.clone();
+        other[field] = value;
+        assert_eq!(verify(other).unwrap_err(), error, "{field}");
+    }
+    let mut other = valid.clone();
+    other["path"] = json!(missing);
+    assert_eq!(
+        verify(other).unwrap_err(),
+        fs::read(root.join(missing)).unwrap_err().to_string()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
     use policy::{ExpectedResult, observe_rebind_result, observe_result};
@@ -9162,6 +9271,11 @@ fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
         json!({"original_outcome":"unknown","prior_result":{"path":result,"presence":"absent"}})
     );
     initial.stable().unwrap();
+    fs::write(root.join(result), []).unwrap();
+    assert_eq!(
+        initial.stable().unwrap_err(),
+        "interrupted-operation evidence changed during recovery"
+    );
     let mut prior = descriptor.clone();
     prior["schema"] = json!("chrono-worktree-report/v1");
     prior["operation"] = json!("rebind");
@@ -9244,12 +9358,85 @@ fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
     .unwrap();
     assert_eq!(report["original_outcome"], "failed");
     evidence.stable().unwrap();
+    let mut changed = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+    changed["source_commit"] = json!("Commit");
+    let changed = serde_json::to_vec(&changed).unwrap();
+    assert_eq!(changed.len(), bytes.len());
+    fs::write(root.join(intent), &changed).unwrap();
+    assert_eq!(
+        evidence.stable().unwrap_err(),
+        "interrupted-operation evidence changed during recovery"
+    );
+    assert_eq!(fs::read(root.join(result)).unwrap(), raw);
+    assert_eq!(fs::read(root.join(intent)).unwrap(), changed);
+    fs::write(root.join(intent), &bytes).unwrap();
+    evidence.stable().unwrap();
     fs::write(root.join(result), b"changed").unwrap();
     assert_eq!(
         evidence.stable().unwrap_err(),
         "interrupted-operation evidence changed during recovery"
     );
     assert_eq!(fs::read(root.join(intent)).unwrap(), bytes);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn nested_receipts_use_the_enrollment_role_once_per_identity() {
+    use serde_json::json;
+    let Some(root) = retention_child("nested_receipts_use_the_enrollment_role_once_per_identity")
+    else {
+        return;
+    };
+    let dir = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(dir)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root: &root,
+        directory: dir,
+        scope: &root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let leaf = ".chrono-harness/state/leaf";
+    let outer = ".chrono-harness/state/outer";
+    fs::write(root.join(leaf), b"data").unwrap();
+    let inner = policy::retained_input(&root, leaf, b"data", "bytes");
+    let row = json!({"input":inner});
+    let bytes = serde_json::to_vec(&json!({"migration_inputs":[row],"drain":[row]})).unwrap();
+    fs::write(root.join(outer), &bytes).unwrap();
+    let input = policy::retained_input(&root, outer, &bytes, "receipt");
+    let report = json!({"prior_report":{"input":input}});
+    let role = format!(
+        "worktree-enrollment:{}",
+        hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()))
+    );
+    let read = |path: &str| json!({"operation":"publication","action":{"kind":"read","path":path,"consumer":role}});
+    let release = |token: u64| json!({"operation":"publication","action":{"kind":"release-read","token":token}});
+    let ok = json!({"Ok":null});
+    let exchanges = [
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (read(outer), json!({"Ok":1})),
+        (release(1), ok.clone()),
+        (read(leaf), json!({"Ok":2})),
+        (release(2), ok.clone()),
+        (read(outer), json!({"Ok":3})),
+        (release(3), ok),
+        (read(leaf), json!({"Err":"nested reader refused"})),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let _owner = policy::RetentionInventory::adopted(&root).unwrap().unwrap();
+    store.verify_inputs(&report).unwrap();
+    assert_eq!(
+        store.verify_inputs(&report).unwrap_err(),
+        "nested reader refused"
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
