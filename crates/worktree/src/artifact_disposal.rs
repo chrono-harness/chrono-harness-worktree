@@ -271,39 +271,54 @@ pub fn recheck_effect<B:FnOnce()->Result<(),String>,R:FnOnce()->Result<bool,Stri
 #[cfg_attr(not(verus_keep_ghost), derive(Debug,PartialEq,Eq))]
 pub enum DisposalAdmission<G> {
     Absent,
+    Unbound,
     Preserve(String),
     Proceed(Option<G>),
 }
 
 /// A refusal is recorded per directory. Losing an acquired guard or the
 /// handed path aborts the pass before attempting to remove this directory.
-pub fn admit_disposal<G,A,S,P>(present:bool, handed:bool, acquire:A, stable:S, parents:P)
+/// A path omitted from a handoff still needs its parent check, never a removal lease.
+pub fn admit_disposal<G,A,S,P>(present:bool, binding:Option<Option<&str>>, acquire:A, stable:S, parents:P)
     -> (out:Result<DisposalAdmission<G>,String>)
     where A:FnOnce()->Result<Option<G>,String>, S:FnOnce(&G)->Result<(),String>,
         P:FnOnce()->Result<(),String>,
-    requires acquire.requires(()), forall|g:&G| stable.requires((g,)), parents.requires(()),
-    ensures if !present { out==Ok(DisposalAdmission::Absent) } else {
+    requires
+        present && binding != Some(None) ==> acquire.requires(()),
+        forall|g:&G| stable.requires((g,)), parents.requires(()),
+    ensures if !present { out==Ok(DisposalAdmission::Absent) }
+    else if binding == Some(None) {
         match out {
-            Ok(DisposalAdmission::Absent)=>false,
+            Ok(DisposalAdmission::Unbound)=>parents.ensures((),Ok(())),
+            Err(e)=>parents.ensures((),Err(e)),
+            _=>false,
+        }
+    } else {
+        match out {
+            Ok(DisposalAdmission::Absent) | Ok(DisposalAdmission::Unbound)=>false,
             Ok(DisposalAdmission::Preserve(e))=>acquire.ensures((),Err(e)),
             Ok(DisposalAdmission::Proceed(held))=>acquire.ensures((),Ok(held)) &&
                 (held.is_none() || stable.ensures((&held->Some_0,),Ok(()))) &&
-                (!handed || parents.ensures((),Ok(()))),
+                (binding.is_none() || parents.ensures((),Ok(()))),
             Err(e)=>exists|held:Option<G>| #[trigger] acquire.ensures((),Ok(held)) && (
                 (held.is_some() && stable.ensures((&held->Some_0,),Err(e))) ||
                 ((held.is_none() || stable.ensures((&held->Some_0,),Ok(()))) &&
-                    handed && parents.ensures((),Err(e)))),
+                    binding.is_some() && parents.ensures((),Err(e)))),
         }
     },
 {
     if !present { return Ok(DisposalAdmission::Absent); }
+    if let Some(None) = binding {
+        parents()?;
+        return Ok(DisposalAdmission::Unbound);
+    }
     let held=match acquire() {
         Err(e)=>return Ok(DisposalAdmission::Preserve(e)),
         Ok(held)=>held,
     };
     assert(acquire.ensures((),Ok(held)));
     if let Some(guard)=&held { stable(guard)?; }
-    if handed { parents()?; }
+    if binding.is_some() { parents()?; }
     Ok(DisposalAdmission::Proceed(held))
 }
 
@@ -312,7 +327,9 @@ pub fn admit_disposal<G,A,S,P>(present:bool, handed:bool, acquire:A, stable:S, p
 pub fn remove_generation<F: FnOnce() -> Result<String, String>, R: FnOnce() -> Result<(), String>>(
     handed: Option<Option<&str>>, read: F, remove: R,
 ) -> (out: Result<Option<String>, String>)
-    requires read.requires(()), remove.requires(()),
+    requires
+        handed.is_some() && handed->Some_0.is_some() ==> read.requires(()),
+        handed != Some(None) ==> remove.requires(()),
     ensures
         match out {
             Ok(Some(reason)) =>
@@ -745,7 +762,7 @@ pub fn dispose(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 753ff4ff0889f447f90e0cf21221517264b303e483bf8896accb63a4f35989aa Bind replay_entries, recheck_effect, admit_disposal, remove_generation, verified_removal and drain_result to callbacks, held guards, physical removal and measured reports.
+// verus-boundary c844bc4de4f2b7c7e7ba6b1fbc12e4bc30931456f1dcfe789923d4821012672b Supply the same inventory lookup to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, verified_removal and drain_result to native leases, filesystem observations and measured reports.
 pub fn dispose_generations(
     target: &Path,
     names: &[String],
@@ -788,9 +805,10 @@ pub fn dispose_generations(
                 .ok_or("missing artifact disposal report")?
                 .push(effect);
             let relative = name.trim_end_matches('/');
+            let binding = handed.map(|inventory| inventory.get(name).map(String::as_str));
             let _retention = match admit_disposal(
                 present,
-                handed.is_some(),
+                binding,
                 || crate::removal::Guard::one(target, relative),
                 crate::removal::Guard::stable,
                 || no_symlink_parents(target, relative).map(drop),
@@ -798,6 +816,9 @@ pub fn dispose_generations(
                 DisposalAdmission::Absent => {
                     return Ok::<_, String>((retained, report, before_effect));
                 }
+                // The same binding makes remove_generation return the preservation
+                // reason without reading a generation or invoking the remover.
+                DisposalAdmission::Unbound => None,
                 DisposalAdmission::Proceed(guard) => guard,
                 DisposalAdmission::Preserve(error) => {
                     let effect = report["artifact_disposals"]
@@ -812,7 +833,7 @@ pub fn dispose_generations(
                 }
             };
             let reason = remove_generation(
-                handed.map(|inventory| inventory.get(name).map(String::as_str)),
+                binding,
                 || artifact_generation(path),
                 || {
                     // Internal links are unlinked; their external targets are never traversed.

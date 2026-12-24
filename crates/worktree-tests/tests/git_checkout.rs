@@ -2784,14 +2784,15 @@ fn retirement_publication_keeps_both_originals_on_conflict_and_checks_identity_a
 fn disposal_admission_preserves_refusals_and_aborts_on_lost_guards() {
     use policy::{DisposalAdmission::*, admit_disposal, dispose};
     use serde_json::json;
+    let bound = Some(Some("handed"));
     assert_eq!(
-        admit_disposal(false, true, || panic!(), |_: &u8| panic!(), || panic!()),
+        admit_disposal(false, bound, || panic!(), |_: &u8| panic!(), || panic!()),
         Ok(Absent)
     );
     assert_eq!(
         admit_disposal(
             true,
-            true,
+            bound,
             || Err("busy".into()),
             |_: &u8| panic!(),
             || panic!()
@@ -2801,7 +2802,7 @@ fn disposal_admission_preserves_refusals_and_aborts_on_lost_guards() {
     assert_eq!(
         admit_disposal(
             true,
-            true,
+            bound,
             || Ok(Some(4)),
             |g| {
                 assert_eq!(*g, 4);
@@ -2814,7 +2815,7 @@ fn disposal_admission_preserves_refusals_and_aborts_on_lost_guards() {
     assert_eq!(
         admit_disposal(
             true,
-            true,
+            bound,
             || Ok(None),
             |_: &u8| panic!(),
             || Err("path".into())
@@ -2822,7 +2823,7 @@ fn disposal_admission_preserves_refusals_and_aborts_on_lost_guards() {
         Err("path".into())
     );
     assert_eq!(
-        admit_disposal(true, false, || Ok(Some(4)), |_| Ok(()), || panic!()),
+        admit_disposal(true, None, || Ok(Some(4)), |_| Ok(()), || panic!()),
         Ok(Proceed(Some(4)))
     );
 
@@ -12191,6 +12192,114 @@ fn detached_and_ambiguous_checkouts_do_not_gain_branch_authority() {
         vec![Other, Missing, Target],
     ] {
         assert!(maintenance_target(false, &rows).is_err());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn disposal_requests_removal_only_for_candidates_of_the_current_handoff() {
+    use chrono_worktree::{artifact_generation, dispose_generations};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let Some(root) =
+        retention_child("disposal_requests_removal_only_for_candidates_of_the_current_handoff")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let names = ["reports/", "cache/"].map(String::from);
+    let paths = names
+        .each_ref()
+        .map(|name| root.join(name.trim_end_matches('/')));
+    let done = root.join("exchanges-complete");
+    let original = paths[0].join("original");
+    fs::create_dir(&paths[0]).unwrap();
+    fs::write(&original, b"keep").unwrap();
+    let generation = artifact_generation(&paths[0]).unwrap();
+
+    // The owner refuses the very same request with and without a handoff.
+    // A replaced generation has a real binding and must still take the guard.
+    for case in ["legacy", "bound", "replaced", "unbound"] {
+        fs::create_dir(&paths[1]).unwrap();
+        fs::write(paths[1].join("output"), b"discard").unwrap();
+        let mut inventory =
+            BTreeMap::from([(names[1].clone(), artifact_generation(&paths[1]).unwrap())]);
+        if case != "unbound" {
+            inventory.insert(names[0].clone(), generation.clone());
+        }
+        if case == "replaced" {
+            fs::rename(&paths[0], root.join("previous")).unwrap();
+            fs::create_dir(&paths[0]).unwrap();
+            fs::write(&original, b"keep").unwrap();
+        }
+        let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+        let mut visits = 0usize;
+        let mut requested = false;
+        let outcome = dispose_generations(
+            &root,
+            &names,
+            &paths,
+            &mut report,
+            (case != "legacy").then_some(&inventory),
+            || {
+                // Each retained-artifacts session is joined before the next path.
+                if visits == 1 {
+                    requested = done.exists();
+                }
+                if done.exists() {
+                    assert_eq!(fs::read(&done).unwrap(), b"joined");
+                    fs::remove_file(&done).unwrap();
+                }
+                let path = names[visits].trim_end_matches('/');
+                let open = json!({"operation":"open-removal","paths":[path]});
+                let exchanges = if visits == 0 && case != "replaced" {
+                    json!([[open, {"Err":"protected"}]])
+                } else {
+                    json!([
+                        [open, {"Ok":true}],
+                        [{"operation":"scoped-descriptors","offset":0},
+                            {"response":{"Ok":1},"marker":1,"rights":["reports/original"]}],
+                        [{"operation":"check-removal"}, {"Ok":null}]
+                    ])
+                };
+                fs::write(
+                    root.join("exchanges.json"),
+                    serde_json::to_vec(&exchanges).unwrap(),
+                )
+                .unwrap();
+                visits += 1;
+                Ok(())
+            },
+        );
+        let rows = report["artifact_disposals"].as_array().unwrap();
+        assert_eq!(visits, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["path"], names[0]);
+        assert_eq!(rows[0]["status"], "preserved");
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        assert_eq!(rows[1]["path"], names[1]);
+        assert_eq!(rows[1]["status"], "verified-absent");
+        assert_eq!(rows[1]["bytes_after"], 0);
+        assert!(!paths[1].exists());
+        assert_eq!(fs::read(&done).unwrap(), b"joined");
+        assert_eq!(
+            requested,
+            case != "unbound",
+            "{case}: open-removal reports, outcome={outcome:?}, {report}"
+        );
+        if matches!(case, "legacy" | "bound") {
+            assert_eq!(outcome, Err("reports/: protected".to_owned()));
+            assert_eq!(rows[0]["error"], "protected");
+        } else {
+            assert_eq!(outcome, Ok(()));
+            assert!(rows[0].get("error").is_none());
+            assert_eq!(
+                rows[0]["reason"],
+                "artifact absent at handoff or generation changed"
+            );
+        }
     }
 }
 
