@@ -566,6 +566,28 @@ fn observed_paths<T,F>(paths:T,errors:usize,describe:F) -> (out:Result<T,String>
         else {out.is_err() && describe.ensures((),out->Err_0)},
 { if errors==0 {Ok(paths)} else {Err(describe())} }
 
+/// A denied address can only contribute a diagnostic, never a worktree path.
+fn scoped_record<T,E,F:FnOnce(E)>(path:T, admitted:Result<(),E>, preserve:F) -> (out:Option<T>)
+    requires forall|e:E| preserve.requires((e,)),
+    ensures match admitted {
+        Ok(()) => out == Some(path),
+        Err(e) => out.is_none() && preserve.ensures((e,),()),
+    },
+{
+    match admitted {
+        Ok(()) => Some(path),
+        Err(e) => { preserve(e); None },
+    }
+}
+
+fn history_class(counts:Option<(usize,usize)>) -> (out:&'static str)
+    ensures out@ == match counts {
+        None => "unknown"@, Some((0,0)) => "empty"@, Some(_) => "pending"@,
+    },
+{
+    match counts { None => "unknown", Some((0,0)) => "empty", Some(_) => "pending" }
+}
+
 fn observed_record<T>(item:Result<Option<T>,String>,paths:Vec<T>) -> (out:(Vec<T>,Option<String>))
     ensures match item {
         Ok(Some(t))=>out.0@==paths@.push(t) && out.1.is_none(),
@@ -2661,10 +2683,11 @@ struct Observation<'a> {
     inputs: &'a PolicyInputs,
     directory: &'a Path,
     scope: &'a Path,
+    scan: Option<&'a scope::Scan>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e55cd1b49f4a9c2c00bd8ca224e46e662ee87786dda4195e06f059ed52a606a0 Use namespace_available and status_pass to bracket native inventory and report generation with stability checks.
+// verus-boundary f720a3c8781434c48faabffd310e1a70a95045257f8ab32c528e78dbf70181d5 Use namespace_available and status_pass to bracket native inventory and report generation with stability checks.
 fn observe_status(
     r: &mut Runner,
     inputs: &PolicyInputs,
@@ -2772,6 +2795,7 @@ fn observe_status(
                 inputs,
                 directory: &directory,
                 scope,
+                scan: None,
             }
             .observe_attention(r, report, all)?;
             Ok(r)
@@ -2782,12 +2806,13 @@ fn observe_status(
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
-    // verus-boundary 39150d765467e6ad5b1c1781d103a09a88e011055b7c2ea2202b2bdd52c17500 Borrow the manager inputs, directory and scope for the read-only observation.
+    // verus-boundary 379475313fe40d676154c4cef9f490fa088e693264e595cc05d4955e70950e9a Borrow the manager inputs, directory and scope for the read-only observation.
     fn observation(&self) -> Observation<'_> {
         Observation {
             inputs: &self.inputs,
             directory: &self.directory,
             scope: &self.scope,
+            scan: None,
         }
     }
     // verus-boundary a50cbcf2aa37390ce80fc30b5862fd812646ef106c0173947019513cb7ecc50a Forward the manager observation to enrollment_paths without acquiring a writer.
@@ -2809,7 +2834,7 @@ impl Manager {
 impl Observation<'_> {
     /// Observe Git's explicit owner inventory without enrolling or leasing rows.
     /// This is diagnostic input, never authority for a later cleanup effect.
-    // verus-boundary 91452aced584007b8b0172eb943803d922660d75653fe47320c6fb7e9fb2d22e Feed Git rows to replay_entries with observe_row, current_entry, preserve_row and row_status for selection and reporting.
+    // verus-boundary 0ee7efb4dbb456fad209347d3a18ddd3ffb7f3cb3ec957866e4e4e0ada7c8b86 Bind each fresh Git row to Scan::admit before observe_row, checkout IO and inventory publication.
     fn observe_inventory(
         &self,
         r: &mut Runner,
@@ -2826,6 +2851,9 @@ impl Observation<'_> {
             |(r, mut addresses, report), i| {
                 let git = &inventory[i];
                 let path = PathBuf::from(&git["worktree"]);
+                if let Some(scan) = self.scan {
+                    scan.admit(&self.inputs.policy.coordinator_root, &path)?;
+                }
                 addresses.insert(path.clone());
                 if !observe_row(
                     all,
@@ -2921,7 +2949,7 @@ impl Observation<'_> {
         })?;
         observed_paths(paths, errors.len(), || errors.join("; "))
     }
-    // verus-boundary 70b38cc77aa058ac494ac58a4225b59c3b752b2ac499c178243d4b255901fb07 Decode directory entries and owner markers and apply observed_record to preserve every read failure.
+    // verus-boundary a562c29eb0f9ff4d9c7b8745bd9234308a1a569a273137a11a8089dd2876d2f3 Use scoped_record, history_class and observed_record with coordinator-only owner and ledger reads. Preserve the scope error and snapshot diagnosis before physical IO.
     fn enrollment_paths_observed(
         &self,
         mut issue: impl FnMut(Value),
@@ -2956,15 +2984,29 @@ impl Observation<'_> {
                     Err(error) => return Err(error.to_string()),
                 };
                 let owner = json(&raw)?;
-                let path = PathBuf::from(
-                    owner["path"]
-                        .as_str()
-                        .ok_or("enrollment declaration lacks its worktree address")?,
-                );
+                let address = owner["path"]
+                    .as_str()
+                    .ok_or("enrollment declaration lacks its worktree address")?;
+                let path = PathBuf::from(address);
                 if record_directory(&self.directory, &path)? != item.path() {
                     return Err("enrollment declaration address differs from its namespace".into());
                 }
-                Ok::<_, String>(Some(path))
+                let admitted = self.scan.map_or(Ok(()), |scan| {
+                    scan.admit(&self.inputs.policy.coordinator_root, &path)
+                });
+                Ok::<_, String>(scoped_record(path, admitted, |error| {
+                    // Read only the coordinator record. An empty snapshot cannot
+                    // establish physical absence or authorize metadata retirement.
+                    let snapshot = self.enrollment_snapshot(Path::new(address));
+                    let counts = snapshot
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .map(|l| (l.entries.len(), l.retired_leases.len()));
+                    issue(value!({"record_path":item.path(),"address":address,
+                        "history":history_class(counts),"snapshot_error":snapshot.err(),
+                        "action":"preserved","error":error}));
+                }))
             })();
             let (updated, error) = observed_record(observed, paths);
             paths = updated;

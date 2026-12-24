@@ -24,6 +24,32 @@ fn main() {
         return;
     }
     match args.next().as_deref() {
+        Some("temporary-result") => {
+            let code: i32 = args.next().unwrap().parse().unwrap();
+            assert!(args.next().is_none());
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            let path = std::path::PathBuf::from(env::var_os("TMPDIR").unwrap());
+            assert_eq!(
+                env::var_os("CHRONO_ARTIFACT_DIRECTORY").as_deref(),
+                Some(path.as_os_str())
+            );
+            assert!(env::var_os("CHRONO_PROCESS_FDS").is_some());
+            std::fs::write(path.join("result"), code.to_string()).unwrap();
+            std::process::exit(code);
+        }
+        Some("temporary-owner") => {
+            assert!(args.next().is_none());
+            let host = chrono_worktree::TemporaryHost::registered_allocate(
+                &env::current_dir().unwrap(),
+                ".chrono-harness/worktree.json",
+                "runs",
+                "worker-",
+            )
+            .unwrap();
+            println!("{}", host.path().display());
+            std::io::stdout().flush().unwrap();
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        }
         Some("cli-events-v1") => {
             use std::io::BufRead;
             let root = std::path::PathBuf::from(args.next().unwrap());

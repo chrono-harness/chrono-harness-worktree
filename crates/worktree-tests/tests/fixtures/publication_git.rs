@@ -41,9 +41,13 @@ fn main() -> ExitCode {
     let next = fs::read_to_string(&trace).unwrap().lines().count();
     let mut trace = fs::OpenOptions::new().append(true).open(trace).unwrap();
     writeln!(trace, "{call}").unwrap();
-    let step = plan
-        .get(next)
-        .unwrap_or_else(|| panic!("unexpected Git call {call}"));
+    let step = match plan.first().and_then(|p| p["replies"].as_array()) {
+        // Maintenance rereads immutable inputs on each owner transaction.
+        // Only an exact cwd, argv and stdin match can supply a reply.
+        Some(replies) => replies.iter().find(|row| row["call"] == call),
+        None => plan.get(next),
+    }
+    .unwrap_or_else(|| panic!("unexpected Git call {call}"));
     // Each capture case has its own root. Bind only the random leaf, leaving
     // the cwd, remaining paths and command arguments under exact comparison.
     let expanded: Value;
