@@ -11,7 +11,7 @@ pub mod facts;
 use crate::facts;
 #[cfg(verus_keep_ghost)]
 #[path = "artifact_disposal.rs"]
-mod artifact_disposal;
+pub(crate) mod artifact_disposal;
 #[cfg(not(verus_keep_ghost))]
 use crate::artifact_disposal;
 pub use artifact_disposal::{contains_source, disposal_directory, inventory_contains_source};

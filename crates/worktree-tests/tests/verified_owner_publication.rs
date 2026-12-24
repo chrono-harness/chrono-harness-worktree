@@ -4,7 +4,11 @@
 #[path = "../../worktree/src/verified_owner_publication.rs"]
 mod policy;
 #[cfg(not(verus_keep_ghost))]
+use chrono_worktree::verified_lifecycle as disposal;
+#[cfg(not(verus_keep_ghost))]
 use chrono_worktree::verified_owner_publication as policy;
+#[cfg(verus_keep_ghost)]
+use policy::artifact_disposal as disposal;
 use policy::{Binding, Intent, Stage, Staged};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -216,6 +220,53 @@ fn registered_directory_matches_whole_git_components() {
     let ordinary = policy::disposal_directory(&[97u8, 98]);
     let file = policy::contains_source(ordinary, &[97u8, 98]);
     expect_protected(exact && member && !similar && !other && !shorter && file);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn omitted_generation_still_checks_parents_but_never_requests_removal() {
+    use disposal::DisposalAdmission;
+    let omitted = Some(None);
+    let no_lease = || -> (r: Result<Option<u8>, String>) requires false, { panic!(); };
+    let stable = |_guard: &u8| -> (r: Result<(), String>) ensures r == Ok(()), { Ok(()) };
+    let valid = || -> (r: Result<(), String>) ensures r == Ok(()), { Ok(()) };
+    let invalid = || -> (r: Result<(), String>)
+        ensures r matches Err(s) && s@ == "parent"@, { Err("parent".to_string()) };
+    let absent = disposal::admit_disposal(false, omitted, no_lease, stable, invalid);
+    expect_protected(matches!(absent, Ok(DisposalAdmission::Absent)));
+    let unsafe_path = disposal::admit_disposal(true, omitted, no_lease, stable, invalid);
+    match unsafe_path {
+        Err(e) => expect_protected(e.as_str() == "parent"),
+        _ => expect_protected(false),
+    }
+    let preserved = disposal::admit_disposal(true, omitted, no_lease, stable, valid);
+    expect_protected(matches!(preserved, Ok(DisposalAdmission::Unbound)));
+    let no_read = || -> (r: Result<String, String>) requires false, { panic!(); };
+    let no_remove = || -> (r: Result<(), String>) requires false, { panic!(); };
+    let reason = disposal::remove_generation(omitted, no_read, no_remove);
+    match reason {
+        Ok(Some(s)) => expect_protected(s.as_str() == "artifact absent at handoff or generation changed"),
+        _ => expect_protected(false),
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn removal_refusal_precedes_generation_and_parent_checks() {
+    use disposal::DisposalAdmission;
+    let denied = || -> (r: Result<Option<u8>, String>)
+        ensures r matches Err(s) && s@ == "busy"@, { Err("busy".to_string()) };
+    let stable = |_guard: &u8| -> (r: Result<(), String>) ensures r == Ok(()), { Ok(()) };
+    let invalid = || -> (r: Result<(), String>)
+        ensures r matches Err(s) && s@ == "parent"@, { Err("parent".to_string()) };
+    let bound = disposal::admit_disposal(true, Some(Some("old")), denied, stable, invalid);
+    match bound {
+        Ok(DisposalAdmission::Preserve(s)) => expect_protected(s.as_str() == "busy"),
+        _ => expect_protected(false),
+    }
+    let ordinary = disposal::admit_disposal(true, None, denied, stable, invalid);
+    match ordinary {
+        Ok(DisposalAdmission::Preserve(s)) => expect_protected(s.as_str() == "busy"),
+        _ => expect_protected(false),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
