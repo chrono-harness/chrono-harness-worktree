@@ -204,6 +204,27 @@ pub use crate::retention::{
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
+pub const READ_SCOPE: fn(&std::path::Path) -> Result<crate::retention::ReadScope, String> =
+    crate::retention::read_scope;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub const BIND_REPORT_INPUTS_FOR_CONSUMER: fn(
+    &std::path::Path,
+    &serde_json::Value,
+    Option<&str>,
+) -> Result<(), String> = crate::recovery::bind_report_inputs_for_consumer;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub const SETTLE_REPORT: fn(&std::path::Path, &serde_json::Value) -> Result<(), String> =
+    crate::recovery::settle_report;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
+pub const RELEASE_MANAGED_PROCESS_ORIGINAL: fn(
+    &std::path::Path,
+    &serde_json::Value,
+) -> Result<(), String> = crate::recovery::release_managed_process_original;
+#[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
+#[doc(hidden)]
 pub use crate::start::{
     GitRead, admit_gitlink, cached_input, check_identity_fields, check_untracked, checkout_lock,
     git_environment, live_checkout, module_source, parse_inventory, paths as git_paths,

@@ -22822,3 +22822,231 @@ fn ledger_protection_sends_the_same_complete_set_after_successful_pruning() {
     protect(&row).unwrap();
     drop(owner);
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn result_handoffs_bind_the_reading_role_and_the_named_destination() {
+    use serde_json::json;
+    let Some(home) =
+        retention_child("result_handoffs_bind_the_reading_role_and_the_named_destination")
+    else {
+        return;
+    };
+    let root = home.as_path();
+    let path = ".chrono-harness/state/report";
+    let used = ".chrono-harness/state/used";
+    let process = ".chrono-harness/state/process";
+    let role = "enrollment:owner";
+    // The inner receipt and the enclosing report have different dependencies.
+    let inner_process = ".chrono-harness/state/inner";
+    let receipt = |target: &str| {
+        serde_json::to_vec(&json!({
+            "schema":"chrono-worktree-managed-use-result/v1", "report_path":target,
+            "managed_process_original":{"path":inner_process,"joined":true}
+        }))
+        .unwrap()
+    };
+    let report = |bytes: &[u8]| {
+        json!({
+            "report_path":path,"managed_process_original":{"path":process,"joined":true},
+            "managed_use_receipt":{"path":used,"sha256":hex::encode(Sha256::digest(bytes))}
+        })
+    };
+    let bind = |bytes: &[u8]| {
+        fs::write(root.join(used), bytes).unwrap();
+        policy::BIND_REPORT_INPUTS_FOR_CONSUMER(root, &report(bytes), Some(role))
+    };
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    assert!(policy::READ_SCOPE(root).unwrap().is_none());
+    assert_eq!(bind(&receipt(".chrono-harness/state/other")), Ok(()));
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let ok = json!({"Ok":null});
+    let forward = json!({"operation":"dependencies","path":path,"originals":[process,used]});
+    let read =
+        json!({"operation":"publication","action":{"kind":"read","path":used,"consumer":role}});
+    let close = |token: u64| json!({"operation":"publication","action":{"kind":"release-read","token":token}});
+    let scope =
+        json!({"operation":"publication","action":{"kind":"scope","path":null,"inputs":true}});
+    let exchanges = [
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (scope.clone(), json!({"Err":"scope refused"})),
+        (scope, json!({"Ok":21})),
+        (forward.clone(), json!({"Err":"owner dependencies refused"})),
+        (forward.clone(), ok.clone()),
+        (read.clone(), json!({"Err":"role refused"})),
+        (forward.clone(), ok.clone()),
+        (read.clone(), json!({"Ok":22})),
+        (close(22), ok.clone()),
+        (forward, ok.clone()),
+        (read, json!({"Ok":23})),
+        (close(23), ok.clone()),
+        (
+            json!({"operation":"dependencies","path":used,"originals":[inner_process,path]}),
+            ok.clone(),
+        ),
+        (
+            json!({"operation":"publication","action":{"kind":"end-scope","token":21}}),
+            json!({"Err":"end refused"}),
+        ),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    let owner = policy::RetentionInventory::adopted(root).unwrap().unwrap();
+    assert_eq!(policy::READ_SCOPE(root).err().unwrap(), "scope refused");
+    let scope = policy::READ_SCOPE(root).unwrap().unwrap();
+    assert_eq!(
+        policy::BIND_REPORT_INPUTS_FOR_CONSUMER(root, &json!({}), Some(role)).unwrap_err(),
+        "lifecycle result path"
+    );
+    assert_eq!(
+        bind(&receipt(path)).unwrap_err(),
+        "owner dependencies refused"
+    );
+    assert_eq!(bind(&receipt(path)).unwrap_err(), "role refused");
+    // The receipt digest is correct in both cases. Only the destination changes.
+    assert_eq!(
+        bind(&receipt(".chrono-harness/state/other")).unwrap_err(),
+        "pending result names another final report"
+    );
+    bind(&receipt(path)).unwrap();
+    drop(scope);
+    drop(owner);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn settlement_releases_only_joined_processes_and_keeps_failed_rebinds() {
+    use serde_json::json;
+    let Some(home) =
+        retention_child("settlement_releases_only_joined_processes_and_keeps_failed_rebinds")
+    else {
+        return;
+    };
+    let root = home.as_path();
+    let path = ".chrono-harness/state/report";
+    let process = ".chrono-harness/state/process";
+    let inventory = ".chrono-harness/state/inventory";
+    let receipt = ".chrono-harness/state/receipt";
+    fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let ok = json!({"Ok":null});
+    let result = ".chrono-harness/state/result";
+    let bytes = serde_json::to_vec(&json!({
+        "schema":"chrono-main-cache-release/v1","report_path":path
+    }))
+    .unwrap();
+    fs::write(root.join(result), &bytes).unwrap();
+    let settle = |joined: bool, op: &str, status: &str| {
+        policy::SETTLE_REPORT(
+            root,
+            &json!({
+                "report_path":path,"operation":op,"status":status,
+                "complete_inventory":{"path":inventory,"receipt":{"path":receipt}},
+                "managed_process_original":{"path":process,"joined":joined}
+            }),
+        )
+    };
+    let forward = json!({"operation":"dependencies","path":path,"originals":[inventory,process]});
+    let release = |p: &str| {
+        json!({"operation":"inventory","fact":{
+            "action":"references","role":format!("recovery:{p}"),"paths":[]
+        }})
+    };
+    let diagnostic =
+        json!({"operation":"publication","action":{"kind":"retain-diagnostic","path":path}});
+    let with_result =
+        json!({"operation":"dependencies","path":path,"originals":[inventory,process,result]});
+    let read_result =
+        json!({"operation":"publication","action":{"kind":"read","path":result,"consumer":null}});
+    let reverse = json!({"operation":"dependencies","path":result,"originals":[path]});
+    let exchanges = [
+        (json!({"operation":"explicit-read-scopes"}), ok.clone()),
+        (release(process), ok.clone()),
+        (forward.clone(), json!({"Err":"dependencies refused"})),
+        (forward.clone(), ok.clone()),
+        (release(receipt), json!({"Err":"inventory held"})),
+        (forward.clone(), ok.clone()),
+        (release(receipt), ok.clone()),
+        (release(process), json!({"Err":"process held"})),
+        (
+            json!({"operation":"dependencies","path":path,"originals":["outside"]}),
+            ok.clone(),
+        ),
+        (with_result.clone(), ok.clone()),
+        (release(receipt), ok.clone()),
+        (read_result.clone(), ok.clone()),
+        (reverse.clone(), json!({"Err":"reverse held"})),
+        (with_result, ok.clone()),
+        (release(receipt), ok.clone()),
+        (read_result, ok.clone()),
+        (reverse, ok.clone()),
+        (release(process), ok.clone()),
+        (diagnostic.clone(), json!({"Err":"diagnostic held"})),
+        (forward.clone(), ok.clone()),
+        (release(receipt), ok.clone()),
+        (release(process), ok.clone()),
+        (diagnostic.clone(), ok.clone()),
+        (forward.clone(), ok.clone()),
+        (release(receipt), ok.clone()),
+        (diagnostic, ok.clone()),
+        (release(path), ok.clone()),
+        (forward, ok.clone()),
+        (release(receipt), ok.clone()),
+        (release(process), ok.clone()),
+        (release(path), ok),
+    ];
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&exchanges).unwrap(),
+    )
+    .unwrap();
+    let owner = policy::RetentionInventory::adopted(root).unwrap().unwrap();
+    // Interrupted-use recovery releases the original from the intent itself.
+    policy::RELEASE_MANAGED_PROCESS_ORIGINAL(
+        root,
+        &json!({"managed_process_original":{"path":process}}),
+    )
+    .unwrap();
+    assert_eq!(
+        settle(true, "rebind", "failed").unwrap_err(),
+        "dependencies refused"
+    );
+    assert_eq!(
+        settle(true, "rebind", "failed").unwrap_err(),
+        "inventory held"
+    );
+    assert_eq!(
+        settle(true, "rebind", "failed").unwrap_err(),
+        "process held"
+    );
+    assert_eq!(
+        policy::SETTLE_REPORT(
+            root,
+            &json!({
+                "report_path":path, "managed_process_original":{"path":"outside","joined":true}
+            })
+        )
+        .unwrap_err(),
+        "maintenance inputs must be under .chrono-harness/state"
+    );
+    let settle_result = |operation: &str| {
+        policy::SETTLE_REPORT(
+            root,
+            &json!({
+                "report_path":path,"operation":operation,"status":"failed",
+                "complete_inventory":{"path":inventory,"receipt":{"path":receipt}},
+                "main_cache_release":{"path":result,"sha256":hex::encode(Sha256::digest(&bytes))},
+                "managed_process_original":{"path":process,"joined":true}
+            }),
+        )
+    };
+    assert_eq!(settle_result("rebind").unwrap_err(), "reverse held");
+    assert_eq!(settle_result("use").unwrap_err(), "diagnostic held");
+    settle(true, "rebind", "failed").unwrap();
+    settle(false, "use", "failed").unwrap();
+    settle(true, "rebind", "rebound").unwrap();
+    drop(owner);
+}
