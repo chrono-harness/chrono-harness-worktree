@@ -400,8 +400,9 @@ pub use automatic_verification::service::{
 pub use crate::artifact_disposal::{
     DisposalAdmission, ObservedFile, Usage, add_measure, admit_disposal, allocation_bytes, dispose,
     dispose_entry, identity as disposal_identity, measure_leaf, measure_node,
-    observed_artifact_footprint, observed_metadata, paths as disposal_paths, publish_entry,
-    recheck_effect, registered as registered_artifacts, remove_generation, verified_removal,
+    observed_artifact_footprint, observed_metadata, paths as disposal_paths, protect_source,
+    publish_entry, recheck_effect, registered as registered_artifacts, remove_generation,
+    source_safe, verified_removal,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]

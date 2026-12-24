@@ -71,6 +71,26 @@ pub fn source_repository<E>(observed:Result<(),(bool,E)>) -> (out:Result<bool,E>
     match observed { Ok(())=>Ok(true), Err((true,_))=>Ok(false), Err((false,e))=>Err(e) }
 }
 
+/// Only a confirmed absence of repository metadata can skip the Git inventory.
+pub fn protect_source<E, Q, R>(repository: Result<bool, E>, query: Q, reject: R)
+    -> (out: Result<(), E>)
+    where Q: FnOnce() -> Result<bool, E>, R: FnOnce() -> E,
+    requires repository == Ok::<bool, E>(true) ==> query.requires(()),
+        reject.requires(()),
+    ensures match repository {
+        Err(e) => out == Err::<(), E>(e),
+        Ok(false) => out == Ok::<(), E>(()),
+        Ok(true) => exists|fact: Result<bool, E>| #[trigger] query.ensures((), fact)
+            && match fact {
+                Err(e) => out == Err::<(), E>(e),
+                Ok(false) => out == Ok::<(), E>(()),
+                Ok(true) => out.is_err() && reject.ensures((), out->Err_0),
+            },
+    },
+{
+    if repository? && query()? { Err(reject()) } else { Ok(()) }
+}
+
 pub fn physical_kind(dir:bool,file:bool,link:bool) -> (label:&'static str)
     ensures label == if dir { "directory" } else if file { "file" } else if link { "link" } else { "special" },
 {
@@ -651,45 +671,43 @@ pub fn publish_entry(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac3e446af0df5de5bb942ead0eea76ebddae008a6bfb34458da49515b0648dde Use source_repository and inventory_contains_source with the native Git index and staged deletion queries.
-pub(crate) fn source_safe(r: &mut Runner, root: &Path, relative: &str) -> Result<(), String> {
+// verus-boundary cf944f4905b42197536427625fa40fcfacbe97d7581d1e7976f4f3a88ff7b760 Supply repository metadata and literal Git inventory to source_repository, inventory_contains_source and protect_source.
+pub fn source_safe(r: &mut Runner, root: &Path, relative: &str) -> Result<(), String> {
     relative_path(relative)?;
-    if !source_repository(
+    let repository = source_repository(
         fs::symlink_metadata(root.join(".git"))
             .map(drop)
             .map_err(|error| (error.kind() == std::io::ErrorKind::NotFound, error)),
     )
-    .map_err(|error| error.to_string())?
-    {
-        return Ok(());
-    }
-    // Staged deletions and rename sources no longer appear in ls-files.
-    let tracked = r.literal_inventory(
-        root,
-        &["--literal-pathspecs", "ls-files", "-z", "--", relative],
-    );
-    if inventory_contains_source(tracked, || {
-        r.literal_inventory(
-            root,
-            &[
-                "--literal-pathspecs",
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "--diff-filter=D",
-                "--",
-                relative,
-            ],
-        )
-    })? {
-        return Err(format!(
-            "retained output contains committed/index source: {relative}"
-        ));
-    }
-    Ok(())
+    .map_err(|error| error.to_string());
+    protect_source(
+        repository,
+        || {
+            // Staged deletions and rename sources no longer appear in ls-files.
+            let tracked = r.literal_inventory(
+                root,
+                &["--literal-pathspecs", "ls-files", "-z", "--", relative],
+            );
+            inventory_contains_source(tracked, || {
+                r.literal_inventory(
+                    root,
+                    &[
+                        "--literal-pathspecs",
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        "--diff-filter=D",
+                        "--",
+                        relative,
+                    ],
+                )
+            })
+        },
+        || format!("retained output contains committed/index source: {relative}"),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

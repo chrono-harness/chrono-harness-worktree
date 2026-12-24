@@ -3464,6 +3464,50 @@ fn disposal_rechecks_exact_identity_after_custody_callback() {
     .unwrap();
     assert!(!file.exists());
     assert_eq!(fs::read(previous).unwrap(), b"old");
+
+    // The same relative name now denotes a different physical type.
+    use std::os::unix::fs::MetadataExt;
+    let check_identity = |path: &std::path::Path, kind: &str| {
+        let stat = fs::symlink_metadata(path).unwrap();
+        let expected = format!("{}:{}:{kind}", stat.dev(), stat.ino());
+        assert_eq!(policy::disposal_identity(path), Ok(expected.clone()));
+        expected
+    };
+    fs::create_dir(&file).unwrap();
+    let directory = check_identity(&file, "directory");
+    let saved = dir.join("saved");
+    assert_eq!(
+        policy::dispose_entry(dir, "body", &directory, || {
+            fs::rename(&file, &saved).unwrap();
+            fs::write(&file, b"replacement").unwrap();
+            Ok(())
+        }),
+        Err("artifact identity changed before effect".into())
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"replacement");
+    policy::dispose_entry(dir, "saved", &directory, || Ok(())).unwrap();
+    assert!(!saved.exists());
+
+    // A new parent link can resolve to the very same file. Recheck the path too.
+    let parent = dir.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let nested = parent.join("leaf");
+    fs::write(&nested, b"keep").unwrap();
+    let id = check_identity(&nested, "file");
+    assert_eq!(
+        policy::dispose_entry(dir, "parent/leaf", &id, || {
+            fs::rename(&parent, &saved).unwrap();
+            symlink(&saved, &parent).unwrap();
+            assert_eq!(policy::disposal_identity(&nested).unwrap(), id);
+            Ok(())
+        }),
+        Err(format!("symlink path is not allowed: {}", parent.display()))
+    );
+    assert_eq!(fs::read(saved.join("leaf")).unwrap(), b"keep");
+    let link = check_identity(&parent, "link");
+    policy::dispose_entry(dir, "parent", &link, || Ok(())).unwrap();
+    assert!(fs::symlink_metadata(&parent).is_err());
+    assert_eq!(fs::read(saved.join("leaf")).unwrap(), b"keep");
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -19004,6 +19048,27 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
     let mut failed = git(&probe, &resolve, "");
     failed["exit"] = json!(128);
     failed["stderr"] = json!("unresolved");
+    let source = "outputs/[literal]";
+    let indexed = ["--literal-pathspecs", "ls-files", "-z", "--", source];
+    let deleted = [
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--diff-filter=D",
+        "--",
+        source,
+    ];
+    let inventory = |args: &[&str], output: &str, code: u8, error: &str| {
+        let mut command = git(&probe, args, output);
+        command["pathspec_controls"] = json!("0");
+        command["exit"] = json!(code);
+        command["stderr"] = json!(error);
+        command
+    };
     let plan = [
         json!({"call":{"cwd":probe,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
         literal,
@@ -19026,6 +19091,14 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
         git(&probe, &["ls-files", "-z"], "staged/é\0"),
         git(&probe, &["ls-files", "-z"], "staged-other/é\0"),
         git(&probe, &["ls-files", "-z"], ""),
+        inventory(&indexed, "outputs/[literal]/file\0", 0, ""),
+        inventory(&indexed, "", 0, ""),
+        inventory(&deleted, "outputs/[literal]/gone\0", 0, ""),
+        inventory(&indexed, "", 0, ""),
+        inventory(&deleted, "", 0, ""),
+        inventory(&indexed, "partial", 37, "index read"),
+        inventory(&indexed, "", 0, ""),
+        inventory(&deleted, "partial", 38, "deletion read"),
     ];
     fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(home.join("git-trace"), []).unwrap();
@@ -19074,6 +19147,36 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
                 Err("disposal requires a physical directory: regular/".into())
             );
             assert_eq!(fs::read(probe.join("regular")).unwrap(), b"preserve");
+            let calls = || {
+                fs::read_to_string(home.join("git-trace"))
+                    .unwrap()
+                    .lines()
+                    .count()
+            };
+            let start = calls();
+            assert_eq!(policy::source_safe(runner, &probe, source), Ok(()));
+            assert_eq!(calls(), start);
+            fs::write(probe.join(".git"), b"gitdir: elsewhere").unwrap();
+            let protected = format!("retained output contains committed/index source: {source}");
+            assert_eq!(
+                policy::source_safe(runner, &probe, source),
+                Err(protected.clone())
+            );
+            assert_eq!(calls(), start + 1);
+            assert_eq!(policy::source_safe(runner, &probe, source), Err(protected));
+            assert_eq!(calls(), start + 3);
+            assert_eq!(policy::source_safe(runner, &probe, source), Ok(()));
+            assert_eq!(calls(), start + 5);
+            assert_eq!(
+                policy::source_safe(runner, &probe, source),
+                Err("Git --literal-pathspecs exited 37: index read".into())
+            );
+            assert_eq!(calls(), start + 6);
+            assert_eq!(
+                policy::source_safe(runner, &probe, source),
+                Err("Git --literal-pathspecs exited 38: deletion read".into())
+            );
+            assert_eq!(calls(), start + 8);
             Ok(())
         },
     )
