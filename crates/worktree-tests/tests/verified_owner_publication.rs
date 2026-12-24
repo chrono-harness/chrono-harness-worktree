@@ -290,6 +290,24 @@ fn git_inventory_preserves_source_and_original_errors() {
         || -> (data: Result<Vec<u8>, u8>) ensures data == Err::<Vec<u8>, u8>(8u8),
         { Err(8u8) });
     expect_protected(matches!(failed_deletion, Err(8u8)));
+
+    let skip = || -> (fact: Result<bool, u8>)
+        requires false,
+    { if true { panic!(); } Err(9u8) };
+    let reject = || -> (diagnostic: u8) ensures diagnostic == 37u8, { 37u8 };
+    let missing = disposal::protect_source(Ok(false), skip, reject);
+    expect_protected(missing.is_ok());
+    let unreadable = disposal::protect_source(Err(11u8), skip, reject);
+    expect_protected(matches!(unreadable, Err(11u8)));
+    let protected = disposal::protect_source(Ok(true),
+        || -> (fact: Result<bool, u8>) ensures fact == Ok::<bool, u8>(true), { Ok(true) }, reject);
+    expect_protected(matches!(protected, Err(37u8)));
+    let clear = disposal::protect_source(Ok(true),
+        || -> (fact: Result<bool, u8>) ensures fact == Ok::<bool, u8>(false), { Ok(false) }, reject);
+    expect_protected(clear.is_ok());
+    let failure = disposal::protect_source(Ok(true),
+        || -> (fact: Result<bool, u8>) ensures fact == Err::<bool, u8>(12u8), { Err(12u8) }, reject);
+    expect_protected(matches!(failure, Err(12u8)));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
