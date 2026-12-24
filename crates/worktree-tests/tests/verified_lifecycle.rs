@@ -323,6 +323,17 @@ fn managed_use_and_finish_boundaries(original: &str, handoff: &str, exit: i32)
 }
 
 #[cfg(verus_keep_ghost)]
+fn original_presence_and_contents_are_independent(a: &[u8], b: &[u8]) {
+    let absent = policy::same_original(None, None);
+    let appeared = policy::same_original(Some(a), None);
+    let disappeared = policy::same_original(None, Some(b));
+    let unchanged = policy::same_original(Some(a), Some(a));
+    let compared = policy::same_original(Some(a), Some(b));
+    assert(absent && !appeared && !disappeared && unchanged);
+    assert(compared == (a@ == b@));
+}
+
+#[cfg(verus_keep_ghost)]
 fn recovery_and_maintenance_boundaries()
 {
     proof {

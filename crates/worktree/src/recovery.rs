@@ -38,6 +38,16 @@ fn retained_record<'a,P,H>(root:P, path:&str, bytes:&'a [u8], format:&str, diges
     }
 }
 
+/// After source and schema admission, a repeated path can still require a
+/// different content check or expansion as a receipt.
+fn retained_key<P>(input: &RetainedRecord<P>) -> (key: (String, String, usize, String))
+    ensures
+        key.0@ == input.path@, key.1@ == input.sha256@,
+        key.2 == input.byte_length, key.3@ == input.format@,
+{
+    (input.path.clone(), input.sha256.clone(), input.byte_length, input.format.clone())
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
 #[cfg_attr(not(verus_keep_ghost), serde(tag = "presence", rename_all = "lowercase", deny_unknown_fields))]
 pub enum ExpectedResult {
@@ -305,7 +315,7 @@ pub fn verify_inputs(root: &Path, report: &Value) -> Result<(), String> {
     verify_inputs_for_consumer(root, report, None)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5a6bb32f5e444be4e816fbc383cf342c100b8da88239f4ae870c3d7c35aa5be2 Supply native BTreeSet length and insertion (length grows iff the path, hash, length and format tuple is new), JSON decoding and guarded reads to verify_worklist.
+// verus-boundary e2b1a460cc9e2b99056aafcffe902a3e4a2fd9d021e1cfa2270d97dc6ae27939 Supply verify_worklist with native JSON, guarded reads and BTreeSet insertion (length grows iff retained_key is new) after retained_binding.
 pub(crate) fn verify_inputs_for_consumer(
     root: &Path,
     report: &Value,
@@ -320,12 +330,7 @@ pub(crate) fn verify_inputs_for_consumer(
         BTreeSet::len,
         |mut checked, input| {
             policy::retained_binding(&input.schema, input.source_root == root, &input.format)?;
-            let fresh = checked.insert((
-                input.path.clone(),
-                input.sha256.clone(),
-                input.byte_length,
-                input.format.clone(),
-            ));
+            let fresh = checked.insert(retained_key(input));
             Ok((checked, fresh))
         },
         |input, mut pending| {
@@ -469,14 +474,16 @@ pub struct Evidence {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Evidence {
-    // verus-boundary 25a8f42db20031706eca6fd968364d69a639d6d856face9cc57edf5834174d77 Provide native intent and result bytes to canonical_step and require_match for evidence stability.
+    // verus-boundary 7c8237cc115b9ec03c2a0edefc1660290b8b0a7850959097c2cd6b6cd8eef053 Supply guarded intent bytes and optional result observations to equal_bytes and same_original in canonical_step order.
     pub fn stable(&self) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let same = policy::canonical_step(
-            state_bytes(&self.root, &self.intent_path).map(|bytes| bytes == self.intent_bytes),
+            state_bytes(&self.root, &self.intent_path)
+                .map(|bytes| facts::equal_bytes(&bytes, &self.intent_bytes)),
             || {
-                original_bytes(&self.root, &self.result_path)
-                    .map(|result| result == self.result_bytes)
+                original_bytes(&self.root, &self.result_path).map(|result| {
+                    policy::same_original(result.as_deref(), self.result_bytes.as_deref())
+                })
             },
         )?;
         policy::require_match(
