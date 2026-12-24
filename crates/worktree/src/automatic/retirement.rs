@@ -906,7 +906,7 @@ impl Manager {
         )
     }
 
-    // verus-boundary a5e870e6883453783f1f96be25f3b4617fe2be8efdc5f6fe0d059276fffb5b7d Forward this manager's held namespace and admission leases to address recovery.
+    // verus-boundary fb71bb2d13a2c78fcc8ea817d7eff2e1f2bdd8e729dbcddf9486cd4bad5178c0 Forward this manager's held namespace and admission leases to address recovery.
     pub fn resume_address(
         &self,
         r: &mut Runner,
@@ -924,12 +924,13 @@ impl Manager {
             gate,
             held,
             report,
+            None,
         )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 654c53caf233f3aa56a91ce6995a0513dd886bf31fd8701d14c79662c78b3a8d Bind declaration JSON, native lease guards and disposal IO to retirement_owner, retire_members and finish_address.
+// verus-boundary e96816958dfdc960a280b23915eac0e5385f7f7c3ff95c9682ece62fd6eda2f4 Admit the decoded retirement address before native path IO and bind retirement_owner, retire_members and finish_address to held leases.
 pub(super) fn resume_address(
     inputs: &PolicyInputs,
     owner_directory: &Path,
@@ -939,10 +940,14 @@ pub(super) fn resume_address(
     gate: &DirectoryLease,
     held: Option<&Lease>,
     report: &mut Value,
+    scan: Option<&scope::Scan>,
 ) -> Result<(), String> {
     let declaration = directory.join("retirement.json");
     let bytes = fs::read(&declaration).map_err(|error| error.to_string())?;
     let retirement: Retirement = decode(&bytes)?;
+    if let Some(scan) = scan {
+        scan.admit(&inputs.policy.coordinator_root, &retirement.path)?;
+    }
     absolute(&retirement.path, true)?;
     let members = &retirement.members;
     let name = |i: usize| members.get(i).map_or("", |m| m.name.as_str());
@@ -1055,13 +1060,14 @@ pub(super) fn resume_address(
 // The declared enrollment namespace is the inventory, as in retention's
 // transaction owner. No source/output directory discovery supplies members.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5e6c40ee43047084a3f2a04e60b6388bcc2cf5a4d31b856f05c7d109a9ef68bb Bind namespace enumeration, directory locks and per-address diagnostics to walk_directory and resume_locked.
+// verus-boundary 2b9300d9771912bf31f4f112b7c51054dc180a6c191def88f00f73e90d0684a3 Bind namespace enumeration, directory locks and per-address diagnostics to walk_directory and resume_locked.
 pub(super) fn resume_retired_addresses(
     inputs: &PolicyInputs,
     owner_directory: &Path,
     namespace: &Lease,
     r: &mut Runner,
     report: &mut Value,
+    scan: Option<&scope::Scan>,
 ) -> Result<Vec<String>, String> {
     if !scan_retirements(&inputs.policy.schema) {
         return Ok(vec![]);
@@ -1120,6 +1126,7 @@ pub(super) fn resume_retired_addresses(
                         gate,
                         None,
                         report,
+                        scan,
                     )
                 },
             );

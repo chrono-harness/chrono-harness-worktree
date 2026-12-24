@@ -3938,6 +3938,576 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+    let config = ".chrono-harness/worktree.json";
+    let policy = ".chrono-harness/cleanup.json";
+    let entry = ".chrono-harness/config.json";
+    let reports = ".chrono-harness/state/reports/";
+    let state = ".chrono-harness/state/cleanup/";
+    let objects = ".chrono-harness/state/objects/";
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,"automatic_cleanup":policy,
+        "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":reports});
+    let cleanup = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":"git-main-worktree",
+        "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
+        "remove_branch":false,"allow_evidence_disposal":false,
+        "artifacts":[{"path":objects,"disposition":"evidence-retain"}],
+        "main_cache_only":true,
+        "retained_producers":[{"id":"runs","directory":format!("{objects}runs/"),"temporary":true,
+            "operations":["test.ok","test.fail"],
+            "generated_outputs":["target/"],"rolling_directory":{"success_keep_seconds":0,
+            "failure_keep_seconds":86400,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
+    let host = json!({"schema_version":5,
+        "tools":[{"id":"child","program":env!("CARGO_BIN_EXE_mock-worktree-child")}],
+        "protocol":{"timeout_seconds":30,"stdout_limit_bytes":1048576},
+        "environment":{"inherit":[],"values":{}},
+        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
+        "artifacts":[{"path":reports,"tracked":false},{"path":state,"tracked":false},{"path":objects,"tracked":false}]});
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(config), settings.to_string()).unwrap();
+    fs::write(root.join(policy), cleanup.to_string()).unwrap();
+    let id = |path: &std::path::Path| {
+        let m = path.metadata().unwrap();
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    let digest = |path: &str| hex::encode(Sha256::digest(fs::read(root.join(path)).unwrap()));
+    let scope = root.parent().unwrap().join("scope.json");
+    fs::write(
+        &scope,
+        json!({"schema":"chrono-worktree-scope/v1","roots":[root],"owners":[{
+        "root":root,"root_id":id(root),"common_id":id(&root.join(".git")),
+        "config_sha256":digest(config),"cleanup_sha256":digest(policy)}]})
+        .to_string(),
+    )
+    .unwrap();
+    let head = "a".repeat(64);
+    let step = |args: &[&str], stdin: &str, stdout: &str, exit: u8| {
+        let mut argv = vec!["--no-replace-objects"];
+        if args == ["--version"] {
+            argv.clear();
+        }
+        argv.extend(args);
+        json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":exit})
+    };
+    let mut check = String::new();
+    let mut headers = String::new();
+    let mut input = String::new();
+    let mut data = String::new();
+    for (path, doc) in [
+        ("judges", json!({})),
+        (
+            "projects",
+            json!({"scripts":[],"projects":[{"actions":{
+                "ok":{"operation":"test.ok","tool":"child","argv":["temporary-result","0"]},
+                "fail":{"operation":"test.fail","tool":"child","argv":["temporary-result","7"]}
+            }}]}),
+        ),
+        ("files", json!({"files":[{"path":config},{"path":policy}]})),
+        ("workflow", json!({"target_branch":"dev"})),
+    ] {
+        let bytes = doc.to_string();
+        let oid = hex::encode(Sha256::digest(format!("blob {}\0{bytes}", bytes.len())));
+        let header = format!("{oid} blob {}\n", bytes.len());
+        check.push_str(&format!("{head}:{path}\n"));
+        headers.push_str(&header);
+        input.push_str(&format!("{oid}\n"));
+        data.push_str(&format!("{header}{bytes}\n"));
+    }
+    let inventory = format!(
+        "worktree {}\0HEAD {head}\0branch refs/heads/dev\0\0{attachments}",
+        root.display()
+    );
+    let identity = format!(
+        "{}\n.git\n{}\n{head}\nrefs/heads/dev\n",
+        root.display(),
+        root.join(".git").display()
+    );
+    let mut replies = vec![
+        step(&["--version"], "", "git version 2.49.0\n", 0),
+        step(
+            &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+            "",
+            &head,
+            0,
+        ),
+        step(
+            &["worktree", "list", "--porcelain", "-z"],
+            "",
+            &inventory,
+            0,
+        ),
+        step(&["check-ref-format", "refs/heads/dev"], "", "", 0),
+        step(&["symbolic-ref", "--quiet", "refs/heads/dev"], "", "", 1),
+        step(
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            "",
+            &identity,
+            0,
+        ),
+        step(&["cat-file", "--batch-check"], &check, &headers, 0),
+        step(&["cat-file", "--batch"], &input, &data, 0),
+    ];
+    let trash = ".chrono-harness/state/objects/runs/rolling-disposals";
+    replies.extend([
+        step(
+            &["ls-tree", "-rz", "--full-tree", &head],
+            "",
+            &format!("100644 blob {head}\t{config}\x00100644 blob {head}\t{policy}\0"),
+            0,
+        ),
+        step(&["ls-files", "-z"], "", &format!("{config}\0{policy}\0"), 0),
+        step(
+            &["--literal-pathspecs", "ls-files", "-z", "--", trash],
+            "",
+            "",
+            0,
+        ),
+        step(
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--diff-filter=D",
+                "--",
+                trash,
+            ],
+            "",
+            "",
+            0,
+        ),
+    ]);
+    for (path, doc) in [(config, settings), (policy, cleanup), (entry, host)] {
+        replies.push(step(
+            &["show", &format!("{head}:{path}")],
+            "",
+            &doc.to_string(),
+            0,
+        ));
+    }
+    fs::write(
+        root.join("git-plan"),
+        json!([{"replies":replies}]).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    scope
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn scoped_owner_result(root: &std::path::Path, scope: &std::path::Path) -> serde_json::Value {
+    let began = std::time::Instant::now();
+    let result = chrono_worktree::run(&[
+        "maintain".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--scope".into(),
+        scope.display().to_string(),
+    ]);
+    let elapsed = began.elapsed();
+    assert_eq!(result.exit_code, 2, "{}", result.stdout);
+    let parent: serde_json::Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+    let action = &parent["maintenance_scope"]["owners"][0];
+    assert_eq!(action["complete"], false, "{action}");
+    let child = read_scoped_receipt(root, &action["receipt"]);
+    eprintln!(
+        "scoped owner elapsed={elapsed:?}, report={} bytes, joined={}",
+        child.to_string().len(),
+        child["owned_work_joined"]
+    );
+    child
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> serde_json::Value {
+    let bytes = fs::read(root.join(receipt["path"].as_str().expect(&receipt.to_string()))).unwrap();
+    assert_eq!(receipt["sha256"], hex::encode(Sha256::digest(&bytes)));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_managed_operation_hands_off_command_outcomes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    scoped_producer(&root, "");
+    for (operation, code) in [("test.ok", 0), ("test.fail", 7)] {
+        let result = chrono_worktree::run(&[
+            "use".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--operation".into(),
+            operation.into(),
+        ]);
+        let report: serde_json::Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        assert_eq!(
+            result.exit_code,
+            if code == 0 { 0 } else { 2 },
+            "{}",
+            report["error"]
+        );
+        let artifact = &report["artifact_directory"];
+        assert_eq!(artifact["producer"], "runs", "{}", report["error"]);
+        let path = std::path::Path::new(artifact["path"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(path.join("result")).unwrap(),
+            code.to_string()
+        );
+        assert_eq!(artifact["handoff"]["status"], "finished");
+        let handoff: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(artifact["handoff"]["report_path"].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(handoff["disposal"], "not-attempted");
+        let object = rolling_record(path);
+        assert_eq!(object["rolling"]["terminal"]["failed"], code != 0);
+        assert_eq!(object["rolling"]["disposed"], false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn rolling_record(path: &std::path::Path) -> serde_json::Value {
+    let key = hex::encode(Sha256::digest(path.file_name().unwrap().as_encoded_bytes()));
+    let bytes = fs::read(
+        path.parent()
+            .unwrap()
+            .join(format!("producer-records/{key}.json")),
+    )
+    .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["object"].clone()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_interruption_releases_only_the_last_capability() {
+    use chrono_worktree::TemporaryHost;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::ExitStatusExt,
+        process::{Command, Stdio},
+    };
+    if run_lease_test_in_child("rolling_interruption_releases_only_the_last_capability") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    scoped_producer(&root, "");
+    let child = env!("CARGO_BIN_EXE_mock-worktree-child");
+    for killed_owner in [true, false] {
+        let mut command = Command::new(child);
+        command
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (mut worker, path) = if killed_owner {
+            let mut worker = command.arg("temporary-owner").spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(worker.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            (worker, std::path::PathBuf::from(line.trim_end()))
+        } else {
+            let host = TemporaryHost::registered_allocate(
+                &root,
+                ".chrono-harness/worktree.json",
+                "runs",
+                "parent-",
+            )
+            .unwrap();
+            let path = host.path().to_owned();
+            host.bind_command(&mut command).unwrap();
+            let worker = command.arg("streams").spawn().unwrap();
+            drop(host);
+            (worker, path)
+        };
+        drop(command);
+        let object = rolling_record(&path);
+        let binding = &object["cache_lease"];
+        let lease = path
+            .parent()
+            .unwrap()
+            .join(binding["path"].as_str().unwrap());
+        let exclusive =
+            || policy::Lease::acquire(&lease, binding["id"].as_str(), false, true, None).unwrap();
+        let busy = exclusive().is_none();
+        worker.kill().unwrap();
+        assert_eq!(worker.wait().unwrap().signal(), Some(9));
+        assert!(busy && exclusive().is_some());
+        assert_eq!(rolling_record(&path), object);
+        assert!(object["rolling"]["terminal"].is_null() && path.is_dir());
+    }
+    let mut host = TemporaryHost::registered_allocate(
+        &root,
+        ".chrono-harness/worktree.json",
+        "runs",
+        "original-",
+    )
+    .unwrap();
+    let original = root.join("held");
+    fs::rename(host.path(), &original).unwrap();
+    fs::create_dir(host.path()).unwrap();
+    fs::write(host.path().join("foreign"), b"keep").unwrap();
+    let failed = host.finish(false).unwrap();
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(rolling_record(host.path())["rolling"]["terminal"].is_null());
+    assert!(host.capability().is_ok() && original.exists());
+    assert_eq!(fs::read(host.path().join("foreign")).unwrap(), b"keep");
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn rolling_scan_cost(count: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    for i in 0..count {
+        fs::write(path.join(i.to_string()), b"x").unwrap();
+    }
+    let start = std::time::Instant::now();
+    let age = policy::idle_seconds(path).unwrap();
+    eprintln!(
+        "rolling scan {count} members {:?}, idle {age:?}",
+        start.elapsed()
+    );
+    assert!(age.is_some() && !policy::temporary_idle(age, 0));
+    assert!(!policy::idle_member(false, false));
+    assert!(!policy::idle_member(true, true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_scan_single() {
+    rolling_scan_cost(1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_scan_thousand() {
+    rolling_scan_cost(1000);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
+    use chrono_worktree::{RetainedArtifact, TemporaryHost};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let outside = base.join("former");
+    let key = hex::encode(Sha256::digest(outside.as_os_str().as_encoded_bytes()));
+    let record = root
+        .join(".chrono-harness/state/cleanup/enrollments")
+        .join(key);
+    fs::create_dir_all(&record).unwrap();
+    let lease = policy::Lease::acquire(&record.join("metadata.lease"), None, true, true, None)
+        .unwrap()
+        .unwrap();
+    let owner = json!({"schema":"chrono-worktree-enrollment-owner/v2","admission_id":lease.id(),
+        "coordinator_root":root,"common":root.join(".git"),"path":outside})
+    .to_string();
+    let ledger = json!({"schema":"chrono-worktree-enrollment-state/v2","admission_id":lease.id(),
+        "coordinator_root":root,"common":root.join(".git"),"entries":[]})
+    .to_string();
+    fs::write(record.join("owner.json"), &owner).unwrap();
+    fs::write(record.join("ledger.json"), &ledger).unwrap();
+    drop(lease);
+    let mut allocation =
+        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "test-")
+            .unwrap();
+    fs::write(allocation.path().join("result"), b"preserve").unwrap();
+    assert_eq!(allocation.finish(false).unwrap()["status"], "finished");
+    let store = allocation.path().parent().unwrap();
+    for name in ["released", "pending"] {
+        let object = store.join(name);
+        fs::create_dir_all(object.join("target")).unwrap();
+        let artifact = RetainedArtifact::begin(
+            store,
+            "runs",
+            &object,
+            &["target/".into()],
+            "reader",
+            "result",
+        )
+        .unwrap();
+        for file in ["stdout.bin", "stderr.bin", "binding.json", "target/output"] {
+            fs::write(object.join(file), b"data").unwrap();
+        }
+        artifact.seal().unwrap();
+        if name == "released" {
+            artifact.release("reader", "joined").unwrap();
+        }
+    }
+    let child = scoped_owner_result(&root, &scope);
+    assert!(
+        child["error"]
+            .as_str()
+            .unwrap()
+            .contains("address outside maintenance scope"),
+        "{child}"
+    );
+    assert_eq!(child["owned_work_joined"], true, "{}", child["error"]);
+    let drain = &child["producer_drains"][0];
+    assert_eq!(child["complete_inventory"]["status"], "incomplete");
+    assert_eq!(child["output_retention"]["status"], "preserved");
+    assert_eq!(
+        child["worktree_status"]["namespace_issues"][0]["history"],
+        "empty"
+    );
+    assert_eq!(drain["status"], "cleaned", "{}", drain["error"]);
+    let original = read_scoped_receipt(&root, &drain["receipt"]);
+    let objects = original["producer_objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 3);
+    for object in objects {
+        let status = if object["path"].as_str().unwrap().ends_with("/released") {
+            "cleaned"
+        } else {
+            "protected"
+        };
+        assert_eq!(object["status"], status, "{object}");
+    }
+    assert!(!store.join("released/target").exists());
+    assert_eq!(
+        fs::read(store.join("pending/target/output")).unwrap(),
+        b"data"
+    );
+    assert_eq!(
+        fs::read(store.join("released/stdout.bin")).unwrap(),
+        b"data"
+    );
+    assert_eq!(
+        fs::read(allocation.path().join("result")).unwrap(),
+        b"preserve"
+    );
+    assert_eq!(
+        fs::read_to_string(record.join("owner.json")).unwrap(),
+        owner
+    );
+    assert_eq!(
+        fs::read_to_string(record.join("ledger.json")).unwrap(),
+        ledger
+    );
+    assert!(!outside.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_keeps_unresolved_generations_and_refuses_git_attachments() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let mut originals = Vec::new();
+    for name in ["active", "unknown", "retiring"] {
+        let path = base.join(name);
+        let key = hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let record = root
+            .join(".chrono-harness/state/cleanup/enrollments")
+            .join(key);
+        fs::create_dir_all(&record).unwrap();
+        let owner = json!({"schema":"chrono-worktree-enrollment-owner/v1",
+            "coordinator_root":root,"common":root.join(".git"),"path":path});
+        let mut active = lifecycle_row();
+        active["path"] = json!(path);
+        let ledger = json!({"schema":"chrono-worktree-enrollment-state/v1",
+            "coordinator_root":root,"common":root.join(".git"),"entries":[active]});
+        originals.push((record.join("owner.json"), owner.to_string()));
+        if name == "active" {
+            originals.push((record.join("ledger.json"), ledger.to_string()));
+        }
+        if name == "retiring" {
+            originals.push((
+                record.join("retirement.json"),
+                json!({"schema":"chrono-worktree-address-retirement/v1",
+                "coordinator_root":root,"common":root.join(".git"),"path":path,
+                "directory_identity":"old","admission_id":"old","members":[]})
+                .to_string(),
+            ));
+        }
+    }
+    for (path, bytes) in &originals {
+        fs::write(path, bytes).unwrap();
+    }
+    let child = scoped_owner_result(&root, &scope);
+    assert_eq!(child["producer_drains"][0]["status"], "cleaned");
+    assert_eq!(child["output_retention"]["status"], "preserved");
+    assert!(child["standalone_report_retention"].is_null());
+    let issues = child["worktree_status"]["namespace_issues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), 3);
+    for issue in issues {
+        assert_eq!(issue["action"], "preserved");
+        let path = std::path::Path::new(issue["address"].as_str().unwrap());
+        assert_eq!(
+            issue["history"],
+            if path.ends_with("active") {
+                "pending"
+            } else {
+                "unknown"
+            }
+        );
+        assert!(!path.exists());
+        assert!(
+            !child["drain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["path"] == issue["address"])
+        );
+    }
+    assert!(
+        child["address_retirement"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("address outside maintenance scope")
+    );
+    for (path, bytes) in originals {
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    }
+    let linked = base.join("external");
+    fs::create_dir(&linked).unwrap();
+    let scope = scoped_producer(&root, &format!("worktree {}\0locked\0\0", linked.display()));
+    let rejected = scoped_owner_result(&root, &scope);
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("address outside maintenance scope")
+    );
+    assert!(rejected["producer_drains"].is_null());
+    let meta = root.join(".git/worktrees/external");
+    fs::create_dir_all(&meta).unwrap();
+    fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+    fs::write(meta.join("commondir"), "../..\n").unwrap();
+    fs::write(linked.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+    let denied =
+        chrono_worktree::exercise_scope(&scope, None, &root, |_, _| panic!("untrusted attachment"))
+            .unwrap();
+    assert!(
+        denied["owners"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("out-of-scope Git attachment")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn registered_producers_bind_committed_outputs_and_refuse_unowned_paths() {
     use chrono_worktree::{RetainedArtifact, TemporaryHost};

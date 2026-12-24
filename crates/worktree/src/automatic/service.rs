@@ -970,7 +970,7 @@ pub fn scoped_round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a3964d7f0c08174b8bed108e1610838a7f5fb88dc7c69b1ab508fc4a5d388330 Bind report callbacks, native lease storage and scope paths to round_configuration, round_executor, wake_result and recover_entries.
+// verus-boundary 3cb28f75c4036b8b88d5bfe6a2c06d5f7c01eab4fe858b21a058d73ed95c5bd0 Bind native owner checks and fresh Git admissions to round_configuration, round_executor, wake_result and recover_entries.
 fn round(
     root: &Path,
     config_path: &str,
@@ -1043,18 +1043,9 @@ fn round(
             report["round_started"] = value!(true);
             if let Some((owner, scan, _)) = &scoped {
                 owner.check(scan, root, true)?;
-                let directory =
-                    no_symlink_parents(root, inputs.policy.state_directory.trim_end_matches('/'))?;
-                let observation = Observation {
-                    inputs: &inputs,
-                    directory: &directory,
-                    scope: root,
-                };
-                let paths = observation.enrollment_paths()?;
+                // Git attachments are a precondition for this owner. Historical
+                // declarations are admitted individually on every enumeration.
                 let registered = r.inventory(root)?;
-                crate::verified_lifecycle::recover_entries((), paths.len(), |(), i| {
-                    scan.admit(root, &paths[i])
-                })?;
                 crate::verified_lifecycle::recover_entries((), registered.len(), |(), i| {
                     scan.admit(root, &PathBuf::from(&registered[i]["worktree"]))
                 })?;
@@ -1065,7 +1056,7 @@ fn round(
                 report,
                 &inputs,
                 root,
-                scoped.as_ref().map(|(owner, _, _)| *owner),
+                scoped.as_ref().map(|(owner, scan, _)| (*owner, *scan)),
             )
         },
     )
@@ -1326,15 +1317,17 @@ pub fn maintain_host_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4801c24574431f1eae0383eba043968d8e52a6a628971251766890296b16f342 Bind native owner leases and report fields to drain_enrollments, drain_address, retention phases, linked_sweep and host_maintenance.
+// verus-boundary 5ab2e945fb9031be5b427d0a99af105f094271610adb313d14744099a48824ef Bind the scope scan and namespace lease to every inventory, retirement, drain_enrollments and dependent retention phase.
 fn run_round(
     r: &mut Runner,
     token: &str,
     report: &mut Value,
     inputs: &PolicyInputs,
     invoking_root: &Path,
-    owner: Option<&scope::Owner>,
+    scoped: Option<(&scope::Owner, &scope::Scan)>,
 ) -> Result<(), String> {
+    let owner = scoped.map(|(owner, _)| owner);
+    let scan = scoped.map(|(_, scan)| scan);
     let root = &inputs.policy.coordinator_root;
     let exclude = maintenance_exclusions(root.clone(), invoking_root.to_path_buf());
     let directory = no_symlink_parents(root, inputs.policy.state_directory.trim_end_matches('/'))?;
@@ -1344,6 +1337,7 @@ fn run_round(
         inputs,
         directory: &directory,
         scope: root,
+        scan,
     };
     report["drain"] = value!([]);
     report["cleanup_failures"] = value!([]);
@@ -1363,7 +1357,7 @@ fn run_round(
     let mut linked_retention_roots = BTreeSet::new();
     preserve_failures(
         &mut failures,
-        retirement::resume_retired_addresses(inputs, &directory, &namespace, r, report),
+        retirement::resume_retired_addresses(inputs, &directory, &namespace, r, report, scan),
     );
     // Enumeration errors do not silently omit members or prevent independent producers.
     let mut namespace_complete = true;

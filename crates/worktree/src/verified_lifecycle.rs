@@ -408,9 +408,9 @@ pub use crate::artifact_disposal::{
 #[doc(hidden)]
 pub use crate::automatic::producer::rolling::{
     Policy as RollingPolicy, allocation_report, allow_missing, before_unlink, disposal_intent,
-    finish_retirement, idle_seconds, physical_allocation, physical_expiry, publish_retired,
-    publish_terminal, reached_deadline, retirement_ready, rolling_deadline, stage_retirement,
-    staged_binding, staged_rights, terminal_once, trash_entry, trash_owner,
+    finish_retirement, idle_member, idle_seconds, physical_allocation, physical_expiry,
+    publish_retired, publish_terminal, reached_deadline, retirement_ready, rolling_deadline,
+    stage_retirement, staged_binding, staged_rights, terminal_once, trash_entry, trash_owner,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::producer::rolling::{
