@@ -665,6 +665,45 @@ pub fn round_started(held: bool, acquired: bool) -> (out: bool)
     held || acquired
 }
 
+fn local_object_store(redirected: bool) -> (out: Result<(),String>)
+    ensures if redirected {
+        out.is_err() && (out->Err_0)@ == "Git object directory redirection is unsupported"@
+    } else { out == Ok(()) },
+{
+    if redirected { Err("Git object directory redirection is unsupported".to_string()) }
+    else { Ok(()) }
+}
+
+/// A round holds the coordinator lease through both Git and publication.
+fn daily_compaction<L,G,W>(now: u64, previous: Option<u64>, locked: L, git: G, save: W)
+    -> (out: Result<&'static str,String>)
+    where L: FnOnce() -> Result<bool,String>, G: FnOnce() -> Result<(),String>,
+        W: FnOnce(u64) -> Result<(),String>,
+    requires locked.requires(()), git.requires(()), save.requires((now,)),
+    ensures if previous.is_some() && previous.unwrap() > now {
+        out.is_err() && (out->Err_0)@ == "Git compaction timestamp is in the future"@
+    } else if previous.is_some() && previous.unwrap() as int + 86_400_000 > now as int {
+        out == Ok::<&str,String>("not-due")
+    } else {
+        match out {
+            Ok(status) => (status@ == "busy"@ && locked.ensures((),Ok(true))) ||
+                (status@ == "git-exited-zero"@ && locked.ensures((),Ok(false))
+                    && git.ensures((),Ok(())) && save.ensures((now,),Ok(()))),
+            Err(e) => locked.ensures((),Err(e)) || (locked.ensures((),Ok(false))
+                && (git.ensures((),Err(e)) || (git.ensures((),Ok(())) && save.ensures((now,),Err(e))))),
+        }
+    },
+{
+    if let Some(last) = previous {
+        if last > now { return Err("Git compaction timestamp is in the future".to_string()); }
+        if now - last < 86_400_000 { return Ok("not-due"); }
+    }
+    if locked()? { return Ok("busy"); }
+    git()?;
+    save(now)?;
+    Ok("git-exited-zero")
+}
+
 pub fn wake_result(sent: Result<(),String>) -> (out: (Option<String>,Result<(),String>))
     ensures match sent {
         Ok(()) => out == (None::<String>,Ok::<(),String>(())),
@@ -1316,8 +1355,51 @@ pub fn maintain_host_operations(
     report["maintenance_operations"] = Value::Object(results);
 }
 
+/// Git itself also takes this lock. A competing process can win after our
+/// observation, so a clean exit alone never establishes a reduction in bytes.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5ab2e945fb9031be5b427d0a99af105f094271610adb313d14744099a48824ef Bind the scope scan and namespace lease to every inventory, retirement, drain_enrollments and dependent retention phase.
+// verus-boundary f932df1613a3eae560255db2515345bb11910b021dddd8db7b33ea7bd0ff8fbc Bind daily_compaction to the coordinator's JSON timestamp, Git lock observation, bounded command and atomic publication.
+pub fn compact_git(
+    directory: &Path,
+    common: &Path,
+    now: u64,
+    git: impl FnOnce(&[&str]) -> Result<(), String>,
+) -> Result<Value, String> {
+    let path = no_symlink_parents(directory, "git-compaction.json")?;
+    let metadata = policy_bytes_or_missing(
+        fs::symlink_metadata(&path)
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+    )?;
+    let previous = mapped_inputs(metadata, |meta| {
+        if !meta.is_file() || meta.len() > 20 {
+            return Err("invalid Git compaction timestamp file".into());
+        }
+        decode::<u64>(&fs::read(&path).map_err(|e| e.to_string())?)
+    })?;
+    let status = daily_compaction(
+        now,
+        previous,
+        || {
+            no_symlink_parents(common, "objects/maintenance.lock")?
+                .try_exists()
+                .map_err(|e| e.to_string())
+        },
+        || {
+            git(&[
+                "maintenance",
+                "run",
+                "--quiet",
+                "--task=loose-objects",
+                "--task=incremental-repack",
+            ])
+        },
+        |stamp| write_json(&path, &stamp, false).map(|_| ()),
+    )?;
+    Ok(value!({"status":status,"observed_ms":now,"previous_ms":previous}))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8de7614d8c4f4e8ae916b8f16a4572d12c621ad5326e00ce34aa35422a25d358 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -1721,6 +1803,24 @@ fn run_round(
     ) {
         failures.push(format!("host maintenance configuration: {error}"));
     }
+    let compaction = inventory::timestamp().and_then(|now| {
+        compact_git(&directory, &inputs.common, now, |args| {
+            local_object_store(r.environment.contains_key("GIT_OBJECT_DIRECTORY"))?;
+            no_symlink_parents(&inputs.common, "objects/pack")?;
+            if let Some((owner, scan)) = scoped {
+                owner.check(scan, root, true)?;
+            }
+            inputs.anchor_stable(r)?;
+            r.git(root, args).map(|_| ())
+        })
+    });
+    report["git_compaction"] = match compaction {
+        Ok(result) => result,
+        Err(error) => {
+            failures.push(format!("Git compaction: {error}"));
+            value!({"status":"failed","error":error})
+        }
+    };
     inventory.worktrees(&observation, r, report, "after");
     if let Err(error) = inventory.finish(report) {
         failures.push(error);

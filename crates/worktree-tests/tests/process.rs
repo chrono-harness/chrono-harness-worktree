@@ -984,6 +984,82 @@ fn registration_receives_only_the_selected_nested_tool_path() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
+    use chrono_worktree::compact_git;
+    use std::fs;
+
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let common = first.path().join(".git");
+    fs::create_dir_all(common.join("objects")).unwrap();
+    let git = |args: &[&str]| {
+        assert_eq!(
+            args,
+            [
+                "maintenance",
+                "run",
+                "--quiet",
+                "--task=loose-objects",
+                "--task=incremental-repack"
+            ]
+        );
+        Ok(())
+    };
+    let never = |_: &[&str]| panic!("unexpected git maintenance");
+    let run = |now, command: fn(&[&str]) -> Result<(), String>| {
+        compact_git(first.path(), &common, now, command)
+    };
+    assert_eq!(run(100, git).unwrap()["status"], "git-exited-zero");
+    for wake in 1..12 {
+        assert_eq!(
+            run(100 + wake * 7_200_000, never).unwrap()["status"],
+            "not-due"
+        );
+    }
+    assert_eq!(run(100, never).unwrap()["status"], "not-due");
+    assert_eq!(run(86_400_099, never).unwrap()["status"], "not-due");
+    assert!(run(99, never).is_err());
+    assert_eq!(
+        compact_git(second.path(), second.path(), 101, git).unwrap()["status"],
+        "git-exited-zero"
+    );
+
+    let lock = common.join("objects/maintenance.lock");
+    fs::write(&lock, "").unwrap();
+    assert_eq!(run(86_400_100, never).unwrap()["status"], "busy");
+    fs::remove_file(lock).unwrap();
+    for error in ["git exited 7", "timed out"] {
+        let failed = compact_git(first.path(), &common, 86_400_100, |_| Err(error.into()));
+        assert_eq!(failed.unwrap_err(), error);
+    }
+    let report = run(86_400_100, git).unwrap();
+    assert_eq!(report["previous_ms"], 100);
+    assert_eq!(report["status"], "git-exited-zero");
+    assert_eq!(run(86_400_101, never).unwrap()["previous_ms"], 86_400_100);
+
+    let stamp = first.path().join("git-compaction.json");
+    assert!(stamp.metadata().unwrap().len() <= 20);
+    assert_eq!(run(604_800_000, git).unwrap()["status"], "git-exited-zero");
+    assert_eq!(run(604_800_001, never).unwrap()["status"], "not-due");
+    fs::remove_file(&stamp).unwrap();
+    let publication = compact_git(first.path(), &common, 604_800_002, |args| {
+        fs::create_dir(&stamp).unwrap();
+        git(args)
+    });
+    assert!(publication.is_err());
+    assert!(stamp.is_dir());
+    fs::remove_dir(&stamp).unwrap();
+    assert_eq!(run(604_800_003, git).unwrap()["status"], "git-exited-zero");
+    fs::write(&stamp, b"broken").unwrap();
+    assert!(run(u64::MAX, never).is_err());
+    assert_eq!(fs::read(&stamp).unwrap(), b"broken");
+    fs::remove_file(&stamp).unwrap();
+    std::os::unix::fs::symlink(second.path().join("git-compaction.json"), &stamp).unwrap();
+    assert!(run(u64::MAX, never).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn maintenance_records_failure_and_still_runs_later_host_operations() {
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(

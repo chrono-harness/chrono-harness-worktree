@@ -270,6 +270,12 @@ Each capture leases a dedicated directory under `.chrono-harness/state/input-wor
 
 For verified collection scratch and producer `rolling_directory` whole-directory allocations only, `maintain` applies a six-hour idle floor. Producers and readers hold leases. Exclusive maintenance verifies handoff and source and computes idleness from the latest directory or member modification, without following links or keeping a file inventory. Retain objects under 21600 seconds old, active originals, nested checkouts and other volumes. Longer diagnostic windows still apply. Successful tasks can release their own scratch.
 
+**Daily Git compaction.** The existing two-hour service, explicit `maintain` and event rounds share one clock per coordinator. The first round and the first round due after 24 hours run `git maintenance run --quiet --task=loose-objects --task=incremental-repack` locally. Linked worktrees share that run. Scope discovery alone never runs Git maintenance. These tasks pack objects in batches without fetching, expiring reflogs or removing worktrees. Git may leave duplicate loose copies until the next run.
+
+Check `git_compaction` in each owner's report and the original Git command under `processes`. Only `git-exited-zero` saves the observation time in `git-compaction.json` under the coordinator's cleanup state directory. It does not measure space reclaimed. A round reports `not-due` within 24 hours or `busy` on an observed Git maintenance lock. A later race can still make Git skip work and exit zero. A failure leaves the round incomplete. Check the original error before the next round. When the service sleeps or stops, the next eligible round handles missed work once.
+
+Compaction requires the coordinator's own object directory. It rejects `GIT_OBJECT_DIRECTORY` overrides and symlinks on the path to `objects/pack`. Check the host environment and the physical paths if you see this error. A damaged or future timestamp also stops compaction. Preserve it while checking the system clock and the original reports.
+
 Run `mise exec -- chrono-worktree maintain` from main or configure launchd or systemd to own a Unix datagram socket and invoke `chrono-worktree maintenance-service --host-root MAIN`. Disable existing timed entry points before activating the socket. Register this policy in `.chrono-harness/maintenance.json` with the same state_directory as committed cleanup.
 
 ```json
