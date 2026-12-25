@@ -1017,7 +1017,7 @@ pub use automatic::scope::exercise_scope;
 #[doc(hidden)]
 #[cfg(feature = "producer-birth-test")]
 #[cfg(not(verus_keep_ghost))]
-pub use automatic::service::maintain_host_operations;
+pub use automatic::service::{compact_git, maintain_host_operations};
 
 #[doc(hidden)]
 #[cfg(feature = "producer-birth-test")]

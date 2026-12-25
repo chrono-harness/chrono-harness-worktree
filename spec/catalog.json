@@ -409,13 +409,15 @@
         "For producer-registered whole-directory allocations and local collection scratch, take exclusive access and verify identity, originals and consumers. Automatically reclaim only after at least 21600 seconds since the last internal write and expiry of retention. Internal edits reset idle time. Keep unknown ownership, other volumes, nested checkouts and active readers.",
         "Keep events queued while waiting for machine or coordinator leases. Reject reentrant nested cleanup and release on exit of the last holder. Ordinary work, notification and read-only preview require no machine lock.",
         "Each round reports full inventory, usage units and time window, eligibility and blockers, actual actions and original receipts. Enumeration or measurement failure reports partial or unknown.",
+        "Each admitted coordinator runs local Git loose-objects and incremental-repack on its first unified round and when at least 24 hours have elapsed since the start of the last invocation that exited zero. Persist this time across restarts and linked checkouts. Defer on an observed Git maintenance lock. Report failures without advancing the timestamp or blocking independent owners. Do not expire recovery refs, reflogs or worktrees as part of compaction.",
         "Join owned tasks before completing the operation. A wake failure preserves the original wake error, pending work and original business exit. Duplicate hints cannot cause unlimited retry."
       ],
       "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately. An explicit maintenance scope inventories physical roots without running discovered code. Only pinned primary owners under those roots or the explicitly selected entry may run their single-owner policy, sequentially under the existing machine lease. Preserve unknown or changed attachments, active readers and retained originals. Report gaps and independent results with original receipts. Pin scope bytes at installation and require uninstall before changing an installed scope. Omission keeps the single-owner default.",
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/23",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/413"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/413",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/542"
       ]
     },
     {
