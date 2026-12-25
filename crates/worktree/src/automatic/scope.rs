@@ -58,6 +58,15 @@ pub fn scope_roots(schema:&str, count:usize, physical:bool) -> (valid:bool)
     schema == "chrono-worktree-scope/v1" && count != 0 && physical
 }
 
+pub fn history_address(literal:bool, exact:bool, digest:bool, unique:bool, separate:bool)
+    -> (out:Result<(),String>)
+    ensures out.is_ok() == (literal && exact && digest && unique && separate),
+        out.is_err() ==> (out->Err_0)@ == "invalid, overlapping or repeated historical address"@,
+{
+    if literal && exact && digest && unique && separate { Ok(()) }
+    else { Err("invalid, overlapping or repeated historical address".to_string()) }
+}
+
 pub fn owner_slot(relative:Result<(),String>, state:bool, check:bool, unique:bool)
     -> (out:Result<(),String>)
     ensures match relative {
@@ -474,9 +483,17 @@ mod native {
         config_sha256: String,
         cleanup_sha256: String,
         #[serde(default)]
+        pub(crate) historical_absences: Vec<HistoricalAbsence>,
+        #[serde(default)]
         expire_local_check_slots: Vec<String>,
         #[serde(default)]
         expire_collection_baselines: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct HistoricalAbsence {
+        pub(crate) path: PathBuf,
+        pub(crate) ledger_sha256: String,
     }
 
     // verus-boundary c2e32af78b189aea6e20da1b04426e8fec1b3a754c73a79a71bfedfdb9d25953 Observe native Path components for physical_path.
@@ -545,7 +562,7 @@ mod native {
             },
         )
     }
-    // verus-boundary 454aaf2fd509cbf89434572ff20567d904fd44cc981d05eb509ac2daaa01dfc1 Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
+    // verus-boundary f21a87f70a56f487ff19d3ddb5dfbda54685afe5e86f738c846a0ba7e412acd7 Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
     pub(crate) fn read(path: &Path, pin: Option<&str>) -> Result<(Scope, String), String> {
         let dir = directory(path.parent().ok_or("missing scope parent")?)?;
         let data = bytes(
@@ -565,6 +582,26 @@ mod native {
         replay_entries(BTreeSet::new(), scope.owners.len(), |mut names, i| {
             let owner = &scope.owners[i];
             scope_owner(literal(&owner.root), names.insert(&owner.root), || {
+                replay_entries(
+                    BTreeSet::new(),
+                    owner.historical_absences.len(),
+                    |mut addresses, j| {
+                        let h = &owner.historical_absences[j];
+                        history_address(
+                            literal(&h.path),
+                            h.path.components().collect::<PathBuf>().as_os_str()
+                                == h.path.as_os_str(),
+                            crate::document::valid_digest(&h.ledger_sha256),
+                            addresses.insert(&h.path),
+                            h.path != owner.root
+                                && all_recovery_rows(scope.roots.len(), |k| {
+                                    !h.path.starts_with(&scope.roots[k])
+                                        && !scope.roots[k].starts_with(&h.path)
+                                }),
+                        )?;
+                        Ok::<_, String>(addresses)
+                    },
+                )?;
                 replay_entries(
                     BTreeSet::new(),
                     owner.expire_local_check_slots.len(),

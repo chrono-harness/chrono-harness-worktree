@@ -408,7 +408,7 @@ pub(super) fn expire(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a4f3d93c041abcd72e5a1a8a8efd327ed02859a71b6543ccb683904833257d1 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
+// verus-boundary 36a41ce103710a8cf16c586ae2e7c50b5cd7e62d2350f2649fa7f5d764e579a5 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
 fn expire_locked(
     r: &mut Runner,
     token: &str,
@@ -423,6 +423,15 @@ fn expire_locked(
 ) -> Result<Option<Value>, String> {
     let root = &inputs.policy.coordinator_root;
     let mut protected = BTreeSet::new();
+    if let Some(history) = observation.history {
+        protected.extend(
+            history
+                .records
+                .values()
+                .flatten()
+                .flat_map(|record| record.paths.iter().cloned()),
+        );
+    }
     protected.insert(
         current["report_path"]
             .as_str()

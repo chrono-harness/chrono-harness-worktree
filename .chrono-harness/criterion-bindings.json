@@ -366,6 +366,15 @@
   {"requirement":"worktree/maintenance-round","criterion":"091cf9488f3b05e4a7d9c9186fa747b7c170ad86","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
   {"requirement":"worktree/maintenance-round","criterion":"091cf9488f3b05e4a7d9c9186fa747b7c170ad86","kind":"rule","rule":"job.wait","repository":"chrono-harness/chrono-harness-instructions","sha256":"121bee2baad3fa5bf8a5dc3432af81f7710ebb4799e9881800eb28d91538c2d5"},
 
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"source","path":"crates/worktree/src/automatic/scope.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"source","path":"crates/worktree/src/automatic/service.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"source","path":"crates/worktree/src/automatic/standalone_expiry.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"worktree/maintenance-round","criterion":"9121fc50bb84fcdb26a1371dee225ffeddab3e7a","kind":"rule","rule":"artifact.cleanup","repository":"chrono-harness/chrono-harness-instructions","sha256":"a94a7a41c2fc89e6621a3bca5264b907d09207fae2e3015b56a0676a38007712"},
+
   {"requirement":"worktree/partial-disposal","criterion":"a4006286d34ff58507f21050f23bb25e0a167ed9","kind":"source","path":"crates/worktree/src/artifact_disposal.rs","owner":"worktree"},
   {"requirement":"worktree/partial-disposal","criterion":"a4006286d34ff58507f21050f23bb25e0a167ed9","kind":"source","path":"crates/worktree/src/evidence_retirement.rs","owner":"worktree"},
   {"requirement":"worktree/partial-disposal","criterion":"a4006286d34ff58507f21050f23bb25e0a167ed9","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/bounded_cleanup.rs","owner":"worktree-tests"},

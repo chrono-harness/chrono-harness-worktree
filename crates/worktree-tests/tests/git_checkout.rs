@@ -4611,6 +4611,474 @@ fn scoped_history_keeps_unresolved_generations_and_refuses_git_attachments() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct HistoryInputs {
+    originals: Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    busy: Vec<policy::Lease>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl HistoryInputs {
+    fn assert_preserved(&self) {
+        for (path, expected) in &self.originals {
+            assert_eq!(&fs::read(path).ok(), expected, "{}", path.display());
+        }
+        for lease in &self.busy {
+            lease.stable().unwrap();
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn scoped_history_inputs(
+    root: &std::path::Path,
+    scope: &std::path::Path,
+    names: &[&str],
+) -> HistoryInputs {
+    use serde_json::{Value, json};
+    let mut doc: Value = serde_json::from_slice(&fs::read(scope).unwrap()).unwrap();
+    let owner = &mut doc["owners"][0];
+    let mut pins = Vec::new();
+    let mut files = Vec::new();
+    let mut busy = Vec::new();
+    let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let state = ".chrono-harness/state/cleanup";
+    let reports = ".chrono-harness/state/reports";
+    let config = ".chrono-harness/worktree.json";
+    let head = "a".repeat(64);
+    fs::create_dir_all(root.join(reports)).unwrap();
+    for (i, &name) in names.iter().enumerate() {
+        let path = root.parent().unwrap().join(name);
+        let key = digest(path.as_os_str().as_encoded_bytes());
+        let record = root.join(state).join("enrollments").join(key);
+        fs::create_dir_all(&record).unwrap();
+        let metadata = record.join("metadata.lease");
+        let admission = policy::Lease::acquire(&metadata, None, true, true, None)
+            .unwrap()
+            .unwrap();
+        let marker = json!({"schema":"chrono-worktree-enrollment-owner/v2","admission_id":admission.id(),
+            "coordinator_root":root,"common":root.join(".git"),"path":path});
+        let mut ledger = json!({"schema":"chrono-worktree-enrollment-state/v2","admission_id":admission.id(),
+            "coordinator_root":root,"common":root.join(".git"),"entries":[]});
+        if name == "metadata-busy" {
+            busy.push(admission);
+        }
+        if name != "empty" {
+            let birth = format!("{reports}/create-1-2-{i}.json");
+            let lease = format!("{state}/enrollment-{}.lease", digest(birth.as_bytes()));
+            let checkout = policy::Lease::acquire(&root.join(&lease), None, true, true, None)
+                .unwrap()
+                .unwrap();
+            files.push(root.join(&lease));
+            let branch = format!("feature/{name}");
+            let mut row = json!({
+                "path":path,"branch":branch,"status":"active","adopted_birth":"established",
+                "attachment":{"gitfile_sha256":head,"gitfile_id":"1:2","metadata_id":"1:3",
+                    "metadata":root.join(".git/worktrees").join(name)},
+                "policy_sha256":owner["cleanup_sha256"],"uses":[],"attempts":[],
+                "ownership":{"path":lease,"id":checkout.id(),"generation":1,"cache_pending":true},
+                "enrollment":{"kind":"birth","observed_head":head,
+                    "policy_inputs":{(config):owner["config_sha256"],".chrono-harness/cleanup.json":owner["cleanup_sha256"]},
+                    "receipt":{"report_path":birth,"source_root":root}}
+            });
+            match name {
+                "checkout-busy" => busy.push(checkout),
+                "pending-use" => row["uses"] = json!(["use-1-2-3"]),
+                "cache_release" | "interrupted_uses" | "terminal_history" => {
+                    let missing = format!("{state}/{name}-1-2-{i}.json");
+                    files.push(root.join(&missing));
+                    let receipt = json!({"path":missing,"sha256":head});
+                    row["enrollment"][name] = if name == "cache_release" {
+                        receipt
+                    } else {
+                        json!([receipt])
+                    };
+                }
+                "branch-conflict" => row["branch"] = json!("dev"),
+                "other-metadata" => {
+                    row["attachment"]["metadata"] = json!(root.join(".git/elsewhere"))
+                }
+                "reused" => {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("current"), b"new work").unwrap();
+                    files.push(path.join("current"));
+                }
+                "link" => symlink(root.parent().unwrap().join("missing"), &path).unwrap(),
+                "terminal" | "artifacts" | "bad-terminal" | "failed" | "missing-receipt"
+                | "changed-receipt" | "changed-intent" | "conflicting-intent" => {
+                    let artifacts = name != "terminal";
+                    let source =
+                        json!({"path":format!("{state}/finish-1-2-{i}.json"),"sha256":head});
+                    let mut handoff = json!({"schema":"chrono-worktree-terminal-handoff/v1","path":path,
+                        "attachment":row["attachment"],"head":head,"retained_commit":head,"dispose_evidence":false,
+                        "artifacts_only":artifacts,"source":source});
+                    let hash = policy::digest(&handoff).unwrap();
+                    handoff["established"] = json!(hash);
+                    row["status"] = json!("terminal");
+                    row["terminal"] = json!({"head":head,"retained_commit":head,"dispose_evidence":false,
+                        "artifacts_only":artifacts,"receipt":source,"established":hash});
+                    row["cleanup"] = json!({"stage":"pending","detail":"pending"});
+                    if name == "bad-terminal" {
+                        row["terminal"]["head"] = json!("b".repeat(64));
+                    } else if !matches!(name, "terminal" | "artifacts") {
+                        let token = format!("cleanup-1-2-{i}");
+                        let report = format!("{reports}/{token}.json");
+                        let intent = format!("{report}.intent.json");
+                        let mut original = json!({"schema":"chrono-worktree-recovery-intent/v1",
+                            "operation":"cleanup","source_root":root,"config_path":config,
+                            "config_sha256":owner["config_sha256"],"source_commit":head,"registry_digest":head,
+                            "report_path":report,"lock_reason":token,"destination":path,"branch_ref":branch,"base":head});
+                        let mut request = original.clone();
+                        if name == "conflicting-intent" {
+                            request["destination"] = json!(root);
+                        }
+                        let request = request.to_string();
+                        original["schema"] = json!("chrono-worktree-report/v1");
+                        original["automatic_cleanup"] = json!(true);
+                        original["status"] = json!("failed");
+                        original["head"] = json!(head);
+                        original["worktree_removal"] = json!("preserved");
+                        original["terminal_handoff"] = handoff;
+                        original["recovery_intent"] =
+                            json!({"path":intent,"sha256":digest(request.as_bytes())});
+                        let bytes = original.to_string();
+                        row["attempts"] = json!([{"path":report,"token":token,
+                            "receipt":{"path":report,"sha256":digest(bytes.as_bytes())}}]);
+                        row["cleanup"] = json!({"stage":"failed","detail":"original failure","report_path":report});
+                        for (file, bytes, changed) in [
+                            (&report, bytes, "changed-receipt"),
+                            (&intent, request, "changed-intent"),
+                        ] {
+                            let target = root.join(file);
+                            if file != &report || name != "missing-receipt" {
+                                fs::write(
+                                    &target,
+                                    if name == changed {
+                                        format!("{bytes}\n")
+                                    } else {
+                                        bytes
+                                    },
+                                )
+                                .unwrap();
+                                // Both originals are old enough to expire without the ledger dependency.
+                                fs::File::open(&target)
+                                    .unwrap()
+                                    .set_modified(std::time::UNIX_EPOCH)
+                                    .unwrap();
+                            }
+                            files.push(target);
+                        }
+                    }
+                }
+                _ => (),
+            }
+            ledger["entries"] = json!([row]);
+        }
+        let bytes = ledger.to_string();
+        fs::write(record.join("owner.json"), marker.to_string()).unwrap();
+        fs::write(record.join("ledger.json"), &bytes).unwrap();
+        files.extend([
+            record.join("owner.json"),
+            record.join("ledger.json"),
+            metadata,
+        ]);
+        if name != "unlisted" {
+            pins.push(json!({"path":path,"ledger_sha256":digest(bytes.as_bytes())}));
+        }
+        if name == "changed-ledger" {
+            fs::write(record.join("ledger.json"), format!("{bytes}\n")).unwrap();
+        }
+    }
+    owner["historical_absences"] = json!(pins);
+    fs::write(scope, doc.to_string()).unwrap();
+    let originals = files
+        .into_iter()
+        .map(|p| {
+            let bytes = fs::read(&p).ok();
+            (p, bytes)
+        })
+        .collect();
+    HistoryInputs { originals, busy }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_protects_verified_absences_through_repeated_maintenance() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let names = ["empty", "active", "terminal", "artifacts", "failed"];
+    let inputs = scoped_history_inputs(&root, &scope, &names);
+    let store = root.join(".chrono-harness/state/objects/runs");
+    let released = store.join("released");
+    fs::create_dir_all(released.join("target")).unwrap();
+    let artifact = chrono_worktree::RetainedArtifact::begin(
+        &store,
+        "runs",
+        &released,
+        &["target/".into()],
+        "reader",
+        "result",
+    )
+    .unwrap();
+    for file in ["stdout.bin", "stderr.bin", "binding.json", "target/output"] {
+        fs::write(released.join(file), b"data").unwrap();
+    }
+    artifact.seal().unwrap();
+    artifact.release("reader", "joined").unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    for round in 1..=2 {
+        let primary = root.clone();
+        let began = std::time::Instant::now();
+        let result = chrono_worktree::with_maintenance_observer(
+            move |kind, path| assert!(path.starts_with(&primary), "{kind}: {}", path.display()),
+            || {
+                chrono_worktree::run(&[
+                    "maintain".into(),
+                    "--host-root".into(),
+                    root.display().to_string(),
+                    "--scope".into(),
+                    scope.display().to_string(),
+                ])
+            },
+        );
+        let elapsed = began.elapsed();
+        let parent: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        let scan = &parent["maintenance_scope"];
+        let action = &scan["owners"][0];
+        let child = read_scoped_receipt(&root, &action["receipt"]);
+        assert_eq!(result.exit_code, 0, "{action} {}", child["worktree_status"]);
+        assert_eq!(scan["complete"], true);
+        assert_eq!(scan["roots"], json!([root]));
+        assert_eq!(action["complete"], true);
+        assert_eq!(child["status"], "maintained");
+        assert_eq!(child["owned_work_joined"], true);
+        assert_eq!(child["producer_drains"][0]["status"], "cleaned");
+        assert_eq!(child["worktree_status"]["namespace_issues"], json!([]));
+        assert_eq!(child["linked_output_retention"], json!([]));
+        assert_eq!(child["standalone_report_retention"]["status"], "rotated");
+        let inventory = &child["complete_inventory"];
+        assert_eq!(inventory["status"], "observed");
+        let bytes = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            inventory["receipt"]["sha256"],
+            hex::encode(Sha256::digest(&bytes))
+        );
+        let rows: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        writeln!(
+            std::io::stderr(),
+            "historical maintenance round={round} records={} elapsed={elapsed:?} scanned={} remaining_scan={} inventory={} bytes",
+            names.len(),
+            scan["entries_examined"],
+            scan["remaining"]["entries_examined"],
+            bytes.len()
+        )
+        .unwrap();
+        let states = child["worktree_status"]["worktrees"].as_array().unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let path = base.join(name);
+            assert!(!path.try_exists().unwrap());
+            let address = json!(path);
+            let state = states.iter().find(|s| s["path"] == address).unwrap();
+            assert_eq!(state["record_kind"], "historical-absence");
+            assert_eq!(
+                state["ledger_sha256"],
+                doc["owners"][0]["historical_absences"][i]["ledger_sha256"]
+            );
+            assert_eq!(state["action"], "preserved");
+            assert_eq!(state["physical_present"], false);
+            assert_eq!(state["git_registered"], false);
+            assert_eq!(state["task_completion"], "unknown");
+            assert_eq!(state["worktree_removal"], "not-claimed");
+            assert!(
+                !child["drain"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["path"] == address)
+            );
+            let mut phases = Vec::new();
+            for row in rows
+                .iter()
+                .filter(|r| r["kind"] == "worktree" && r["state"]["path"] == address)
+            {
+                assert_eq!(&row["state"], state);
+                assert!(row.get("measurement").is_none());
+                phases.push(row["phase"].as_str().unwrap());
+            }
+            assert_eq!(phases, ["before", "after"]);
+        }
+        inputs.assert_preserved();
+        assert!(!released.join("target").exists());
+        assert_eq!(fs::read(released.join("stdout.bin")).unwrap(), b"data");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_refuses_unverified_addresses_individually() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let names = [
+        "empty",
+        "unlisted",
+        "changed-ledger",
+        "metadata-busy",
+        "checkout-busy",
+        "pending-use",
+        "cache_release",
+        "interrupted_uses",
+        "terminal_history",
+        "reused",
+        "link",
+        "other-metadata",
+        "branch-conflict",
+        "bad-terminal",
+        "missing-receipt",
+        "changed-receipt",
+        "changed-intent",
+        "conflicting-intent",
+    ];
+    let inputs = scoped_history_inputs(&root, &scope, &names);
+    let primary = root.clone();
+    let child = chrono_worktree::with_maintenance_observer(
+        move |kind, path| assert!(path.starts_with(&primary), "{kind}: {}", path.display()),
+        || scoped_owner_result(&root, &scope),
+    );
+    assert_eq!(child["producer_drains"][0]["status"], "cleaned");
+    assert_eq!(child["complete_inventory"]["status"], "incomplete");
+    assert_eq!(child["output_retention"]["status"], "preserved");
+    assert!(child["standalone_report_retention"].is_null());
+    let status = &child["worktree_status"];
+    let issues = status["namespace_issues"].as_array().unwrap();
+    let rows = status["worktrees"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["path"] == json!(base.join("empty"))
+                && row["record_kind"] == "historical-absence")
+    );
+    for name in &names[1..] {
+        let address = json!(base.join(name));
+        let issue = issues
+            .iter()
+            .find(|issue| issue["address"] == address)
+            .unwrap_or_else(|| panic!("no rejection for {name}: {status}"));
+        assert_eq!(issue["action"], "preserved");
+        assert!(issue["error"].is_string());
+        assert!(!rows.iter().any(|row| row["path"] == address));
+        assert!(
+            !child["drain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"] == address)
+        );
+    }
+    assert_eq!(issues.len(), names.len() - 1);
+    assert_eq!(
+        fs::read_link(base.join("link")).unwrap(),
+        base.join("missing")
+    );
+    inputs.assert_preserved();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_rechecks_held_absence_before_retention() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let inputs = scoped_history_inputs(&root, &scope, &["active"]);
+    let address = base.join("active");
+    let path = address.clone();
+    let leases: Vec<_> = inputs
+        .originals
+        .iter()
+        .filter(|(p, _)| p.extension().is_some_and(|s| s == "lease"))
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(leases.len(), 2);
+    let child = chrono_worktree::with_maintenance_observer(
+        move |kind, _| {
+            if kind == "producer" {
+                for lease in &leases {
+                    assert!(
+                        policy::Lease::acquire(lease, None, false, true, None)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("current"), b"new work").unwrap();
+            }
+        },
+        || scoped_owner_result(&root, &scope),
+    );
+    assert_eq!(
+        child["worktree_status"]["namespace_issues"][0]["address"],
+        json!(address)
+    );
+    assert_eq!(child["output_retention"]["status"], "preserved");
+    assert!(child["standalone_report_retention"].is_null());
+    assert_eq!(fs::read(address.join("current")).unwrap(), b"new work");
+    inputs.assert_preserved();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_history_cannot_authorize_git_attachments_or_expand_discovery() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let address = base.join("active");
+    let scope = scoped_producer(
+        &root,
+        &format!("worktree {}\0locked\0\0", address.display()),
+    );
+    let inputs = scoped_history_inputs(&root, &scope, &["active"]);
+    let child = scoped_owner_result(&root, &scope);
+    assert!(
+        child["error"]
+            .as_str()
+            .unwrap()
+            .contains("address outside maintenance scope")
+    );
+    assert!(child["producer_drains"].is_null());
+    assert!(child["git_compaction"].is_null());
+    inputs.assert_preserved();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    let first = doc["owners"][0]["historical_absences"][0].clone();
+    let digest = &first["ledger_sha256"];
+    for invalid in [
+        json!([first, first]),
+        json!([{"path":base,"ledger_sha256":digest}]),
+        json!([{"path":root.join("member"),"ledger_sha256":digest}]),
+        json!([{"path":format!("{}/./active",base.display()),"ledger_sha256":digest}]),
+        json!([{"path":address,"ledger_sha256":"A".repeat(64)}]),
+    ] {
+        doc["owners"][0]["historical_absences"] = invalid;
+        fs::write(&scope, doc.to_string()).unwrap();
+        let error = chrono_worktree::exercise_scope(&scope, None, &root, |_, _| {
+            panic!("invalid history was admitted")
+        })
+        .unwrap_err();
+        assert!(error.contains("historical address"), "{error}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn registered_producers_bind_committed_outputs_and_refuse_unowned_paths() {
     use chrono_worktree::{RetainedArtifact, TemporaryHost};

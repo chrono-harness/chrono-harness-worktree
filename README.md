@@ -162,7 +162,19 @@ Use absolute physical roots and trusted primary directories. Obtain each decimal
 
 The existing machine lock covers the whole run. Each listed owner uses its own coordinator and target leases, release conditions, idle clock and retention policy. Each runs at most once. Scope files cannot call other scopes. After adopting a compatible retention owner, a primary can independently select `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` and `"expire_collection_baselines":true` on its owner record. Linked roots and older installations retain the default request. Missing selected results fail the round.
 
-A Git attachment outside the scope blocks its owner. For a historical enrollment alone, maintenance preserves the record and reports `empty`, `pending` or `unknown` under `worktree_status.namespace_issues` without probing the excluded address. Empty metadata cannot establish physical absence. Independent producers can still publish receipts in `producer_drains`. The round remains incomplete and defers retention that depends on the missing observation.
+A Git attachment outside the scope blocks its owner. By default, when only a historical enrollment points outside the roots, maintenance preserves the record and reports `empty`, `pending` or `unknown` under `worktree_status.namespace_issues` without probing the excluded address. Empty metadata cannot establish physical absence. Independent producers can still publish receipts in `producer_drains`. The round remains incomplete and defers retention that depends on the missing observation.
+
+If a checkout and its Git registration disappeared, you can authorize a read-only check of that exact address. In the owner's receipt, use `worktree_status.namespace_issues[].record_path` to locate the enrollment. Check `owner.json` against the coordinator and copy its canonical absolute `path`. Run `shasum -a 256 ledger.json` in that record directory. Add the following field to the corresponding object in `owners`, using the 64 lowercase hex digits from the original file. List each address once per owner. It must be outside every scan root and cannot contain a scan root.
+
+```json
+{
+  "historical_absences": [
+    {"path": "/work/former/task", "ledger_sha256": "<SHA-256 of ledger.json>"}
+  ]
+}
+```
+
+The existing maintenance round checks the named address without scanning its parent. With exclusive access, matching records, confirmed absence and protected originals, the owner reports `record_kind: "historical-absence"` in `worktree_status.worktrees`. The enrollment, task state and required originals stay intact. This observation proves neither handoff nor removal. The usual retention checks still apply. A busy lease, symlink, reused address, Git conflict, changed ledger or missing evidence prevents verification and defers dependent cleanup.
 
 Append the same `--scope /absolute/scope.json` to the managed `host-maintenance-install` command. The 7200-second service pins the file with `--scope-sha256`. A changed file stops dispatch. Reinstalling with the same identity refreshes the worker. Explicitly uninstall before changing or dropping the scope. To roll back, uninstall with the scoped worker and install the previous worker without a scope.
 
