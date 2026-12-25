@@ -506,6 +506,19 @@ fn prepared_handoff_rereads_before_registering_only_the_other_originals() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_handoff() {
+    check_inputs_cli_cases(&[
+        "ordinary", "drift", "initial", "unit", "collect", "mismatch",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
+    check_inputs_cli_cases(&["cached-unit", "cached-collect"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
     let temp = tempfile::tempdir().unwrap();
@@ -652,9 +665,7 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
         &head,
     ));
     plan.extend(clean);
-    for case in [
-        "ordinary", "drift", "initial", "unit", "collect", "mismatch",
-    ] {
+    for &case in cases {
         fs::write(root.join(optional), "old").unwrap();
         let mut request = request.clone();
         let mut steps = plan.clone();
@@ -663,14 +674,91 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
                 steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
                 Some("declared input changed during local preparation")
             }
-            "unit" | "collect" => {
-                request["selection"] = if case == "unit" {
+            "unit" | "collect" | "cached-unit" | "cached-collect" => {
+                request["selection"] = if case.ends_with("unit") {
                     json!({"kind":"unit","unit":"worktree"})
                 } else {
                     json!({"kind":"collect"})
                 };
                 steps.truncate(resolve);
-                Some("initial inventory requires a bare check")
+                if case.starts_with("cached-") {
+                    let mut full = settings.clone();
+                    let reports = format!(".chrono-harness/state/{case}/");
+                    full["report_directory"] = json!(reports);
+                    full["check_inputs"]["origin_path"] = json!(".chrono-harness/state/origin");
+                    full["check_inputs"]["context_path"] = json!(".chrono-harness/state/context");
+                    full["check_inputs"]["roles"] = json!({"feature":"delivery"});
+                    full["check_inputs"]["observation_age_program"] = json!(mock);
+                    let value = (case == "cached-unit").then_some("'core.fsmonitor'='true'");
+                    if let Some(original) = value {
+                        full["environment"]["values"]["GIT_CONFIG_PARAMETERS"] = json!(original);
+                    }
+                    let mut invoke = runner(&request);
+                    invoke["environment"] = json!({"GIT_CONFIG_PARAMETERS":value});
+                    steps[0] = invoke;
+                    fs::write(root.join(config), full.to_string()).unwrap();
+                    steps[3] = show(config, &full.to_string());
+                    fs::write(root.join(profile), "{}").unwrap();
+                    let base = "b".repeat(64);
+                    let birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
+                        "base":base,"branch_ref":"dev","processes":[],"branch_started_at":"start"});
+                    let state = root.join(".chrono-harness/state");
+                    fs::write(state.join("birth"), birth.to_string()).unwrap();
+                    let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,
+                        "run_kind":"delivery","birth_report":".chrono-harness/state/birth",
+                        "birth_sha256":hash(birth.to_string().as_bytes())});
+                    fs::write(state.join("origin"), origin.to_string()).unwrap();
+                    let cached =
+                        json!({"schema_version":2,"observed_at":"end","branch_started_at":"start"});
+                    fs::write(state.join("context"), cached.to_string()).unwrap();
+                    steps[resolve - 1]["stdout"] =
+                        json!(format!("tree {head}\nparent {base}\n\nchild\n"));
+                    let fetched = "refs/chrono-harness/check/$REPORT";
+                    let oid =
+                        |rev: &str| git(&["rev-parse", "--verify", "--end-of-options", rev], &base);
+                    steps.push(git(&["check-ref-format", "refs/heads/dev"], ""));
+                    for mut call in [
+                        git(
+                            &[
+                                "fetch",
+                                "--no-tags",
+                                "--no-write-fetch-head",
+                                "--refmap=",
+                                "--",
+                                "origin",
+                                &format!("refs/heads/dev:{fetched}"),
+                            ],
+                            "",
+                        ),
+                        oid(fetched),
+                        oid(&format!("{base}^{{commit}}")),
+                        git(&["update-ref", "-d", fetched, &base], ""),
+                    ] {
+                        call["check_reports"] = json!(root.join(&reports));
+                        steps.push(call);
+                    }
+                    steps.push(git(&["symbolic-ref", "--short", "HEAD"], "dev"));
+                    steps.push(oid(&format!("{base}^{{commit}}")));
+                    let input = json!({"context":{"observed_at":"end","branch_started_at":"start"},
+                        "workflow":{"staleness":{"max_age_hours":null}}});
+                    let mut age = step(&["check-observation-age"], &input.to_string(), "");
+                    age["environment"] = json!({"GIT_CONFIG_PARAMETERS":value});
+                    age["exit"] = json!(2);
+                    age["stderr"] = json!("age diagnostic\n");
+                    steps.push(age);
+                    let guarded = match value {
+                        Some(_) => "'core.fsmonitor'='true' 'core.fsmonitor'='false'",
+                        None => "'core.fsmonitor'='false'",
+                    };
+                    for call in &mut steps {
+                        if call["call"]["argv"][0] == "--no-replace-objects" {
+                            call["environment"] = json!({"GIT_CONFIG_PARAMETERS":guarded});
+                        }
+                    }
+                    Some("E_LOCAL_CONTEXT: age diagnostic")
+                } else {
+                    Some("initial inventory requires a bare check")
+                }
             }
             "mismatch" => {
                 steps.truncate(5);
@@ -678,14 +766,16 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
             }
             _ => None,
         };
-        if !matches!(case, "ordinary" | "drift") {
+        if matches!(case, "initial" | "unit" | "collect" | "mismatch") {
             request["initial_profile"] = json!({"path":initial,"sha256":hash(b"[]")});
             steps.insert(
                 5,
                 show(initial, if case == "mismatch" { "{}" } else { "[]" }),
             );
         }
-        steps[0] = runner(&request);
+        if !case.starts_with("cached-") {
+            steps[0] = runner(&request);
+        }
         if error.is_none() {
             steps.push(runner(&request));
         }
@@ -707,6 +797,15 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
             Some(if error.is_some() { 2 } else { 0 }),
             "{case}: {err}\n{calls}"
         );
+        let calls = if case.starts_with("cached-") {
+            let failed: Value =
+                serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
+            let token = failed["lock_reason"].as_str().unwrap();
+            assert!(token.starts_with("check-inputs-"));
+            calls.replace(token, "$REPORT")
+        } else {
+            calls
+        };
         let seen: Vec<Value> = calls
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -750,142 +849,6 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
                 json!([{"path":path,"sha256":hash(&raw)}])
             );
         }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
-    use serde_json::{Value, json};
-    use std::{env, process::Command};
-    let scratch = tempfile::tempdir().unwrap();
-    let home = scratch.path().canonicalize().unwrap();
-    let root = home.join("repo");
-    let state = root.join(".chrono-harness/state");
-    fs::create_dir_all(&state).unwrap();
-    let mock = env!("CARGO_BIN_EXE_mock-publication-git");
-    fs::copy(mock, home.join("chrono-harness")).unwrap();
-    let path = env::join_paths(
-        std::iter::once(home.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(&root)
-            .env_clear()
-            .env("PATH", &path)
-            .env("HOME", &home)
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    git(&["init", "-q", "-b", "dev"]);
-    git(&["remote", "add", "origin", "."]);
-    git(&["commit", "-qm", "base", "--allow-empty"]);
-    let base = git(&["rev-parse", "HEAD"]);
-    git(&["checkout", "-qb", "feature/test"]);
-    let config = ".chrono-harness/worktree.json";
-    let host = ".chrono-harness/config.json";
-    let birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
-        "base":base,"branch_ref":"feature/test","processes":[],"branch_started_at":"start"});
-    let hash = |bytes: &str| hex::encode(Sha256::digest(bytes.as_bytes()));
-    fs::write(state.join("birth"), birth.to_string()).unwrap();
-    fs::write(state.join("origin"),json!({"schema":"chrono-worktree-origin/v1","destination":root,
-        "run_kind":"delivery","birth_report":".chrono-harness/state/birth","birth_sha256":hash(&birth.to_string())}).to_string()).unwrap();
-    let cfg = json!({"schema_version":5,
-        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
-        "artifacts":[{"path":".chrono-harness/state/","tracked":false}]});
-    for (file, value) in [
-        (host, cfg.clone()),
-        ("judges", json!({})),
-        ("projects", json!({"projects":[]})),
-        ("files", json!({"files":[{"path":config}]})),
-        (
-            "workflow",
-            json!({"target_branch":"dev","staleness":{"max_age_hours":24}}),
-        ),
-    ] {
-        fs::write(root.join(file), value.to_string()).unwrap();
-    }
-    let digest = hash(&cfg.to_string());
-    for (selection, parameters) in [
-        (
-            json!({"kind":"unit","unit":"worktree"}),
-            Some("'core.fsmonitor'='true'"),
-        ),
-        (json!({"kind":"collect"}), None),
-    ] {
-        let mut values = json!({"HOME":home});
-        if let Some(parameters) = parameters {
-            values["GIT_CONFIG_PARAMETERS"] = json!(parameters);
-        }
-        let settings = json!({"schema":"chrono-worktree-config/v3","host_config":host,
-            "remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH"],"values":values},
-            "timeout_seconds":10,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/",
-            "check_inputs":{"collection_manifest":".chrono-harness/state/collection","observation_age_program":mock,
-                "origin_path":".chrono-harness/state/origin","context_path":".chrono-harness/state/context",
-                "roles":{"feature":"delivery"}}});
-        fs::write(root.join(config), settings.to_string()).unwrap();
-        git(&[
-            "add", config, host, "judges", "projects", "files", "workflow",
-        ]);
-        git(&["commit", "-qm", "profile"]);
-        let cached = json!({"schema_version":2,"observed_at":"end","branch_started_at":"start"});
-        fs::write(state.join("context"), cached.to_string()).unwrap();
-        let request = json!({"schema":"chrono-check-input-request/v1","host_root":root,"source":"local",
-            "host_config":host,"host_config_sha256":digest,"effective_config":host,"effective_config_sha256":digest,
-            "profile":host,"profile_sha256":digest,"selection":selection,"native_artifacts":null,"prepared":null});
-        fs::write(home.join("request"), request.to_string()).unwrap();
-        let step = |arg: &str, stdin: Value, stdout: &str| {
-            json!({"call":{"cwd":root,"argv":[arg],"stdin":stdin.to_string()},
-            "environment":{"GIT_CONFIG_PARAMETERS":parameters},"stdout":stdout,"exit":0})
-        };
-        let validation = step(
-            "check-invocation-v1",
-            json!({"mode":"local-preparation","request":request}),
-            "null",
-        );
-        let age = step(
-            "check-observation-age",
-            json!({"context":{"observed_at":"end","branch_started_at":"start"},
-            "workflow":{"staleness":{"max_age_hours":24}}}),
-            "",
-        );
-        let plan = [validation.clone(), age, validation];
-        fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
-        fs::write(home.join("git-trace"), []).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"))
-            .args(["check-inputs", "--config", config])
-            .current_dir(&root)
-            .env_clear()
-            .env("PATH", &path)
-            .stdin(fs::File::open(home.join("request")).unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(home.join("git-trace"))
-                .unwrap()
-                .lines()
-                .count(),
-            3
-        );
     }
 }
 
@@ -20175,7 +20138,13 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
         invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
         "succeeded"
     );
-    assert!(!fs::read(home.join("git-trace")).unwrap().is_empty());
+    let preparations = || {
+        fs::read_to_string(home.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(preparations(), 1);
     assert_eq!(
         fs::read_to_string(host.common.join("refs/remotes/upstream/dev")).unwrap(),
         head
@@ -20210,6 +20179,7 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
         invoke(&next, "second", "any", "dev", 0)["status"],
         "claimed"
     );
+    assert_eq!(preparations(), 2);
     assert!(!next.exists());
     assert_eq!(
         fs::read_to_string(host.common.join("worktrees/topic/HEAD")).unwrap(),

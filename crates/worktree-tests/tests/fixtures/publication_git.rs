@@ -59,6 +59,14 @@ fn main() -> ExitCode {
         assert!(leaf.starts_with("capture-"));
         expanded = serde_json::from_str(&step.to_string().replace("$STAGE", leaf)).unwrap();
         &expanded
+    } else if let Some(parent) = step["check_reports"].as_str() {
+        let mut entries = fs::read_dir(parent).unwrap();
+        let path = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        let token = path.file_stem().unwrap().to_str().unwrap();
+        assert!(token.starts_with("check-inputs-"));
+        expanded = serde_json::from_str(&step.to_string().replace("$REPORT", token)).unwrap();
+        &expanded
     } else {
         step
     };
