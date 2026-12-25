@@ -23113,6 +23113,74 @@ fn explicit_disposal_replaces_only_one_admitted_receipt_and_clears_pending() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn main_cache_keeps_only_the_first_reports_own_outstanding_dependencies() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root,
+        directory: "state/",
+        scope: root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let paths = |v: &Value| {
+        let ledger = serde_json::from_value::<policy::LifecycleLedger>(
+            json!({"schema":"ledger","coordinator_root":root,"common":root,"entries":[v]}),
+        )
+        .unwrap();
+        store.original_paths(&ledger, |_| panic!("unexpected policy read"))
+    };
+    let mut row = lifecycle_row();
+    row["cache_only"] = json!(true);
+    row["enrollment"]["kind"] = json!("main-cache");
+    let receipt = |path: &str| json!({"path":path,"sha256":"hash"});
+    for operation in ["use", "check", "bootstrap", "import"] {
+        let a = format!("{operation}-1-2-3");
+        let b = format!("{a}0");
+        let report = format!("reports/{a}.json");
+        row["enrollment"]["receipt"]["report_path"] = json!(report);
+        row["uses"] = json!([b, a]);
+        assert!(paths(&row).unwrap().contains(&report));
+        row["uses"] = json!([b]);
+        let active = paths(&row).unwrap();
+        assert!(!active.contains(&report), "unrelated use renewed {report}");
+        assert!(active.contains(&format!("state/use-intent-{b}.json")));
+        assert!(active.contains(&format!("state/use-{b}.json")));
+        row["uses"] = json!([]);
+        for (field, prefix) in [
+            ("completed_uses", "use-"),
+            ("main_cache_releases", "main-release-"),
+        ] {
+            let first = receipt(&format!("state/{prefix}{a}.json"));
+            let later = format!("state/{prefix}{b}.json");
+            row["enrollment"][field] = json!([receipt(&later), first]);
+            assert!(paths(&row).unwrap().contains(&report));
+            row["enrollment"][field] = json!([receipt(&later)]);
+            let pending = paths(&row).unwrap();
+            assert!(pending.contains(&later));
+            assert!(!pending.contains(&report));
+            row["enrollment"][field] = json!([{}]);
+            assert!(paths(&row).is_err());
+            row["enrollment"][field] = json!([]);
+            assert!(paths(&row).unwrap().is_empty());
+        }
+    }
+    row["uses"] = json!(["use-1-2-30"]);
+    for unknown in ["reports/use-1-2-3.json.process", "reports/use-x-2-3.json"] {
+        row["enrollment"]["receipt"]["report_path"] = json!(unknown);
+        assert!(paths(&row).unwrap().contains(unknown));
+    }
+    row["enrollment"]["kind"] = json!("birth");
+    row["enrollment"]["receipt"]["report_path"] = json!("reports/use-1-2-3.json");
+    assert!(paths(&row).unwrap().contains("reports/use-1-2-3.json"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn terminal_generations_bind_handoff_and_release_only_the_terminal_reference() {
     use serde_json::{Value, json};
     let tmp = tempfile::tempdir().unwrap();
