@@ -503,6 +503,16 @@
   ],
   "deliveries": [
     {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.2.7",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/559",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/559#issuecomment-8067707502"
+      ]
+    },
+    {
       "requirement": "worktree/checkout-lifecycle",
       "tag": "v0.2.6",
       "change": "fixed",
