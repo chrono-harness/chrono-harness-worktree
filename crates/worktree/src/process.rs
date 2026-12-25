@@ -155,6 +155,21 @@ pub(crate) fn packed_streams(out:usize,err:usize) -> (zipped:bool)
     ensures zipped==(out<=67108864 && err<=67108864),
 { out<=67108864 && err<=67108864 }
 
+/// More compression effort can increase the result for some Git inventories.
+fn pack_stream<F:Fn(u8)->Vec<u8>>(reconstruction:bool, length:usize, encode:F) -> (out:Vec<u8>)
+    requires encode.requires((1u8,)), encode.requires((4u8,)),
+    ensures if reconstruction && length>=1048576 {
+        exists|a:Vec<u8>,b:Vec<u8>| #[trigger] encode.ensures((1u8,),a) &&
+            #[trigger] encode.ensures((4u8,),b) && out==if b.len()<a.len() {b} else {a}
+    } else {encode.ensures((1u8,),out)},
+{
+    let a=encode(1);
+    if !reconstruction || length<1048576 {return a;}
+    let b=encode(4);
+    assert(encode.ensures((1u8,),a) && encode.ensures((4u8,),b));
+    if b.len()<a.len() {b} else {a}
+}
+
 fn compress_pair<T:Copy,F:Fn(T)->Result<Vec<u8>,String>>(stdout:T,stderr:T,pack:F)
     -> (out:Result<(Vec<u8>,Vec<u8>),String>)
     requires pack.requires((stdout,)),pack.requires((stderr,)),
@@ -675,8 +690,12 @@ pub(crate) fn tool(
 impl ProcessResult {
     /// Both original streams have already been observed. Encode their checked
     /// bytes once using the public retained-process representation.
-    // verus-boundary 96979e1049a3c87a9060e8a07a9de64f4fdbf3a7b12fa910be6278a4bd001048 Bind compress_pair and checked_stream to native hashes and zlib, then serialize the two stream_fields.
+    // verus-boundary 7870e5695584ea03aca2f8544e4a5eef5ac9c30813a4bb7bacf9703ff3b1c498 Use the ordinary report profile for standalone process receipts.
     pub fn compact(&self) -> Result<Value, String> {
+        self.compact_for_report(false)
+    }
+    // verus-boundary 1f868f61b95d9f837bcc91790a4b93e634fb782fa2897b20714957e2ec4efd08 Bind compress_pair, checked_stream and pack_stream to native hashes and zlib, then serialize both stream_fields.
+    pub(crate) fn compact_for_report(&self, reconstruction: bool) -> Result<Value, String> {
         let (stdout, stderr) = compress_pair(
             (&self.stdout_bytes, &self.stdout, &self.stdout_sha256),
             (&self.stderr_bytes, &self.stderr, &self.stderr_sha256),
@@ -685,7 +704,11 @@ impl ProcessResult {
                     bytes.len(),
                     || String::from_utf8_lossy(bytes) == text.as_str(),
                     || sha256(bytes) == hash.as_str(),
-                    || miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1),
+                    || {
+                        pack_stream(reconstruction, bytes.len(), |level| {
+                            miniz_oxide::deflate::compress_to_vec_zlib(bytes, level)
+                        })
+                    },
                 )
             },
         )?;

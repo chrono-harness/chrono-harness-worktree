@@ -274,6 +274,42 @@ fn tree_entry<F:FnOnce()->bool>(oid:&str, insert:F) -> (out:Result<(),String>)
     match unique_entry(insert(),"duplicate Git tree path") {Ok(())=>Ok(()),Err(e)=>Err(e.to_string())}
 }
 
+fn delta_kind(mode:&str) -> (kind:Option<&'static str>)
+    ensures kind == if mode@=="160000"@ {Some("commit")}
+        else if mode@=="100644"@ || mode@=="100755"@ || mode@=="120000"@ {Some("blob")}
+        else {None::<&str>},
+{
+    if mode=="160000" {Some("commit")}
+    else if mode=="100644" || mode=="100755" || mode=="120000" {Some("blob")}
+    else {None}
+}
+
+fn delta_status(status:&str, old:bool, new:bool, type_change:bool, changed:bool) -> (valid:bool)
+    ensures valid == ((!old && new && status@=="A"@) || (old && !new && status@=="D"@)
+        || (old && new && changed && (if type_change {status@=="T"@} else {status@=="M"@}))),
+{
+    if !old {new && status=="A"} else if !new {status=="D"}
+    else {changed && (if type_change {status=="T"} else {status=="M"})}
+}
+
+fn verified_inventory<T,F:FnOnce(&T)->Result<String,String>>(tree:T, size:usize, limit:usize,
+    expected:&str, hash:F) -> (out:Result<T,String>)
+    requires hash.requires((&tree,)),
+    ensures if size>limit { out.is_err() && out->Err_0@=="reconstructed Git tree exceeds output limit"@ }
+        else {
+            (out.is_err() && hash.ensures((&tree,),Err(out->Err_0))) ||
+            exists|actual:String| #[trigger] hash.ensures((&tree,),Ok(actual)) &&
+                if actual@==expected@ { out==Ok::<T,String>(tree) }
+                else { out.is_err() && out->Err_0@=="reconstructed Git tree identity mismatch"@ }
+        },
+{
+    if size>limit {return Err("reconstructed Git tree exceeds output limit".to_string());}
+    let actual=hash(&tree)?;
+    assert(hash.ensures((&tree,),Ok(actual)));
+    if actual.as_str()!=expected {return Err("reconstructed Git tree identity mismatch".to_string());}
+    Ok(tree)
+}
+
 pub(crate) fn required_field<T>(value:Option<T>, missing:&'static str) -> (out:Result<T,&'static str>)
     ensures out==match value { Some(v)=>Ok::<T,&str>(v), None=>Err::<T,&str>(missing) },
 {
@@ -1105,7 +1141,7 @@ pub(crate) fn artifact_exclusions(artifacts: &[&str]) -> Vec<String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub(crate) mode: String,
     pub(crate) kind: String,
@@ -1182,6 +1218,137 @@ pub fn parse_tree(raw: &[u8]) -> Result<Tree, String> {
             .is_none()
         })?;
         Ok(tree)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 6580cb88a62f98d75053bc9c4f4875d9e957e8411c05ef1c59af78dea4f97d42 Count native ls-tree -rz bytes, including two spaces, tab and NUL per entry, for tree_basis and verified_inventory.
+pub(crate) fn listing_size(tree: &Tree) -> usize {
+    tree.iter()
+        .map(|(path, e)| path.len() + e.mode.len() + e.kind.len() + e.oid.len() + 4)
+        .sum()
+}
+
+/// Hash children before their parents. Git sorts directory names as if
+/// suffixed with '/', but writes the entry without that final slash.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b04c7f921657422b880878628fe4431f38623e06764f9fb7ea326a57302952d1 Serialize native ordered maps in Git tree order. Supply verified_inventory with the SHA-1 or SHA-256 object name for the validated width.
+fn tree_digest(tree: &Tree, width: usize) -> Result<String, String> {
+    let mut dirs = BTreeMap::from([("", BTreeMap::new())]);
+    for (path, entry) in tree {
+        crate::verified_lifecycle::require_match(
+            entry.oid.len() == width && delta_kind(&entry.mode) == Some(entry.kind.as_str()),
+            "inconsistent Git tree entry",
+        )?;
+        let (prefix, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+        let raw = hex::decode(&entry.oid).map_err(|e| e.to_string())?;
+        dirs.entry(prefix)
+            .or_default()
+            .insert(name, (entry.mode.as_str(), raw));
+    }
+    while let Some((prefix, entries)) = dirs.pop_last() {
+        let mut raw = Vec::new();
+        for (name, (mode, oid)) in entries {
+            raw.extend_from_slice(format!("{mode} {}\0", name.trim_end_matches('/')).as_bytes());
+            raw.extend_from_slice(&oid);
+        }
+        let header = format!("tree {}\0", raw.len());
+        let digest = if width == 40 {
+            sha1::Sha1::new()
+                .chain_update(header)
+                .chain_update(raw)
+                .finalize()
+                .to_vec()
+        } else {
+            Sha256::new()
+                .chain_update(header)
+                .chain_update(raw)
+                .finalize()
+                .to_vec()
+        };
+        let Some(parent) = prefix.strip_suffix('/') else {
+            return Ok(hex::encode(digest));
+        };
+        let (dir, name) = prefix.split_at(parent.rfind('/').map_or(0, |i| i + 1));
+        dirs.entry(dir).or_default().insert(name, ("40000", digest));
+    }
+    Err("missing Git tree root".into())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8f9fcaaa1b31cada0589bf6945bb9f6fddcb59755797fc1a0b3db27a38981f72 Bind diff-tree's native NUL pairs, full OIDs and old entries to replay_entries, delta_kind and delta_status. Pass the expanded listing size and native Git object digest to verified_inventory.
+pub(crate) fn apply_tree_delta(
+    base: &Tree,
+    raw: &[u8],
+    expected: &str,
+    limit: usize,
+) -> Result<Tree, String> {
+    full_oid(expected)?;
+    let fields = records(raw)?.split_terminator('\0');
+    let count = fields.clone().count().div_ceil(2);
+    let zero = "0".repeat(expected.len());
+    let (tree, _, _) = crate::verified_lifecycle::replay_entries(
+        (base.clone(), BTreeSet::new(), fields),
+        count,
+        |(mut tree, mut seen, mut fields), _| {
+            let invalid = "invalid Git tree delta";
+            let header = fields
+                .next()
+                .and_then(|s| s.strip_prefix(':'))
+                .ok_or(invalid)?;
+            let path = fields.next().ok_or(invalid)?;
+            relative_path(path)?;
+            unique_entry(seen.insert(path), "duplicate Git tree delta path")?;
+            let mut tokens = header.split(' ');
+            let side = |mode: &str, oid: &str| -> Result<Option<Entry>, String> {
+                if mode == "000000" && oid == zero {
+                    return Ok(None);
+                }
+                let kind = delta_kind(mode).ok_or(invalid)?;
+                full_oid(oid)?;
+                crate::verified_lifecycle::require_match(oid.len() == expected.len(), invalid)?;
+                Ok(Some(Entry {
+                    mode: mode.into(),
+                    kind: kind.into(),
+                    oid: oid.into(),
+                }))
+            };
+            let [
+                Some(old_mode),
+                Some(new_mode),
+                Some(old_oid),
+                Some(new_oid),
+                Some(status),
+                None,
+            ] = std::array::from_fn(|_| tokens.next())
+            else {
+                return Err(invalid.to_string());
+            };
+            let old = side(old_mode, old_oid)?;
+            let new = side(new_mode, new_oid)?;
+            crate::verified_lifecycle::require_match(
+                delta_status(
+                    status,
+                    old.is_some(),
+                    new.is_some(),
+                    old_mode.get(..2) != new_mode.get(..2),
+                    old != new,
+                ),
+                invalid,
+            )?;
+            crate::verified_lifecycle::require_match(
+                tree.remove(path) == old,
+                "Git tree delta source mismatch",
+            )?;
+            if let Some(entry) = new {
+                tree.insert(path.into(), entry);
+            }
+            Ok::<_, String>((tree, seen, fields))
+        },
+    )?;
+    let size = listing_size(&tree);
+    verified_inventory(tree, size, limit, expected, |entries| {
+        tree_digest(entries, expected.len())
     })
 }
 #[cfg(not(verus_keep_ghost))]
