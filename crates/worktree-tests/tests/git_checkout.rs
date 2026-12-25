@@ -562,11 +562,13 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
     let head = "a".repeat(64);
     let step = |argv: &[&str], stdin: &str, stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":stdin},"stdout":stdout,"exit":0});
     let runner = |request: &Value| {
-        step(
+        let mut validation = step(
             &["check-invocation-v1"],
             &json!({"mode":"local-preparation","request":request}).to_string(),
             "null",
-        )
+        );
+        validation["environment"] = json!({"GIT_CONFIG_PARAMETERS":null});
+        validation
     };
     let git = |args: &[&str], stdout: &str| {
         step(&[&["--no-replace-objects"][..], args].concat(), "", stdout)
@@ -607,7 +609,7 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
         keys.push_str(&format!("{oid}\n"));
         blobs.push_str(&format!("{header}{bytes}\n"));
     }
-    let clean = [
+    let mut clean = [
         git(&["ls-files", "--stage", "-z"], ""),
         git(
             &[
@@ -623,6 +625,9 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
             "",
         ),
     ];
+    for command in &mut clean {
+        command["environment"] = json!({"GIT_CONFIG_PARAMETERS":"'core.fsmonitor'='false'"});
+    }
     plan.extend([
         step(
             &["--no-replace-objects", "cat-file", "--batch-check"],
@@ -17375,6 +17380,58 @@ fn checkout_protects_unmerged_staged_and_changed_physical_objects() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn creation_overrides_enabled_fsmonitor_and_preserves_checkout_index_errors() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("new");
+    fs::create_dir(&target).unwrap();
+    let enabled = "'core.fsmonitor'='true'";
+    let guarded = "'core.fsmonitor'='true' 'core.fsmonitor'='false'";
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry",
+        "git":{"program":env!("CARGO_BIN_EXE_mock-publication-git")},"remote":"origin",
+        "environment":{"inherit":[],"values":{"HOME":root,"GIT_CONFIG_PARAMETERS":enabled}},
+        "timeout_seconds":10,"output_limit_bytes":4096,"report_directory":"reports/"});
+    let git = |args: &[&str], stdout: &str| {
+        let argv = [&["--no-replace-objects"][..], args].concat();
+        json!({"call":{"cwd":target,"argv":argv,"stdin":""},"stdout":stdout,"exit":0})
+    };
+    for operation in ["start", "reconstruct"] {
+        let mut index = git(&["ls-files", "--stage", "-z"], "");
+        index["environment"] = json!({"GIT_CONFIG_PARAMETERS":guarded});
+        index["stderr"] = json!("index unavailable");
+        index["exit"] = json!(128);
+        let plan = [
+            json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+            git(
+                &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+                COMMIT,
+            ),
+            git(&["ls-tree", "-rz", "--full-tree", COMMIT], ""),
+            index,
+        ];
+        fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        fs::write(root.join("git-trace"), []).unwrap();
+        let result = policy::with_report(
+            &root,
+            ".chrono-harness/worktree.json",
+            serde_json::from_value(settings.clone()).unwrap(),
+            &serde_json::to_vec(&settings).unwrap(),
+            operation,
+            "created",
+            |runner, _, _| policy::cleanliness(runner, &target, &json!({})),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(
+            result["error"], "Git ls-files exited 128: index unavailable",
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn checkout_observes_each_live_index_and_admits_only_declared_gitlinks() {
     if run_lease_test_in_child(
         "checkout_observes_each_live_index_and_admits_only_declared_gitlinks",
@@ -20591,6 +20648,16 @@ fn host_checkpoint_and_publication_preserve_local_and_remote_work() {
             identity(target, head(target)),
         ];
         plan.extend_from_slice(body);
+        for step in &mut plan {
+            match step["call"]["argv"][1].as_str() {
+                Some("ls-files" | "add" | "commit" | "fetch") => {
+                    step["environment"] =
+                        json!({"GIT_CONFIG_PARAMETERS":"'core.fsmonitor'='false'"});
+                }
+                Some("config") => step["environment"] = json!({"GIT_CONFIG_PARAMETERS":null}),
+                _ => (),
+            }
+        }
         fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
         fs::write(home.join("git-trace"), []).unwrap();
         let argv = [op, "--host-root", root.to_str().unwrap()]
