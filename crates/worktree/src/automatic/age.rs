@@ -734,7 +734,7 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 77086d7a2812be0371452b977ceda93e32a651be8f6fe37ba9f64844e0caa6ae Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
+// verus-boundary 201a71239a090f5469b0625f7a159d59e0e04e13c22c2fbd354f92382b5be2b1 Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
