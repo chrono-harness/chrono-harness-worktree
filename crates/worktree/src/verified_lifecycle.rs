@@ -409,13 +409,12 @@ pub use automatic_verification::migration::{
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::scope::{authorized_owner, history_address, owner_completed};
 #[cfg(verus_keep_ghost)]
-pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
-#[cfg(verus_keep_ghost)]
 pub use automatic_verification::service::{
-    history_generation, history_record,
-    maintenance_exclusions, maintenance_has_events, maintenance_retention_phase, next_enrollment,
-    validate_activation_sequence,
+    history_generation, history_record, maintenance_exclusions, maintenance_has_events,
+    maintenance_retention_phase, next_enrollment, validate_activation_sequence,
 };
+#[cfg(verus_keep_ghost)]
+pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
