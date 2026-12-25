@@ -152,7 +152,19 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 整轮只取一次机器锁，每个受托仓至多运行一次，沿用自己的协调者、目标租约、交接条件、空闲时钟和保留窗口。范围不能递归调用其他范围。采用兼容的原件所有者后，可在主检出的登记项分别选用 `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` 和 `"expire_collection_baselines":true`。关联树和未选的安装仍用原请求。选中的结果缺失时标记不完整。
 
-当前 Git 关联越界会阻止该所有者执行。只有历史登记越界时，维护保留记录，不探测越界地址，并在 `worktree_status.namespace_issues` 中标明空登记 `empty`、未决 `pending` 或未知 `unknown`。空登记无法证明物理目录已消失。独立生产者仍可在 `producer_drains` 发布回执。整轮标记不完整，依赖缺失观察的保留清理推迟。
+当前 Git 关联越界会阻止该所有者执行。默认情况下，只有历史登记越界时，维护保留记录，不探测越界地址，并在 `worktree_status.namespace_issues` 中标明空登记 `empty`、未决 `pending` 或未知 `unknown`。空登记无法证明物理目录已消失。独立生产者仍可在 `producer_drains` 发布回执。整轮标记不完整，依赖缺失观察的保留清理推迟。
+
+若工作树及其 Git 登记均已消失，可单独授权只读核验原地址。按所有者回执中的 `worktree_status.namespace_issues[].record_path` 找到登记目录，核对 `owner.json` 中的协调者，复制 `path` 中的规范绝对路径。在该目录运行 `shasum -a 256 ledger.json`，取原文件的 64 位小写十六进制摘要。在 `owners` 中对应的所有者对象内增加以下字段。每个所有者对同一地址只能列一次。地址必须在所有扫描根之外，也不能包含扫描根。
+
+```json
+{
+  "historical_absences": [
+    {"path": "/work/former/task", "ledger_sha256": "<SHA-256 of ledger.json>"}
+  ]
+}
+```
+
+现有维护轮次只核验点名的越界地址，不遍历其父目录。取得独占租约、核对登记、确认地址缺失并保护原件后，所有者在 `worktree_status.worktrees` 中报告 `record_kind: "historical-absence"`。登记、任务状态和所需原件保持原样。该观察不能证明任务已交接或删除成功。保留期及清理条件照常适用。租约忙、符号链接、地址复用、Git 冲突、账本变化或缺少证据都会阻止核验，依赖它的清理推迟。
 
 受管 `host-maintenance-install` 末尾可追加相同的 `--scope /绝对路径/scope.json`。7200 秒定时服务用 `--scope-sha256` 固定范围文件，字节变化拒绝调度。原范围可原样重装。变更或取消先显式卸载。回退时用当前版本卸载，再按单仓方式安装旧版本。
 

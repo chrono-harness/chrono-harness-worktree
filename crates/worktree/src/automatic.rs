@@ -1954,6 +1954,7 @@ impl Drop for Gate {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+#[derive(Clone)]
 pub struct PolicyInputs {
     pub policy: Policy,
     pub policy_path: String,
@@ -2684,10 +2685,11 @@ struct Observation<'a> {
     directory: &'a Path,
     scope: &'a Path,
     scan: Option<&'a scope::Scan>,
+    history: Option<&'a service::History>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f720a3c8781434c48faabffd310e1a70a95045257f8ab32c528e78dbf70181d5 Use namespace_available and status_pass to bracket native inventory and report generation with stability checks.
+// verus-boundary dbb437626fd14f6e3b400bdf2eb33bafbf466ddad36cead4a98519a246d6b5d9 Use namespace_available and status_pass to bracket native inventory and report generation with stability checks.
 fn observe_status(
     r: &mut Runner,
     inputs: &PolicyInputs,
@@ -2796,6 +2798,7 @@ fn observe_status(
                 directory: &directory,
                 scope,
                 scan: None,
+                history: None,
             }
             .observe_attention(r, report, all)?;
             Ok(r)
@@ -2806,13 +2809,14 @@ fn observe_status(
 
 #[cfg(not(verus_keep_ghost))]
 impl Manager {
-    // verus-boundary 379475313fe40d676154c4cef9f490fa088e693264e595cc05d4955e70950e9a Borrow the manager inputs, directory and scope for the read-only observation.
+    // verus-boundary c888cfe4a8de19efee601cfa512acae655347f95a7ba911d6692257b04cb1cff Borrow the manager inputs, directory and scope for the read-only observation.
     fn observation(&self) -> Observation<'_> {
         Observation {
             inputs: &self.inputs,
             directory: &self.directory,
             scope: &self.scope,
             scan: None,
+            history: None,
         }
     }
     // verus-boundary a50cbcf2aa37390ce80fc30b5862fd812646ef106c0173947019513cb7ecc50a Forward the manager observation to enrollment_paths without acquiring a writer.
@@ -2949,7 +2953,7 @@ impl Observation<'_> {
         })?;
         observed_paths(paths, errors.len(), || errors.join("; "))
     }
-    // verus-boundary a562c29eb0f9ff4d9c7b8745bd9234308a1a569a273137a11a8089dd2876d2f3 Use scoped_record, history_class and observed_record with coordinator-only owner and ledger reads. Preserve the scope error and snapshot diagnosis before physical IO.
+    // verus-boundary d458cebefe1f62bf4f35f5192a6b117133e991519f17d32862666525aad6d86d Use scoped_record, history_class and observed_record with coordinator-only owner and ledger reads. Preserve the scope error and snapshot diagnosis before physical IO.
     fn enrollment_paths_observed(
         &self,
         mut issue: impl FnMut(Value),
@@ -2990,6 +2994,9 @@ impl Observation<'_> {
                 let path = PathBuf::from(address);
                 if record_directory(&self.directory, &path)? != item.path() {
                     return Err("enrollment declaration address differs from its namespace".into());
+                }
+                if self.history.is_some_and(|h| h.records.contains_key(&path)) {
+                    return Ok(None);
                 }
                 let admitted = self.scan.map_or(Ok(()), |scan| {
                     scan.admit(&self.inputs.policy.coordinator_root, &path)
@@ -3089,7 +3096,7 @@ impl Observation<'_> {
         Ok(Some(ledger))
     }
     /// Project existing local state and Git inventory; never enroll or dispose.
-    // verus-boundary 25bde35ef8be60e38636407732bed6fb58541f3dbd32225fb7673b1503812001 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
+    // verus-boundary 8e2e39de56851622ac1c81df28c037ca87580dc3366597b37666521a95202b79 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -3109,6 +3116,9 @@ impl Observation<'_> {
         // Other agents' physical checkouts are observed only by explicit all-status.
         let (scan, scope) = observation_scope(all, current.is_some());
         if scan {
+            if let Some(history) = self.history {
+                namespace_issues.extend(history.issues.iter().cloned());
+            }
             let mine = |creator: Option<&crate::AgentIdentity>| {
                 pending_for_agent(
                     creator.map(|a| a.id.as_str()).unwrap_or(""),
@@ -3336,6 +3346,16 @@ impl Observation<'_> {
                         "retired_lease_path":pending.ownership.path,"error":pending.error,
                         "attention_required":true,"agent_attention_required":agent_attention,
                         "next_action":"maintain-retired-lease"}));
+                }
+            }
+        }
+        if let Some(history) = self.history {
+            for (path, held) in &history.records {
+                if let Some(record) = held {
+                    if record.row["creator_agent"].is_null() {
+                        unknown_creators.insert(path.clone());
+                    }
+                    rows.push(record.row.clone());
                 }
             }
         }

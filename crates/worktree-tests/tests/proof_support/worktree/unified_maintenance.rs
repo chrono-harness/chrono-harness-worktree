@@ -10,6 +10,25 @@ use vstd::vpanic as panic;
 verus! {
 fn expect(actual: bool) requires actual { if !actual { panic!(); } }
 
+fn pinned_history_never_infers_retirement(uses: usize, attempts: usize, attached: bool) {
+    expect(policy::history_address(true,true,true,true,true).is_ok());
+    expect(policy::history_address(true,false,true,true,true).is_err());
+    expect(policy::history_address(true,true,true,false,true).is_err());
+    expect(policy::history_address(true,true,true,true,false).is_err());
+    expect(policy::history_record(true,true,0,0,true,false));
+    expect(!policy::history_record(true,false,1,0,true,false));
+    expect(!policy::history_record(true,true,2,0,true,false));
+    expect(!policy::history_record(true,true,0,1,true,false));
+    expect(!policy::history_record(true,true,1,0,false,false));
+    expect(policy::history_record(true,true,1,0,true,attached) == !attached);
+    expect(policy::history_generation("active",false,true,uses,false,true,0,false) == (uses==0));
+    expect(!policy::history_generation("active",true,true,0,false,true,0,false));
+    expect(!policy::history_generation("terminal",false,true,0,false,true,0,false));
+    expect(!policy::history_generation("terminal",true,true,0,true,true,0,false));
+    expect(!policy::history_generation("terminal",true,true,0,false,false,0,false));
+    expect(policy::history_generation("terminal",true,true,0,false,true,attempts,true) == (attempts==1));
+}
+
 
 fn maintenance_wakes_keep_the_boundaries_and_the_original_failure(length: usize, error: u64) {
     use policy::maintenance_signal::{valid_hint_length, wake_receipt};

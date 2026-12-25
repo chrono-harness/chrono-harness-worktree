@@ -407,11 +407,12 @@ pub use automatic_verification::migration::{
     policy_state_conflict, policy_state_present, store_current_policy,
 };
 #[cfg(verus_keep_ghost)]
-pub use automatic_verification::scope::{authorized_owner, owner_completed};
+pub use automatic_verification::scope::{authorized_owner, history_address, owner_completed};
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::service::{
+    history_generation, history_record,
     maintenance_exclusions, maintenance_has_events, maintenance_retention_phase, next_enrollment,
     validate_activation_sequence,
 };
