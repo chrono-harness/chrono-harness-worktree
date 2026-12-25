@@ -17612,24 +17612,34 @@ fn creation_overrides_enabled_fsmonitor_and_preserves_checkout_index_errors() {
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
-    check_reconstruction_inventory(false);
+    check_reconstruction_inventory(false, false);
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn reconstruction_retries_only_a_delta_stdout_overflow_with_a_bounded_listing() {
-    check_reconstruction_inventory(true);
+    check_reconstruction_inventory(true, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reconstruction_checks_explicit_empty_subtrees_before_caching_leaves() {
+    check_reconstruction_inventory(false, true);
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn check_reconstruction_inventory(overflow: bool) {
+fn check_reconstruction_inventory(overflow: bool, empty_dirs: bool) {
     use serde_json::{Value, json};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let first = "a".repeat(64);
     let second = "b".repeat(64);
     let empty = "0".repeat(64);
-    let mut listing = format!("100644 blob {first}\told\0");
+    let (initial, mut listing) = if empty_dirs {
+        ("dir/new", format!("100755 blob {second}\tdir/new\0"))
+    } else {
+        ("old", format!("100644 blob {first}\told\0"))
+    };
     let mut modifications = String::new();
     let mut children = Vec::new();
     for i in 0..8192 {
@@ -17645,7 +17655,7 @@ fn check_reconstruction_inventory(overflow: bool) {
         children.extend_from_slice(&[0xaa; 32]);
     }
     assert!(listing.len() >= 1 << 20);
-    let limit = listing.len() + "dir/new".len() - "old".len();
+    let limit = listing.len() + "dir/new".len() - initial.len();
     let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry",
         "git":{"program":env!("CARGO_BIN_EXE_mock-publication-git")},"remote":"origin",
         "environment":{"inherit":[],"values":{"HOME":root}},
@@ -17660,9 +17670,16 @@ fn check_reconstruction_inventory(overflow: bool) {
     let tree_id =
         |data: &[u8]| Sha256::digest([format!("tree {}\0", data.len()).as_bytes(), data].concat());
     let dir = tree_id(&[b"100755 new\0".as_slice(), &[0xbb; 32]].concat());
-    let expected = hex::encode(tree_id(
-        &[b"40000 dir\0".as_slice(), dir.as_slice(), &children].concat(),
-    ));
+    let mut root_entries = [b"40000 dir\0".as_slice(), dir.as_slice()].concat();
+    let empty_id = tree_id(b"");
+    let nested = tree_id(&[b"40000 inner\0".as_slice(), empty_id.as_slice()].concat());
+    if empty_dirs {
+        root_entries.extend_from_slice(b"40000 nested\0");
+        root_entries.extend_from_slice(&nested);
+    }
+    root_entries.extend_from_slice(&children);
+    let expected = hex::encode(tree_id(&root_entries));
+    let directories = |out: &str| git(&["ls-tree", "-rd", "-z", "--full-tree", &second], out);
     let index = git(&["ls-files", "--stage", "-z"], "");
     let changes = |out: &str| {
         git(
@@ -17739,14 +17756,40 @@ fn check_reconstruction_inventory(overflow: bool) {
             resolve.clone(),
             excess.clone(),
             fallback(&listing),
+            directories(""),
             resolve,
             excess,
             fallback(&full),
         ]);
+    } else if empty_dirs {
+        let row = |name: &str, oid: &[u8]| format!("040000 tree {}\t{name}\0", hex::encode(oid));
+        let listed = [
+            row("dir", &dir),
+            row("nested", &nested),
+            row("nested/inner", &empty_id),
+        ]
+        .concat();
+        let mut unavailable = directories("");
+        unavailable["exit"] = json!(128);
+        unavailable["stderr"] = json!("directory listing unavailable");
+        plan.extend([resolve.clone(), changes(""), unavailable]);
+        for output in [
+            listed.replacen("040000 tree", "100644 blob", 1),
+            listed.replace(&hex::encode(nested), &first),
+            listed.split_once('\0').unwrap().1.to_owned(),
+            listed.clone() + &row("dir/new", &empty_id),
+            listed.trim_end_matches('\0').to_owned(),
+            "x".repeat(limit + 1),
+            listed.clone() + &row("other", &empty_id),
+            listed,
+        ] {
+            plan.extend([resolve.clone(), changes(""), directories(&output)]);
+        }
     } else {
         plan.extend([
             resolve.clone(),
             changes(""),
+            directories(""),
             resolve.clone(),
             changes(delta.trim_end_matches('\0')),
             resolve.clone(),
@@ -17773,10 +17816,21 @@ fn check_reconstruction_inventory(overflow: bool) {
             let mut check = |oid: &str| {
                 policy::check_input_cleanliness(runner, &root, oid, &json!({})).unwrap_err()
             };
-            assert!(check(&first).contains("at \"old\""));
+            assert!(check(&first).contains(&format!("at \"{initial}\"")));
             if overflow {
                 assert!(check(&second).starts_with("Git diff-tree exited 128:"));
                 assert!(check(&second).starts_with("worktree command exceeded its stderr bound"));
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert!(check(&second).starts_with("worktree command exceeded its stdout bound"));
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+            } else if empty_dirs {
+                assert_eq!(
+                    check(&second),
+                    "Git ls-tree exited 128: directory listing unavailable"
+                );
+                for _ in 0..4 {
+                    assert_eq!(check(&second), "inconsistent Git directory evidence");
+                }
                 assert_eq!(check(&second), "incomplete Git inventory");
                 assert!(check(&second).starts_with("worktree command exceeded its stdout bound"));
                 assert_eq!(check(&second), "reconstructed Git tree identity mismatch");

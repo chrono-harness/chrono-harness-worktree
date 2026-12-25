@@ -1117,7 +1117,7 @@ impl Runner {
     pub(crate) fn checkout_identity(&mut self, root: &Path) -> Result<CheckoutIdentity, String> {
         checkout_identity(root, |args| self.text(root, args))
     }
-    // verus-boundary 7580345a54a388588701b81c7caec4c92aa0667b564cfa16be73a22542b46066 Bind tree_basis to the native root and OID widths. Feed cached_input a full listing or a checked tree delta from the same report.
+    // verus-boundary c0c7747e05f5c8d4b6a634b3083bd37c02b3188305e169c26e28b437c79c9eb9 Bind tree_basis to the native root and OID widths. Feed cached_input a full listing or a checked tree delta from the same report.
     pub(crate) fn tree(&mut self, root: &Path, oid: &str) -> Result<Arc<facts::Tree>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned());
@@ -1167,17 +1167,20 @@ impl Runner {
                         runner.config.timeout_seconds,
                     )?;
                     let limit = runner.config.output_limit_bytes;
-                    read_inventory(
+                    let inventory = read_inventory(
                         delta.stdout_bound_only,
                         || {
                             let full = runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?;
-                            facts::verify_tree(facts::parse_tree(&full)?, &expected, limit)
+                            facts::parse_tree(&full)
                         },
                         || {
                             let changes = Self::output(delta, &args)?;
-                            facts::apply_tree_delta(&entries, &changes, &expected, limit)
+                            facts::apply_tree_delta(&entries, &changes, &expected)
                         },
-                    )?
+                    )?;
+                    facts::verify_tree(inventory, &expected, limit, || {
+                        runner.git(root, &["ls-tree", "-rd", "-z", "--full-tree", oid])
+                    })?
                 } else {
                     facts::parse_tree(&runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?)?
                 };

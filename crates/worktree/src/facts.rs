@@ -292,6 +292,25 @@ fn delta_status(status:&str, old:bool, new:bool, type_change:bool, changed:bool)
     else {changed && (if type_change {status=="T"} else {status=="M"})}
 }
 
+fn inventory_digest<F:FnOnce()->Result<String,String>>(leaves:String, expected:&str,
+    directories:F) -> (out:Result<String,String>)
+    requires leaves@!=expected@ ==> directories.requires(()),
+    ensures if leaves@==expected@ {out==Ok::<String,String>(leaves)}
+        else {directories.ensures((),out)},
+{
+    if leaves.as_str()==expected {Ok(leaves)} else {directories()}
+}
+
+fn directory_matches(row:Option<(&str,&str,&str)>, digest:&str, leaf:bool) -> (valid:bool)
+    ensures valid == match row {
+        Some((mode,kind,oid))=> !leaf && mode@=="040000"@ && kind@=="tree"@ && oid@==digest@,
+        None=>false,
+    },
+{
+    let Some((mode,kind,oid))=row else {return false;};
+    !leaf && mode=="040000" && kind=="tree" && oid==digest
+}
+
 fn verified_inventory<T,F:FnOnce(&T)->Result<String,String>>(tree:T, size:usize, limit:usize,
     expected:&str, hash:F) -> (out:Result<T,String>)
     requires hash.requires((&tree,)),
@@ -1232,9 +1251,18 @@ pub(crate) fn listing_size(tree: &Tree) -> usize {
 /// Hash children before their parents. Git sorts directory names as if
 /// suffixed with '/', but writes the entry without that final slash.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b04c7f921657422b880878628fe4431f38623e06764f9fb7ea326a57302952d1 Serialize native ordered maps in Git tree order. Supply verified_inventory with the SHA-1 or SHA-256 object name for the validated width.
-fn tree_digest(tree: &Tree, width: usize) -> Result<String, String> {
+// verus-boundary 468358b20324c0f77c5fb79a942405a3ee1c19915b3c386f9fa6ad163b438d7c Serialize Git entries in byte order. Bind directory_matches to every non-root subtree and its computed SHA-1 or SHA-256 object name.
+fn tree_digest(tree: &Tree, width: usize, directories: Option<&Tree>) -> Result<String, String> {
+    // Recursive leaf listings omit explicit empty subtrees and their ancestors.
+    let prefixes: Vec<_> = directories
+        .into_iter()
+        .flat_map(Tree::keys)
+        .map(|path| format!("{path}/"))
+        .collect();
     let mut dirs = BTreeMap::from([("", BTreeMap::new())]);
+    for prefix in &prefixes {
+        dirs.entry(prefix.as_str()).or_default();
+    }
     for (path, entry) in tree {
         crate::verified_lifecycle::require_match(
             entry.oid.len() == width && delta_kind(&entry.mode) == Some(entry.kind.as_str()),
@@ -1269,6 +1297,15 @@ fn tree_digest(tree: &Tree, width: usize) -> Result<String, String> {
         let Some(parent) = prefix.strip_suffix('/') else {
             return Ok(hex::encode(digest));
         };
+        if let Some(declared) = directories {
+            let row = declared
+                .get(parent)
+                .map(|e| (e.mode.as_str(), e.kind.as_str(), e.oid.as_str()));
+            crate::verified_lifecycle::require_match(
+                directory_matches(row, &hex::encode(&digest), tree.contains_key(parent)),
+                "inconsistent Git directory evidence",
+            )?;
+        }
         let (dir, name) = prefix.split_at(parent.rfind('/').map_or(0, |i| i + 1));
         dirs.entry(dir).or_default().insert(name, ("40000", digest));
     }
@@ -1276,13 +1313,8 @@ fn tree_digest(tree: &Tree, width: usize) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d08805dcc657039a70b1cfa6b3c62bb67628050382c1cf2989c90e7db65795fe Bind diff-tree's native NUL pairs, full OIDs and old entries to replay_entries, delta_kind and delta_status. Pass the expanded listing size and native Git object digest to verified_inventory.
-pub(crate) fn apply_tree_delta(
-    base: &Tree,
-    raw: &[u8],
-    expected: &str,
-    limit: usize,
-) -> Result<Tree, String> {
+// verus-boundary a0250eaf895bbe7ff0ac9c61c3ab06dd66f56f56281186e44edbb78ded46a046 Bind diff-tree's native NUL pairs, full OIDs and old entries to replay_entries, delta_kind and delta_status.
+pub(crate) fn apply_tree_delta(base: &Tree, raw: &[u8], expected: &str) -> Result<Tree, String> {
     full_oid(expected)?;
     let fields = records(raw)?.split_terminator('\0');
     let count = fields.clone().count().div_ceil(2);
@@ -1346,15 +1378,24 @@ pub(crate) fn apply_tree_delta(
             Ok::<_, String>((tree, seen, fields))
         },
     )?;
-    verify_tree(tree, expected, limit)
+    Ok(tree)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ab2f9dd10154532f60b08743c9b101ff2dcf1c31fa0e78bd517a89c50cbb42f2 Bind either complete inventory to its expanded size and Git object digest.
-pub(crate) fn verify_tree(tree: Tree, expected: &str, limit: usize) -> Result<Tree, String> {
+// verus-boundary 205aacdccafd3d6bf81c735642b7cee215cca3a826f0a7c7e3d1b54beac324a4 Bind verified_inventory and inventory_digest to the expanded listing and the optional bounded Git directory observation.
+pub(crate) fn verify_tree(
+    tree: Tree,
+    expected: &str,
+    limit: usize,
+    directories: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Tree, String> {
     let size = listing_size(&tree);
     verified_inventory(tree, size, limit, expected, |entries| {
-        tree_digest(entries, expected.len())
+        let leaves = tree_digest(entries, expected.len(), None)?;
+        inventory_digest(leaves, expected, || {
+            let declared = parse_tree(&directories()?)?;
+            tree_digest(entries, expected.len(), Some(&declared))
+        })
     })
 }
 #[cfg(not(verus_keep_ghost))]
