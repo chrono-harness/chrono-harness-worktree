@@ -1010,6 +1010,12 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
         compact_git(first.path(), &common, now, command)
     };
     assert_eq!(run(100, git).unwrap()["status"], "git-exited-zero");
+    for wake in 1..12 {
+        assert_eq!(
+            run(100 + wake * 7_200_000, never).unwrap()["status"],
+            "not-due"
+        );
+    }
     assert_eq!(run(100, never).unwrap()["status"], "not-due");
     assert_eq!(run(86_400_099, never).unwrap()["status"], "not-due");
     assert!(run(99, never).is_err());
@@ -1032,6 +1038,18 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
     assert_eq!(run(86_400_101, never).unwrap()["previous_ms"], 86_400_100);
 
     let stamp = first.path().join("git-compaction.json");
+    assert!(stamp.metadata().unwrap().len() <= 20);
+    assert_eq!(run(604_800_000, git).unwrap()["status"], "git-exited-zero");
+    assert_eq!(run(604_800_001, never).unwrap()["status"], "not-due");
+    fs::remove_file(&stamp).unwrap();
+    let publication = compact_git(first.path(), &common, 604_800_002, |args| {
+        fs::create_dir(&stamp).unwrap();
+        git(args)
+    });
+    assert!(publication.is_err());
+    assert!(stamp.is_dir());
+    fs::remove_dir(&stamp).unwrap();
+    assert_eq!(run(604_800_003, git).unwrap()["status"], "git-exited-zero");
     fs::write(&stamp, b"broken").unwrap();
     assert!(run(u64::MAX, never).is_err());
     assert_eq!(fs::read(&stamp).unwrap(), b"broken");

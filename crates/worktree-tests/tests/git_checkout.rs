@@ -3939,6 +3939,16 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 
 #[cfg(not(verus_keep_ghost))]
 fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
+    scoped_git_case(root, attachments, false, 0)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn scoped_git_case(
+    root: &std::path::Path,
+    attachments: &str,
+    redirected: bool,
+    git_exit: u8,
+) -> std::path::PathBuf {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
     let config = ".chrono-harness/worktree.json";
@@ -3948,9 +3958,12 @@ fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::Path
     let state = ".chrono-harness/state/cleanup/";
     let objects = ".chrono-harness/state/objects/";
     let git = env!("CARGO_BIN_EXE_mock-publication-git");
-    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,"automatic_cleanup":policy,
+    let mut settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,"automatic_cleanup":policy,
         "remote":"origin","git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
         "timeout_seconds":30,"output_limit_bytes":1048576,"report_directory":reports});
+    if redirected {
+        settings["environment"]["values"]["GIT_OBJECT_DIRECTORY"] = json!("/another/store");
+    }
     let cleanup = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":"git-main-worktree",
         "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
         "remove_branch":false,"allow_evidence_disposal":false,
@@ -4059,6 +4072,22 @@ fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::Path
         step(&["cat-file", "--batch-check"], &check, &headers, 0),
         step(&["cat-file", "--batch"], &input, &data, 0),
     ];
+    let mut maintenance = step(
+        &[
+            "maintenance",
+            "run",
+            "--quiet",
+            "--task=loose-objects",
+            "--task=incremental-repack",
+        ],
+        "",
+        "",
+        git_exit,
+    );
+    if git_exit != 0 {
+        maintenance["stderr"] = json!("cannot write pack");
+    }
+    replies.push(maintenance);
     let trash = ".chrono-harness/state/objects/runs/rolling-disposals";
     replies.extend([
         step(
@@ -4301,6 +4330,47 @@ fn rolling_scan_thousand() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    let scope = scoped_git_case(&root, "", false, 7);
+    let child = scoped_owner_result(&root, &scope);
+    let result = &child["git_compaction"];
+    assert_eq!(result["status"], "failed", "{}", child["error"]);
+    assert_eq!(
+        result["error"],
+        "Git maintenance exited 7: cannot write pack"
+    );
+    let seen = child["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["argv"][1] == "maintenance")
+        .unwrap();
+    assert_eq!(seen["process"]["exit_code"], 7);
+    assert_eq!(seen["process"]["owned_work_joined"], true);
+    let time = root.join(".chrono-harness/state/cleanup/git-compaction.json");
+    assert!(!time.exists());
+
+    let scope = scoped_git_case(&root, "", true, 0);
+    let refused = scoped_owner_result(&root, &scope);
+    assert_eq!(
+        refused["git_compaction"]["error"], "Git object directory redirection is unsupported",
+        "{}",
+        refused["error"]
+    );
+    assert!(!time.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .matches("--task=loose-objects")
+            .count(),
+        0
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     use chrono_worktree::{RetainedArtifact, TemporaryHost};
     use serde_json::json;
@@ -4353,6 +4423,32 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         }
     }
     let child = scoped_owner_result(&root, &scope);
+    assert_eq!(
+        child["git_compaction"]["status"], "git-exited-zero",
+        "{}",
+        child["error"]
+    );
+    let seen = child["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["argv"][1] == "maintenance")
+        .unwrap();
+    assert_eq!(seen["process"]["owned_work_joined"], true);
+    assert_eq!(seen["process"]["exit_code"], 0);
+    let next = scoped_owner_result(&root, &scope);
+    assert_eq!(next["git_compaction"]["status"], "not-due");
+    assert_eq!(
+        next["git_compaction"]["previous_ms"],
+        child["git_compaction"]["observed_ms"]
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .matches("--task=loose-objects")
+            .count(),
+        1
+    );
     assert!(
         child["error"]
             .as_str()
@@ -4491,6 +4587,12 @@ fn scoped_history_keeps_unresolved_generations_and_refuses_git_attachments() {
             .contains("address outside maintenance scope")
     );
     assert!(rejected["producer_drains"].is_null());
+    assert!(rejected["git_compaction"].is_null());
+    assert!(
+        !fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .contains("--task=loose-objects")
+    );
     let meta = root.join(".git/worktrees/external");
     fs::create_dir_all(&meta).unwrap();
     fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();

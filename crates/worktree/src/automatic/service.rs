@@ -665,6 +665,15 @@ pub fn round_started(held: bool, acquired: bool) -> (out: bool)
     held || acquired
 }
 
+fn local_object_store(redirected: bool) -> (out: Result<(),String>)
+    ensures if redirected {
+        out.is_err() && (out->Err_0)@ == "Git object directory redirection is unsupported"@
+    } else { out == Ok(()) },
+{
+    if redirected { Err("Git object directory redirection is unsupported".to_string()) }
+    else { Ok(()) }
+}
+
 /// A round holds the coordinator lease through both Git and publication.
 fn daily_compaction<L,G,W>(now: u64, previous: Option<u64>, locked: L, git: G, save: W)
     -> (out: Result<&'static str,String>)
@@ -1390,7 +1399,7 @@ pub fn compact_git(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 569295c05469dca00d03993be82ac29c7fec84e918e25c07fe87b9dc3fdb9d3b Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and the revalidated coordinator Git command.
+// verus-boundary 8de7614d8c4f4e8ae916b8f16a4572d12c621ad5326e00ce34aa35422a25d358 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -1796,6 +1805,8 @@ fn run_round(
     }
     let compaction = inventory::timestamp().and_then(|now| {
         compact_git(&directory, &inputs.common, now, |args| {
+            local_object_store(r.environment.contains_key("GIT_OBJECT_DIRECTORY"))?;
+            no_symlink_parents(&inputs.common, "objects/pack")?;
             if let Some((owner, scan)) = scoped {
                 owner.check(scan, root, true)?;
             }
