@@ -2904,7 +2904,7 @@ mod native {
     }
 
     impl Command {
-        // verus-boundary 9ae7ccab0ad8a6679aca7bc6850337cfe885745b558586b3cf95f5e9794ee511 Use preparation_result to separate refusal, incomplete observations and process failure before decoding the native JSON object.
+        // verus-boundary 1e536b65ccbee7952088229272ab71fd3b47ca98f8e46fe1a7f64f578b66c68d Use preparation_result to separate refusal, incomplete observations and process failure before decoding the native JSON object.
         fn preparation(
             &self,
             r: &Runner,
@@ -2927,7 +2927,7 @@ mod native {
             let spec = CommandSpec {
                 program: self.program.clone(),
                 args,
-                env: r.environment.clone(),
+                env: r.git_env.clone(),
                 timeout_seconds: self.timeout_seconds,
                 output_limit_bytes: r.config.output_limit_bytes,
             };
@@ -2953,7 +2953,7 @@ mod native {
             }
             Ok(Some(fields))
         }
-        // verus-boundary 9d181051c6d10717eecb558d4e4a6fea90b884651c8b7548d478364a97f469ab Bind enabled_file to native metadata and argument to OS strings. Check observed command status with executed.
+        // verus-boundary 84e278bb25594ccc09e7b85a4ef1520879fcabdbc40a06605884d8570475d1ae Bind enabled_file to native metadata and argument to OS strings. Check observed command status with executed.
         fn execute(
             &self,
             r: &Runner,
@@ -2994,7 +2994,7 @@ mod native {
             let spec = CommandSpec {
                 program: self.program.clone(),
                 args,
-                env: r.environment.clone(),
+                env: r.git_env.clone(),
                 timeout_seconds: self.timeout_seconds,
                 output_limit_bytes: r.config.output_limit_bytes,
             };
