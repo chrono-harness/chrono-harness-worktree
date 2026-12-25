@@ -274,6 +274,8 @@ For verified collection scratch and producer `rolling_directory` whole-directory
 
 Check `git_compaction` in each owner's report and the original Git command under `processes`. Only `git-exited-zero` saves the observation time in `git-compaction.json` under the coordinator's cleanup state directory. It does not measure space reclaimed. A round reports `not-due` within 24 hours or `busy` on an observed Git maintenance lock. A later race can still make Git skip work and exit zero. A failure leaves the round incomplete. Check the original error before the next round. When the service sleeps or stops, the next eligible round handles missed work once.
 
+Compaction requires the coordinator's own object directory. It rejects `GIT_OBJECT_DIRECTORY` overrides and symlinks on the path to `objects/pack`. Check the host environment and the physical paths if you see this error. A damaged or future timestamp also stops compaction. Preserve it while checking the system clock and the original reports.
+
 Run `mise exec -- chrono-worktree maintain` from main or configure launchd or systemd to own a Unix datagram socket and invoke `chrono-worktree maintenance-service --host-root MAIN`. Disable existing timed entry points before activating the socket. Register this policy in `.chrono-harness/maintenance.json` with the same state_directory as committed cleanup.
 
 ```json

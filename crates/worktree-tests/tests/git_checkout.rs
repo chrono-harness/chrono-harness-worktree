@@ -4436,19 +4436,6 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         .unwrap();
     assert_eq!(seen["process"]["owned_work_joined"], true);
     assert_eq!(seen["process"]["exit_code"], 0);
-    let next = scoped_owner_result(&root, &scope);
-    assert_eq!(next["git_compaction"]["status"], "not-due");
-    assert_eq!(
-        next["git_compaction"]["previous_ms"],
-        child["git_compaction"]["observed_ms"]
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("git-trace"))
-            .unwrap()
-            .matches("--task=loose-objects")
-            .count(),
-        1
-    );
     assert!(
         child["error"]
             .as_str()
@@ -4498,6 +4485,20 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         ledger
     );
     assert!(!outside.exists());
+
+    let next = scoped_owner_result(&root, &scope);
+    assert_eq!(next["git_compaction"]["status"], "not-due");
+    assert_eq!(
+        next["git_compaction"]["previous_ms"],
+        child["git_compaction"]["observed_ms"]
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .matches("--task=loose-objects")
+            .count(),
+        1
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -258,6 +258,8 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 查看各仓回执的 `git_compaction` 和 `processes` 中的 Git 原始结果。只有 `git-exited-zero` 会把本轮观测时间记入协调者清理状态目录的 `git-compaction.json`。这个结果无法证明释放了多少空间。未满 24 小时报告 `not-due`，观察到 Git 维护锁报告 `busy`。若观察后发生竞争，Git 仍可能跳过并返回零。失败时本轮报告不完整，请查看原错。休眠或停机期间错过的维护会在下一次到期轮次执行一次。
 
+压缩只允许操作协调者自己的对象目录。遇到 `GIT_OBJECT_DIRECTORY` 重定向，或 `objects/pack` 路径上的符号链接，压缩会停止。请核对宿主环境和物理路径。时间记录损坏或晚于当前时间时也会停止压缩。保留原记录并核对系统时钟和原始回执。
+
 在主检出运行 `mise exec -- chrono-worktree maintain` 可显式维护。宿主也可用 launchd 或 systemd 接管 Unix 数据报 socket，并调用 `chrono-worktree maintenance-service --host-root <主检出>`。在 .chrono-harness/maintenance.json 登记以下策略；state_directory 须与已提交的 cleanup 策略相同。宿主应先停用已有定时入口，再启用套接字。
 
 ```json
