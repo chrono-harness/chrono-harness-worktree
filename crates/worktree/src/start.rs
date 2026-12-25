@@ -204,11 +204,13 @@ fn invalid_setting(empty:bool, key_invalid:bool, value_invalid:bool) -> (reject:
 { empty || key_invalid || value_invalid }
 
 fn guard_monitor(op:&str) -> (disable:bool)
-    ensures disable==(op@=="allocate"@ || op@=="sync-default"@ || op@=="remove-named"@ ||
+    ensures disable==(op@=="start"@ || op@=="reconstruct"@ || op@=="check-inputs"@ ||
+        op@=="allocate"@ || op@=="sync-default"@ || op@=="remove-named"@ ||
         op@=="remove-exact"@ || op@=="preview-expired"@ || op@=="sweep-expired"@ ||
         op@=="host-maintenance"@ || op@=="clean-lanes"@),
 {
-    op=="allocate" || op=="sync-default" || op=="remove-named" || op=="remove-exact" ||
+    op=="start" || op=="reconstruct" || op=="check-inputs" ||
+        op=="allocate" || op=="sync-default" || op=="remove-named" || op=="remove-exact" ||
         op=="preview-expired" || op=="sweep-expired" || op=="host-maintenance" || op=="clean-lanes"
 }
 
