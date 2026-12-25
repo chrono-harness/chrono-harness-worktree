@@ -1330,6 +1330,28 @@ pub(crate) fn binds_completed_use(attachment: bool, enrollment_receipt: bool, to
     attachment && enrollment_receipt && token
 }
 
+/// A reusable main-cache receipt identifies the first publisher only.
+/// Unknown publishers retain the original entry-wide protection.
+fn report_obligations<F:FnOnce(&str)->(bool,bool)>(
+    cache_only: bool, kind: &str, name: &str, token: &str, operation: &str,
+    all: (bool, bool), matching: F,
+) -> (out: (bool, bool))
+    requires matching.requires((token,)),
+    ensures if cache_only && kind@ == "main-cache"@ && name@ == token@ + ".json"@
+        && (operation@ == "check"@ || operation@ == "use"@ || operation@ == "bootstrap"@
+            || operation@ == "import"@) {
+        matching.ensures((token,),out)
+    } else { out == all },
+{
+    if cache_only && kind == "main-cache"
+        && (operation == "check" || operation == "use" || operation == "bootstrap" || operation == "import")
+        && name == original_path(token, ".json").as_str() {
+        matching(token)
+    } else {
+        all
+    }
+}
+
 /// Main-cache finish is a release. Linked finish records a terminal handoff.
 pub(crate) fn finish_error(cache_only: bool, dispose_evidence: bool, landing_pin: bool,
     status: &str, uses: usize, evidence_allowed: bool) -> (error: Option<&'static str>)
@@ -5014,7 +5036,7 @@ pub struct LifecycleOriginals<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl LifecycleOriginals<'_> {
-    // verus-boundary 06a001a1b788e22bca601fb86546cd0f4f90876c07a8344707cf7fb2203adf24 Project ledger and JSON fields into enrollment_originals and the receipt, handoff, attempt and use selectors. Decode typed receipts and collect their native paths in the ordered set.
+    // verus-boundary 33d92d321bc37198afaafd91cd184070cb297f1eaca378d5f9046ccbd3fd2b8d Project ledger and JSON fields into report_obligations and enrollment_originals. Bind loaded_index to native use tokens and receipt paths, decode all typed receipts and collect their paths in the ordered set.
     pub fn original_paths(
         &self,
         ledger: &Ledger,
@@ -5025,16 +5047,48 @@ impl LifecycleOriginals<'_> {
         policy::recover_entries(&mut paths, ledger.entries.len(), |paths, i| {
             let e = &ledger.entries[i];
             let receipt = &e.enrollment["receipt"];
+            let kind = e.enrollment["kind"].as_str().unwrap_or("");
+            let report_path = receipt["report_path"].as_str();
+            let name = report_path
+                .and_then(|path| Path::new(path).file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let (token, operation) = standalone_expiry::name_token(name).unwrap_or_default();
+            let (active, pending) = report_obligations(
+                e.cache_only,
+                kind,
+                name,
+                token,
+                operation,
+                (!e.uses.is_empty(), e.report_handoff_pending()),
+                |first| {
+                    let active = producer::loaded_index(e.uses.len(), |i| e.uses[i] == first);
+                    let pending = |field: &str, prefix: &str| {
+                        e.enrollment[field].as_array().is_some_and(|rows| {
+                            let path = format!("{}{prefix}{first}.json", self.directory);
+                            producer::loaded_index(rows.len(), |i| {
+                                rows[i]["path"].as_str() == Some(path.as_str())
+                            })
+                            .is_some()
+                        })
+                    };
+                    (
+                        active.is_some(),
+                        pending("completed_uses", "use-")
+                            || pending("main_cache_releases", "main-release-"),
+                    )
+                },
+            );
             let (birth, report) = policy::enrollment_originals(
-                e.enrollment["kind"].as_str().unwrap_or(""),
+                kind,
                 e.adopted_birth.is_some(),
                 e.has_adopted_policy(),
                 e.cache_only,
-                !e.uses.is_empty(),
-                e.report_handoff_pending(),
+                active,
+                pending,
                 receipt["source_root"].is_null(),
                 || receipt["source_root"] == value!(self.root),
-                receipt["report_path"].as_str(),
+                report_path,
                 || validate(e),
             )?;
             paths.extend(report.map(str::to_owned));
