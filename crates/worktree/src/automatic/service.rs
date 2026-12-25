@@ -1459,7 +1459,7 @@ pub(super) struct HeldHistory {
 
 #[cfg(not(verus_keep_ghost))]
 impl HeldHistory {
-    // verus-boundary 67fc48c19b1fc9f823dd7b069e4ac636ba2ddcf5343b0df6ff0187e8ba8ca96d Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
+    // verus-boundary aa35fb2a288433c218ae86b3e51d5998a4bc75c7d1e95cb3eac4fecf03de444c Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
     fn check_failure(m: &Manager, entry: &Entry, attempt: &Attempt) -> Result<(), String> {
         use crate::verified_lifecycle as policy;
         let receipt = attempt
@@ -1510,6 +1510,12 @@ impl HeldHistory {
                     && [
                         "operation",
                         "source_root",
+                        "source_commit",
+                        "config_path",
+                        "config_sha256",
+                        "registry_digest",
+                        "base",
+                        "branch_ref",
                         "report_path",
                         "destination",
                         "lock_reason",
@@ -1521,7 +1527,7 @@ impl HeldHistory {
         )
     }
 
-    // verus-boundary 11b919b315576ef93ac4825576581d125ba0da3b4f5f469fc010bfef862034e6 Project the v2 entry, exact native metadata path and outstanding JSON obligations into history_generation before acquiring exclusive use.
+    // verus-boundary 29276c64c3d453e932e68f939ce95e4983ac8da1c297e326c0ef809e00028cfd Project the v2 entry, exact native metadata path and outstanding JSON obligations into history_generation before acquiring exclusive use.
     fn acquire_use(m: &Manager, e: &Entry) -> Result<Lease, String> {
         use crate::verified_lifecycle::{CleanupStage, require_match};
         let metadata = &e.attachment.metadata;
@@ -1532,6 +1538,7 @@ impl HeldHistory {
         };
         let pending = e.report_handoff_pending()
             || e.cache_only
+            || !e.policy_migrations.is_empty()
             || !e.cache_attempts.is_empty()
             || !e.main_cache_adoptions.is_empty()
             || e.disposed_at.is_some()
@@ -1539,9 +1546,14 @@ impl HeldHistory {
                 "pending_explicit_cleanup",
                 "observed_explicit_removal",
                 "age_retirement",
+                "cache_release",
             ]
             .iter()
-            .any(|k| !e.enrollment[*k].is_null());
+            .any(|k| !e.enrollment[*k].is_null())
+            || ["interrupted_uses", "terminal_history"].iter().any(|k| {
+                !e.enrollment[*k].is_null()
+                    && !e.enrollment[*k].as_array().is_some_and(Vec::is_empty)
+            });
         require_match(
             history_generation(
                 &e.status,
@@ -1568,7 +1580,7 @@ impl HeldHistory {
             .ok_or_else(|| "historical enrollment is busy".into())
     }
 
-    // verus-boundary 51cf2eab60bb0e8d38f3057fd490ba217894914c4c6c621de402344b4b56b79b Bind existing-only metadata and enrollment leases to history_record and the guard held by hold_history. Reference only required originals without pruning.
+    // verus-boundary d40bc50bac99752810be1bc38bb0b339cf69d79b11c0e2e12ba7414ca1aa43c9 Bind existing-only metadata and enrollment leases to history_record and the guard held by hold_history. Reference only required originals without pruning.
     fn acquire(
         r: &mut Runner,
         token: &str,
@@ -1609,6 +1621,13 @@ impl HeldHistory {
         let lease = entry.map(|e| Self::acquire_use(&m, e)).transpose()?;
         let originals = m.originals();
         let paths = originals.original_paths(&m.ledger, |e| m.policy_binding(e).map(|_| ()))?;
+        // Fail closed if the enrollment schema grows a dependency we cannot verify.
+        require_match(
+            paths.iter().eq(entry
+                .into_iter()
+                .flat_map(|e| e.attempts.iter().map(|a| &a.path))),
+            "unverified historical originals",
+        )?;
         let row = value!({"path":h.path,"record_kind":"historical-absence","ledger_sha256":h.ledger_sha256,
             "record_path":m.record_directory,"action":"preserved","physical_present":false,
             "git_registered":false,"task_completion":"unknown","worktree_removal":"not-claimed",
@@ -1747,7 +1766,7 @@ impl History {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8280bef8b50a73508e5babcabf0a99ec13910b03e338513b9c94729adfb74ff7 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
+// verus-boundary b9e12f1a5bf342cc0a11579d6d1f3f9544b98adc9ccef5ebaebeb1e48f2ba1f6 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -2144,7 +2163,20 @@ fn run_round(
     report["linked_output_retention"] = value!(linked_retention);
     report["input_workspace_retention"] = value!(captures);
     report["runtime_logs"] = value!(runtime_logs);
-    if standalone_expiry_ready(Some(&r.config.schema), failures.len(), namespace_complete) {
+    if namespace_complete
+        && !history.records.is_empty()
+        && !root
+            .join(crate::retention::POLICY_PATH)
+            .try_exists()
+            .unwrap_or(false)
+    {
+        history.recheck(r, root);
+    }
+    if standalone_expiry_ready(
+        Some(&r.config.schema),
+        failures.len(),
+        namespace_complete && history.issues.is_empty(),
+    ) {
         let observation = Observation {
             history: Some(&history),
             ..observe()

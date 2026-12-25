@@ -4683,6 +4683,16 @@ fn scoped_history_inputs(
             match name {
                 "checkout-busy" => busy.push(checkout),
                 "pending-use" => row["uses"] = json!(["use-1-2-3"]),
+                "cache_release" | "interrupted_uses" | "terminal_history" => {
+                    let missing = format!("{state}/{name}-1-2-{i}.json");
+                    files.push(root.join(&missing));
+                    let receipt = json!({"path":missing,"sha256":head});
+                    row["enrollment"][name] = if name == "cache_release" {
+                        receipt
+                    } else {
+                        json!([receipt])
+                    };
+                }
                 "branch-conflict" => row["branch"] = json!("dev"),
                 "other-metadata" => {
                     row["attachment"]["metadata"] = json!(root.join(".git/elsewhere"))
@@ -4794,6 +4804,7 @@ fn scoped_history_inputs(
 #[test]
 fn scoped_history_protects_verified_absences_through_repeated_maintenance() {
     use serde_json::{Value, json};
+    use std::io::Write;
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let root = base.join("primary");
@@ -4819,14 +4830,20 @@ fn scoped_history_protects_verified_absences_through_repeated_maintenance() {
     artifact.release("reader", "joined").unwrap();
     let doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
     for round in 1..=2 {
+        let primary = root.clone();
         let began = std::time::Instant::now();
-        let result = chrono_worktree::run(&[
-            "maintain".into(),
-            "--host-root".into(),
-            root.display().to_string(),
-            "--scope".into(),
-            scope.display().to_string(),
-        ]);
+        let result = chrono_worktree::with_maintenance_observer(
+            move |kind, path| assert!(path.starts_with(&primary), "{kind}: {}", path.display()),
+            || {
+                chrono_worktree::run(&[
+                    "maintain".into(),
+                    "--host-root".into(),
+                    root.display().to_string(),
+                    "--scope".into(),
+                    scope.display().to_string(),
+                ])
+            },
+        );
         let elapsed = began.elapsed();
         let parent: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
         let scan = &parent["maintenance_scope"];
@@ -4854,12 +4871,15 @@ fn scoped_history_protects_verified_absences_through_repeated_maintenance() {
             .lines()
             .map(|row| serde_json::from_str(row).unwrap())
             .collect();
-        eprintln!(
-            "historical maintenance round={round} records={} elapsed={elapsed:?} scanned={} inventory={} bytes",
+        writeln!(
+            std::io::stderr(),
+            "historical maintenance round={round} records={} elapsed={elapsed:?} scanned={} remaining_scan={} inventory={} bytes",
             names.len(),
             scan["entries_examined"],
+            scan["remaining"]["entries_examined"],
             bytes.len()
-        );
+        )
+        .unwrap();
         let states = child["worktree_status"]["worktrees"].as_array().unwrap();
         for (i, name) in names.iter().enumerate() {
             let path = base.join(name);
@@ -4915,6 +4935,9 @@ fn scoped_history_refuses_unverified_addresses_individually() {
         "metadata-busy",
         "checkout-busy",
         "pending-use",
+        "cache_release",
+        "interrupted_uses",
+        "terminal_history",
         "reused",
         "link",
         "other-metadata",
@@ -4926,7 +4949,11 @@ fn scoped_history_refuses_unverified_addresses_individually() {
         "conflicting-intent",
     ];
     let inputs = scoped_history_inputs(&root, &scope, &names);
-    let child = scoped_owner_result(&root, &scope);
+    let primary = root.clone();
+    let child = chrono_worktree::with_maintenance_observer(
+        move |kind, path| assert!(path.starts_with(&primary), "{kind}: {}", path.display()),
+        || scoped_owner_result(&root, &scope),
+    );
     assert_eq!(child["producer_drains"][0]["status"], "cleaned");
     assert_eq!(child["complete_inventory"]["status"], "incomplete");
     assert_eq!(child["output_retention"]["status"], "preserved");
