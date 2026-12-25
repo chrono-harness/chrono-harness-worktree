@@ -58,6 +58,22 @@ fn seal_required(operation:&str, successful:bool) -> (seal:bool)
     ensures seal==((operation@=="start"@ || operation@=="reconstruct"@) && successful),
 { (operation=="start" || operation=="reconstruct") && successful }
 
+fn reconstructing(operation:&str) -> (yes:bool)
+    ensures yes == (operation@ == "reconstruct"@),
+{ operation == "reconstruct" }
+
+fn tree_basis<F:FnOnce()->usize>(reconstruction:bool, same_root:bool, width:usize, requested:usize, size:F) -> (use_delta:bool)
+    requires size.requires(()),
+    ensures if reconstruction && same_root && width == requested {
+        exists|n:usize| #[trigger] size.ensures((),n) && use_delta == (n>=1048576)
+    } else { !use_delta },
+{
+    if !reconstruction || !same_root || width!=requested {return false;}
+    let n=size();
+    assert(size.ensures((),n));
+    n>=1048576
+}
+
 fn announce_result(operation:&str) -> (notify:bool)
     ensures notify==(operation@=="start"@ || operation@=="reconstruct"@ || operation@=="producer-finish"@),
 { seal_required(operation,true) || operation=="producer-finish" }
@@ -353,7 +369,21 @@ pub fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, fa
 }
 
 
-pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize) }
+pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize), TreeDelta }
+
+/// Keep the original failure in the receipt. Only the delta caller can
+/// replace an oversized transport with a checked full listing.
+fn capture_error(read:&GitRead, bound:bool, failure:Option<String>) -> (error:Option<String>)
+    ensures error == if read is TreeDelta && bound {None} else {failure},
+{
+    if matches!(read, GitRead::TreeDelta) && bound {None} else {failure}
+}
+
+fn read_inventory<T,F:FnOnce()->Result<T,String>,D:FnOnce()->Result<T,String>>(
+    bound:bool, full:F, delta:D) -> (out:Result<T,String>)
+    requires bound ==> full.requires(()), !bound ==> delta.requires(()),
+    ensures if bound {full.ensures((),out)} else {delta.ensures((),out)},
+{ if bound {full()} else {delta()} }
 
 fn attach_transport<T,F>(record:T, receipt:Option<(&'static str,usize)>,stderr:usize,attach:F)
     -> (out:T)
@@ -881,6 +911,7 @@ pub struct Runner {
     pub(crate) git_env: BTreeMap<String, String>,
     tool: observation::Tool,
     processes: Vec<Value>,
+    reconstruction: bool,
     immutable_blobs: BTreeMap<(PathBuf, String, String), Vec<u8>>,
     immutable_trees: BTreeMap<(PathBuf, String), Arc<facts::Tree>>,
 }
@@ -950,7 +981,7 @@ impl Runner {
             self.config.timeout_seconds,
         )
     }
-    // verus-boundary 031b9dbbe5e416e62e6aa10e0b05c563fd71c85e08260fa5e00e250ce456e7c1 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
+    // verus-boundary 66b070e785829b74f7f32899aeac4aef5bd9d12c1094d77ebd31ded29bfcf8d5 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and retained streams for this operation.
     fn observe(
         &mut self,
         root: &Path,
@@ -990,7 +1021,7 @@ impl Runner {
             result,
             |records, process| {
                 let mut record = value!({"root":root,"argv":argv});
-                record["process"] = process.compact()?;
+                record["process"] = process.compact_for_report(self.reconstruction)?;
                 records.push(attach_transport(
                     record,
                     transport_receipt(&read, process.failure.is_some()),
@@ -1001,7 +1032,11 @@ impl Runner {
                         record
                     },
                 ));
-                Ok(process.failure.clone())
+                Ok(capture_error(
+                    &read,
+                    process.stdout_bound_only,
+                    process.failure.clone(),
+                ))
             },
             |records, error| {
                 records.push(value!({"root":root,"argv":argv,"process":null,"error":error}));
@@ -1082,7 +1117,7 @@ impl Runner {
     pub(crate) fn checkout_identity(&mut self, root: &Path) -> Result<CheckoutIdentity, String> {
         checkout_identity(root, |args| self.text(root, args))
     }
-    // verus-boundary 860a77c8d7c4d95dec18371d71d1e49040b9501343460814d56f5d8e1f43ceaf Use cached_input for validated root and OID keys with Git ls-tree and parse_tree.
+    // verus-boundary c0c7747e05f5c8d4b6a634b3083bd37c02b3188305e169c26e28b437c79c9eb9 Bind tree_basis to the native root and OID widths. Feed cached_input a full listing or a checked tree delta from the same report.
     pub(crate) fn tree(&mut self, root: &Path, oid: &str) -> Result<Arc<facts::Tree>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned());
@@ -1091,10 +1126,65 @@ impl Runner {
             self,
             hit,
             |runner| {
-                let tree = Arc::new(facts::parse_tree(
-                    &runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?,
-                )?);
-                Ok((runner, tree))
+                let basis = runner.immutable_trees.iter().find(|((path, prior), tree)| {
+                    tree_basis(
+                        runner.reconstruction,
+                        path == root,
+                        prior.len(),
+                        oid.len(),
+                        || facts::listing_size(tree),
+                    )
+                });
+                let tree = if let Some(((_, prior), entries)) = basis {
+                    let prior = prior.clone();
+                    let entries = Arc::clone(entries);
+                    let expected = runner.oid(root, &format!("{oid}^{{tree}}"))?;
+                    crate::verified_lifecycle::require_match(
+                        expected.len() == oid.len(),
+                        "inconsistent Git tree OID width",
+                    )?;
+                    let args = [
+                        "diff-tree",
+                        "--raw",
+                        "-r",
+                        "-z",
+                        "--no-commit-id",
+                        "--no-abbrev",
+                        "--no-renames",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--ignore-submodules=none",
+                        "--no-relative",
+                        &prior,
+                        oid,
+                        "--",
+                    ];
+                    let delta = runner.observe(
+                        root,
+                        &args,
+                        &[],
+                        GitRead::TreeDelta,
+                        runner.config.timeout_seconds,
+                    )?;
+                    let limit = runner.config.output_limit_bytes;
+                    let inventory = read_inventory(
+                        delta.stdout_bound_only,
+                        || {
+                            let full = runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?;
+                            facts::parse_tree(&full)
+                        },
+                        || {
+                            let changes = Self::output(delta, &args)?;
+                            facts::apply_tree_delta(&entries, &changes, &expected)
+                        },
+                    )?;
+                    facts::verify_tree(inventory, &expected, limit, || {
+                        runner.git(root, &["ls-tree", "-rd", "-z", "--full-tree", oid])
+                    })?
+                } else {
+                    facts::parse_tree(&runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?)?
+                };
+                Ok((runner, Arc::new(tree)))
             },
             |runner, tree| {
                 runner.immutable_trees.insert(key, Arc::clone(tree));
@@ -1858,7 +1948,7 @@ pub fn with_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b216bb8de58cda2ed2e23ea848c5fe891946360d088c6577fad0602f1f462cf Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
+// verus-boundary 8432372f99698c6638c42792420a915e431fee36e0d38e32c63f9bfc213eefb9 Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
 pub(crate) fn with_report_for_consumer<T>(
     root: &Path,
     config_path: &str,
@@ -1923,6 +2013,7 @@ pub(crate) fn with_report_for_consumer<T>(
         git_env,
         tool,
         processes: vec![],
+        reconstruction: reconstructing(operation),
         immutable_blobs: BTreeMap::new(),
         immutable_trees: BTreeMap::new(),
     };

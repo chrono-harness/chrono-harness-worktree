@@ -350,9 +350,9 @@ fn observe_exit(pid: u32) -> io::Result<()> {
 struct OwnedChild(Option<Child>);
 #[cfg(not(verus_keep_ghost))]
 impl OwnedChild {
-    // verus-boundary 42727c1437b8612a86450305e8ab4a48ddab2ed60e108238c03f1095dca93ec2 Signal the native group of the child selected by cancel_owned or release_on_drop.
-    fn cancel(child: &Child) {
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    // verus-boundary 49d80a1132ba0a8a1b6be76c721e89fbe290ba008ba7b20b8e3563516c5d6067 Report whether the OS accepted cancellation of this pinned child's group.
+    fn cancel(child: &Child) -> bool {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) == 0 }
     }
     // verus-boundary 464300970817aeea486f6f54974129d298a86fb145325ef56d2a3cd3feb9033f Use release_reaped to retain the native child handle when wait fails.
     fn reap(mut self) -> io::Result<ExitStatus> {
@@ -363,11 +363,17 @@ impl OwnedChild {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Drop for OwnedChild {
-    // verus-boundary 3bf60bdae124d011ae347e42e81965a8544e26f51864c46f17fba961d72f6112 Give release_on_drop the remaining child handle for native group cancellation and best-effort wait.
+    // verus-boundary aa9932a3a9b839f5d68c9558b721b755c3e0c1a5a201840b93ac91a6e3090dd2 Give release_on_drop the remaining child handle for native group cancellation and best-effort wait.
     fn drop(&mut self) {
-        release_on_drop(self.0.take(), Self::cancel, |mut child| {
-            let _ = child.wait();
-        });
+        release_on_drop(
+            self.0.take(),
+            |child| {
+                Self::cancel(child);
+            },
+            |mut child| {
+                let _ = child.wait();
+            },
+        );
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -402,6 +408,8 @@ pub struct Captured {
     pub(crate) stderr: Stream,
     pub(crate) joined: bool,
     pub(crate) failure: Option<String>,
+    pub(crate) stdout_bound: bool,
+    pub(crate) cancellation_sent: bool,
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 725a62bb63768382c774d116e9c5e278cffad6a1684d8972840e671a9c9669a9 Use enabled_fd on native raw descriptors and initialize an empty poll result.
@@ -430,7 +438,7 @@ fn wait(descriptors: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool>
     .map_err(|error| error.expect("negative poll result"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary caca555c6eba44f4d5908ebd26219c65d60618eded9f40afd341e6398ac95d93 Bind descriptor setup and sync to recover_entries. Drive first_reply with capture_action, after_wait, sent, ready_stream, lineage_read and first_bound, then join and reap for finish_capture.
+// verus-boundary bb85432c992aea202ac2fb0ba1f70edcfe4d54cd48e551a656273ebb7ff335c3 Bind descriptor setup and sync to recover_entries. Drive first_reply with capture_action, after_wait, sent, ready_stream, lineage_read and first_bound, then join and reap for finish_capture.
 pub fn capture(
     child: Child,
     lineage: UnixStream,
@@ -456,6 +464,7 @@ pub fn capture(
     let mut captured_out = Stream::new(limits[0]);
     let mut captured_err = Stream::new(limits[1]);
     let mut failure = None;
+    let mut stdout_bound = false;
     let handles = [
         stdin.as_ref().map(AsRawFd::as_raw_fd),
         stdout.as_ref().map(AsRawFd::as_raw_fd),
@@ -475,6 +484,7 @@ pub fn capture(
             result
         })?;
     let mut cancelled = false;
+    let mut cancellation_sent = false;
     let result = (|| -> io::Result<()> {
         let mut turn = || -> io::Result<Option<()>> {
             match capture_action(
@@ -489,7 +499,9 @@ pub fn capture(
                 CaptureAction::Finish => return Ok(Some(())),
                 CaptureAction::Wait => (),
                 CaptureAction::Cancel => {
-                    cancel_owned(child.0.as_ref(), OwnedChild::cancel);
+                    cancel_owned(child.0.as_ref(), |child| {
+                        cancellation_sent = OwnedChild::cancel(child)
+                    });
                     cancelled = true;
                     // Reap the direct child even if a detached descendant retains an original.
                     deadline = Instant::now() + Duration::from_secs(2);
@@ -505,7 +517,10 @@ pub fn capture(
             ];
             match after_wait(wait(&mut fds, deadline)?, cancelled) {
                 Deadline::Ready => (),
-                Deadline::Stop => return Ok(Some(())),
+                Deadline::Stop => {
+                    stdout_bound = false;
+                    return Ok(Some(()));
+                }
                 Deadline::Timeout => {
                     failure.get_or_insert_with(|| {
                         format!("worktree command exceeded its timeout ({timeout:?})")
@@ -548,6 +563,9 @@ pub fn capture(
                         e,
                     )
                 });
+                if matches!(read, Ok(n) if n > 0) {
+                    stdout_bound = false;
+                }
                 let (close, unexpected) = lineage_read(read, failure.is_some())?;
                 if close {
                     lineage.take();
@@ -564,7 +582,8 @@ pub fn capture(
                 captured_out.exceeded,
                 captured_err.exceeded,
             ) {
-                let limit = if name == "stdout" {
+                stdout_bound = name == "stdout";
+                let limit = if stdout_bound {
                     captured_out.limit
                 } else {
                     captured_err.limit
@@ -582,7 +601,9 @@ pub fn capture(
         })
     })();
     if result.is_err() {
-        cancel_owned(child.0.as_ref(), OwnedChild::cancel);
+        cancel_owned(child.0.as_ref(), |child| {
+            OwnedChild::cancel(child);
+        });
     }
     let observed = notified
         .join()
@@ -594,5 +615,7 @@ pub fn capture(
         stderr: captured_err,
         joined,
         failure,
+        stdout_bound,
+        cancellation_sent,
     })
 }

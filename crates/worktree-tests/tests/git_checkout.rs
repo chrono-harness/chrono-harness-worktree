@@ -17611,6 +17611,305 @@ fn creation_overrides_enabled_fsmonitor_and_preserves_checkout_index_errors() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
+    check_reconstruction_inventory(false, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reconstruction_retries_only_a_delta_stdout_overflow_with_a_bounded_listing() {
+    check_reconstruction_inventory(true, false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reconstruction_checks_explicit_empty_subtrees_before_caching_leaves() {
+    check_reconstruction_inventory(false, true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_reconstruction_inventory(overflow: bool, empty_dirs: bool) {
+    use serde_json::{Value, json};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    let empty = "0".repeat(64);
+    let (initial, mut listing) = if empty_dirs {
+        ("dir/new", format!("100755 blob {second}\tdir/new\0"))
+    } else {
+        ("old", format!("100644 blob {first}\told\0"))
+    };
+    let mut modifications = String::new();
+    let mut children = Vec::new();
+    for i in 0..8192 {
+        let path = format!("z{i:06}-{}", "file".repeat(12));
+        listing.push_str(&format!("100644 blob {first}\t{path}\0"));
+        let mode = if overflow {
+            modifications.push_str(&format!(":100644 100755 {first} {first} M\0{path}\0"));
+            "100755"
+        } else {
+            "100644"
+        };
+        children.extend_from_slice(format!("{mode} {path}\0").as_bytes());
+        children.extend_from_slice(&[0xaa; 32]);
+    }
+    assert!(listing.len() >= 1 << 20);
+    let limit = listing.len() + "dir/new".len() - initial.len();
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry",
+        "git":{"program":env!("CARGO_BIN_EXE_mock-publication-git")},"remote":"origin",
+        "environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":10,"output_limit_bytes":limit,"report_directory":"reports/"});
+    let git = |args: &[&str], out: &str| {
+        let argv = [&["--no-replace-objects"][..], args].concat();
+        json!({"call":{"cwd":root,"argv":argv,"stdin":""},"stdout":out,"exit":0})
+    };
+    let delta = format!(
+        ":100644 000000 {first} {empty} D\0old\0:000000 100755 {empty} {second} A\0dir/new\0"
+    );
+    let tree_id =
+        |data: &[u8]| Sha256::digest([format!("tree {}\0", data.len()).as_bytes(), data].concat());
+    let dir = tree_id(&[b"100755 new\0".as_slice(), &[0xbb; 32]].concat());
+    let mut root_entries = [b"40000 dir\0".as_slice(), dir.as_slice()].concat();
+    let empty_id = tree_id(b"");
+    let nested = tree_id(&[b"40000 inner\0".as_slice(), empty_id.as_slice()].concat());
+    if empty_dirs {
+        root_entries.extend_from_slice(b"40000 nested\0");
+        root_entries.extend_from_slice(&nested);
+    }
+    root_entries.extend_from_slice(&children);
+    let expected = hex::encode(tree_id(&root_entries));
+    let directories = |out: &str| git(&["ls-tree", "-rd", "-z", "--full-tree", &second], out);
+    let index = git(&["ls-files", "--stage", "-z"], "");
+    let changes = |out: &str| {
+        git(
+            &[
+                "diff-tree",
+                "--raw",
+                "-r",
+                "-z",
+                "--no-commit-id",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--no-relative",
+                &first,
+                &second,
+                "--",
+            ],
+            out,
+        )
+    };
+    let resolve = git(
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{second}^{{tree}}"),
+        ],
+        &expected,
+    );
+    let mut failed = index.clone();
+    failed["exit"] = json!(128);
+    failed["stderr"] = json!("live index unavailable");
+    let mut plan = vec![
+        json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+        git(&["ls-tree", "-rz", "--full-tree", &first], &listing),
+        index.clone(),
+    ];
+    if overflow {
+        let large = format!("{delta}{modifications}");
+        let full = format!(
+            "100755 blob {second}\tdir/new\0{}",
+            listing
+                .split_once('\0')
+                .unwrap()
+                .1
+                .replace("100644 blob", "100755 blob")
+        );
+        assert!(large.len() > limit);
+        assert_eq!(full.len(), limit);
+        let file = root.join("delta");
+        fs::write(&file, &large).unwrap();
+        let mut excess = changes("");
+        excess["stdout_file"] = json!(file);
+        let fallback = |text| git(&["ls-tree", "-rz", "--full-tree", &second], text);
+        let mut refused = changes("");
+        refused["exit"] = json!(128);
+        refused["stderr"] = json!(format!(
+            "worktree command exceeded its stdout bound ({limit} B)"
+        ));
+        let mut noisy = changes("");
+        noisy["stderr"] = json!("x".repeat(limit + 1));
+        plan.extend([
+            resolve.clone(),
+            refused,
+            resolve.clone(),
+            noisy,
+            resolve.clone(),
+            changes(&"x".repeat(limit)),
+            resolve.clone(),
+            excess.clone(),
+            fallback(&format!("{full}x")),
+            resolve.clone(),
+            excess.clone(),
+            fallback(&listing),
+            directories(""),
+            resolve,
+            excess,
+            fallback(&full),
+        ]);
+    } else if empty_dirs {
+        let row = |name: &str, oid: &[u8]| format!("040000 tree {}\t{name}\0", hex::encode(oid));
+        let listed = [
+            row("dir", &dir),
+            row("nested", &nested),
+            row("nested/inner", &empty_id),
+        ]
+        .concat();
+        let mut unavailable = directories("");
+        unavailable["exit"] = json!(128);
+        unavailable["stderr"] = json!("directory listing unavailable");
+        plan.extend([resolve.clone(), changes(""), unavailable]);
+        for output in [
+            listed.replacen("040000 tree", "100644 blob", 1),
+            listed.replace(&hex::encode(nested), &first),
+            listed.split_once('\0').unwrap().1.to_owned(),
+            listed.clone() + &row("dir/new", &empty_id),
+            listed.trim_end_matches('\0').to_owned(),
+            "x".repeat(limit + 1),
+            listed.clone() + &row("other", &empty_id),
+            listed,
+        ] {
+            plan.extend([resolve.clone(), changes(""), directories(&output)]);
+        }
+    } else {
+        plan.extend([
+            resolve.clone(),
+            changes(""),
+            directories(""),
+            resolve.clone(),
+            changes(delta.trim_end_matches('\0')),
+            resolve.clone(),
+            changes(&delta.replace("dir/new", "dir/newx")),
+            resolve.clone(),
+            changes(&delta.replace("100644 000000", "100755 000000")),
+            resolve.clone(),
+            changes(&format!("{delta}{delta}")),
+            resolve,
+            changes(&delta),
+        ]);
+    }
+    plan.extend([index, failed]);
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let report = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "reconstruct",
+        "reconstructed",
+        |runner, _, _| {
+            let mut check = |oid: &str| {
+                policy::check_input_cleanliness(runner, &root, oid, &json!({})).unwrap_err()
+            };
+            assert!(check(&first).contains(&format!("at \"{initial}\"")));
+            if overflow {
+                assert!(check(&second).starts_with("Git diff-tree exited 128:"));
+                assert!(check(&second).starts_with("worktree command exceeded its stderr bound"));
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert!(check(&second).starts_with("worktree command exceeded its stdout bound"));
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+            } else if empty_dirs {
+                assert_eq!(
+                    check(&second),
+                    "Git ls-tree exited 128: directory listing unavailable"
+                );
+                for _ in 0..4 {
+                    assert_eq!(check(&second), "inconsistent Git directory evidence");
+                }
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert!(check(&second).starts_with("worktree command exceeded its stdout bound"));
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+            } else {
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert_eq!(
+                    check(&second),
+                    "reconstructed Git tree exceeds output limit"
+                );
+                assert_eq!(check(&second), "Git tree delta source mismatch");
+                assert_eq!(check(&second), "duplicate Git tree delta path");
+            }
+            assert!(check(&second).contains("at \"dir/new\""));
+            Err(check(&second))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report["error"],
+        "Git ls-files exited 128: live index unavailable"
+    );
+    assert_eq!(
+        report["processes"].as_array().unwrap().len(),
+        plan.len() - 1
+    );
+    for (action, row) in report["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&plan[1..])
+    {
+        assert_eq!(action["argv"], row["call"]["argv"]);
+        let p = &action["process"];
+        assert_eq!(p["encoding"], "chrono-retained-process/v2");
+        assert!(p.get("stdout_bound_only").is_none());
+        assert_eq!(p["output_limit_bytes"], limit);
+        if p["failure"].is_null() {
+            assert_eq!(p["exit_code"], row["exit"]);
+        } else {
+            assert_eq!(p["owned_work_joined"], true);
+            assert_eq!(p["failure_record"]["error"]["code"], "E_PROCESS_BOUND");
+        }
+        for stream in ["stdout", "stderr"] {
+            let file = row["stdout_file"]
+                .as_str()
+                .filter(|_| stream == "stdout")
+                .map(|f| fs::read(f).unwrap());
+            let bytes = file
+                .as_deref()
+                .unwrap_or_else(|| row[stream].as_str().unwrap_or_default().as_bytes());
+            assert_eq!(p[format!("{stream}_complete")], bytes.len() <= limit);
+            if bytes.len() > limit {
+                assert!(p["failure"].as_str().unwrap().starts_with(&format!(
+                    "worktree command exceeded its {stream} bound ({limit} B)"
+                )));
+            }
+            let bytes = &bytes[..bytes.len().min(limit)];
+            let packed = hex::decode(p[format!("{stream}_zlib_hex")].as_str().unwrap()).unwrap();
+            assert_eq!(p[format!("{stream}_length")], bytes.len());
+            assert_eq!(
+                p[format!("{stream}_sha256")],
+                hex::encode(Sha256::digest(bytes))
+            );
+            assert_eq!(
+                policy::decompress_to_vec_zlib_with_limit(&packed, bytes.len()).unwrap(),
+                bytes
+            );
+        }
+    }
+    let stored: Value = serde_json::from_slice(
+        &fs::read(root.join(report["report_path"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored, report);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn checkout_observes_each_live_index_and_admits_only_declared_gitlinks() {
     if run_lease_test_in_child(
         "checkout_observes_each_live_index_and_admits_only_declared_gitlinks",
