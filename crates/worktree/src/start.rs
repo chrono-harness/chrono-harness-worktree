@@ -369,7 +369,21 @@ pub fn process_record<S,T,A,B>(records:S, process:Result<T,String>, record:A, fa
 }
 
 
-pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize) }
+pub enum GitRead { Standard, Literal, Immutable(Option<usize>), Index(usize), TreeDelta }
+
+/// Keep the original failure in the receipt. Only the delta caller can
+/// replace an oversized transport with a checked full listing.
+fn capture_error(read:&GitRead, bound:bool, failure:Option<String>) -> (error:Option<String>)
+    ensures error == if read is TreeDelta && bound {None} else {failure},
+{
+    if matches!(read, GitRead::TreeDelta) && bound {None} else {failure}
+}
+
+fn read_inventory<T,F:FnOnce()->Result<T,String>,D:FnOnce()->Result<T,String>>(
+    bound:bool, full:F, delta:D) -> (out:Result<T,String>)
+    requires bound ==> full.requires(()), !bound ==> delta.requires(()),
+    ensures if bound {full.ensures((),out)} else {delta.ensures((),out)},
+{ if bound {full()} else {delta()} }
 
 fn attach_transport<T,F>(record:T, receipt:Option<(&'static str,usize)>,stderr:usize,attach:F)
     -> (out:T)
@@ -967,7 +981,7 @@ impl Runner {
             self.config.timeout_seconds,
         )
     }
-    // verus-boundary 649c280a3f4897ac1705b6c9a56c4668d4ce5255a3d2fd25baf9670292fe82d0 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and retained streams for this operation.
+    // verus-boundary 66b070e785829b74f7f32899aeac4aef5bd9d12c1094d77ebd31ded29bfcf8d5 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and retained streams for this operation.
     fn observe(
         &mut self,
         root: &Path,
@@ -1018,7 +1032,11 @@ impl Runner {
                         record
                     },
                 ));
-                Ok(process.failure.clone())
+                Ok(capture_error(
+                    &read,
+                    process.stdout_bound_only,
+                    process.failure.clone(),
+                ))
             },
             |records, error| {
                 records.push(value!({"root":root,"argv":argv,"process":null,"error":error}));
@@ -1099,7 +1117,7 @@ impl Runner {
     pub(crate) fn checkout_identity(&mut self, root: &Path) -> Result<CheckoutIdentity, String> {
         checkout_identity(root, |args| self.text(root, args))
     }
-    // verus-boundary 6326668717a9bcaa3c5d1b28f027cb789716d50f907d1c893734dbb030c03f69 Bind tree_basis to the native root and OID widths. Feed cached_input a full listing or a checked tree delta from the same report.
+    // verus-boundary 7580345a54a388588701b81c7caec4c92aa0667b564cfa16be73a22542b46066 Bind tree_basis to the native root and OID widths. Feed cached_input a full listing or a checked tree delta from the same report.
     pub(crate) fn tree(&mut self, root: &Path, oid: &str) -> Result<Arc<facts::Tree>, String> {
         facts::full_oid(oid)?;
         let key = (root.to_path_buf(), oid.to_owned());
@@ -1125,30 +1143,40 @@ impl Runner {
                         expected.len() == oid.len(),
                         "inconsistent Git tree OID width",
                     )?;
-                    let changes = runner.git(
+                    let args = [
+                        "diff-tree",
+                        "--raw",
+                        "-r",
+                        "-z",
+                        "--no-commit-id",
+                        "--no-abbrev",
+                        "--no-renames",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--ignore-submodules=none",
+                        "--no-relative",
+                        &prior,
+                        oid,
+                        "--",
+                    ];
+                    let delta = runner.observe(
                         root,
-                        &[
-                            "diff-tree",
-                            "--raw",
-                            "-r",
-                            "-z",
-                            "--no-commit-id",
-                            "--no-abbrev",
-                            "--no-renames",
-                            "--no-ext-diff",
-                            "--no-textconv",
-                            "--ignore-submodules=none",
-                            "--no-relative",
-                            &prior,
-                            oid,
-                            "--",
-                        ],
+                        &args,
+                        &[],
+                        GitRead::TreeDelta,
+                        runner.config.timeout_seconds,
                     )?;
-                    facts::apply_tree_delta(
-                        &entries,
-                        &changes,
-                        &expected,
-                        runner.config.output_limit_bytes,
+                    let limit = runner.config.output_limit_bytes;
+                    read_inventory(
+                        delta.stdout_bound_only,
+                        || {
+                            let full = runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?;
+                            facts::verify_tree(facts::parse_tree(&full)?, &expected, limit)
+                        },
+                        || {
+                            let changes = Self::output(delta, &args)?;
+                            facts::apply_tree_delta(&entries, &changes, &expected, limit)
+                        },
                     )?
                 } else {
                     facts::parse_tree(&runner.git(root, &["ls-tree", "-rz", "--full-tree", oid])?)?

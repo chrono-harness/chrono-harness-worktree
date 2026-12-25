@@ -17612,6 +17612,17 @@ fn creation_overrides_enabled_fsmonitor_and_preserves_checkout_index_errors() {
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
+    check_reconstruction_inventory(false);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn reconstruction_retries_only_a_delta_stdout_overflow_with_a_bounded_listing() {
+    check_reconstruction_inventory(true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_reconstruction_inventory(overflow: bool) {
     use serde_json::{Value, json};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -17619,11 +17630,18 @@ fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
     let second = "b".repeat(64);
     let empty = "0".repeat(64);
     let mut listing = format!("100644 blob {first}\told\0");
+    let mut modifications = String::new();
     let mut children = Vec::new();
     for i in 0..8192 {
         let path = format!("z{i:06}-{}", "file".repeat(12));
         listing.push_str(&format!("100644 blob {first}\t{path}\0"));
-        children.extend_from_slice(format!("100644 {path}\0").as_bytes());
+        let mode = if overflow {
+            modifications.push_str(&format!(":100644 100755 {first} {first} M\0{path}\0"));
+            "100755"
+        } else {
+            "100644"
+        };
+        children.extend_from_slice(format!("{mode} {path}\0").as_bytes());
         children.extend_from_slice(&[0xaa; 32]);
     }
     assert!(listing.len() >= 1 << 20);
@@ -17679,25 +17697,69 @@ fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
     let mut failed = index.clone();
     failed["exit"] = json!(128);
     failed["stderr"] = json!("live index unavailable");
-    let plan = [
+    let mut plan = vec![
         json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
         git(&["ls-tree", "-rz", "--full-tree", &first], &listing),
         index.clone(),
-        resolve.clone(),
-        changes(""),
-        resolve.clone(),
-        changes(delta.trim_end_matches('\0')),
-        resolve.clone(),
-        changes(&delta.replace("dir/new", "dir/newx")),
-        resolve.clone(),
-        changes(&delta.replace("100644 000000", "100755 000000")),
-        resolve.clone(),
-        changes(&format!("{delta}{delta}")),
-        resolve,
-        changes(&delta),
-        index,
-        failed,
     ];
+    if overflow {
+        let large = format!("{delta}{modifications}");
+        let full = format!(
+            "100755 blob {second}\tdir/new\0{}",
+            listing
+                .split_once('\0')
+                .unwrap()
+                .1
+                .replace("100644 blob", "100755 blob")
+        );
+        assert!(large.len() > limit);
+        assert_eq!(full.len(), limit);
+        let file = root.join("delta");
+        fs::write(&file, &large).unwrap();
+        let mut excess = changes("");
+        excess["stdout_file"] = json!(file);
+        let fallback = |text| git(&["ls-tree", "-rz", "--full-tree", &second], text);
+        let mut refused = changes("");
+        refused["exit"] = json!(128);
+        refused["stderr"] = json!(format!(
+            "worktree command exceeded its stdout bound ({limit} B)"
+        ));
+        let mut noisy = changes("");
+        noisy["stderr"] = json!("x".repeat(limit + 1));
+        plan.extend([
+            resolve.clone(),
+            refused,
+            resolve.clone(),
+            noisy,
+            resolve.clone(),
+            changes(&"x".repeat(limit)),
+            resolve.clone(),
+            excess.clone(),
+            fallback(&format!("{full}x")),
+            resolve.clone(),
+            excess.clone(),
+            fallback(&listing),
+            resolve,
+            excess,
+            fallback(&full),
+        ]);
+    } else {
+        plan.extend([
+            resolve.clone(),
+            changes(""),
+            resolve.clone(),
+            changes(delta.trim_end_matches('\0')),
+            resolve.clone(),
+            changes(&delta.replace("dir/new", "dir/newx")),
+            resolve.clone(),
+            changes(&delta.replace("100644 000000", "100755 000000")),
+            resolve.clone(),
+            changes(&format!("{delta}{delta}")),
+            resolve,
+            changes(&delta),
+        ]);
+    }
+    plan.extend([index, failed]);
     fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(root.join("git-trace"), []).unwrap();
     let report = policy::with_report(
@@ -17712,14 +17774,22 @@ fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
                 policy::check_input_cleanliness(runner, &root, oid, &json!({})).unwrap_err()
             };
             assert!(check(&first).contains("at \"old\""));
-            assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
-            assert_eq!(check(&second), "incomplete Git inventory");
-            assert_eq!(
-                check(&second),
-                "reconstructed Git tree exceeds output limit"
-            );
-            assert_eq!(check(&second), "Git tree delta source mismatch");
-            assert_eq!(check(&second), "duplicate Git tree delta path");
+            if overflow {
+                assert!(check(&second).starts_with("Git diff-tree exited 128:"));
+                assert!(check(&second).starts_with("worktree command exceeded its stderr bound"));
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert!(check(&second).starts_with("worktree command exceeded its stdout bound"));
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+            } else {
+                assert_eq!(check(&second), "reconstructed Git tree identity mismatch");
+                assert_eq!(check(&second), "incomplete Git inventory");
+                assert_eq!(
+                    check(&second),
+                    "reconstructed Git tree exceeds output limit"
+                );
+                assert_eq!(check(&second), "Git tree delta source mismatch");
+                assert_eq!(check(&second), "duplicate Git tree delta path");
+            }
             assert!(check(&second).contains("at \"dir/new\""));
             Err(check(&second))
         },
@@ -17742,9 +17812,29 @@ fn reconstruction_keeps_each_index_and_only_reuses_verified_same_root_trees() {
         assert_eq!(action["argv"], row["call"]["argv"]);
         let p = &action["process"];
         assert_eq!(p["encoding"], "chrono-retained-process/v2");
-        assert_eq!(p["exit_code"], row["exit"]);
+        assert!(p.get("stdout_bound_only").is_none());
+        assert_eq!(p["output_limit_bytes"], limit);
+        if p["failure"].is_null() {
+            assert_eq!(p["exit_code"], row["exit"]);
+        } else {
+            assert_eq!(p["owned_work_joined"], true);
+            assert_eq!(p["failure_record"]["error"]["code"], "E_PROCESS_BOUND");
+        }
         for stream in ["stdout", "stderr"] {
-            let bytes = row[stream].as_str().unwrap_or_default().as_bytes();
+            let file = row["stdout_file"]
+                .as_str()
+                .filter(|_| stream == "stdout")
+                .map(|f| fs::read(f).unwrap());
+            let bytes = file
+                .as_deref()
+                .unwrap_or_else(|| row[stream].as_str().unwrap_or_default().as_bytes());
+            assert_eq!(p[format!("{stream}_complete")], bytes.len() <= limit);
+            if bytes.len() > limit {
+                assert!(p["failure"].as_str().unwrap().starts_with(&format!(
+                    "worktree command exceeded its {stream} bound ({limit} B)"
+                )));
+            }
+            let bytes = &bytes[..bytes.len().min(limit)];
             let packed = hex::decode(p[format!("{stream}_zlib_hex")].as_str().unwrap()).unwrap();
             assert_eq!(p[format!("{stream}_length")], bytes.len());
             assert_eq!(

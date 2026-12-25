@@ -1276,7 +1276,7 @@ fn tree_digest(tree: &Tree, width: usize) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8f9fcaaa1b31cada0589bf6945bb9f6fddcb59755797fc1a0b3db27a38981f72 Bind diff-tree's native NUL pairs, full OIDs and old entries to replay_entries, delta_kind and delta_status. Pass the expanded listing size and native Git object digest to verified_inventory.
+// verus-boundary d08805dcc657039a70b1cfa6b3c62bb67628050382c1cf2989c90e7db65795fe Bind diff-tree's native NUL pairs, full OIDs and old entries to replay_entries, delta_kind and delta_status. Pass the expanded listing size and native Git object digest to verified_inventory.
 pub(crate) fn apply_tree_delta(
     base: &Tree,
     raw: &[u8],
@@ -1346,6 +1346,12 @@ pub(crate) fn apply_tree_delta(
             Ok::<_, String>((tree, seen, fields))
         },
     )?;
+    verify_tree(tree, expected, limit)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ab2f9dd10154532f60b08743c9b101ff2dcf1c31fa0e78bd517a89c50cbb42f2 Bind either complete inventory to its expanded size and Git object digest.
+pub(crate) fn verify_tree(tree: Tree, expected: &str, limit: usize) -> Result<Tree, String> {
     let size = listing_size(&tree);
     verified_inventory(tree, size, limit, expected, |entries| {
         tree_digest(entries, expected.len())

@@ -120,6 +120,11 @@ fn git_recheck<F:FnOnce()->Result<String,String>>(git:bool,before:&str,read:F)
     }
 }
 
+fn only_stdout_bound(bound:bool, joined:bool, stderr_complete:bool, success:bool,
+    cancelled:bool, killed:bool, unchanged:bool) -> (retry:bool)
+    ensures retry == (bound && joined && stderr_complete && (success || (cancelled && killed)) && unchanged),
+{ bound && joined && stderr_complete && (success || (cancelled && killed)) && unchanged }
+
 fn process_failure(transfer:Option<String>,identity:Option<String>) -> (out:Option<String>)
     ensures match (transfer,identity) {
         (Some(first),Some(second))=>out.is_some() && out.unwrap()@==first@+"; "@+second@,
@@ -382,6 +387,8 @@ pub struct ProcessResult {
     pub(crate) stderr_bytes: Vec<u8>,
     pub(crate) stdout_complete: bool,
     pub(crate) stderr_complete: bool,
+    #[serde(skip)]
+    pub(crate) stdout_bound_only: bool,
     pub(crate) stdout_sha256: String,
     pub(crate) stderr_sha256: String,
     pub(crate) failure: Option<String>,
@@ -445,7 +452,7 @@ pub(crate) fn git_process(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 226a978fbda4e797b4a2cbf5024189a6da12cecc7ae4a8f4f3ab6bda5b40464c Use isolated_environment, executable_matches and evidence_files before spawn. Apply launch_written on native record persistence and capture the joined process with child_io.
+// verus-boundary 4556ca4ec1aff1a14043c2ec8969146d6690d0384cdbbaa0285b075bab996b45 Use isolated_environment, executable_matches and evidence_files before spawn. Apply launch_written on native record persistence and capture the joined process with child_io.
 fn execute(
     root: &Path,
     s: &CommandSpec,
@@ -570,6 +577,15 @@ fn execute(
     let changed = git_recheck(git, &hash, || {
         file_identity(&executable).map(|(after, _)| after)
     });
+    let stdout_bound_only = only_stdout_bound(
+        captured.stdout_bound,
+        captured.joined,
+        captured.stderr.complete,
+        captured.status.success(),
+        captured.cancellation_sent,
+        captured.status.signal() == Some(libc::SIGKILL),
+        changed.is_none(),
+    );
     let failure = process_failure(transfer, changed);
     let failure_record=failure.as_ref().map(|message| json!({"schema":"chrono-error/v1","error":{"type":"chrono_worktree::process","code":"E_PROCESS_BOUND","message":message,"context":{"child_pid":child_pid},"source":null}}));
     let launch_original = if let Some(original) = evidence {
@@ -591,6 +607,7 @@ fn execute(
         stdin_sha256,
         stdout_complete: captured.stdout.complete,
         stderr_complete: captured.stderr.complete,
+        stdout_bound_only,
         stdout_sha256: sha256(&out),
         stderr_sha256: sha256(&err),
         stdout: String::from_utf8_lossy(&out).into(),
