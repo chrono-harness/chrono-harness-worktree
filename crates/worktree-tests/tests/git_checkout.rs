@@ -14477,6 +14477,62 @@ fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_dat
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_snapshot_keeps_exact_ignored_artifacts_out_of_source_and_in_the_checkout() {
+    use chrono_worktree::snapshot;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("record");
+    fs::write(&file, b"protected").unwrap();
+    let declared = json!({"artifacts":[{"path":"record","tracked":false}]});
+    let disposable = json!({"artifacts":[]});
+    let observe = |config: &serde_json::Value, all: &[u8], visible: &[u8]| {
+        snapshot(
+            dir.path(),
+            config,
+            &Default::default(),
+            None,
+            |args, input| {
+                assert!(
+                    input.is_none(),
+                    "an artifact must never be written as a blob"
+                );
+                match args {
+                    ["ls-files", "--others", "-z", "--", "."] => Ok(all.to_vec()),
+                    [
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        ".",
+                    ] => Ok(visible.to_vec()),
+                    _ => panic!("unexpected snapshot command {args:?}"),
+                }
+            },
+        )
+    };
+    let ignored = b"record\0";
+    assert!(observe(&declared, ignored, b"").unwrap().is_empty());
+    // Retirement verifies again with only the disposable subset.
+    assert!(observe(&disposable, ignored, b"").is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"protected");
+    let tracked = json!({"artifacts":[{"path":"record","tracked":true}]});
+    assert!(observe(&tracked, ignored, b"").is_err());
+    assert!(observe(&declared, b"record\0record.tmp\0", b"").is_err());
+    assert!(observe(&declared, b"", ignored).is_err());
+    fs::remove_file(&file).unwrap();
+    assert!(observe(&declared, ignored, b"").is_err());
+    std::os::unix::fs::symlink("elsewhere", &file).unwrap();
+    assert!(observe(&declared, ignored, b"").is_err());
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("child"), b"original").unwrap();
+    assert!(observe(&declared, b"record/child\0", b"").is_err());
+    assert!(observe(&declared, ignored, b"").is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn age_retained_ref_creation_requires_direct_absence() {
     use policy::{branch_lookup, direct_commit, retained_identity, store_snapshot};
     assert!(branch_lookup(0, || panic!(), |_| panic!()).is_err());
@@ -14541,6 +14597,11 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
         _ => panic!("unexpected git call {args:?} {input:?}"),
     };
     let source = snapshot(root, &config, &index, None, &mut git).unwrap();
+    let visible = serde_json::json!({"artifacts":[{"path":"new","tracked":false}]});
+    assert_eq!(
+        snapshot(root, &visible, &index, None, &mut git).unwrap(),
+        source
+    );
     assert_eq!(
         source,
         read_index(

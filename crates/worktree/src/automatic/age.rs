@@ -287,6 +287,12 @@ pub fn git_activity<F: FnOnce() -> Result<u64, String>, E: FnOnce() -> String>(
     else { Err(unknown()) }
 }
 
+fn ignored_file(declared: &str, name: &str, is_tracked: Option<bool>) -> (valid: bool)
+    ensures valid == (declared@ == name@ && is_tracked == Some(false)),
+{
+    declared == name && is_tracked == Some(false)
+}
+
 pub fn index_record<F: FnOnce() -> bool>(stage: &str, mode: &str, insert: F) -> (valid: bool)
     requires insert.requires(()),
     ensures if stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ ||
@@ -728,7 +734,7 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 77086d7a2812be0371452b977ceda93e32a651be8f6fe37ba9f64844e0caa6ae Bind walk_directory, source_metadata, working_mode, working_oid, same_open_file and equal_bytes to Git and physical files.
+// verus-boundary 201a71239a090f5469b0625f7a159d59e0e04e13c22c2fbd354f92382b5be2b1 Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
@@ -745,11 +751,31 @@ pub fn snapshot(
     let exclusions = facts::artifact_exclusions(&artifacts);
     let mut args = vec!["ls-files", "--others", "-z", "--", "."];
     args.extend(exclusions.iter().map(String::as_str));
-    let mut paths = start::paths(git(&args, None)?)?;
+    let all = start::paths(git(&args, None)?)?;
     args.insert(2, "--exclude-standard");
-    if paths != start::paths(git(&args, None)?)? {
+    let mut paths = start::paths(git(&args, None)?)?;
+    if !paths.is_subset(&all) {
         return Err("unregistered ignored files require their original checkout".into());
     }
+    // Git pathspecs for individual files would also hide a replacement directory.
+    // Retirement repeats this check with only the disposable declarations.
+    super::retirement::walk_directory(AgeRows(all.difference(&paths)), (), |(), name| {
+        let declared = super::producer::loaded_index(artifacts.len(), |i| {
+            ignored_file(
+                artifacts[i],
+                name,
+                config["artifacts"][i]["tracked"].as_bool(),
+            )
+        });
+        if declared.is_none()
+            || !fs::symlink_metadata(no_symlink_parents(root, name)?)
+                .map_err(|e| e.to_string())?
+                .is_file()
+        {
+            return Err("unregistered ignored files require their original checkout".into());
+        }
+        Ok(())
+    })?;
     paths.extend(staged.keys().cloned());
     let (tree, _) = super::retirement::walk_directory(
         AgeRows(paths.into_iter()),
