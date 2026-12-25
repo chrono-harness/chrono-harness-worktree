@@ -2,6 +2,7 @@
   {"requirement":"worktree/git-admission","criterion":"16185e331910b7ef9091fac90341257dbafe1981","kind":"source","path":"crates/worktree/src/lib.rs","owner":"worktree"},
   {"requirement":"worktree/git-admission","criterion":"16185e331910b7ef9091fac90341257dbafe1981","kind":"source","path":"crates/worktree/src/host_config.rs","owner":"worktree"},
   {"requirement":"worktree/git-admission","criterion":"16185e331910b7ef9091fac90341257dbafe1981","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/git-admission","criterion":"16185e331910b7ef9091fac90341257dbafe1981","kind":"test","path":"crates/worktree-tests/tests/verified_lifecycle.rs","owner":"worktree-tests"},
 
   {"requirement":"worktree/git-admission","criterion":"d0ad5e5438c6b0393a5470c0822612945cb283ca","kind":"source","path":"crates/worktree/src/automatic.rs","owner":"worktree"},
   {"requirement":"worktree/git-admission","criterion":"d0ad5e5438c6b0393a5470c0822612945cb283ca","kind":"source","path":"crates/worktree/src/start.rs","owner":"worktree"},
@@ -12,6 +13,7 @@
   {"requirement":"worktree/git-admission","criterion":"2fc1eaf530c32afbfa7fcd661a4403b46721189e","kind":"source","path":"crates/worktree/src/start.rs","owner":"worktree"},
   {"requirement":"worktree/git-admission","criterion":"2fc1eaf530c32afbfa7fcd661a4403b46721189e","kind":"source","path":"crates/worktree/src/process.rs","owner":"worktree"},
   {"requirement":"worktree/git-admission","criterion":"2fc1eaf530c32afbfa7fcd661a4403b46721189e","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/git-admission","criterion":"2fc1eaf530c32afbfa7fcd661a4403b46721189e","kind":"test","path":"crates/worktree-tests/tests/verified_lifecycle.rs","owner":"worktree-tests"},
 
   {"requirement":"worktree/cleanup-manifest","criterion":"c43458a744929f71d6529e27abc28ea733c1a322","kind":"source","path":"crates/worktree/src/host_manifest.rs","owner":"worktree"},
   {"requirement":"worktree/cleanup-manifest","criterion":"c43458a744929f71d6529e27abc28ea733c1a322","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
