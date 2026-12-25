@@ -504,6 +504,17 @@
   "deliveries": [
     {
       "requirement": "worktree/maintenance-round",
+      "tag": "v0.2.5",
+      "change": "changed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/551",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/51781549756/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/550#issuecomment-8065392767"
+      ]
+    },
+    {
+      "requirement": "worktree/maintenance-round",
       "tag": "v0.2.4",
       "change": "changed",
       "state": "ready",
