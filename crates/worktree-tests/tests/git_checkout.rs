@@ -755,6 +755,142 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
+    use serde_json::{Value, json};
+    use std::{env, process::Command};
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().canonicalize().unwrap();
+    let root = home.join("repo");
+    let state = root.join(".chrono-harness/state");
+    fs::create_dir_all(&state).unwrap();
+    let mock = env!("CARGO_BIN_EXE_mock-publication-git");
+    fs::copy(mock, home.join("chrono-harness")).unwrap();
+    let path = env::join_paths(
+        std::iter::once(home.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "dev"]);
+    git(&["remote", "add", "origin", "."]);
+    git(&["commit", "-qm", "base", "--allow-empty"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-qb", "feature/test"]);
+    let config = ".chrono-harness/worktree.json";
+    let host = ".chrono-harness/config.json";
+    let birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
+        "base":base,"branch_ref":"feature/test","processes":[],"branch_started_at":"start"});
+    let hash = |bytes: &str| hex::encode(Sha256::digest(bytes.as_bytes()));
+    fs::write(state.join("birth"), birth.to_string()).unwrap();
+    fs::write(state.join("origin"),json!({"schema":"chrono-worktree-origin/v1","destination":root,
+        "run_kind":"delivery","birth_report":".chrono-harness/state/birth","birth_sha256":hash(&birth.to_string())}).to_string()).unwrap();
+    let cfg = json!({"schema_version":5,
+        "registries":{"judges":"judges","projects":"projects","filemap":"files","workflow":"workflow"},
+        "artifacts":[{"path":".chrono-harness/state/","tracked":false}]});
+    for (file, value) in [
+        (host, cfg.clone()),
+        ("judges", json!({})),
+        ("projects", json!({"projects":[]})),
+        ("files", json!({"files":[{"path":config}]})),
+        (
+            "workflow",
+            json!({"target_branch":"dev","staleness":{"max_age_hours":24}}),
+        ),
+    ] {
+        fs::write(root.join(file), value.to_string()).unwrap();
+    }
+    let digest = hash(&cfg.to_string());
+    for (selection, parameters) in [
+        (
+            json!({"kind":"unit","unit":"worktree"}),
+            Some("'core.fsmonitor'='true'"),
+        ),
+        (json!({"kind":"collect"}), None),
+    ] {
+        let mut values = json!({"HOME":home});
+        if let Some(parameters) = parameters {
+            values["GIT_CONFIG_PARAMETERS"] = json!(parameters);
+        }
+        let settings = json!({"schema":"chrono-worktree-config/v3","host_config":host,
+            "remote":"origin","git":{"program":"git"},"environment":{"inherit":["PATH"],"values":values},
+            "timeout_seconds":10,"output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/",
+            "check_inputs":{"collection_manifest":".chrono-harness/state/collection","observation_age_program":mock,
+                "origin_path":".chrono-harness/state/origin","context_path":".chrono-harness/state/context",
+                "roles":{"feature":"delivery"}}});
+        fs::write(root.join(config), settings.to_string()).unwrap();
+        git(&[
+            "add", config, host, "judges", "projects", "files", "workflow",
+        ]);
+        git(&["commit", "-qm", "profile"]);
+        let cached = json!({"schema_version":2,"observed_at":"end","branch_started_at":"start"});
+        fs::write(state.join("context"), cached.to_string()).unwrap();
+        let request = json!({"schema":"chrono-check-input-request/v1","host_root":root,"source":"local",
+            "host_config":host,"host_config_sha256":digest,"effective_config":host,"effective_config_sha256":digest,
+            "profile":host,"profile_sha256":digest,"selection":selection,"native_artifacts":null,"prepared":null});
+        fs::write(home.join("request"), request.to_string()).unwrap();
+        let step = |arg: &str, stdin: Value, stdout: &str| {
+            json!({"call":{"cwd":root,"argv":[arg],"stdin":stdin.to_string()},
+            "environment":{"GIT_CONFIG_PARAMETERS":parameters},"stdout":stdout,"exit":0})
+        };
+        let validation = step(
+            "check-invocation-v1",
+            json!({"mode":"local-preparation","request":request}),
+            "null",
+        );
+        let age = step(
+            "check-observation-age",
+            json!({"context":{"observed_at":"end","branch_started_at":"start"},
+            "workflow":{"staleness":{"max_age_hours":24}}}),
+            "",
+        );
+        let plan = [validation.clone(), age, validation];
+        fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        fs::write(home.join("git-trace"), []).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"))
+            .args(["check-inputs", "--config", config])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &path)
+            .stdin(fs::File::open(home.join("request")).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("git-trace"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
     use chrono_worktree::process::CommandSpec;
     use serde_json::{Value, json};
@@ -19997,6 +20133,10 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     let host = Host::new(
         "live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees",
         json!({"preparation":[{
+            "program":env!("CARGO_BIN_EXE_mock-publication-git"),
+            "args":["prepare"],
+            "timeout_seconds":10
+        },{
             "program":"unused-command-when-pin-is-absent",
             "args":[],
             "timeout_seconds":1,
@@ -20005,6 +20145,12 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
     );
     let topic = host.base.join("topic");
     let next = host.base.join("next");
+    let home = host.base.join("home");
+    let prepare = json!({"call":{"cwd":topic,"argv":["prepare"],"stdin":""},
+        "environment":{"GIT_CONFIG_PARAMETERS":"'core.fsmonitor'='true' 'core.fsmonitor'='false'"},
+        "stdout":"","exit":0});
+    fs::write(home.join("git-plan"), json!([prepare, prepare]).to_string()).unwrap();
+    fs::write(home.join("git-trace"), []).unwrap();
     let first = host.common.join("refs/heads/lane/math/first");
     let second = host.common.join("refs/heads/lane/math/second");
     let head = fs::read_to_string(host.common.join("refs/heads/dev")).unwrap();
@@ -20029,6 +20175,7 @@ fn live_host_allocation_creates_resumes_and_claims_only_clean_unleased_trees() {
         invoke(&topic, "first", "exact", "upstream/dev", 0)["status"],
         "succeeded"
     );
+    assert!(!fs::read(home.join("git-trace")).unwrap().is_empty());
     assert_eq!(
         fs::read_to_string(host.common.join("refs/remotes/upstream/dev")).unwrap(),
         head

@@ -878,6 +878,7 @@ pub struct Runner {
     pub(crate) birth_lease: Option<crate::ownership::Lease>,
     pub(crate) coordinator_inputs: Option<crate::retention::ReadScope>,
     pub(crate) environment: BTreeMap<String, String>,
+    pub(crate) git_env: BTreeMap<String, String>,
     tool: observation::Tool,
     processes: Vec<Value>,
     immutable_blobs: BTreeMap<(PathBuf, String, String), Vec<u8>>,
@@ -949,7 +950,7 @@ impl Runner {
             self.config.timeout_seconds,
         )
     }
-    // verus-boundary 00ccf0f4ddb118721537bfa7eed6b371f741389db740a90e60cef6e764b17900 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
+    // verus-boundary 031b9dbbe5e416e62e6aa10e0b05c563fd71c85e08260fa5e00e250ce456e7c1 Bind git_environment, read_limit, stdout_limit, transport_receipt and process_record to the native subprocess and JSON record.
     fn observe(
         &mut self,
         root: &Path,
@@ -958,11 +959,10 @@ impl Runner {
         read: GitRead,
         timeout_seconds: u64,
     ) -> Result<ProcessResult, String> {
-        let environment =
-            git_environment(&read, self.environment.clone(), |mut env, key, value| {
-                env.insert(key.into(), value.into());
-                env
-            });
+        let environment = git_environment(&read, self.git_env.clone(), |mut env, key, value| {
+            env.insert(key.into(), value.into());
+            env
+        });
         let mut argv = vec!["--no-replace-objects".into()];
         argv.extend(args.iter().map(|s| (*s).into()));
         let spec = CommandSpec {
@@ -1858,7 +1858,7 @@ pub fn with_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9fceb6ae7dffec83d88c073487cc2ea37aff3bd263f3e5171e4c62c24bad2af5 Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
+// verus-boundary 2b216bb8de58cda2ed2e23ea848c5fe891946360d088c6577fad0602f1f462cf Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
 pub(crate) fn with_report_for_consumer<T>(
     root: &Path,
     config_path: &str,
@@ -1873,14 +1873,13 @@ pub(crate) fn with_report_for_consumer<T>(
     if fs::canonicalize(root).map_err(|e| e.to_string())? != root {
         return Err("host root must be canonical".into());
     }
-    let (inherited, mut environment) = environment(&config)?;
+    let (inherited, environment) = environment(&config)?;
+    let mut git_env = environment.clone();
     if guard_monitor(operation) {
         // Git children keep transaction leases while they work. A detached fsmonitor
         // outlives the checkout, including when Git runs inside a preparation command.
         // Append Git's command-scope setting so nested invocations inherit it too.
-        let parameters = environment
-            .entry("GIT_CONFIG_PARAMETERS".into())
-            .or_default();
+        let parameters = git_env.entry("GIT_CONFIG_PARAMETERS".into()).or_default();
         if !parameters.is_empty() {
             parameters.push(' ');
         }
@@ -1903,13 +1902,13 @@ pub(crate) fn with_report_for_consumer<T>(
         &root,
         &config.git.program,
         &["--version".into()],
-        &environment,
+        &git_env,
         config.timeout_seconds,
         config.output_limit_bytes,
     )?;
     let mut tool_record = value!(&tool);
     tool_record["version"] = tool.version.compact()?;
-    let mut report = value!({"schema":"chrono-worktree-report/v1","operation":operation,"status":"failed","governance":"not-evaluated","parity":"unestablished","source_root":root,"config_path":config_path,"config_sha256":sha256(&bytes),"environment":{"inherited":inherited,"effective":environment},"tool":tool_record,"fetch_ref_removed":false,"recovery":"Failed creation preserves worktrees and branches; inspect recorded identities before recovery."});
+    let mut report = value!({"schema":"chrono-worktree-report/v1","operation":operation,"status":"failed","governance":"not-evaluated","parity":"unestablished","source_root":root,"config_path":config_path,"config_sha256":sha256(&bytes),"environment":{"inherited":inherited,"effective":git_env},"tool":tool_record,"fetch_ref_removed":false,"recovery":"Failed creation preserves worktrees and branches; inspect recorded identities before recovery."});
     report["agent"] = crate::AgentIdentity::context(&config);
     let failure = tool.version.failure.clone();
     let version_code = tool.version.exit_code;
@@ -1921,6 +1920,7 @@ pub(crate) fn with_report_for_consumer<T>(
         birth_lease: None,
         coordinator_inputs: None,
         environment,
+        git_env,
         tool,
         processes: vec![],
         immutable_blobs: BTreeMap::new(),
