@@ -237,7 +237,7 @@ With `.chrono-harness/retention.json`, Worktree asks installed `chrono-harness r
 
 Standalone v3 stores worktree reports and process originals in the registered report directory. During `maintain`, `terminal_history.keep_seconds` also governs standalone reports, defaulting to 24 hours. Copy long-lived reports to durable storage in time. Active processes keep kernel leases. Current registration and unexpired reports protect referenced originals. After expiry and final release, the next successful round holding the directory lease removes them. Scheduled hosts automate this. General custody hosts use their registered retention policy.
 
-A cache-only main checkout releases its first check report registration after check and handoff. Once the last generation is reclaimed with no pending caches, maintenance verifies and releases the disposal receipt after cache history expires. Registration and kernel leases remain available for another check.
+A cache-only main checkout releases its first check report registration after check and handoff. Subsequent operations preserve their own originals without renewing the released report. Once the last generation is reclaimed with no pending caches, maintenance verifies and releases the disposal receipt after cache history expires. Registration and kernel leases remain available for another check.
 
 <a id="多个命令复用工作树"></a>
 ## Share a worktree across commands
