@@ -4327,6 +4327,86 @@ fn rolling_record(path: &std::path::Path) -> serde_json::Value {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn local_scope_leases_survive_two_command_bindings_without_new_high_slots() {
+    use chrono_worktree::TemporaryHost;
+    use std::process::{Command, Stdio};
+    if run_lease_test_in_child(
+        "local_scope_leases_survive_two_command_bindings_without_new_high_slots",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let host = TemporaryHost::allocate(&root, "tests", &["target/".into()], "run-").unwrap();
+    // Twenty-seven independent leases fit 202..=254 once but not twice.
+    let paths: Vec<_> = (0..27).map(|i| root.join(format!("lease-{i}"))).collect();
+    let leases: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            policy::Lease::acquire(path, None, true, false, None)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let bind = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mock-worktree-child"));
+        command
+            .arg("streams")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        host.bind_command(&mut command).unwrap();
+        let list = command
+            .get_envs()
+            .find(|(key, _)| *key == "CHRONO_PROCESS_FDS")
+            .unwrap()
+            .1
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let fds: Vec<i32> = list.split(',').map(|s| s.parse().unwrap()).collect();
+        assert!(fds.iter().all(|fd| *fd >= 202 && *fd != 255));
+        assert_eq!(
+            fds.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            fds.len()
+        );
+        // Inherited handles precede the local scopes and need independent copies.
+        let local = fds[fds.len() - paths.len()..].to_vec();
+        (command, local)
+    };
+    let (first, a) = bind();
+    let (second, b) = bind();
+    assert_eq!(a, b, "repeated forwarding consumed new high descriptors");
+    drop(host);
+    drop(leases);
+    drop(first);
+    let child = std::thread::spawn(move || {
+        let mut command = second;
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    let busy = paths.iter().all(|path| {
+        policy::Lease::acquire(path, None, false, true, None)
+            .unwrap()
+            .is_none()
+    });
+    let result = child.wait_with_output().unwrap();
+    assert!(busy);
+    assert_eq!(result.status.code(), Some(7));
+    assert_eq!(result.stderr, [0xff, 0xfe]);
+    assert!(result.stdout.is_empty());
+    for path in paths {
+        assert!(
+            policy::Lease::acquire(&path, None, false, true, None)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn rolling_interruption_releases_only_the_last_capability() {
     use chrono_worktree::TemporaryHost;
     use std::{

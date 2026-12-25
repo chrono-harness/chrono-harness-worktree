@@ -38,12 +38,13 @@ use std::{
     },
     process::Command,
     rc::Rc,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 #[cfg(not(verus_keep_ghost))]
 const ENV: &str = "CHRONO_PROCESS_FDS";
 #[cfg(not(verus_keep_ghost))]
-::std::thread_local! {static SCOPES:RefCell<Vec<(u64, Vec<OwnedFd>)>>=const{RefCell::new(Vec::new())};}
+::std::thread_local! {static SCOPES:RefCell<Vec<(u64, Vec<Arc<OwnedFd>>)>>=const{RefCell::new(Vec::new())};}
 #[cfg(not(verus_keep_ghost))]
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(verus_keep_ghost))]
@@ -72,11 +73,13 @@ pub(crate) struct Scope {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Scope {
-    // verus-boundary e944815c33d8180b06bca5a0d7790ca6741457a159f18e158285c12b2d08e089 Use recover_entries on borrowed OS descriptors before registering the thread-local scope.
+    // verus-boundary 39332226e6166e5701a8adf3a7b373a2ef80924243f3839fe83827221d5b01dc Use recover_entries to own one shareable CLOEXEC copy per borrowed descriptor before registering the thread-local scope.
     pub(crate) fn new(fds: &[BorrowedFd<'_>]) -> Result<Self, String> {
         let mut copies = Vec::with_capacity(fds.len());
         policy::recover_entries(&mut copies, fds.len(), |all, i| {
-            all.push(owned_copy(fds[i].as_raw_fd()).map_err(|e| e.to_string())?);
+            all.push(Arc::new(
+                owned_copy(fds[i].as_raw_fd()).map_err(|e| e.to_string())?,
+            ));
             Ok::<_, String>(all)
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -139,7 +142,7 @@ pub(crate) fn carries_directory(path: &std::path::Path) -> Result<bool, String> 
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d19662db6ac9545c30e8ae47e1093b6c6d55c621680cf45c4fcbb6c7733b6a1e Supply native Command environment, scope handles and pre_exec fcntl operations to gather_descriptors, forward_carrier and child_flags.
+// verus-boundary 9d5d3e95fdf0c3544743672941f90df96873dd8cf1bbfa389c4d0dfab6b24e65 Supply the native Command, shared scope handles, independent copies of borrowed descriptors and child-side fcntl calls to gather_descriptors, forward_carrier and child_flags.
 pub(crate) fn forward_command(
     command: &mut Command,
     extra: &[BorrowedFd<'_>],
@@ -148,7 +151,7 @@ pub(crate) fn forward_command(
     let old = inherited()?;
     let inherited =
         policy::replay_entries(Vec::with_capacity(old.len()), old.len(), |mut out, i| {
-            out.push(owned_copy(old[i])?);
+            out.push(Arc::new(owned_copy(old[i])?));
             Ok::<_, io::Error>(out)
         });
     let copies = policy::gather_descriptors(
@@ -159,7 +162,9 @@ pub(crate) fn forward_command(
                 policy::recover_entries(&mut copies, scopes.len(), |out, i| {
                     let fds = &scopes[i].1;
                     policy::recover_entries(&mut *out, fds.len(), |entries, j| {
-                        entries.push(owned_copy(fds[j].as_raw_fd())?);
+                        // The scope already owns a high CLOEXEC descriptor. Keep it
+                        // alive even when the command outlives its creating thread.
+                        entries.push(Arc::clone(&fds[j]));
                         Ok::<_, io::Error>(entries)
                     })?;
                     Ok(out)
@@ -169,7 +174,7 @@ pub(crate) fn forward_command(
         },
         |mut copies| {
             policy::recover_entries(&mut copies, extra.len(), |out, i| {
-                out.push(owned_copy(extra[i].as_raw_fd())?);
+                out.push(Arc::new(owned_copy(extra[i].as_raw_fd())?));
                 Ok::<_, io::Error>(out)
             })?;
             Ok(copies)
