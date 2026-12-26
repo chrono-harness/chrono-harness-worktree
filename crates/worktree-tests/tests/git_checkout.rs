@@ -12170,6 +12170,39 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn retention_closes_the_request_socket_before_waiting_on_early_response_eof() {
+    use serde_json::json;
+    let Some(root) =
+        retention_child("retention_closes_the_request_socket_before_waiting_on_early_response_eof")
+    else {
+        return;
+    };
+    let request = json!({"operation":"maintenance"});
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&[(&request, "end-responses")]).unwrap(),
+    )
+    .unwrap();
+    let mut session = policy::RetentionSession::open(&root).unwrap();
+    let error = session
+        .observe_maintenance(request.clone(), |_| panic!("unexpected frame"))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "retained-artifacts-v1 ended without a response: exit status: 0"
+    );
+    assert_eq!(
+        session.observe_maintenance(request, |_| panic!("frame after EOF")),
+        Err("retention session closed".to_owned())
+    );
+    assert_eq!(
+        fs::read(root.join("exchanges-complete")).unwrap(),
+        b"joined"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn retained_session_preserves_frames_and_checks_transferred_files() {
     use serde_json::{Value, json};
     use std::io::Read;
@@ -12609,7 +12642,12 @@ fn retention_session_binds_publication_and_stops_before_unacknowledged_handoffs(
         "reverse denied"
     );
     policy::bind_report_inputs(root, &report).unwrap();
+    eprintln!(
+        "retention publication {} bound final inputs",
+        std::process::id()
+    );
     drop(owner);
+    eprintln!("retention publication {} dropped owner", std::process::id());
     assert_eq!(fs::read(root.join(used)).unwrap(), usage);
     assert_eq!(fs::read(root.join(cache)).unwrap(), release);
 }
