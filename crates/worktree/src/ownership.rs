@@ -299,6 +299,12 @@ impl Lease {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    // verus-boundary ef960ebc787b90bc7ca6be1d2794efb00ae390addb9e4f47266e84b2c59d781b Keep the same open file description across an atomic move and check stable_ownership at the new address.
+    pub(crate) fn follow_move(&mut self, path: &Path) -> Result<(), String> {
+        self.path = path.to_owned();
+        self.stable()
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -356,5 +362,9 @@ impl DirectoryLease {
     // verus-boundary aa56993a7b36aaa14e4848777d583be15ebb1a7c47471b1da16b1528d8551335 Forward the held directory lease to the native path stability check.
     pub fn stable(&self) -> Result<(), String> {
         self.0.stable()
+    }
+    // verus-boundary bff13e972bde6a0680e5b39baa6b1934bc742383b98d3e7f2d16fe87ba621b2b Recheck the directory descriptor's identity at the published address without unlocking it.
+    pub(crate) fn follow_move(&mut self, path: &Path) -> Result<(), String> {
+        self.0.follow_move(path)
     }
 }

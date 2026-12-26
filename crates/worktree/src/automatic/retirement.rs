@@ -698,8 +698,8 @@ impl<T, I: Iterator<Item = T>> DirectoryRows<T> for Entries<I> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e8aca81f8b30169a04841f50df93f367fa9713a1a523ae00eac4f3e4ea3d789 Decode native directory entry names as UTF-8 in walk_directory and retain the ordered set.
-fn names(directory: &Path) -> Result<BTreeSet<String>, String> {
+// verus-boundary 47822952db402eb60ddfc0d62fad28cd8b05f05321a6cb71ebe40adf1e3b6a2f Decode native directory entry names as UTF-8 in walk_directory and retain the ordered set.
+pub(super) fn names(directory: &Path) -> Result<BTreeSet<String>, String> {
     let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
     walk_directory(Entries(entries), BTreeSet::new(), |mut names, entry| {
         let name = entry
