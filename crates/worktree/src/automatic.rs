@@ -3134,7 +3134,7 @@ impl Observation<'_> {
         Ok(Some(ledger))
     }
     /// Project existing local state and Git inventory; never enroll or dispose.
-    // verus-boundary be4171129d50b820cb14eec6b450b981c5438dbae340dd231e6274d2b1ce73d4 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
+    // verus-boundary 0f0d6e19d1ad9fe9d6343bee21cf8d8a7374770871510b2d9ba28bb89eb18315 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -3367,9 +3367,10 @@ impl Observation<'_> {
                 "terminal_handoff":entry.map(Entry::terminal_handoff).transpose()?.flatten(),
                 "cleanup_receipt":entry.and_then(|e| e.attempts.last()).and_then(|a| a.receipt.as_ref()),
                 "git_observation":git,"error":error}));
-            if self.scan.is_some_and(|s| s.read_only_companions)
-                && let Some(state) = rows.last_mut()
-            {
+            if let (true, Some(state)) = (
+                self.scan.is_some_and(|s| s.read_only_companions),
+                rows.last_mut(),
+            ) {
                 state["enrollment_absent"] =
                     value!(!declared.contains(&path) && matches!(snapshot, Ok(None)));
             }

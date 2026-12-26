@@ -764,7 +764,7 @@ impl Report {
         measurement
     }
 
-    // verus-boundary ab59fc1fbdc58bed254f0a70ac54920e7f49a814d30e9a52ffaebe27b524afc3 Adapt attention JSON and address storage to status_available, inventory_pass and worktree_measurement.
+    // verus-boundary 56ff0c7a8427854a9572bde4c3045ca866fbf7c58c94d97aae45085fae4cf820 Adapt attention JSON and address storage to status_available, inventory_pass and worktree_measurement.
     pub(super) fn worktrees(
         &mut self,
         observation: &Observation<'_>,
@@ -795,9 +795,7 @@ impl Report {
                 .unwrap_or_default();
             inventory_pass(&mut *report, initial.len(), |report, i| {
                 let git = &initial[i];
-                if git["unmanaged_link"] == true
-                    && let Some(path) = git["path"].as_str()
-                {
+                if let (true, Some(path)) = (git["unmanaged_link"] == true, git["path"].as_str()) {
                     report
                         .companions
                         .insert(path.into(), git["attachment"].clone());
