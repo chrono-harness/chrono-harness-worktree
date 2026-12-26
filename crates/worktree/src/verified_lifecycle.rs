@@ -312,19 +312,22 @@ pub use automatic_verification::{
 #[doc(hidden)]
 pub use crate::automatic::age::{
     AgeAction, AgePolicy, AgeRows, SourceCommit, activity, activity_timestamp, age_action,
-    age_decision, age_lock_matches, blob_output, branch_lookup, cache_generation,
+    age_decision, age_lock_matches, blob_output, branch_lookup, cache_generation, cache_targets,
     checkout_change_nanos, clear_observation, confirm_settled, created_commit, direct_commit,
-    git_activity, held_cache_roots, idle_policy, no_age_effect, preserve_or_settle, recheck_idle,
-    require_reuse_age, retained_history, retained_identity, retirement_check, retirement_identity,
-    same_open_file, source_commit, store_snapshot, verify_snapshot,
+    git_activity, held_cache_roots, idle_cache_plan, idle_policy, no_age_effect,
+    preserve_or_settle, recheck_idle, require_reuse_age, retained_history, retained_identity,
+    retirement_check, retirement_identity, same_open_file, source_commit, store_snapshot,
+    verify_snapshot,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{
-    admits_age_policy, age_preservation_required, age_window_passed, idle_due, reusable_release,
+    admits_age_policy, age_preservation_required, age_window_passed, cache_selection_ready,
+    cache_subset, idle_due, known_cache_effect, needs_cache_recovery, reusable_release,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::age::{
-    admits_age_policy, age_preservation_required, age_window_passed, idle_due, reusable_release,
+    admits_age_policy, age_preservation_required, age_window_passed, cache_selection_ready,
+    cache_subset, idle_due, known_cache_effect, needs_cache_recovery, reusable_release,
 };
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
