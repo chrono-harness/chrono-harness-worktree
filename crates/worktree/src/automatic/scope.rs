@@ -568,6 +568,8 @@ mod native {
     pub(crate) struct HistoricalAbsence {
         pub(crate) path: PathBuf,
         pub(crate) ledger_sha256: String,
+        #[serde(default)]
+        pub(crate) retire_registration: bool,
     }
 
     // verus-boundary c2e32af78b189aea6e20da1b04426e8fec1b3a754c73a79a71bfedfdb9d25953 Observe native Path components for physical_path.

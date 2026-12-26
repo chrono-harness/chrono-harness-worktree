@@ -413,7 +413,8 @@
         "默认模式和未固定摘要的范围审计要求覆盖完整。仅在范围顶层 read_only_companions 为 true 且摘要匹配时，若所有受托仓执行成功、子工作已收齐，唯一缺口为范围内核实无登记的实际 Git 挂接，则报告 managed_success 并允许退出 0。保留地址、未知声明、清单不完整和 complete=false，不导入、不运行发现的代码、不回收其内容。其他声明缺失、实际挂接存在空登记或登记损坏、身份变化、越界、测量失败、所有者失败和发布失败仍使本轮失败。",
         "每个通过核验的协调者在首次统一维护时执行本地 Git 的 loose-objects 和 incremental-repack。上次返回零的调用开始满 24 小时后才能再次执行。重启和关联工作树共用持久时间记录。观察到 Git 维护锁时推迟，失败保留原错和原时间，其他仓库继续。压缩不得清除恢复引用、reflog 或工作树。",
         "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。",
-        "每个所有者可在 historical_absences 中填写精确的规范绝对路径 path 和账本原始字节的 SHA-256 小写十六进制摘要 ledger_sha256。仅探测点名的越界地址，不遍历父目录。持有独占租约并核实身份，确认工作树与 Git 登记均已消失且所需原件已受保护后，才能在 worktree_status.worktrees 中报告 historical-absence。保留登记和任务状态，不认定已交接或移除。地址未点名、租约忙、登记变化、符号链接、路径复用、冲突或情况不明时，推迟依赖该核验的清理。现有 Git 准入和保留检查继续适用。"
+        "每个所有者可在 historical_absences 中填写精确的规范绝对路径 path 和账本原始字节的 SHA-256 小写十六进制摘要 ledger_sha256。仅探测点名的越界地址，不遍历父目录。持有独占租约并核实身份，确认工作树与 Git 登记均已消失且所需原件已受保护后，才能在 worktree_status.worktrees 中报告 historical-absence。保留登记和任务状态，不认定已交接或移除。地址未点名、租约忙、登记变化、符号链接、路径复用、冲突或情况不明时，推迟依赖该核验的清理。现有 Git 准入和保留检查继续适用。",
+        "只有在单条 historical_absences 中显式设置 retire_registration=true，才可将已确认失址且仅有一代已建立登记的任务退出调度。移动前复核同一所有者、地址、账本摘要、Git 缺失、独占租约和原件保管情况，整目录移交且不得覆盖。任务是否完成仍未知。移除点名项后仍保留先前失败及意图原件，无 Runner 时同样适用。历史仍保管证据期间保留原地址。报告 historical-retirement、绑定摘要的交接回执和 retired 或 already-retired。移动前后均可接续，不重建丢失的证据，不重复追加历史，不宣称任务成功或已移除工作树。登记冲突、地址复用或证据不全时拒绝，独立工作继续。"
       ],
       "details": "单纯时间流逝不触发产品维护。宿主已登记的调度服务可以产生事件；收到事件与真正完成回收分别报告。显式维护范围按物理目录盘点，不运行发现的代码。只允许范围内或明确列出的入口主检出按固定身份在现有机器锁下顺序运行自己的单仓政策。保护未知或变更的附件、活跃读者和保留中的原件。逐仓报告缺口、独立结果和原回执。服务安装固定范围文件的字节摘要，变更已安装范围须先卸载。默认仍为单仓。",
       "requires": [],
@@ -423,7 +424,8 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/575",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/542",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/550",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/573"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/573",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/574"
       ]
     },
     {
