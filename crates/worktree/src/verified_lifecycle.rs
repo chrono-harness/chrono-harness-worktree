@@ -388,11 +388,11 @@ pub use crate::automatic::scope::{authorized_owner, owner_completed};
 #[doc(hidden)]
 pub use crate::automatic::service::{
     Hint, QueueIo, cleanup_disposition, drain_address, drain_enrollments, handoff,
-    host_maintenance, inherited_socket, launch_descriptors, linked_access, linked_probe,
-    linked_result, linked_sweep, locked_cleanup, maintain, peek_result, physical_retention,
-    producer_receipt, queued_service, read_socket, retry_attachment, round_configuration,
-    round_executor, scoped_round, secure_socket, service_binding, service_options, service_queue,
-    socket_failure, terminal_binding, wake_result,
+    host_maintenance, inherited_socket, launch_descriptors, linked_access, linked_observation,
+    linked_probe, linked_result, linked_slot_lease, linked_sweep, locked_cleanup, maintain,
+    peek_result, physical_retention, producer_receipt, queued_service, read_socket,
+    retry_attachment, round_configuration, round_executor, scoped_round, secure_socket,
+    service_binding, service_options, service_queue, socket_failure, terminal_binding, wake_result,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::service::{

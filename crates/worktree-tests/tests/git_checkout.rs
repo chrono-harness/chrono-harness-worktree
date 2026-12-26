@@ -6111,6 +6111,228 @@ fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn linked_slots_are_separate_from_primary_requests_and_checked_before_dispatch() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    let scope = scoped_producer(&root, "");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    let slot = ".chrono-harness/state/collection/check.json";
+    doc["owners"][0]["expire_linked_check_slots"] = json!([slot]);
+    for local in [false, true] {
+        let mut expected = json!({"operation":"observe-maintenance"});
+        if local {
+            doc["owners"][0]["expire_local_check_slots"] = json!([slot]);
+            expected["expire_local_check_slots"] = json!([slot]);
+        }
+        fs::write(&scope, doc.to_string()).unwrap();
+        let mut calls = 0;
+        let result = chrono_worktree::exercise_scope(&scope, None, &root, |_, request| {
+            calls += 1;
+            assert_eq!(request, expected);
+            Ok(
+                json!({"status":"maintained","round_started":true,"owned_work_joined":true,
+                "output_retention":{"local_check_slots":{(slot):{"status":"retained"}}},
+                "complete_inventory":{"publication_complete":true,"status":"observed"}}),
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result["complete"], true, "{result}");
+    }
+    for invalid in [
+        json!([slot, slot]),
+        json!([".chrono-harness/state/../check.json"]),
+        json!([".chrono-harness/state/collection/report.json"]),
+        json!(["/check.json"]),
+        json!(["other/path/check.json"]),
+    ] {
+        doc["owners"][0]["expire_linked_check_slots"] = invalid;
+        fs::write(&scope, doc.to_string()).unwrap();
+        assert!(
+            chrono_worktree::exercise_scope(&scope, None, &root, |_, _| panic!("dispatch"))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn linked_selection_requires_a_handed_off_generation_and_a_stable_exclusive_lease() {
+    use policy::{explicit_generation, linked_observation, linked_slot_lease};
+    let settled = explicit_generation(true, false, true, false, 0, false);
+    for (requested, state, generation, handed_off) in [
+        (false, "terminal", settled, true),
+        (true, "active", settled, true),
+        (true, "retained", settled, true),
+        (true, "terminal", settled, false),
+        (
+            true,
+            "terminal",
+            explicit_generation(true, true, true, false, 0, false),
+            true,
+        ),
+        (
+            true,
+            "terminal",
+            explicit_generation(true, false, false, false, 0, false),
+            true,
+        ),
+        (
+            true,
+            "terminal",
+            explicit_generation(true, false, true, true, 0, false),
+            true,
+        ),
+        (
+            true,
+            "terminal",
+            explicit_generation(true, false, true, false, 1, false),
+            true,
+        ),
+        (
+            true,
+            "terminal",
+            explicit_generation(true, false, true, false, 0, true),
+            true,
+        ),
+    ] {
+        let denied = linked_slot_lease(requested, state, generation, handed_off, || {
+            panic!("must not acquire a checkout lease")
+        });
+        assert_eq!(denied, Ok(None::<u8>));
+    }
+    let acquire = |outcome| linked_slot_lease(true, "terminal", settled, true, || outcome);
+    assert_eq!(acquire(Err("bad lease".into())), Err("bad lease".into()));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("owner.lease");
+    let reader = policy::Lease::acquire(&path, None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let id = reader.id().to_owned();
+    let take = || policy::Lease::acquire(&path, Some(&id), false, true, None);
+    let busy = linked_slot_lease(true, "terminal", settled, true, take).unwrap();
+    assert!(busy.is_none());
+    assert_eq!(
+        linked_observation(
+            busy.as_ref(),
+            |_| panic!("lease"),
+            |selected| {
+                assert!(!selected);
+                Ok(true)
+            }
+        ),
+        Ok(true)
+    );
+    drop(reader);
+    let held = linked_slot_lease(true, "terminal", settled, true, take).unwrap();
+    assert_eq!(
+        linked_observation(held.as_ref(), policy::Lease::stable, |_| Ok(false)),
+        Err("selected linked retention disappeared".into())
+    );
+    assert_eq!(
+        linked_observation(held.as_ref(), policy::Lease::stable, |selected| {
+            assert!(selected);
+            assert!(take()?.is_none());
+            Ok(true)
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        linked_observation(held.as_ref(), policy::Lease::stable, |_| Err(
+            "runner".into()
+        )),
+        Err("runner".into())
+    );
+    assert!(
+        linked_observation(held.as_ref(), policy::Lease::stable, |_| {
+            fs::rename(&path, path.with_extension("held")).unwrap();
+            fs::write(&path, b"replacement").unwrap();
+            Ok(true)
+        })
+        .is_err()
+    );
+    assert!(
+        linked_observation(held.as_ref(), policy::Lease::stable, |_| panic!("changed")).is_err()
+    );
+    assert_eq!(acquire(Ok(Some(9u8))), Ok(Some(9u8)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn linked_maintenance_reports_each_selected_slot_without_inheriting_primary_rights() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    for count in [0, 1, 256] {
+        let slots: Vec<_> = (0..count)
+            .map(|i| format!(".chrono-harness/state/{i}/check.json"))
+            .collect();
+        let mut record = json!({"root":"/primary","root_id":"1:2","common_id":"1:3",
+            "config_sha256":"a".repeat(64),"cleanup_sha256":"b".repeat(64),
+            "expire_collection_baselines":true,"expire_local_check_slots":[".chrono-harness/state/main/check.json"]});
+        if count != 0 {
+            record["expire_linked_check_slots"] = json!(slots);
+        }
+        let owner: policy::ScopeOwner = serde_json::from_value(record).unwrap();
+        let selection = owner.retention(true);
+        let mut expected = json!({"operation":"observe-maintenance"});
+        let mut receipt = json!({});
+        if count > 0 {
+            expected["expire_local_check_slots"] = json!(slots);
+            for slot in &slots {
+                receipt["local_check_slots"][slot] = json!({"status":"retained"});
+            }
+        }
+        let began = std::time::Instant::now();
+        let mut calls = 0;
+        for _ in 0..100 {
+            policy::linked_observation(
+                (count > 0).then_some(&1u8),
+                |_| Ok(()),
+                |eligible| {
+                    calls += 1;
+                    assert_eq!(eligible, count > 0);
+                    assert_eq!(selection.request(), expected);
+                    selection.validate(&receipt)?;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        }
+        let elapsed = began.elapsed();
+        assert_eq!(calls, 100);
+        writeln!(
+            std::io::stderr(),
+            "linked slots={count} calls={calls} elapsed={elapsed:?} request={} receipt={} bytes",
+            expected.to_string().len(),
+            receipt.to_string().len()
+        )
+        .unwrap();
+        let Some(last) = slots.last() else { continue };
+        let row = &mut receipt["local_check_slots"][last];
+        *row = Value::Null;
+        assert!(selection.validate(&receipt).is_err());
+        for status in ["released", "retained", "unoccupied"] {
+            receipt["local_check_slots"][last] = json!({"status":status});
+            selection.validate(&receipt).unwrap();
+        }
+        for status in [
+            "failed",
+            "not-established",
+            "",
+            "different-generation",
+            "missing-generation",
+            "unresolved-inputs",
+            "unknown",
+        ] {
+            receipt["local_check_slots"][last] = json!({"status":status});
+            assert!(selection.validate(&receipt).unwrap_err().contains(last));
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scope_input_limits_and_pins_reject_before_decode() {
     assert_eq!(
         policy::bounded_input(false, 8, |_| panic!("non-file")).unwrap_err(),

@@ -90,6 +90,24 @@ pub fn scope_owner<F:FnOnce()->Result<(),String>>(physical:bool, unique:bool, va
     validate()
 }
 
+pub struct Retention<'a> {
+    pub slots: &'a [String],
+    pub baselines: bool,
+    pub linked: bool,
+}
+
+pub fn retention_target<'a>(local:&'a [String], linked:&'a [String], baselines:bool, companion:bool)
+    -> (target:Retention<'a>)
+    ensures target.linked == companion, target.baselines == (!companion && baselines),
+        target.slots == if companion { linked } else { local },
+{
+    Retention {
+        slots: if companion { linked } else { local },
+        baselines: !companion && baselines,
+        linked: companion,
+    }
+}
+
 pub fn requested_retention<T>(slots:T, count:usize, baselines:bool) -> (fields:(Option<T>,Option<bool>))
     ensures fields.0 == (if count > 0 { Some(slots) } else { None }) && fields.1 == if baselines { Some(true) } else { None },
 {
@@ -103,6 +121,17 @@ pub fn slot_result(status:Option<&str>) -> (complete:bool)
     },
 {
     match status { None => false, Some(s) => s != "" && s != "not-established" && s != "failed" }
+}
+
+pub fn selected_slot_result(linked:bool, status:Option<&str>) -> (complete:bool)
+    ensures complete == match status {
+        None => false,
+        Some(s) => if linked { s@ == "released"@ || s@ == "retained"@ || s@ == "unoccupied"@ }
+            else { s@ != ""@ && s@ != "not-established"@ && s@ != "failed"@ },
+    },
+{
+    if !linked { return slot_result(status); }
+    match status { None => false, Some(s) => s == "released" || s == "retained" || s == "unoccupied" }
 }
 
 pub fn baseline_result(requested:bool, failed:Option<u64>, removed:Option<u64>, retained:Option<u64>)
@@ -487,6 +516,8 @@ mod native {
         #[serde(default)]
         expire_local_check_slots: Vec<String>,
         #[serde(default)]
+        pub(crate) expire_linked_check_slots: Vec<String>,
+        #[serde(default)]
         expire_collection_baselines: bool,
     }
     #[derive(Deserialize)]
@@ -562,7 +593,7 @@ mod native {
             },
         )
     }
-    // verus-boundary f21a87f70a56f487ff19d3ddb5dfbda54685afe5e86f738c846a0ba7e412acd7 Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
+    // verus-boundary b80a8b6e09e283045ff05a69113fc991dbaaf1c4fea16255c92bc22dac921ae4 Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
     pub(crate) fn read(path: &Path, pin: Option<&str>) -> Result<(Scope, String), String> {
         let dir = directory(path.parent().ok_or("missing scope parent")?)?;
         let data = bytes(
@@ -602,11 +633,9 @@ mod native {
                         Ok::<_, String>(addresses)
                     },
                 )?;
-                replay_entries(
-                    BTreeSet::new(),
-                    owner.expire_local_check_slots.len(),
-                    |mut slots, j| {
-                        let path = &owner.expire_local_check_slots[j];
+                let validate = |selected: &[String]| {
+                    replay_entries(BTreeSet::new(), selected.len(), |mut slots, j| {
+                        let path = &selected[j];
                         owner_slot(
                             relative_path(path),
                             path.starts_with(".chrono-harness/state/"),
@@ -614,9 +643,11 @@ mod native {
                             slots.insert(path),
                         )?;
                         Ok::<_, String>(slots)
-                    },
-                )?;
-                Ok(())
+                    })?;
+                    Ok::<_, String>(())
+                };
+                validate(&owner.expire_local_check_slots)?;
+                validate(&owner.expire_linked_check_slots)
             })?;
             Ok::<_, String>(names)
         })?;
@@ -624,14 +655,23 @@ mod native {
     }
 
     impl Owner {
-        // verus-boundary 2409b8a6a97078a4886edff0e191fa1aa903a8971270f05159d1e3e8eed78d19 Serialize requested_retention into the owner request.
-        pub(crate) fn request(&self) -> Value {
-            let mut request = json!({"operation":"observe-maintenance"});
-            let (slots, baselines) = requested_retention(
+        // verus-boundary 83a710133388f3873a74b43450e6c15ba4875350d31234312e13ee6e8dd53825 Bind the two independently decoded lists and primary baseline flag to retention_target.
+        pub fn retention(&self, linked: bool) -> Retention<'_> {
+            retention_target(
                 &self.expire_local_check_slots,
-                self.expire_local_check_slots.len(),
+                &self.expire_linked_check_slots,
                 self.expire_collection_baselines,
-            );
+                linked,
+            )
+        }
+    }
+
+    impl Retention<'_> {
+        // verus-boundary 3e66764eb1b2f04fbc3128fdac624e7a80829f2cbfc88a3e78608c4b5970c738 Serialize requested_retention into the owner request.
+        pub fn request(&self) -> Value {
+            let mut request = json!({"operation":"observe-maintenance"});
+            let (slots, baselines) =
+                requested_retention(self.slots, self.slots.len(), self.baselines);
             if let Some(slots) = slots {
                 request["expire_local_check_slots"] = json!(slots);
             }
@@ -640,18 +680,21 @@ mod native {
             }
             request
         }
-        // verus-boundary c827c07cb28cdbdc36a1d83b50d1e0e5736c390a14bcc136f99eddeee1ef58ce Read local slot and baseline JSON for replay_entries, slot_result and baseline_result.
-        pub(crate) fn validate(&self, result: &Value) -> Result<(), String> {
-            replay_entries((), self.expire_local_check_slots.len(), |(), i| {
-                let slot = &self.expire_local_check_slots[i];
-                if !slot_result(result["local_check_slots"][slot]["status"].as_str()) {
+        // verus-boundary bbff5e37ed99369f917cf3a2e1c716cb1d4fb0ba294e9e24560282074f26e6dc Read local slot and baseline JSON for replay_entries, slot_result and baseline_result.
+        pub fn validate(&self, result: &Value) -> Result<(), String> {
+            replay_entries((), self.slots.len(), |(), i| {
+                let slot = &self.slots[i];
+                if !selected_slot_result(
+                    self.linked,
+                    result["local_check_slots"][slot]["status"].as_str(),
+                ) {
                     return Err(format!("local check slot incomplete: {slot}"));
                 }
                 Ok(())
             })?;
             let summary = &result["collection_baselines"];
             if !baseline_result(
-                self.expire_collection_baselines,
+                self.baselines,
                 summary["failed"].as_u64(),
                 summary["removed"].as_u64(),
                 summary["retained"].as_u64(),
@@ -1140,7 +1183,7 @@ mod native {
     }
 
     #[cfg(feature = "producer-birth-test")]
-    // verus-boundary e985906953d76335b84cd5cb1c9d8022aa5267b8a69536eee78f9595e10f8736 Native test callback for the production reader, owner retention and execute path.
+    // verus-boundary 3ccbd59c67200b5e142da01c54eb7e45c5bab075fd7720177d1ec2c5de5bb304 Native test callback for the production reader, owner retention and execute path.
     pub fn exercise_scope(
         path: &Path,
         pin: Option<&str>,
@@ -1149,8 +1192,9 @@ mod native {
     ) -> Result<Value, String> {
         let (scope, _) = read(path, pin)?;
         execute(entry, &scope, |owner, _, _| {
-            let result = run(&owner.root, owner.request())?;
-            owner.validate(&result["output_retention"])?;
+            let primary = owner.retention(false);
+            let result = run(&owner.root, primary.request())?;
+            primary.validate(&result["output_retention"])?;
             Ok(result)
         })
     }

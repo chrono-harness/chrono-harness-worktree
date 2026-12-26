@@ -895,6 +895,42 @@ pub fn linked_access<F: FnOnce() -> Result<&'static str,String>>(unprotected: bo
     Ok(Some(probe()?))
 }
 
+/// An ordinary observation never grants access to a checkout's report slots.
+pub fn linked_slot_lease<L,A>(selected:bool, status:&str, generation:bool, handoff:bool, acquire:A)
+    -> (out:Result<Option<L>,String>)
+    where A:FnOnce()->Result<Option<L>,String>,
+    requires acquire.requires(()),
+    ensures if selected && status@ == "terminal"@ && generation && handoff {
+        acquire.ensures((),out)
+    } else { out == Ok(None) },
+{
+    if selected && status == "terminal" && generation && handoff { acquire() }
+    else { Ok(None) }
+}
+
+/// Keep the same lease through the observation and receipt. A busy checkout
+/// still receives its ordinary sweep, without the linked slot request.
+pub fn linked_observation<L,V,F>(lease:Option<&L>, stable:V, sweep:F)
+    -> (out:Result<bool,String>)
+    where V:Fn(&L)->Result<(),String>, F:FnOnce(bool)->Result<bool,String>,
+    requires forall|l:&L| stable.requires((l,)), forall|selected:bool| sweep.requires((selected,)),
+    ensures match lease {
+        None => sweep.ensures((false,),out),
+        Some(l) => (out.is_err() && stable.ensures((l,),Err(out->Err_0))) ||
+            (stable.ensures((l,),Ok(())) && (
+                (out != Ok(false) && sweep.ensures((true,),out)) ||
+                (out.is_err() && out->Err_0@ == "selected linked retention disappeared"@
+                    && sweep.ensures((true,),Ok(false))))),
+    },
+{
+    let Some(guard) = lease else { return sweep(false); };
+    stable(guard)?;
+    let observed = sweep(true)?;
+    if !observed { return Err("selected linked retention disappeared".to_string()); }
+    stable(guard)?;
+    Ok(true)
+}
+
 pub fn linked_sweep<S,A,L,R>(state: S, captures: A, logs: L, retention: R)
     -> (out: (S,Result<bool,String>))
     where A:FnOnce(S) -> S, L:FnOnce(S) -> S, R:FnOnce(S) -> (S,Result<bool,String>),
@@ -1144,34 +1180,38 @@ fn round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0d97d3ccdf78981306e0b7031774622503942addeea385ea36500a96528578bf Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
+// verus-boundary dfc2909bfae9185b86b296c1b690c6dab8999b8bcbceb00fea9f0461a7562126 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
 fn linked_retention_status(
     r: &mut Runner,
     token: &str,
     inputs: &PolicyInputs,
     path: &Path,
+    selected: bool,
+    slot_lease: &mut Option<Lease>,
 ) -> Result<&'static str, String> {
     let exists = |relative| {
         no_symlink_parents(path, relative).and_then(|p| p.try_exists().map_err(|e| e.to_string()))
     };
+    let mut adopted = false;
     let probe = linked_probe(
         fs::symlink_metadata(path)
             .map(|_| ())
             .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
         || {
             let policy = no_symlink_parents(path, crate::retention::POLICY_PATH)?;
-            crate::verified_lifecycle::removal_policy(
+            adopted = crate::verified_lifecycle::removal_policy(
                 fs::symlink_metadata(policy)
                     .map(|_| ())
                     .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
-            )
+            )?;
+            Ok(adopted)
         },
         || exists(crate::check_inputs::local_pair::WORKSPACES),
     )?;
     if let Some(status) = probe {
         return Ok(status);
     }
-    let owner = Manager::open_metadata(
+    let mut owner = Manager::open_metadata(
         r,
         &inputs.policy.coordinator_root,
         &inputs.config_path,
@@ -1188,9 +1228,41 @@ fn linked_retention_status(
     };
     let head = r.oid(path, "HEAD")?;
     let entry = &owner.ledger.entries[index];
+    let generation = selected
+        && adopted
+        && entry.terminal.as_ref().is_some_and(|terminal| {
+            explicit_generation(
+                entry.path == path,
+                entry.cache_only,
+                terminal.head == head,
+                terminal.artifacts_only,
+                entry.uses.len(),
+                entry.report_handoff_pending(),
+            )
+        });
+    let lease = linked_slot_lease(
+        selected && adopted,
+        &entry.status,
+        generation,
+        generation && entry.terminal_handoff()?.is_some(),
+        || owner.lease(entry, true),
+    )?;
+    if let Some(guard) = &lease {
+        guard.stable()?;
+        owner.adopt_cleanup_policy(r, true)?;
+        owner.stable(r)?;
+    }
+    let entry = &owner.ledger.entries[index];
+    let mut check = |lock: Option<&str>| {
+        if lease.is_some() {
+            owner.check_entry(r, entry, &head, lock)
+        } else {
+            owner.check_attachment(r, entry, &head, lock)
+        }
+    };
     let attempt = entry.attempts.last();
     retry_attachment(
-        owner.check_attachment(r, entry, &head, None),
+        check(None),
         entry.terminal.as_ref().filter(|t| t.head == head),
         attempt,
         attempt.and_then(|a| a.receipt.as_ref()),
@@ -1219,8 +1291,12 @@ fn linked_retention_status(
                 terminal_matches,
             ))
         },
-        |attempt| owner.check_attachment(r, entry, &head, Some(&attempt.token)),
+        |attempt| check(Some(&attempt.token)),
     )?;
+    if lease.is_some() {
+        owner.pinned_retention(r, entry.terminal.as_ref().ok_or("missing terminal")?)?;
+    }
+    *slot_lease = lease;
     Ok("ready")
 }
 
@@ -1295,11 +1371,11 @@ fn maintain_logs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 33d9607e93189a461bf44b9dc83a28f87be151edcdf83db2c571d83d76883142 Bind physical_retention and removal_policy to lstat and the streaming retention session.
+// verus-boundary 7b3ee54199a8e56b5a604f15bb396c4bad9ec1b034c398f681c43dd05e383322 Bind physical_retention and removal_policy to lstat and the streaming retention session.
 fn maintain_retention_inventory(
     root: &Path,
     inventory: &mut inventory::Report,
-    owner: Option<&scope::Owner>,
+    selection: Option<&scope::Retention<'_>>,
 ) -> Result<Option<Value>, String> {
     let present = physical_retention(
         fs::symlink_metadata(root)
@@ -1323,8 +1399,8 @@ fn maintain_retention_inventory(
         );
         return Ok(None);
     }
-    let request = owner
-        .map(scope::Owner::request)
+    let request = selection
+        .map(scope::Retention::request)
         .unwrap_or_else(|| value!({"operation":"observe-maintenance"}));
     let result = crate::retention_session::Session::open(&root)?
         .observe_maintenance(request, |row| inventory.retention(&root, row))?;
@@ -1766,7 +1842,7 @@ impl History {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b9e12f1a5bf342cc0a11579d6d1f3f9544b98adc9ccef5ebaebeb1e48f2ba1f6 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
+// verus-boundary 45399a812ac1f49bd1de6649140fb9e4853f7b63f8f677c9d0db78c4a6164063 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -2009,12 +2085,13 @@ fn run_round(
     );
     history.recheck(r, root);
     let namespace_complete = namespace_complete && history.issues.is_empty();
+    let primary = owner.map(|owner| owner.retention(false));
     let (_, retention) = maintenance_retention_phase(
         (&mut inventory, &mut failures),
         namespace_complete,
         unprotected.len(),
         |(inventory, failures)| {
-            let result = maintain_retention_inventory(root, inventory, owner);
+            let result = maintain_retention_inventory(root, inventory, primary.as_ref());
             ((inventory, failures), result)
         },
         |state, result| (state, value!(result)),
@@ -2040,8 +2117,8 @@ fn run_round(
         },
     );
     report["output_retention"] = retention;
-    if let Some(owner) = owner {
-        if let Err(error) = owner.validate(&report["output_retention"]) {
+    if let Some(selection) = primary {
+        if let Err(error) = selection.validate(&report["output_retention"]) {
             inventory.error("retention", &error);
             failures.push(error);
         }
@@ -2077,6 +2154,9 @@ fn run_round(
         &mut runtime_logs,
     );
     let count = linked_retention_roots.len();
+    let linked = owner
+        .map(|owner| owner.retention(true))
+        .filter(|s| !s.slots.is_empty());
     let _ = inventory::inventory_pass(
         (
             linked_retention_roots.into_iter(),
@@ -2090,8 +2170,9 @@ fn run_round(
         count,
         |(mut iter, r, inventory, failures, captures, runtime_logs, linked_retention), _| {
             let path = iter.next().expect("fixed linked roots");
+            let mut slot_lease = None;
             let access = linked_access(unprotected.contains(&path), || {
-                linked_retention_status(r, token, inputs, &path)
+                linked_retention_status(r, token, inputs, &path, linked.is_some(), &mut slot_lease)
             });
             if let Ok(None) = access {
                 inventory.retention(
@@ -2129,8 +2210,16 @@ fn run_round(
                             (r, inventory, failures)
                         },
                         |(r, inventory, failures)| {
-                            let result = maintain_retention_inventory(&path, inventory, None)
-                                .map(|v| v.is_some());
+                            let result =
+                                linked_observation(slot_lease.as_ref(), Lease::stable, |allowed| {
+                                    let selection = linked.as_ref().filter(|_| allowed);
+                                    let result =
+                                        maintain_retention_inventory(&path, inventory, selection)?;
+                                    if let (Some(selected), Some(receipt)) = (selection, &result) {
+                                        selected.validate(receipt)?;
+                                    }
+                                    Ok(result.is_some())
+                                });
                             ((r, inventory, failures), result)
                         },
                     );

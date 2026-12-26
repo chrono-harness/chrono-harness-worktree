@@ -150,7 +150,9 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 目录须为绝对物理路径。两个身份分别取主目录和实体 `.git` 的十进制设备号与 inode，两个小写十六进制摘要取自 `.chrono-harness/` 下对应文件的原始字节。仅登记已独立信任的安装，包括 Git 元数据、程序、环境和策略。发现的路径和摘要不能授权。主检出必须位于范围内，或明确列为入口自身。范围应包含关联树所在位置。盘点只读目录和 Git 指针，不跟随软链接，不运行发现的程序。外部客户端无需接入，未知内容保留。
 
-整轮只取一次机器锁，每个受托仓至多运行一次，沿用自己的协调者、目标租约、交接条件、空闲时钟和保留窗口。范围不能递归调用其他范围。采用兼容的原件所有者后，可在主检出的登记项分别选用 `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` 和 `"expire_collection_baselines":true`。关联树和未选的安装仍用原请求。选中的结果缺失时标记不完整。
+整轮只取一次机器锁，每个受托仓至多运行一次，沿用自己的协调者、目标租约、交接条件、空闲时钟和保留窗口。范围不能递归调用其他范围。采用兼容的原件所有者后，可在主检出的登记项分别选用 `"expire_local_check_slots":[".chrono-harness/state/collection/check.json"]` 和 `"expire_collection_baselines":true`。这两项仅适用于主检出。选中的结果缺失时标记不完整。
+
+如需处理已登记关联树中的本地检查报告，在同一所有者项增加 `"expire_linked_check_slots":[".chrono-harness/state/collection/check.json"]`。省略时沿用普通维护。只有终态已完整交接、策略和挂接均通过核验、没有待处理的使用记录且已取得独占租约的树才能提交这些槽位。Runner 核对期限、发布代次、输入和读者。失败报告保留到独立交接完成。在 `complete_inventory` 对应来源的 `local_check_slots` 中逐项核对 `released`、`retained` 或 `unoccupied`。结果缺失或无法识别时，该来源报告失败。释放槽位后，仍由普通维护判断检出是否可回收。
 
 当前 Git 关联越界会阻止该所有者执行。默认情况下，只有历史登记越界时，维护保留记录，不探测越界地址，并在 `worktree_status.namespace_issues` 中标明空登记 `empty`、未决 `pending` 或未知 `unknown`。空登记无法证明物理目录已消失。独立生产者仍可在 `producer_drains` 发布回执。整轮标记不完整，依赖缺失观察的保留清理推迟。
 
