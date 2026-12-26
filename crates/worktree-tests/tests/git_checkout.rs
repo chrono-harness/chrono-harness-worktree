@@ -14367,7 +14367,11 @@ fn idle_cache_receipt_is_bound_even_when_the_attempt_did_not_finish() {
     use policy::{CleanupStage, active_cache, observed_cleanup_result, record_cache_receipt};
     for status in ["terminal", "retained", "active"] {
         let outcome = observed_cleanup_result(
-            active_cache(status, true), status, None, Some("failed"), Some("preserved"),
+            active_cache(status, true),
+            status,
+            None,
+            Some("failed"),
+            Some("preserved"),
         );
         assert!(matches!(outcome.stage, CleanupStage::Failed));
         assert!(!outcome.cleaned);
@@ -14387,9 +14391,14 @@ fn idle_cache_receipt_is_bound_even_when_the_attempt_did_not_finish() {
 #[test]
 fn idle_cache_retry_needs_a_bound_current_failure() {
     let mut binding = policy::CacheHistoryBinding {
-        receipt_matches: true, result_checkout_matches: true, result_generation_matches: true,
-        result_intent_matches: true, intent_checkout_matches: true, intent_attachment_matches: true,
-        intent_generation_matches: true, owner_matches: true,
+        receipt_matches: true,
+        result_checkout_matches: true,
+        result_generation_matches: true,
+        result_intent_matches: true,
+        intent_checkout_matches: true,
+        intent_attachment_matches: true,
+        intent_generation_matches: true,
+        owner_matches: true,
     };
     let check = |b: &policy::CacheHistoryBinding| {
         policy::custody_retry(b, "failed", true, 3, 3, true, true, true)
@@ -14405,7 +14414,9 @@ fn idle_cache_retry_needs_a_bound_current_failure() {
         ("failed", true, 3, true, false, true),
         ("failed", true, 3, true, true, false),
     ] {
-        assert!(!policy::custody_retry(&binding, status, pending, 3, generation, path, head, saved));
+        assert!(!policy::custody_retry(
+            &binding, status, pending, 3, generation, path, head, saved
+        ));
     }
     binding.result_intent_matches = false;
     assert!(!check(&binding));
@@ -14421,7 +14432,9 @@ fn idle_cache_retry_needs_a_bound_current_failure() {
 #[test]
 fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
     use serde_json::json;
-    let Some(root) = retention_child("idle_cache_retry_needs_a_fresh_original_in_every_remaining_root") else {
+    let Some(root) =
+        retention_child("idle_cache_retry_needs_a_fresh_original_in_every_remaining_root")
+    else {
         return;
     };
     let names = ["other/", "result/"].map(String::from);
@@ -14436,7 +14449,10 @@ fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
     assert_eq!(probe(), Ok(false));
     fs::create_dir(root.join(".chrono-harness")).unwrap();
     fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
-    assert_eq!(policy::held_cache_roots(&root, &names, &effects[..1]), Ok(false));
+    assert_eq!(
+        policy::held_cache_roots(&root, &names, &effects[..1]),
+        Ok(false)
+    );
     let mut damaged = effects.clone();
     damaged[0]["status"] = json!("failed-partial-effects-possible");
     assert_eq!(policy::held_cache_roots(&root, &names, &damaged), Ok(false));
@@ -14447,7 +14463,11 @@ fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
         if let Some(reply) = response {
             frames.push(json!([{"operation":"inventory","fact":{"action":"enrolled","path":"result/item"}},reply]));
         }
-        fs::write(root.join("exchanges.json"), serde_json::to_vec(&frames).unwrap()).unwrap();
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&frames).unwrap(),
+        )
+        .unwrap();
     };
     let done = root.join("exchanges-complete");
     let joined = || {
@@ -14472,11 +14492,16 @@ fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
     reversed_names.reverse();
     reversed_effects.reverse();
     exchange(Some(json!({"Ok":true})));
-    assert_eq!(policy::held_cache_roots(&root, &reversed_names, &reversed_effects), Ok(false));
+    assert_eq!(
+        policy::held_cache_roots(&root, &reversed_names, &reversed_effects),
+        Ok(false)
+    );
     joined();
     exchange(Some(json!({"Err":"inventory unavailable"})));
-    assert_eq!(policy::held_cache_roots(&root, &reversed_names, &reversed_effects),
-        Err("inventory unavailable".into()));
+    assert_eq!(
+        policy::held_cache_roots(&root, &reversed_names, &reversed_effects),
+        Err("inventory unavailable".into())
+    );
     joined();
     fs::remove_dir_all(root.join("other")).unwrap();
     exchange(None);

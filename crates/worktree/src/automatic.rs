@@ -5840,7 +5840,7 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary 62264bc1854bc6c20eadaaedfc27071156aaa25084acf5d13530f63219e0017e Replay entries with select_drain, drain_target, idle_probe, custody_retry, drain_action, matching_effect, observed_cleanup_result and record_cache_receipt on leased native records.
+    // verus-boundary dacc487bcfce0695e25285af49e34c6bee2aa98158484b313fc2f91198221219 Replay entries with select_drain, drain_target, idle_probe, custody_retry, drain_action, matching_effect, observed_cleanup_result and record_cache_receipt on leased native records.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -6101,9 +6101,10 @@ impl Manager {
                 }));
                     return Ok::<_, String>((manager, r, report, failures));
                 }
-                if let Some(lease) = _lease.as_ref().filter(|_| {
-                    maintenance && idle && age && observation == Ok(false)
-                }) {
+                if let Some(lease) = _lease
+                    .as_ref()
+                    .filter(|_| maintenance && idle && age && observation == Ok(false))
+                {
                     match manager.held_cache_retry(r, i, lease) {
                         Ok(Some(previous)) => {
                             // Only the existing enrollment consumes this historical failure.
@@ -6118,7 +6119,10 @@ impl Manager {
                         Err(error) => {
                             // This optional observation can only defer work. Keep its failure
                             // and run the ordinary guarded path for independent effects.
-                            failures.push(format!("{}: cache retry observation: {error}", e.path.display()));
+                            failures.push(format!(
+                                "{}: cache retry observation: {error}",
+                                e.path.display()
+                            ));
                         }
                     }
                 }
@@ -6204,7 +6208,9 @@ impl Manager {
                         let entry = &mut manager.ledger.entries[i];
                         if let Some(a) = entry.cache_attempts.last_mut().filter(|a| {
                             crate::verified_lifecycle::record_cache_receipt(
-                                cache_outcome, cleaned, a.path == path,
+                                cache_outcome,
+                                cleaned,
+                                a.path == path,
                                 result["cache_generation"] == a.generation,
                                 result["cache_intent"] == value!(a.intent),
                             )
@@ -6221,7 +6227,9 @@ impl Manager {
                                         .as_secs(),
                                 );
                                 entry.ownership.as_mut().unwrap().cache_pending = false;
-                                entry.enrollment.as_object_mut()
+                                entry
+                                    .enrollment
+                                    .as_object_mut()
                                     .ok_or("enrollment object")?
                                     .remove("cache_release");
                             }

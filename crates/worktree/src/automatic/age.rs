@@ -885,13 +885,16 @@ fn verify_source(
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 33d283f4428566e1beacc5bd64a388150bbbcbda674a3032b93f757ff5ca4c32 Supply no_age_effect with physical root observations, the previous preserved effect and one exact inventory fact per remaining root.
 pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Result<bool, String> {
-    if effects.len() != names.len() || !crate::verified_lifecycle::all_recovery_rows(names.len(), |i| {
-        effects[i]["path"] == names[i] && match effects[i]["status"].as_str() {
-            Some("already-absent" | "verified-absent") => true,
-            Some("preserved") => effects[i]["error"].is_string(),
-            _ => false,
-        }
-    }) {
+    if effects.len() != names.len()
+        || !crate::verified_lifecycle::all_recovery_rows(names.len(), |i| {
+            effects[i]["path"] == names[i]
+                && match effects[i]["status"].as_str() {
+                    Some("already-absent" | "verified-absent") => true,
+                    Some("preserved") => effects[i]["error"].is_string(),
+                    _ => false,
+                }
+        })
+    {
         return Ok(false);
     }
     let Some(inventory) = crate::retention::Inventory::adopted(root)? else {
@@ -909,8 +912,11 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
         if effects[i]["status"] != "preserved" {
             return Ok(None);
         }
-        let first = fs::read_dir(&path).map_err(|e| e.to_string())?
-            .next().transpose().map_err(|e| e.to_string())?;
+        let first = fs::read_dir(&path)
+            .map_err(|e| e.to_string())?
+            .next()
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let Some(member) = first else { return Ok(None) };
         if !member.file_type().map_err(|e| e.to_string())?.is_file() {
             return Ok(None);
@@ -918,7 +924,9 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
         let Some(file) = member.file_name().to_str().map(str::to_owned) else {
             return Ok(None);
         };
-        Ok(inventory.enrolled(&format!("{name}{file}"))?.then_some(true))
+        Ok(inventory
+            .enrolled(&format!("{name}{file}"))?
+            .then_some(true))
     })
 }
 
@@ -1110,7 +1118,7 @@ impl Manager {
     }
 
     /// Retry eligibility is distinct from successful cleanup. Never settle this generation.
-    // verus-boundary 7e96522314b07c8505e86e1ade7b9b97349aa3c0ada5f5a27e3972b0cb60421b Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
+    // verus-boundary 585f35ba148a2e15e13349daa680b60e3bb8f005cf1dbac48be8f2c074585c7f Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
     pub(super) fn held_cache_retry(
         &mut self,
         r: &mut Runner,
@@ -1120,9 +1128,16 @@ impl Manager {
         let e = &self.ledger.entries[i];
         let (Some(owner), Some(attempt), Some(progress)) =
             (&e.ownership, e.cache_attempts.last(), &e.cleanup)
-        else { return Ok(None) };
-        if !owner.cache_pending || attempt.receipt.is_none() || attempt.completed_at.is_some()
-            || !matches!(progress.stage, crate::verified_lifecycle::CleanupStage::Failed)
+        else {
+            return Ok(None);
+        };
+        if !owner.cache_pending
+            || attempt.receipt.is_none()
+            || attempt.completed_at.is_some()
+            || !matches!(
+                progress.stage,
+                crate::verified_lifecycle::CleanupStage::Failed
+            )
             || attempt.generation != owner.generation
             || progress.report_path.as_ref() != Some(&attempt.path)
         {
@@ -1133,33 +1148,52 @@ impl Manager {
         let saved = &prior["source_preservation"];
         let head = r.oid(&e.path, "HEAD")?;
         let candidate = crate::verified_lifecycle::custody_retry(
-            &binding, prior["status"].as_str().unwrap_or(""), owner.cache_pending,
-            attempt.generation, owner.generation,
+            &binding,
+            prior["status"].as_str().unwrap_or(""),
+            owner.cache_pending,
+            attempt.generation,
+            owner.generation,
             prior["report_path"] == attempt.path,
             prior["head"] == head && saved["original_head"] == head,
             prior["cache_release"]["expired_source_preserved"] == true
                 && prior["worktree_removal"] == "preserved",
         );
-        let held = confirm_settled(candidate, (&mut *self, r), |(manager, r)| {
-            let e = &manager.ledger.entries[i];
-            let names: Vec<_> = manager.inputs.policy.artifacts.iter()
-                .filter(|a| select_artifact(&a.disposition, true, false))
-                .map(|a| a.path.clone()).collect();
-            let effects = prior["artifact_disposals"].as_array().ok_or("cache effects missing")?;
-            let held = held_cache_roots(&e.path, &names, effects)?;
-            if held {
-                let (regs, _) = start::registrations(r, &e.path, &head, &r.config.host_config.clone())?;
-                artifact_disposal::registered(&names, &[manager.inputs.registrations.config(), regs.config()])?;
-                artifact_disposal::paths(r, &e.path, &head, &names)?;
-                manager.verify_age_refs(r, saved)?;
-                verify_source(r, &e.path, regs.config(), saved)?;
-            }
-            Ok(((manager, r), held))
-        }, |(manager, r)| {
-            manager.reconcile_birth(r, i, lease)?;
-            manager.check_entry(r, &manager.ledger.entries[i], &head, None)?;
-            lease.stable()
-        })?;
+        let held = confirm_settled(
+            candidate,
+            (&mut *self, r),
+            |(manager, r)| {
+                let e = &manager.ledger.entries[i];
+                let names: Vec<_> = manager
+                    .inputs
+                    .policy
+                    .artifacts
+                    .iter()
+                    .filter(|a| select_artifact(&a.disposition, true, false))
+                    .map(|a| a.path.clone())
+                    .collect();
+                let effects = prior["artifact_disposals"]
+                    .as_array()
+                    .ok_or("cache effects missing")?;
+                let held = held_cache_roots(&e.path, &names, effects)?;
+                if held {
+                    let (regs, _) =
+                        start::registrations(r, &e.path, &head, &r.config.host_config.clone())?;
+                    artifact_disposal::registered(
+                        &names,
+                        &[manager.inputs.registrations.config(), regs.config()],
+                    )?;
+                    artifact_disposal::paths(r, &e.path, &head, &names)?;
+                    manager.verify_age_refs(r, saved)?;
+                    verify_source(r, &e.path, regs.config(), saved)?;
+                }
+                Ok(((manager, r), held))
+            },
+            |(manager, r)| {
+                manager.reconcile_birth(r, i, lease)?;
+                manager.check_entry(r, &manager.ledger.entries[i], &head, None)?;
+                lease.stable()
+            },
+        )?;
         Ok(if held { previous } else { None })
     }
 
