@@ -402,12 +402,18 @@ pub use crate::automatic::service::{
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::inventory::append_action_index;
 #[cfg(verus_keep_ghost)]
+pub use automatic_verification::inventory::companion_gaps;
+#[cfg(verus_keep_ghost)]
 pub use automatic_verification::migration::{
     adopted_policy_binding_error, checkout_migration_ready, policy_migration_decision,
     policy_state_conflict, policy_state_present, store_current_policy,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::scope::{authorized_owner, history_address, owner_completed};
+#[cfg(verus_keep_ghost)]
+pub use automatic_verification::scope::{
+    companion_mode, managed_owner, managed_scope, stable_companion, unowned_attachment,
+};
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::service::{
     history_generation, history_record, maintenance_exclusions, maintenance_has_events,

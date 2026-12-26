@@ -168,7 +168,15 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 受管 `host-maintenance-install` 末尾可追加相同的 `--scope /绝对路径/scope.json`。7200 秒定时服务用 `--scope-sha256` 固定范围文件，字节变化拒绝调度。原范围可原样重装。变更或取消先显式卸载。回退时用当前版本卸载，再按单仓方式安装旧版本。
 
-在入口 `report_path` 读取 `maintenance_scope`，核对 `complete`、`errors`、`members` 和相对各主检出的 `owners[].receipt`。原件关联完整清单和实际动作。重叠范围只遍历一次，每个显式目录独立列行。按路径统计 512 字节分配块，同一文件的多个硬链接分别计数，共享块可能重复。读错或身份变化标为不完整。`remaining` 为调度后再次测量，非原子，物理释放未知。部分失败返回 2。保留原回执、未知附件、活跃租约和未交接工作，修复失败输入后由后续轮次接续。
+在入口 `report_path` 读取 `maintenance_scope`，核对 `complete`、`errors`、`members` 和相对各主检出的 `owners[].receipt`。原件关联完整清单和实际动作。重叠范围只遍历一次，每个显式目录独立列行。按路径统计 512 字节分配块，同一文件的多个硬链接分别计数，共享块可能重复。读错或身份变化标为不完整。`remaining` 为调度后再次测量，非原子，物理释放未知。严格模式在覆盖不全时返回 2。保留原回执、未知附件、活跃租约和未交接工作，修复失败输入后由后续轮次接续。
+
+### 与其他客户端的关联检出只读共存
+
+例行维护可在操作者的范围文件中，与 `roots` 和 `owners` 同级写入 `"read_only_companions": true`，再按上文卸载和重装。默认值为 false。此选项仅在 `--scope-sha256` 匹配时生效，已安装的服务会传入摘要。手动严格审计用同一文件执行 `maintain --host-root PRIMARY --scope /绝对路径/scope.json`，省略摘要。两种方式都会对受管对象执行原有维护。摘要只固定文件字节，无法证明触发来源。
+
+若所有缺口均来自核实无登记的 Git 工作树，已启用共存且摘要匹配的轮次可以退出 0，报告 `maintenance_scope.managed_success=true` 和 `complete=false`。在 `owners[].inventory.read_only_companions` 核对地址，在 `remaining.errors` 查看末次扫描的变动。相关所有者仍为 `complete=false`，已发布清单仍为 `incomplete`，枚举和测量完整性均为 false，原件保留 `unknown-declarations`。这些外部检出仅接受观察，不自动纳管、不运行其程序、不采用其清理政策、不回收其中内容。
+
+检出与 Git 元数据必须在范围内双向匹配，目录、Git 指针文件和元数据身份保持一致。空登记、登记损坏、其他声明缺失、测量失败、挂接变化或所有者失败均不能按共存放行。核实原件后再接续。回退时先卸载，移除该字段，再安装旧版本。
 
 ## 同一台机器如何排队清理
 

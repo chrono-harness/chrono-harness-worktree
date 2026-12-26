@@ -409,6 +409,7 @@
         "对生产者已登记的整目录分配及本地采集工作区，取得独占并核实身份、原件与消费者后，内部最后写入满 21600 秒且保留期结束才自动回收。目录内改写重置空闲期，未知归属、跨卷、嵌套检出或活动读者保留。",
         "事件等待整机或协调者租约期间不出队。嵌套清理拒绝再入，最后一个持有者退出即释放。普通业务、通知和只读预览无需取得整机锁。",
         "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
+        "默认模式和未固定摘要的范围审计要求覆盖完整。仅在范围顶层 read_only_companions 为 true 且摘要匹配时，若所有受托仓执行成功、子工作已收齐，唯一缺口为范围内核实无登记的实际 Git 挂接，则报告 managed_success 并允许退出 0。保留地址、未知声明、清单不完整和 complete=false，不导入、不运行发现的代码、不回收其内容。其他声明缺失、实际挂接存在空登记或登记损坏、身份变化、越界、测量失败、所有者失败和发布失败仍使本轮失败。",
         "每个通过核验的协调者在首次统一维护时执行本地 Git 的 loose-objects 和 incremental-repack。上次返回零的调用开始满 24 小时后才能再次执行。重启和关联工作树共用持久时间记录。观察到 Git 维护锁时推迟，失败保留原错和原时间，其他仓库继续。压缩不得清除恢复引用、reflog 或工作树。",
         "操作结束前实际加入自有任务。wake 失败保留唤醒原错、待办及业务原退出；重复提示不会导致无限重试。",
         "每个所有者可在 historical_absences 中填写精确的规范绝对路径 path 和账本原始字节的 SHA-256 小写十六进制摘要 ledger_sha256。仅探测点名的越界地址，不遍历父目录。持有独占租约并核实身份，确认工作树与 Git 登记均已消失且所需原件已受保护后，才能在 worktree_status.worktrees 中报告 historical-absence。保留登记和任务状态，不认定已交接或移除。地址未点名、租约忙、登记变化、符号链接、路径复用、冲突或情况不明时，推迟依赖该核验的清理。现有 Git 准入和保留检查继续适用。"
@@ -419,7 +420,8 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/23",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/413",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/542",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/550"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/550",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/573"
       ]
     },
     {

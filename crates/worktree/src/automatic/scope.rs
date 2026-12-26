@@ -232,6 +232,47 @@ pub fn scope_status(complete:Option<bool>) -> (out:Result<(),&'static str>)
     if complete == Some(true) { Ok(()) } else { Err("scoped maintenance incomplete") }
 }
 
+pub fn companion_mode(requested:bool, pinned:bool) -> (active:bool)
+    ensures active == (requested && pinned),
+{
+    requested && pinned
+}
+
+/// Admission permits an absent checkout for recovery. Coexistence requires a live pair.
+pub fn companion_link(linked:bool, forward:bool, reverse:bool, same_owner:bool) -> (bound:bool)
+    ensures bound == (linked && forward && reverse && same_owner),
+{
+    linked && forward && reverse && same_owner
+}
+
+pub fn stable_companion(linked:bool, owner:bool, root:bool, marker:bool, metadata:bool) -> (stable:bool)
+    ensures stable == (linked && owner && root && marker && metadata),
+{
+    linked && owner && root && marker && metadata
+}
+
+pub fn unowned_attachment(absent:bool, prunable:bool, bound:bool, marker:bool, metadata:bool) -> (ok:bool)
+    ensures ok == (absent && !prunable && bound && marker && metadata),
+{
+    absent && !prunable && bound && marker && metadata
+}
+
+pub fn managed_owner(complete:bool, started:bool, joined:bool, status:&str, published:bool,
+    inventory:&str, gaps:usize, verified:bool) -> (ok:bool)
+    ensures ok == (complete || (started && joined && status@ == "maintained"@ && published
+        && inventory@ == "incomplete"@ && gaps > 0 && verified)),
+{
+    complete || owner_completed(started, joined, status == "maintained",
+        published && inventory == "incomplete" && gaps > 0 && verified)
+}
+
+pub fn managed_scope(complete:bool, enabled:bool, before:bool, after:bool,
+    owners:usize, successful:bool) -> (ok:bool)
+    ensures ok == (complete || (enabled && before && after && owners > 0 && successful)),
+{
+    complete || (enabled && before && after && owners > 0 && successful)
+}
+
 pub fn owner_observation(inside:bool, entry:bool, row:Option<(bool,bool,bool)>) -> (error:Option<&'static str>)
     ensures error == if !inside && !entry { Some("owner outside scope") }
         else if row.is_none() { Some("owner was not observed") }
@@ -473,6 +514,8 @@ mod native {
         schema: String,
         roots: Vec<PathBuf>,
         owners: Vec<Owner>,
+        #[serde(default)]
+        read_only_companions: bool,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -562,7 +605,7 @@ mod native {
             },
         )
     }
-    // verus-boundary f21a87f70a56f487ff19d3ddb5dfbda54685afe5e86f738c846a0ba7e412acd7 Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
+    // verus-boundary 0e8a5c31dcfc2ed48fab62194ea56f26189af8529ef569b94369a5b0ae9b7c7f Decode pinned_scope and supply paths and set membership for replay_entries and scope_owner.
     pub(crate) fn read(path: &Path, pin: Option<&str>) -> Result<(Scope, String), String> {
         let dir = directory(path.parent().ok_or("missing scope parent")?)?;
         let data = bytes(
@@ -571,7 +614,8 @@ mod native {
             1024 * 1024,
         )?;
         let digest = sha256(&data);
-        let scope: Scope = pinned_scope(pin, &digest, || decode(&data))?;
+        let mut scope: Scope = pinned_scope(pin, &digest, || decode(&data))?;
+        scope.read_only_companions = companion_mode(scope.read_only_companions, pin.is_some());
         if !scope_roots(
             &scope.schema,
             scope.roots.len(),
@@ -664,6 +708,7 @@ mod native {
 
     #[derive(Default)]
     pub struct Scan {
+        pub(crate) read_only_companions: bool,
         seen: BTreeSet<(u64, u64)>,
         requested: BTreeSet<PathBuf>,
         roots: BTreeSet<PathBuf>,
@@ -671,6 +716,8 @@ mod native {
         // Git pointers are data. Join them only to names actually seen by this walk.
         links: BTreeMap<PathBuf, PathBuf>,
         registrations: BTreeMap<PathBuf, (PathBuf, PathBuf)>,
+        // Reuse lstat from each scan. A replacement can carry the same pointer text.
+        attachment_ids: BTreeMap<PathBuf, String>,
         errors: Vec<Value>,
         entries: u64,
     }
@@ -724,6 +771,70 @@ mod native {
         Ok((m.dev(), m.ino()))
     }
     impl Scan {
+        // verus-boundary a5698ffcdfddd5a655625d271dcf50fa1445da8a969c13a99ff1a0ba6cd83439 Bind companion_link to both physical Git pointer maps and the measured directory row.
+        pub(crate) fn companion(&self, root: &Path, path: &Path, metadata: &Path) -> bool {
+            let row = self.rows.get(path);
+            companion_link(
+                row.is_some_and(|r| r["kind"] == "linked"),
+                self.links.get(path).is_some_and(|m| m == metadata),
+                self.registrations
+                    .get(metadata)
+                    .is_some_and(|(p, x)| p == root && x == path),
+                row.is_some_and(|r| r["coordinator"] == json!(root)),
+            )
+        }
+
+        // verus-boundary bf0d2123eae6efc350f80e1342bce20aacb8737241aa53378a81ddcd5fd57be5 Supply unowned_attachment with current gitfile and metadata identities from the initial physical scan.
+        pub(crate) fn unowned(
+            &self,
+            root: &Path,
+            path: &Path,
+            a: &crate::automatic::Attachment,
+            absent: bool,
+            prunable: bool,
+        ) -> bool {
+            unowned_attachment(
+                absent,
+                prunable,
+                self.companion(root, path, &a.metadata),
+                self.attachment_ids.get(&path.join(".git")) == Some(&a.gitfile_id),
+                self.attachment_ids.get(&a.metadata) == Some(&a.metadata_id),
+            )
+        }
+
+        // verus-boundary 1be68ebb11a2aa0e95cbea47e2bea97d5d4028e0e6f7088230da30732ca037ad Bind stable_companion to both scans and preserve each changed address in the final scan diagnostics.
+        fn recheck_companions(&mut self, before: &Scan, owner: &Owner, inventory: &Value) {
+            let Some(paths) = inventory["read_only_companions"].as_array() else {
+                return;
+            };
+            inventory::inventory_pass(self, paths.len(), |last, i| {
+                let path = Path::new(paths[i].as_str().unwrap_or_default());
+                let same = |key: &Path| {
+                    before
+                        .attachment_ids
+                        .get(key)
+                        .is_some_and(|id| last.attachment_ids.get(key) == Some(id))
+                };
+                let stable = before.links.get(path).is_some_and(|metadata| {
+                    stable_companion(
+                        last.companion(&owner.root, path, metadata),
+                        last.rows.get(&owner.root).is_some_and(|r| {
+                            r["id"] == owner.root_id && r["common_id"] == owner.common_id
+                        }),
+                        before.rows.get(path).is_some_and(|old| {
+                            last.rows.get(path).is_some_and(|r| r["id"] == old["id"])
+                        }),
+                        same(&path.join(".git")),
+                        same(metadata),
+                    )
+                });
+                if !stable {
+                    last.error(path, "read-only companion changed or could not be verified");
+                }
+                last
+            });
+        }
+
         // verus-boundary 586deb58703a1ea8cd7d21a42d04bbf31e1dcc6fae448d853c42b31c104590b6 Bind address_admission, absent_address and observed_identity to JSON and physical path identity.
         pub(crate) fn admit(&self, root: &Path, path: &Path) -> Result<(), String> {
             let row = self.rows.get(path);
@@ -759,7 +870,7 @@ mod native {
         fn error(&mut self, path: &Path, error: impl ToString) {
             self.errors.push(json!({"path":path.to_string_lossy(),"error":error.to_string(),"action":"preserved"}));
         }
-        // verus-boundary e8de12f2ad1daf381e5b9398b17faec5d15e102b447fa39e22f7adc951d22556 Supply lstat, descriptor and recursive child observations to replay_entries, checked_subtree and account_entry.
+        // verus-boundary c9b3d5951b5f6ec13ada62033f59e653b0f33da50d18e485deefcba31f32daf1 Supply lstat, descriptor and recursive child observations to replay_entries, checked_subtree and account_entry.
         fn walk(&mut self, path: &Path, dir: File, dev: u64, depth: usize) -> Result<u64, String> {
             let id = identity(&dir)?;
             if !enter_directory(id.0, dev, depth, || self.seen.insert(id))? {
@@ -812,6 +923,12 @@ mod native {
                                 }
                                 GitMarker::Linked => {
                                     let metadata = pointer(&dir, ".git", path, "gitdir: ")?;
+                                    if scan.read_only_companions {
+                                        scan.attachment_ids.insert(
+                                            child.clone(),
+                                            format!("{dev}:{}", stat.st_ino),
+                                        );
+                                    }
                                     scan.links.insert(path.to_owned(), metadata);
                                     kind = Some("linked");
                                 }
@@ -830,6 +947,10 @@ mod native {
                                         == path.parent().unwrap())
                                 })?;
                                 let primary = path.parent().unwrap().parent().unwrap();
+                                if scan.read_only_companions {
+                                    scan.attachment_ids
+                                        .insert(child.clone(), format!("{dev}:{}", stat.st_ino));
+                                }
                                 scan.registrations.insert(
                                     child.clone(),
                                     (primary.to_owned(), gitfile.parent().unwrap().to_owned()),
@@ -869,9 +990,10 @@ mod native {
                 Ok(size)
             }
         }
-        // verus-boundary 22c5c685c832abc830a60def0f100d87fd0b84c0f2f3c17861e16b1b7b1d9486 Supply ordered native maps and physical observations to inventory_pass and observed_link.
+        // verus-boundary 6741898c0156b3c6eb3191bfff3420e6e45dcbf9d1a70c5a15d8a1dba3ea1b25 Supply ordered native maps and physical observations to inventory_pass and observed_link.
         fn collect(scope: &Scope) -> Self {
             let mut scan = Self {
+                read_only_companions: scope.read_only_companions,
                 requested: scope.roots.iter().cloned().collect(),
                 ..Self::default()
             };
@@ -1027,7 +1149,7 @@ mod native {
         }
     }
 
-    // verus-boundary 69b5fce680cfb9b298da624cbe995562ee48b921472548cc86518acb16492aa9 Run owner_rounds with native scans, owner callbacks and JSON output for final_scan.
+    // verus-boundary 3d521a9a5a3b2532fae8dc57979eefef0faf0b33d9da47f26d95914a7d17e6f8 Run owner_rounds with native scans, owner callbacks and JSON output for final_scan.
     fn execute(
         entry: &Path,
         scope: &Scope,
@@ -1079,12 +1201,48 @@ mod native {
             },
         );
         let (after, complete) = final_scan(visited.len(), complete, || {
-            let last = Scan::collect(scope);
+            let mut last = Scan::collect(scope);
+            if scope.read_only_companions {
+                inventory::inventory_pass(&mut last, actions.len(), |last, i| {
+                    last.recheck_companions(&scan, &scope.owners[i], &actions[i]["inventory"]);
+                    last
+                });
+            }
             let clean = last.errors.is_empty();
             (last, clean)
         });
+        let managed = managed_scope(
+            complete,
+            scope.read_only_companions,
+            clean,
+            after.as_ref().is_some_and(|last| last.errors.is_empty()),
+            actions.len(),
+            all_recovery_rows(actions.len(), |i| {
+                let action = &actions[i];
+                let inventory = &action["inventory"];
+                let gaps = inventory["read_only_companions"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                managed_owner(
+                    action["complete"] == true,
+                    action["round_started"] == true,
+                    action["owned_work_joined"] == true,
+                    action["status"].as_str().unwrap_or_default(),
+                    inventory["publication_complete"] == true,
+                    inventory["status"].as_str().unwrap_or_default(),
+                    gaps.len(),
+                    inventory["errors"].as_array().is_some_and(Vec::is_empty)
+                        && action["cleanup_failures"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty)
+                        && action["error"].is_null(),
+                )
+            }),
+        );
         Ok(
             json!({"schema":"chrono-worktree-scope-report/v1","complete":complete,
+        "read_only_companions":scope.read_only_companions,"managed_success":managed,
         "window_started_unix_millis":begin,"window_finished_unix_millis":inventory::timestamp()?,
         "roots":scope.roots,"members":scan.rows.into_values().collect::<Vec<_>>(),"errors":scan.errors,
         "owners":actions,"entries_examined":scan.entries,"method":"lstat-blocks-times-512-disjoint-paths-hard-links-per-path","physical_release_bytes":null,
@@ -1092,7 +1250,7 @@ mod native {
         )
     }
 
-    // verus-boundary 92361d5e346b6b36df6671e0b774a4830d67cb583fa56ade61d23f2bf9611782 Bind the registered entry, scoped service, durable report_original and scope_status to the report publisher.
+    // verus-boundary c065548e783146ba6f2520c56b76bf8800b0ec0cfe77248331b308938eca61f9 Bind the registered entry, scoped service, durable report_original and scope_status to the report publisher.
     pub(crate) fn dispatch(
         entry: &Path,
         config_path: &str,
@@ -1133,7 +1291,7 @@ mod native {
                 report["maintenance_scope"]["sha256"] = json!(digest);
                 report["maintenance_scope"]["path"] = json!(path);
                 report["owned_work_joined"] = json!(true);
-                scope_status(report["maintenance_scope"]["complete"].as_bool())
+                scope_status(report["maintenance_scope"]["managed_success"].as_bool())
                     .map_err(String::from)
             },
         )
