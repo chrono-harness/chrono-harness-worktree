@@ -91,9 +91,18 @@ fn main() {
             let script: Vec<(serde_json::Value, serde_json::Value)> =
                 serde_json::from_slice(&std::fs::read("exchanges.json").unwrap()).unwrap();
             let mut input = std::io::stdin().lock();
-            for (expected, reply) in script {
+            let test = std::os::unix::process::parent_id();
+            let service = std::process::id();
+            // Parallel mocks share stderr. Compose each short record before writing.
+            let trace = |stage: &str| {
+                let record = format!("retention test={test} mock={service} {stage}\n");
+                let _ = std::io::stderr().write_all(record.as_bytes());
+            };
+            trace(&format!("requests={}", script.len()));
+            for (index, (expected, reply)) in script.into_iter().enumerate() {
                 let mut line = String::new();
                 input.read_line(&mut line).unwrap();
+                trace(&format!("read {index}"));
                 assert!(line.ends_with('\n'), "missing request terminator");
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&line).unwrap(),
@@ -142,6 +151,7 @@ fn main() {
                         1
                     );
                 }
+                trace(&format!("replied {index}"));
             }
             assert_eq!(
                 input.read(&mut [0]).unwrap(),
@@ -149,6 +159,7 @@ fn main() {
                 "unexpected extra retention request"
             );
             std::fs::write("exchanges-complete", b"joined").unwrap();
+            trace("received EOF and wrote joined");
         }
         Some("--crate-type=lib") => {
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);

@@ -26,6 +26,54 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_use_requires_one_exact_action_across_projects_and_scripts() {
+    use policy::registered_action;
+    use serde_json::json;
+    let mut doc = json!({
+        "projects":[{"actions":{"prefix":{"operation":"verify.more"}}},{"actions":{}}],
+        "scripts":[{"actions":{"absent":{}, "invalid":{"operation":7}}},
+                   {"actions":{"selected":{"operation":"verify","tool":"check","argv":["--exact"]}}}]
+    });
+    let missing = Err("managed use requires one exact registered project/script operation");
+    assert_eq!(registered_action(&doc, "Verify"), missing);
+    assert_eq!(registered_action(&doc, "7"), missing);
+    let exact = &doc["scripts"][1]["actions"]["selected"];
+    assert!(std::ptr::eq(
+        registered_action(&doc, "verify").unwrap(),
+        exact
+    ));
+    doc["projects"][1]["actions"]["other"] = json!({"operation":"verify","tool":"other"});
+    assert_eq!(registered_action(&doc, "verify"), missing);
+    doc["scripts"] = json!([]);
+    let project = &doc["projects"][1]["actions"]["other"];
+    assert!(std::ptr::eq(
+        registered_action(&doc, "verify").unwrap(),
+        project
+    ));
+    doc["projects"][1]["actions"]["again"] = project.clone();
+    assert_eq!(registered_action(&doc, "verify"), missing);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_use_keeps_structure_errors_before_match_count() {
+    use policy::registered_action;
+    use serde_json::json;
+    let mut doc =
+        json!({"projects":[{"actions":{"a":{"operation":"x"},"b":{"operation":"x"}}},{}]});
+    let no_group = Err("missing consuming command registrations");
+    let no_actions = Err("missing registered actions");
+    assert_eq!(registered_action(&doc, "x"), no_actions);
+    doc["projects"][1]["actions"] = json!({});
+    assert_eq!(registered_action(&doc, "x"), no_group);
+    doc["scripts"] = json!([{"actions":[]}]);
+    assert_eq!(registered_action(&doc, "x"), no_actions);
+    doc["projects"] = json!(false);
+    assert_eq!(registered_action(&doc, "x"), no_group);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reminder_limit_counts_matches_and_preserves_their_order() {
     use serde_json::json;
     let mut rows = vec![json!({"path":"other","attention_required":true})];
@@ -12014,9 +12062,12 @@ fn nested_receipts_use_the_enrollment_role_once_per_identity() {
 fn retention_child(child: &str) -> Option<std::path::PathBuf> {
     use std::{
         env,
-        io::{Read, Seek},
+        io::{Read, Seek, Write},
         path::Path,
         process::{Command, Stdio},
+    };
+    let trace = |stage: &str| {
+        let _ = std::io::stderr().write_all(format!("retention test {child} {stage}\n").as_bytes());
     };
     let Some(home) = env::var_os("CHRONO_RETENTION_TEST_HOME") else {
         let tmp = tempfile::tempdir().unwrap();
@@ -12029,8 +12080,10 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
         )
         .unwrap();
         // Join the selected test independently of pipe writers held across concurrent forks.
-        let stdout = tempfile::tempfile().unwrap();
-        let stderr = tempfile::tempfile().unwrap();
+        let mut stdout = tempfile::tempfile().unwrap();
+        // A timed-out test never returns to read a private stderr file. Keep the
+        // last exchange visible in the native operation's existing error stream.
+        trace("starting");
         let status = Command::new(env::current_exe().unwrap())
             .args(["--exact", child, "--nocapture"])
             .env_clear()
@@ -12039,22 +12092,17 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
             .env("CHRONO_RETENTION_TEST_HOME", &home)
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap())
+            .stderr(Stdio::inherit())
             .status()
             .unwrap();
-        let read = |mut file: fs::File| {
-            file.rewind().unwrap();
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            bytes
-        };
-        let stdout = read(stdout);
+        trace(&format!("exited {status}"));
+        stdout.rewind().unwrap();
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        let output = String::from_utf8_lossy(&bytes);
         assert!(
-            status.success() && String::from_utf8_lossy(&stdout).contains("1 passed;"),
-            "{}\n{}\n{}",
-            status,
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&read(stderr))
+            status.success() && output.contains("1 passed;"),
+            "{child} {status}\n{output}"
         );
         assert_eq!(
             fs::read(home.join("exchanges-complete")).unwrap(),
@@ -12062,6 +12110,7 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
         );
         return None;
     };
+    trace(&format!("entered pid={}", std::process::id()));
     let root = Path::new(&home);
     assert_eq!(Path::new(&env::var_os("PATH").unwrap()), root.join("bin"));
     assert_eq!(

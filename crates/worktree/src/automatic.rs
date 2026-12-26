@@ -162,6 +162,132 @@ fn render_reminders<T,S,F,W,M,U>(
     out
 }
 
+// Preserve every exact match, including identical actions under different keys.
+type NamedAction<'a,T> = (&'a T, Option<&'a str>);
+
+spec fn matches_through<'a,T>(before:Seq<&'a T>, actions:Seq<NamedAction<'a,T>>, name:&str, n:nat)
+    -> Seq<&'a T>
+    decreases n,
+{
+    if n == 0 { before } else {
+        let prior = matches_through(before, actions, name, (n-1) as nat);
+        let action = actions[n-1];
+        if action.1.is_some() && action.1.unwrap()@ == name@ { prior.push(action.0) } else { prior }
+    }
+}
+
+fn append_matches<'a,T>(mut found:Vec<&'a T>, actions:Vec<NamedAction<'a,T>>, name:&str)
+    -> (out:Vec<&'a T>)
+    ensures out@ == matches_through(found@, actions@, name, actions@.len()),
+{
+    let ghost initial = found@;
+    let mut i = 0;
+    while i < actions.len()
+        invariant i <= actions.len(), found@ == matches_through(initial, actions@, name, i as nat),
+        decreases actions.len() - i,
+    {
+        let (action, operation) = actions[i];
+        if let Some(op) = operation {
+            if op == name { found.push(action); }
+        }
+        proof { reveal_with_fuel(matches_through, 2); }
+        assert(found@ == matches_through(initial, actions@, name, (i+1) as nat));
+        i += 1;
+    }
+    found
+}
+
+#[verifier::prophetic]
+spec fn action_step<'a,T,F:Fn(&'a T)->Option<Vec<NamedAction<'a,T>>>>(
+    row:&'a T, project:F, name:&str, before:Seq<&'a T>, after:Seq<&'a T>,
+) -> bool {
+    exists|a:Vec<NamedAction<'a,T>>| #[trigger] project.ensures((row,), Some(a))
+        && after == matches_through(before, a@, name, a@.len())
+}
+
+#[verifier::prophetic]
+spec fn action_prefix<'a,T,F:Fn(&'a T)->Option<Vec<NamedAction<'a,T>>>>(
+    items:&'a [T], project:F, name:&str, initial:Seq<&'a T>, states:Seq<Seq<&'a T>>,
+) -> bool {
+    states.len() > 0 && states[0] == initial && states.len() <= items.len()+1 &&
+        forall|i:int| 0<=i<states.len()-1 ==> #[trigger] action_step(
+            &items@[i],project,name,states[i],states[i+1])
+}
+
+#[verifier::prophetic]
+spec fn scanned<'a,T,F:Fn(&'a T)->Option<Vec<NamedAction<'a,T>>>>(
+    rows:Option<&'a [T]>, project:F, name:&str, initial:Seq<&'a T>, out:Result<Vec<&'a T>,&'static str>,
+) -> bool {
+    match rows {
+        None => out == Err::<Vec<&T>,&str>("missing consuming command registrations"),
+        Some(items) => exists|states:Seq<Seq<&'a T>>| #[trigger] action_prefix(items,project,name,initial,states) &&
+            match out {
+                Ok(v) => states.len() == items.len()+1 && v@ == states.last(),
+                Err(e) => states.len() <= items.len() && e == "missing registered actions"
+                    && project.ensures((&items@[states.len()-1],),None),
+            },
+    }
+}
+
+fn scan_actions<'a,T,F:Fn(&'a T)->Option<Vec<NamedAction<'a,T>>>>(
+    rows:Option<&'a [T]>, project:F, name:&str, first:Vec<&'a T>,
+) -> (out:Result<Vec<&'a T>,&'static str>)
+    requires forall|row:&'a T| project.requires((row,)),
+    ensures scanned(rows,project,name,first@,out),
+{
+    let Some(items) = rows else { return Err("missing consuming command registrations"); };
+    let mut found = first;
+    let ghost mut states = seq![first@];
+    let mut i = 0;
+    while i < items.len()
+        invariant rows == Some(items), i <= items.len(), states.len() == i+1, states[0] == first@, states[i as int] == found@,
+            forall|row:&'a T| project.requires((row,)),
+            forall|j:int| 0<=j<i ==> #[trigger] action_step(&items@[j],project,name,states[j],states[j+1]),
+        decreases items.len() - i,
+    {
+        let Some(actions) = project(&items[i]) else {
+            assert(action_prefix(rows.unwrap(),project,name,first@,states));
+            assert(project.ensures((&rows.unwrap()@[states.len()-1],),None));
+            assert(scanned(rows,project,name,first@,Err::<Vec<&T>,&str>("missing registered actions")));
+            return Err("missing registered actions");
+        };
+        found = append_matches(found, actions, name);
+        assert(action_step(&items@[i as int],project,name,states[i as int],found@));
+        proof {
+            let previous = states;
+            states = states.push(found@);
+            assert forall|j:int| 0<=j<=i implies #[trigger] action_step(
+                &items@[j],project,name,states[j],states[j+1]) by {
+                if j<i { assert(previous[j+1]==states[j+1]); }
+            }
+        }
+        i += 1;
+    }
+    assert(action_prefix(rows.unwrap(),project,name,first@,states));
+    assert(scanned(rows,project,name,first@,Ok::<Vec<&T>,&str>(found)));
+    Ok(found)
+}
+
+fn lookup_action<'a,T,F:Fn(&'a T)->Option<Vec<NamedAction<'a,T>>> + Copy>(
+    projects:Option<&'a [T]>, scripts:Option<&'a [T]>, name:&str, project:F,
+) -> (out:Result<&'a T,&'static str>)
+    requires forall|row:&'a T| project.requires((row,)),
+    ensures exists|p:Result<Vec<&'a T>,&'static str>| #[trigger] scanned(projects,project,name,seq![],p)
+        && match p {
+            Err(e) => out == Err::<&T,&str>(e),
+            Ok(first) => exists|s:Result<Vec<&'a T>,&'static str>| #[trigger] scanned(scripts,project,name,first@,s)
+                && match s {
+                    Err(e) => out == Err::<&T,&str>(e),
+                    Ok(all) => if all.len()==1 {out == Ok::<&T,&str>(all@[0])}
+                        else {out == Err::<&T,&str>("managed use requires one exact registered project/script operation")},
+                },
+        },
+{
+    let selected = scan_actions(projects, project, name, Vec::new())?;
+    let selected = scan_actions(scripts, project, name, selected)?;
+    registered_operation(selected)
+}
+
 pub fn registered_operation<T>(items:Vec<T>) -> (out:Result<T,&'static str>)
     ensures if items@.len()==1 {out==Ok::<T,&str>(items@[0])} else {
         out==Err::<T,&str>("managed use requires one exact registered project/script operation")},
@@ -8541,35 +8667,35 @@ pub fn attention_reminder(report: &Value) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9ffa134ea6c8485b40d3e4fd2cc6cda6509a4fe7c7b864f981f4e40a9a7b4701 Pass native project and script action matches to registered_operation before command construction.
+// verus-boundary 6d4996c33c37576231e754f83e2b38e7a67a767bdacb3d15ec23391554a37b26 Pass the exact action selected from the target registrations to action_command with the same root and config.
 fn registered_command(
     root: &Path,
     registrations: &Registrations,
     operation: &str,
 ) -> Result<CommandSpec, String> {
-    let mut selected = vec![];
-    for category in ["projects", "scripts"] {
-        for item in registrations.projects()[category]
-            .as_array()
-            .ok_or("missing consuming command registrations")?
-        {
-            for action in item["actions"]
-                .as_object()
-                .ok_or("missing registered actions")?
-                .values()
-            {
-                if action["operation"] == operation {
-                    selected.push(action);
-                }
-            }
-        }
-    }
-    action_command(
-        root,
-        registrations.config(),
-        registered_operation(selected)?,
+    let selected = registered_action(registrations.projects(), operation)?;
+    action_command(root, registrations.config(), selected)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ad24f62e338b2d064fc7d8c26e7d6e79c5f5a652a1a66996e3eb0562656e6431 Project the JSON arrays, action values and optional string names for lookup_action without filtering.
+pub fn registered_action<'a>(doc: &'a Value, operation: &str) -> Result<&'a Value, &'static str> {
+    lookup_action(
+        doc["projects"].as_array().map(Vec::as_slice),
+        doc["scripts"].as_array().map(Vec::as_slice),
+        operation,
+        |item| {
+            Some(
+                item["actions"]
+                    .as_object()?
+                    .values()
+                    .map(|a| (a, a["operation"].as_str()))
+                    .collect(),
+            )
+        },
     )
 }
+
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 5f3315cf92d9cdc22ff6a9e166efcd2f2fb7fc706522243954cd1a420b84a1b1 Select the first registered_tool from the decoded configuration and pass its program and argv to program_command.
 fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandSpec, String> {
