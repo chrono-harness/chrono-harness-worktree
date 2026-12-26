@@ -14363,6 +14363,168 @@ fn age_idle_requires_head_and_both_observation_windows() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_cache_receipt_is_bound_even_when_the_attempt_did_not_finish() {
+    use policy::{CleanupStage, active_cache, observed_cleanup_result, record_cache_receipt};
+    for status in ["terminal", "retained", "active"] {
+        let outcome = observed_cleanup_result(
+            active_cache(status, true),
+            status,
+            None,
+            Some("failed"),
+            Some("preserved"),
+        );
+        assert!(matches!(outcome.stage, CleanupStage::Failed));
+        assert!(!outcome.cleaned);
+        let bind = |path, generation, intent| {
+            record_cache_receipt(outcome.cache, outcome.cleaned, path, generation, intent)
+        };
+        assert!(bind(true, true, true), "{status} lost a published failure");
+        assert!(!bind(false, true, true));
+        assert!(!bind(true, false, true));
+        assert!(!bind(true, true, false));
+    }
+    assert!(!record_cache_receipt(false, true, true, true, true));
+    assert!(record_cache_receipt(true, true, true, true, true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_cache_retry_needs_a_bound_current_failure() {
+    let mut binding = policy::CacheHistoryBinding {
+        receipt_matches: true,
+        result_checkout_matches: true,
+        result_generation_matches: true,
+        result_intent_matches: true,
+        intent_checkout_matches: true,
+        intent_attachment_matches: true,
+        intent_generation_matches: true,
+        owner_matches: true,
+    };
+    let check = |b: &policy::CacheHistoryBinding| {
+        policy::custody_retry(b, "failed", true, 3, 3, true, true, true)
+    };
+    assert!(check(&binding));
+    assert!(!policy::cache_history_result(&binding, "failed"));
+    assert!(policy::cache_history_result(&binding, "cleaned"));
+    for (status, pending, generation, path, head, saved) in [
+        ("cleaned", true, 3, true, true, true),
+        ("failed", false, 3, true, true, true),
+        ("failed", true, 4, true, true, true),
+        ("failed", true, 3, false, true, true),
+        ("failed", true, 3, true, false, true),
+        ("failed", true, 3, true, true, false),
+    ] {
+        assert!(!policy::custody_retry(
+            &binding, status, pending, 3, generation, path, head, saved
+        ));
+    }
+    binding.result_intent_matches = false;
+    assert!(!check(&binding));
+    binding.result_intent_matches = true;
+    binding.intent_attachment_matches = false;
+    assert!(!check(&binding));
+    binding.intent_attachment_matches = true;
+    binding.owner_matches = false;
+    assert!(!check(&binding));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
+    use serde_json::json;
+    let Some(root) =
+        retention_child("idle_cache_retry_needs_a_fresh_original_in_every_remaining_root")
+    else {
+        return;
+    };
+    let names = ["other/", "result/"].map(String::from);
+    let effects = [
+        json!({"path":"other/","status":"verified-absent"}),
+        json!({"path":"result/","status":"preserved","error":"original protected"}),
+    ];
+    let probe = || policy::held_cache_roots(&root, &names, &effects);
+    fs::create_dir(root.join("result")).unwrap();
+    let path = root.join("result/item");
+    fs::write(&path, b"keep").unwrap();
+    assert_eq!(probe(), Ok(false));
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    assert_eq!(
+        policy::held_cache_roots(&root, &names, &effects[..1]),
+        Ok(false)
+    );
+    let mut damaged = effects.clone();
+    damaged[0]["status"] = json!("failed-partial-effects-possible");
+    assert_eq!(policy::held_cache_roots(&root, &names, &damaged), Ok(false));
+    damaged.reverse();
+    assert_eq!(policy::held_cache_roots(&root, &names, &damaged), Ok(false));
+    let exchange = |response| {
+        let mut frames = vec![json!([{"operation":"explicit-read-scopes"},{"Ok":null}])];
+        if let Some(reply) = response {
+            frames.push(json!([{"operation":"inventory","fact":{"action":"enrolled","path":"result/item"}},reply]));
+        }
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&frames).unwrap(),
+        )
+        .unwrap();
+    };
+    let done = root.join("exchanges-complete");
+    let joined = || {
+        assert_eq!(fs::read(&done).unwrap(), b"joined");
+        fs::remove_file(&done).unwrap();
+    };
+    for retained in [true, true, false] {
+        exchange(Some(json!({"Ok":retained})));
+        assert_eq!(probe(), Ok(retained));
+        joined();
+    }
+    exchange(Some(json!({"Err":"inventory unavailable"})));
+    assert_eq!(probe(), Err("inventory unavailable".into()));
+    joined();
+    exchange(None);
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join("other/cache"), b"eligible").unwrap();
+    assert_eq!(probe(), Ok(false));
+    joined();
+    let mut reversed_names = names.clone();
+    let mut reversed_effects = effects.clone();
+    reversed_names.reverse();
+    reversed_effects.reverse();
+    exchange(Some(json!({"Ok":true})));
+    assert_eq!(
+        policy::held_cache_roots(&root, &reversed_names, &reversed_effects),
+        Ok(false)
+    );
+    joined();
+    exchange(Some(json!({"Err":"inventory unavailable"})));
+    assert_eq!(
+        policy::held_cache_roots(&root, &reversed_names, &reversed_effects),
+        Err("inventory unavailable".into())
+    );
+    joined();
+    fs::remove_dir_all(root.join("other")).unwrap();
+    exchange(None);
+    fs::rename(&path, root.join("outside")).unwrap();
+    symlink("../outside", &path).unwrap();
+    assert_eq!(probe(), Ok(false));
+    joined();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep");
+    exchange(None);
+    assert_eq!(probe(), Ok(false));
+    joined();
+    fs::remove_dir(root.join("result")).unwrap();
+    exchange(None);
+    assert_eq!(probe(), Ok(false));
+    joined();
+    symlink(".", root.join("result")).unwrap();
+    exchange(None);
+    assert!(probe().is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn age_effect_stops_at_disposal_or_error_and_rechecks_settled_ownership() {
     use policy::{clear_observation, confirm_settled, no_age_effect};
     assert_eq!(no_age_effect(true, 1, |_| panic!()), Ok(false));

@@ -313,9 +313,9 @@ pub use crate::automatic::age::{
     AgeAction, AgePolicy, AgeRows, SourceCommit, activity, activity_timestamp, age_action,
     age_decision, age_lock_matches, blob_output, branch_lookup, cache_generation,
     checkout_change_nanos, clear_observation, confirm_settled, created_commit, direct_commit,
-    git_activity, idle_policy, no_age_effect, preserve_or_settle, recheck_idle, require_reuse_age,
-    retained_history, retained_identity, retirement_check, retirement_identity, same_open_file,
-    source_commit, store_snapshot, verify_snapshot,
+    git_activity, held_cache_roots, idle_policy, no_age_effect, preserve_or_settle, recheck_idle,
+    require_reuse_age, retained_history, retained_identity, retirement_check, retirement_identity,
+    same_open_file, source_commit, store_snapshot, verify_snapshot,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{
@@ -5697,17 +5697,38 @@ pub struct CacheHistoryBinding {
     pub owner_matches: bool,
 }
 
-/// Cache rotation consumes both the original result and the intent for its generation.
-pub fn cache_history_result(binding: &CacheHistoryBinding, status: &str) -> (verified: bool)
-    ensures verified == (status@ == "cleaned"@ && binding.receipt_matches
+pub open spec fn cache_binding(binding: &CacheHistoryBinding) -> bool {
+    binding.receipt_matches
         && binding.result_checkout_matches && binding.result_generation_matches
         && binding.result_intent_matches && binding.intent_checkout_matches
-        && binding.intent_attachment_matches && binding.intent_generation_matches && binding.owner_matches),
+        && binding.intent_attachment_matches && binding.intent_generation_matches && binding.owner_matches
+}
+
+pub fn cache_records_match(binding: &CacheHistoryBinding) -> (verified: bool)
+    ensures verified == cache_binding(binding),
 {
-    status == "cleaned" && binding.receipt_matches && binding.result_checkout_matches
+    binding.receipt_matches && binding.result_checkout_matches
         && binding.result_generation_matches && binding.result_intent_matches
         && binding.intent_checkout_matches && binding.intent_attachment_matches
         && binding.intent_generation_matches && binding.owner_matches
+}
+
+/// Cache rotation consumes both the original result and the intent for its generation.
+pub fn cache_history_result(binding: &CacheHistoryBinding, status: &str) -> (verified: bool)
+    ensures verified == (status@ == "cleaned"@ && cache_binding(binding)),
+{
+    status == "cleaned" && cache_records_match(binding)
+}
+
+/// A previous failure can prompt a fresh custody check, never authorize deletion.
+pub fn custody_retry(binding: &CacheHistoryBinding, status: &str, pending: bool,
+    generation: u64, current: u64, same_progress: bool, same_head: bool, saved: bool)
+    -> (check: bool)
+    ensures check == (status@ == "failed"@ && pending && generation == current
+        && same_progress && same_head && saved && cache_binding(binding)),
+{
+    status == "failed" && pending && generation == current && same_progress
+        && same_head && saved && cache_records_match(binding)
 }
 
 pub open spec fn cleanup_stage(cache: bool, status: Seq<char>, removal: Seq<char>) -> CleanupStage {
@@ -5732,6 +5753,15 @@ pub struct CleanupOutcome {
     pub cache: bool,
     pub cleaned: bool,
     pub stage: CleanupStage,
+}
+
+/// A failed age attempt can publish a cache intent before it has an age outcome.
+/// Binding its original is independent of confirming a successful disposition.
+pub fn record_cache_receipt(cache: bool, cleaned: bool, same_path: bool,
+    same_generation: bool, same_intent: bool) -> (bind: bool)
+    ensures bind == (same_path && if cleaned {cache} else {same_generation && same_intent}),
+{
+    same_path && if cleaned {cache} else {same_generation && same_intent}
 }
 
 pub open spec fn cleanup_field(value: Option<&str>) -> Seq<char> {
