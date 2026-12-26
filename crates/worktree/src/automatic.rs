@@ -2058,18 +2058,37 @@ fn record_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> 
     no_symlink_parents(directory, &path)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7ff1fd2cefee1fc235362c48b387d745b46a975521119410e8c9f77110844f7b Supply native directory observations to enrollment_initialization and perform its requested directory creation.
+// verus-boundary e607bae79912ccfd244fc5b965ce1016c8359b21d5dbdbb4dc0c5565c11fcbe4 Resolve the same explicit address key under the coordinator's separate history namespace.
+fn historical_directory(directory: &Path, target: &Path) -> Result<PathBuf, String> {
+    let path = enrollment_address(target.to_str(), |addr| sha256(addr.as_bytes()))?;
+    no_symlink_parents(directory, &format!("retired-{path}"))
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary db5e47c6986b56baa49b21cdb342c8973c74ad509160d50f339dee9f2abe687b Supply native directory observations to enrollment_initialization and perform its requested directory creation.
 pub fn prepare_enrollment_directory(
     directory: &Path,
     target: &Path,
     access: &EnrollmentAccess,
 ) -> Result<PathBuf, String> {
     let record = record_directory(directory, target)?;
-    if enrollment_initialization(
+    let initialize = enrollment_initialization(
         access,
         || record.try_exists().map_err(|e| e.to_string()),
         "worktree is not enrolled; use exact import for existing work",
-    )? {
+    )?;
+    let create = match fs::symlink_metadata(&record) {
+        Ok(meta) if meta.is_dir() => false,
+        Ok(_) => return Err("enrollment address is not a physical directory".into()),
+        Err(e) if initialize && e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    // Check the active address first. If a transfer moves an existing
+    // directory between probes, never recreate it at the old address.
+    // Its path-based consumer still holds the original failure evidence.
+    if !retirement::absent(&historical_directory(directory, target)?)? {
+        return Err("address reserved by a historical registration".into());
+    }
+    if create {
         fs::create_dir_all(&record).map_err(|e| e.to_string())?;
     }
     Ok(record)
@@ -3062,12 +3081,15 @@ impl Observation<'_> {
         paths.sort();
         Ok(paths)
     }
-    // verus-boundary 407a9cc42cac785a608ece54994d3175166017394c2f6396d282641b0c3c26c2 Use snapshot_protocol, snapshot_owned and snapshot_stable around native records and recover_entries for owner checks.
+    // verus-boundary 70405eb1ad2ea9d8d070b423187f17001d20ea593c46d3eed94efdc0a5d859e9 Resolve the active enrollment address before the native snapshot checks.
     fn enrollment_snapshot(&self, path: &Path) -> Result<Option<Ledger>, String> {
+        self.snapshot_at(path, record_directory(self.directory, path)?)
+    }
+    // verus-boundary 97f61bf3391742c9412bebd73711a4c2bc2aa816be838ef62d8e5125783a63ba Apply the enrollment snapshot checks to either exact, lease-bound record location.
+    fn snapshot_at(&self, path: &Path, record: PathBuf) -> Result<Option<Ledger>, String> {
         use crate::verified_attention::{
             SnapshotProtocol, snapshot_owned, snapshot_protocol, snapshot_stable,
         };
-        let record = record_directory(self.directory, path)?;
         match fs::symlink_metadata(&record) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
@@ -3494,7 +3516,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary 95c311c37fa374e02554c035b94e1a35577ca21e6543602c2ce2cc1f08360750 Bind native leases, directory locks and ledger bytes to gate_retry, create_ledger, ledger_identity, cache_record, generation_valid and open_records.
+    // verus-boundary 9082fca6a37b37f9887c39bf670de3081ae1bd99de448dd3d5fa4702af7aac1e Open the ordinary native record without any historical transfer authority.
     pub fn from_inputs(
         r: &mut Runner,
         inputs: PolicyInputs,
@@ -3504,6 +3526,30 @@ impl Manager {
         wait: bool,
         protect: bool,
         recover_published_results: bool,
+    ) -> Result<Self, String> {
+        Self::open_record(
+            r,
+            inputs,
+            token,
+            scope,
+            access,
+            wait,
+            protect,
+            recover_published_results,
+            None,
+        )
+    }
+    // verus-boundary ddb908ea533365fcf74e67d4d90c882016f84e1fe25940c099a39a0d9dc85c21 Open native directory and metadata leases, verify owner and ledger, and forbid initialization or mutation on historical replay.
+    fn open_record(
+        r: &mut Runner,
+        inputs: PolicyInputs,
+        token: &str,
+        scope: &Path,
+        access: EnrollmentAccess,
+        wait: bool,
+        protect: bool,
+        recover_published_results: bool,
+        retirement_replay: Option<bool>,
     ) -> Result<Self, String> {
         let scope = absolute(scope, true)?;
         let policy = &inputs.policy;
@@ -3523,7 +3569,20 @@ impl Manager {
             matches!(access, EnrollmentAccess::Exclusive),
             wait.then_some(std::time::Duration::from_secs(r.config.timeout_seconds)),
         )?;
-        let record_directory = prepare_enrollment_directory(&directory, &scope, &access)?;
+        if retirement_replay.is_some() {
+            crate::verified_lifecycle::require_match(
+                matches!(access, EnrollmentAccess::Existing)
+                    && !protect
+                    && !recover_published_results,
+                "historical registration is read only",
+            )?;
+        }
+        let retired = retirement_replay == Some(true);
+        let record_directory = if retired {
+            historical_directory(&directory, &scope)?
+        } else {
+            prepare_enrollment_directory(&directory, &scope, &access)?
+        };
         let kernel = policy.schema == "chrono-worktree-automatic-cleanup/v2";
         let directory_lease = if kernel {
             Some(
@@ -3537,6 +3596,20 @@ impl Manager {
         } else {
             None
         };
+        if !retired && !retirement::absent(&historical_directory(&directory, &scope)?)? {
+            return Err("address acquired a historical registration".into());
+        }
+        if retirement_replay.is_none()
+            && !retirement::absent(&record_directory.join("handoff.json"))?
+        {
+            return Err(
+                "historical registration transfer is pending; resume the pinned scope".into(),
+            );
+        }
+        if retirement_replay.is_some() {
+            crate::ownership::identity(&no_symlink_parents(&record_directory, "owner.json")?)?;
+            crate::ownership::identity(&no_symlink_parents(&record_directory, "ledger.json")?)?;
+        }
         if record_directory.join("retirement.json").exists() {
             return Err("enrollment metadata retirement is pending; resume maintain".into());
         }

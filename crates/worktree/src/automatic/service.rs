@@ -5,6 +5,62 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// The only commit point is moving an intact record into an empty slot.
+/// An absent source alone is never a receipt.
+fn history_replay(active: bool, archived: bool) -> (out: Result<bool,String>)
+    ensures if active != archived { out == Ok::<bool,String>(archived) }
+        else { out.is_err() && out->Err_0@ == "missing or conflicting historical registration"@ },
+{
+    if active == archived { return Err("missing or conflicting historical registration".to_string()); }
+    Ok(archived)
+}
+
+fn retirement_ready(entries: usize, held: bool, generation: u64, exact: bool, members: bool)
+    -> (ready: bool)
+    ensures ready == (entries == 1 && held && generation > 0 && exact && members),
+{
+    entries == 1 && held && generation > 0 && exact && members
+}
+
+/// Never reconstruct a missing historical receipt on replay or replace a
+/// conflicting one. Only a still-active enrollment can prepare the transfer.
+fn prepare_history<E,W>(archived: bool, existing: Option<bool>, mismatch: E, write: W)
+    -> (out:Result<(),E>)
+    where W:FnOnce()->Result<(),E>,
+    requires write.requires(()),
+    ensures match existing {
+        Some(true) => out == Ok::<(),E>(()),
+        Some(false) => out == Err::<(),E>(mismatch),
+        None => if archived {out == Err::<(),E>(mismatch)} else {write.ensures((),out)},
+    },
+{
+    match existing {
+        Some(true) => Ok(()),
+        Some(false) => Err(mismatch),
+        None => if archived {Err(mismatch)} else {write()},
+    }
+}
+
+/// Preserve first failure. Replay skips the move and still requires readback.
+fn commit_history<S,E,T,M,R>(state:S, archived:bool, checked: Result<(),E>, publish:M, read:R)
+    -> (out:Result<T,E>)
+    where M:FnOnce(S)->Result<S,E>, R:FnOnce(S)->Result<T,E>,
+    requires publish.requires((state,)), forall|s:S| read.requires((s,)),
+    ensures match checked {
+        Err(e) => out == Err::<T,E>(e),
+        Ok(()) => if archived {read.ensures((state,),out)} else {
+            (out.is_err() && publish.ensures((state,),Err(out->Err_0))) ||
+            (exists|s:S| #[trigger] publish.ensures((state,),Ok(s)) && read.ensures((s,),out))
+        },
+    },
+{
+    checked?;
+    if archived {return read(state);}
+    let next=publish(state)?;
+    assert(publish.ensures((state,),Ok(next)));
+    read(next)
+}
+
 /// A pinned record can establish preservation, never physical admission.
 pub fn history_record(kernel: bool, pinned: bool, generations: usize, retiring: usize,
     absent: bool, attached: bool) -> (ok: bool)
@@ -1529,14 +1585,20 @@ pub(super) struct HeldHistory {
     manager: Manager,
     lease: Option<Lease>,
     digest: String,
+    archive: Option<PathBuf>,
     pub(super) paths: BTreeSet<String>,
     pub(super) row: Value,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl HeldHistory {
-    // verus-boundary aa35fb2a288433c218ae86b3e51d5998a4bc75c7d1e95cb3eac4fecf03de444c Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
-    fn check_failure(m: &Manager, entry: &Entry, attempt: &Attempt) -> Result<(), String> {
+    // verus-boundary 94c9e1e0ce96a1f75d7ed9440626ca06104e12875b258f40b7ab0e0d2f6749ce Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
+    fn check_failure(
+        m: &Manager,
+        entry: &Entry,
+        attempt: &Attempt,
+        retire: bool,
+    ) -> Result<Value, String> {
         use crate::verified_lifecycle as policy;
         let receipt = attempt
             .receipt
@@ -1552,7 +1614,8 @@ impl HeldHistory {
             ),
             "historical cleanup receipt path mismatch",
         )?;
-        let report = json(&m.originals().receipt(receipt)?)?;
+        let bytes = m.originals().receipt(receipt)?;
+        let report = json(&bytes)?;
         let root = &m.inputs.policy.coordinator_root;
         let terminal = entry
             .terminal
@@ -1569,7 +1632,8 @@ impl HeldHistory {
             intent.path == format!("{}.intent.json", receipt.path),
             "historical cleanup intent path mismatch",
         )?;
-        let original = json(&m.originals().receipt(&intent)?)?;
+        let request = m.originals().receipt(&intent)?;
+        let original = json(&request)?;
         policy::require_match(
             history_failure(
                 policy::published_cleanup_receipt(
@@ -1600,7 +1664,21 @@ impl HeldHistory {
                     .all(|key| original[*key] == report[*key]),
             ),
             "historical cleanup failure does not bind this enrollment".to_owned(),
-        )
+        )?;
+        if retire {
+            if let Some(owner) = crate::retention::Inventory::adopted(root)? {
+                policy::require_match(
+                    owner.published_original(&receipt.path, &receipt.sha256, bytes.len() as u64)?
+                        && owner.published_original(
+                            &intent.path,
+                            &intent.sha256,
+                            request.len() as u64,
+                        )?,
+                    "historical failure or intent is not under verified custody",
+                )?;
+            }
+        }
+        Ok(value!({"receipt":receipt,"intent":intent}))
     }
 
     // verus-boundary 29276c64c3d453e932e68f939ce95e4983ac8da1c297e326c0ef809e00028cfd Project the v2 entry, exact native metadata path and outstanding JSON obligations into history_generation before acquiring exclusive use.
@@ -1656,7 +1734,7 @@ impl HeldHistory {
             .ok_or_else(|| "historical enrollment is busy".into())
     }
 
-    // verus-boundary d40bc50bac99752810be1bc38bb0b339cf69d79b11c0e2e12ba7414ca1aa43c9 Bind existing-only metadata and enrollment leases to history_record and the guard held by hold_history. Reference only required originals without pruning.
+    // verus-boundary 7a27a0bdf5bf9c20010a53c7bd51fcf428b69727fc552cfb96448f5b90f3837f Bind existing-only metadata and enrollment leases to history_record and the guard held by hold_history. Reference only required originals without pruning.
     fn acquire(
         r: &mut Runner,
         token: &str,
@@ -1669,7 +1747,22 @@ impl HeldHistory {
             inputs.policy.schema == "chrono-worktree-automatic-cleanup/v2",
             "historical observations require kernel ownership",
         )?;
-        let m = Manager::from_inputs(
+        let location = no_symlink_parents(
+            &inputs.policy.coordinator_root,
+            inputs.policy.state_directory.trim_end_matches('/'),
+        )?;
+        let archive = h
+            .retire_registration
+            .then(|| historical_directory(&location, &h.path))
+            .transpose()?;
+        let replay = match &archive {
+            Some(dir) => history_replay(
+                !retirement::absent(&record_directory(&location, &h.path)?)?,
+                !retirement::absent(dir)?,
+            )?,
+            None => false,
+        };
+        let m = Manager::open_record(
             r,
             inputs.clone(),
             token,
@@ -1678,6 +1771,7 @@ impl HeldHistory {
             false,
             false,
             false,
+            h.retire_registration.then_some(replay),
         )?;
         let file = no_symlink_parents(&m.record_directory, "ledger.json")?;
         let bytes = fs::read(file).map_err(|e| e.to_string())?;
@@ -1716,14 +1810,15 @@ impl HeldHistory {
             manager: m,
             lease,
             digest: h.ledger_sha256.clone(),
+            archive,
             paths,
             row,
         })
     }
 
-    // verus-boundary fb6fc25ac5c7412c698e2e0fdbabb51efd655ff3816981c1cb87f9d033f627e2 Recheck kernel leases, namespace snapshot, physical absence, Git inventory and original bindings under the same hold_history guard.
-    fn verify(&self, git: &[BTreeMap<String, String>]) -> Result<(), String> {
-        use crate::verified_lifecycle::{recover_entries, require_match};
+    // verus-boundary f86647a439f4e9aff27c821d331e74d8939b6e2a0e2ef7e6448f0528e6ba575f Recheck kernel leases, namespace snapshot, physical absence, Git inventory and original bindings under the same hold_history guard.
+    fn verify(&self, git: &[BTreeMap<String, String>]) -> Result<Option<Value>, String> {
+        use crate::verified_lifecycle::{replay_entries, require_match};
         let m = &self.manager;
         m._namespace.stable()?;
         m._gate.stable()?;
@@ -1732,7 +1827,7 @@ impl HeldHistory {
         }
         let record = m
             .observation()
-            .enrollment_snapshot(&m.scope)?
+            .snapshot_at(&m.scope, m.record_directory.clone())?
             .ok_or("historical record disappeared")?;
         let bytes = fs::read(no_symlink_parents(&m.record_directory, "ledger.json")?)
             .map_err(|e| e.to_string())?;
@@ -1748,15 +1843,193 @@ impl HeldHistory {
             ),
             "historical record or address changed",
         )?;
+        let mut failure = Value::Null;
         if let Some(e) = m.ledger.entries.first() {
             m.check_absent_enrollment(e, git)?;
             m.validate_adopted_binding(&m.policy_binding(e)?)?;
             m.originals().birth_ready(e)?;
-            recover_entries((), e.attempts.len(), |(), i| {
-                Self::check_failure(m, e, &e.attempts[i])
+            failure = replay_entries(failure, e.attempts.len(), |_, i| {
+                Self::check_failure(m, e, &e.attempts[i], self.archive.is_some())
             })?;
         }
-        Ok(())
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        let active = record_directory(&m.directory, &m.scope)?;
+        require_match(
+            historical_directory(&m.directory, &m.scope)? == *archive,
+            "historical namespace changed",
+        )?;
+        let retired = history_replay(!retirement::absent(&active)?, !retirement::absent(archive)?)?;
+        require_match(
+            retired == (m.record_directory == *archive),
+            "historical location changed",
+        )?;
+        let entry = m
+            .ledger
+            .entries
+            .first()
+            .ok_or("empty registration cannot transfer task history")?;
+        let ownership = entry
+            .ownership
+            .as_ref()
+            .ok_or("missing historical ownership")?;
+        let birth = entry.enrollment["receipt"]["report_path"]
+            .as_str()
+            .ok_or("missing historical birth address")?;
+        relative_path(birth)?;
+        let mut names = retirement::names(&m.record_directory)?;
+        let staged = names.remove("handoff.json");
+        require_match(
+            retirement_ready(
+                m.ledger.entries.len(),
+                self.lease.is_some(),
+                ownership.generation,
+                ownership.path
+                    == format!(
+                        "{}enrollment-{}.lease",
+                        m.inputs.policy.state_directory,
+                        sha256(birth.as_bytes())
+                    ),
+                names
+                    == BTreeSet::from([
+                        "ledger.json".to_string(),
+                        "owner.json".to_string(),
+                        "metadata.lease".to_string(),
+                    ]),
+            ),
+            "unknown historical owner or registration members",
+        )?;
+        let receipt = value!({"schema":"chrono-worktree-historical-registration/v1",
+            "path":m.scope,"coordinator_root":m.inputs.policy.coordinator_root,
+            "root_id":directory_id(&m.inputs.policy.coordinator_root)?,"common_id":directory_id(&m.inputs.common)?,
+            "directory_id":directory_id(&m.record_directory)?,"admission_id":m.ledger.admission_id,
+            "ledger_sha256":self.digest, "owner_sha256":sha256(&fs::read(no_symlink_parents(&m.record_directory,"owner.json")?).map_err(|e|e.to_string())?),
+            "failure":failure,"task_completion":"unknown","worktree_removal":"not-claimed"});
+        if staged || retired {
+            let file = no_symlink_parents(&m.record_directory, "handoff.json")?;
+            crate::ownership::identity(&file)?;
+            let data = fs::read(file).map_err(|e| e.to_string())?;
+            require_match(
+                data == serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?,
+                "historical handoff changed",
+            )?;
+        }
+        Ok(Some(receipt))
+    }
+
+    // verus-boundary 1d78dd9462ce078471a9aef162560ca3df32c2e92e8b48299611f77f2324475d Publish a no-clobber declaration and bind commit_history to the held directory, metadata and generation leases, fresh Git inventory and exact receipt readback.
+    fn transfer(
+        &mut self,
+        r: &mut Runner,
+        owner: &scope::Owner,
+        scan: &scope::Scan,
+        receipt: Value,
+    ) -> Result<(), String> {
+        use crate::verified_lifecycle::require_match;
+        let archive = self
+            .archive
+            .clone()
+            .ok_or("historical transfer not selected")?;
+        let m = &self.manager;
+        let root = &m.inputs.policy.coordinator_root;
+        let replay = m.record_directory == archive;
+        // Keep both published originals readable through the move and readback.
+        // Only the existing enrollment consumer can read an expired failure.
+        let _reads = if let Some(path) = receipt["failure"]["receipt"]["path"].as_str() {
+            let role = m.originals().original_role()?;
+            let report = crate::retention::consumer_read_guard(root, path, &role)?;
+            let intent =
+                crate::retention::consumer_read_guard(root, &format!("{path}.intent.json"), &role)?;
+            let adopted = crate::retention::Inventory::adopted(root)?.is_some();
+            require_match(
+                report.is_some() == adopted && intent.is_some() == adopted,
+                "historical original custody unavailable",
+            )?;
+            Some((report, intent))
+        } else {
+            None
+        };
+        let handoff = archive
+            .join("handoff.json")
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_owned();
+        let path = no_symlink_parents(&m.record_directory, "handoff.json")?;
+        let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+        let existing = match fs::read(&path) {
+            Ok(raw) => Some(raw == bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        prepare_history(
+            replay,
+            existing,
+            "missing or conflicting historical handoff".to_string(),
+            || write_bytes_staged(&path, &bytes, true, &m.directory),
+        )?;
+        // Replay already verified the published record against this phase's
+        // shared Git inventory. Only a new move needs another admission.
+        let checked = if replay {
+            Ok(())
+        } else {
+            fs::create_dir_all(archive.parent().ok_or("historical namespace")?)
+                .map_err(|e| e.to_string())?;
+            observe_boundary("history-prepared", &m.record_directory);
+            owner.check(scan, root, true)?;
+            m.inputs.anchor_stable(r)?;
+            let git = r.inventory(root)?;
+            crate::verified_lifecycle::recover_entries((), git.len(), |(), i| {
+                scan.admit(root, Path::new(&git[i]["worktree"]))
+            })?;
+            require_match(
+                self.verify(&git)?.as_ref() == Some(&receipt)
+                    && historical_directory(&m.directory, &m.scope)? == archive
+                    && fs::read(no_symlink_parents(&m.record_directory, "handoff.json")?)
+                        .map_err(|e| e.to_string())?
+                        == bytes,
+                "historical registration changed before transfer".to_owned(),
+            )
+        };
+        commit_history(
+            self,
+            replay,
+            checked,
+            |held| {
+                let m = &mut held.manager;
+                crate::artifact_disposal::publish_entry(&m.record_directory, &archive)?;
+                m.record_directory = archive.clone();
+                m._gate.path = archive.join("metadata.lease");
+                m._gate
+                    .directory
+                    .as_mut()
+                    .ok_or("missing history directory lease")?
+                    .follow_move(&archive)?;
+                m._gate
+                    .lease
+                    .as_mut()
+                    .ok_or("missing history metadata lease")?
+                    .follow_move(&m._gate.path)?;
+                observe_boundary("history-published", &archive);
+                Ok(held)
+            },
+            |held| {
+                let root = &held.manager.inputs.policy.coordinator_root;
+                if !replay {
+                    let now = r.inventory(root)?;
+                    require_match(
+                        held.verify(&now)?.as_ref() == Some(&receipt),
+                        "historical transfer readback failed",
+                    )?;
+                }
+                held.row["record_kind"] = value!("historical-retirement");
+                held.row["record_path"] = value!(archive);
+                held.row["action"] = value!(if replay { "already-retired" } else { "retired" });
+                held.row["handoff"] = value!({"path":handoff,"sha256":sha256(&bytes)});
+                held.row["next_action"] = value!("retain-task-evidence");
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1818,8 +2091,13 @@ impl History {
         history
     }
 
-    // verus-boundary 59c2112c1f98c8a2b38b2e32e5243aa7a75919bcf063f1c0a1d37e57098192f3 Bind one fresh Git inventory to the held native leases and turn lost custody into a preserved namespace issue before further retention.
-    fn recheck(&mut self, r: &mut Runner, root: &Path) {
+    // verus-boundary 0d1f3814f8fc60592b539429377d59b35f9bbb12913eb30c27f96976e6edf043 Bind one fresh Git inventory to the held native leases and turn lost custody into a preserved namespace issue before further retention.
+    fn recheck(
+        &mut self,
+        r: &mut Runner,
+        root: &Path,
+        transfer: Option<(&scope::Owner, &scope::Scan)>,
+    ) {
         if self.records.is_empty() {
             return;
         }
@@ -1830,10 +2108,17 @@ impl History {
                     .as_ref()
                     .map_err(Clone::clone)
                     .and_then(|rows| held.verify(rows))
+                    .and_then(|receipt| match (receipt, transfer) {
+                        (Some(receipt), Some((owner, scan))) => {
+                            held.transfer(r, owner, scan, receipt)
+                        }
+                        _ => Ok(()),
+                    })
                 {
-                    self.issues
-                        .push(value!({"address":path,"ledger_sha256":held.digest,
-                        "history":"unverified","action":"preserved","error":error}));
+                    let moved = held.archive.as_ref() == Some(&held.manager.record_directory);
+                    self.issues.push(value!({"address":path,"ledger_sha256":held.digest,
+                        "record_path":held.manager.record_directory,"history":"unverified",
+                        "action":if moved { "verify-retirement" } else { "preserved" },"error":error}));
                     *record = None;
                 }
             }
@@ -1842,7 +2127,7 @@ impl History {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 45399a812ac1f49bd1de6649140fb9e4853f7b63f8f677c9d0db78c4a6164063 Bind the scope scan and namespace lease to inventory, retirement, drain_enrollments, dependent retention and local_object_store before the revalidated Git command.
+// verus-boundary 4da998c78124f79a87d6e7c92d8d32c99480af98cbb69ca3f75ce4a52af94b27 Bind the scope scan and namespace lease to inventory, drain_enrollments, historical transfer, separate linked and primary retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -2083,7 +2368,7 @@ fn run_round(
             (report, inventory, failures)
         },
     );
-    history.recheck(r, root);
+    history.recheck(r, root, scoped);
     let namespace_complete = namespace_complete && history.issues.is_empty();
     let primary = owner.map(|owner| owner.retention(false));
     let (_, retention) = maintenance_retention_phase(
@@ -2259,7 +2544,7 @@ fn run_round(
             .try_exists()
             .unwrap_or(false)
     {
-        history.recheck(r, root);
+        history.recheck(r, root, None);
     }
     if standalone_expiry_ready(
         Some(&r.config.schema),
@@ -2302,7 +2587,7 @@ fn run_round(
             value!({"status":"failed","error":error})
         }
     };
-    history.recheck(r, root);
+    history.recheck(r, root, None);
     let observation = Observation {
         history: Some(&history),
         ..observe()

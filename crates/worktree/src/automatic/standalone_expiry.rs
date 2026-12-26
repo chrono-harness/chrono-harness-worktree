@@ -408,7 +408,84 @@ pub(super) fn expire(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 36a41ce103710a8cf16c586ae2e7c50b5cd7e62d2350f2649fa7f5d764e579a5 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
+// verus-boundary 00bebb9beb2a6cee331ed9e27d7cafc2f99e7013be1b139f120e9f473a56a593 Read the coordinator's published history under the report lease. Use snapshot_at and replay_entries to keep original failures independently of today's scope.
+fn retired_dependencies(
+    observation: &Observation<'_>,
+    protected: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    use super::retirement::{Entries, walk_directory};
+    use crate::verified_lifecycle::{replay_entries, require_match};
+    let history = no_symlink_parents(observation.directory, "retired-enrollments")?;
+    if retirement::absent(&history)? {
+        return Ok(());
+    }
+    let entries = fs::read_dir(history).map_err(|e| e.to_string())?;
+    walk_directory(Entries(entries), protected, |paths, item| {
+        let item = item.map_err(|e| e.to_string())?;
+        require_match(
+            item.file_type().map_err(|e| e.to_string())?.is_dir(),
+            "unexpected historical member",
+        )?;
+        let directory = item.path();
+        let read = |name: &str| {
+            let file = no_symlink_parents(&directory, name)?;
+            crate::ownership::identity(&file)?;
+            fs::read(file).map_err(|e| e.to_string())
+        };
+        let handoff = json(&read("handoff.json")?)?;
+        let path = Path::new(
+            handoff["path"]
+                .as_str()
+                .ok_or("historical path unavailable")?,
+        );
+        require_match(
+            handoff["schema"] == "chrono-worktree-historical-registration/v1"
+                && historical_directory(observation.directory, path)? == directory
+                && handoff["directory_id"] == directory_id(&directory)?
+                && handoff["coordinator_root"]
+                    == value!(observation.inputs.policy.coordinator_root)
+                && handoff["root_id"] == directory_id(&observation.inputs.policy.coordinator_root)?
+                && handoff["common_id"] == directory_id(&observation.inputs.common)?
+                && handoff["ledger_sha256"] == sha256(&read("ledger.json")?)
+                && handoff["owner_sha256"] == sha256(&read("owner.json")?),
+            "unverified historical dependencies",
+        )?;
+        let ledger = observation
+            .snapshot_at(path, directory)?
+            .ok_or("historical dependencies unavailable")?;
+        require_match(
+            ledger.entries.len() == 1
+                && ledger.entries[0].path == path
+                && handoff["admission_id"] == value!(ledger.admission_id)
+                && handoff["failure"].is_null() == ledger.entries[0].attempts.is_empty(),
+            "invalid historical registration",
+        )?;
+        let attempts = &ledger.entries[0].attempts;
+        replay_entries(paths, attempts.len(), |paths, i| {
+            let report = attempts[i]
+                .receipt
+                .as_ref()
+                .ok_or("unsealed historical attempt")?;
+            let failure = &handoff["failure"];
+            let intent: Receipt =
+                serde_json::from_value(failure["intent"].clone()).map_err(|e| e.to_string())?;
+            require_match(
+                failure["receipt"] == value!(report)
+                    && report.path == attempts[i].path
+                    && intent.path == format!("{}.intent.json", report.path),
+                "historical failure dependency changed",
+            )?;
+            // Protect both originals even when the report that normally supplies
+            // this dependency is itself no longer readable.
+            paths.insert(report.path.clone());
+            paths.insert(intent.path);
+            Ok::<_, String>(paths)
+        })
+    })?;
+    Ok(())
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 4948f5de0c0d2e363bb200eed7266a04c3f3c0ea616e5fa249833b1d6b79f953 Use replay_entries, walk_directory, report_member, expired_original and directory_effect to protect current and referenced originals and dispose sidecars first.
 fn expire_locked(
     r: &mut Runner,
     token: &str,
@@ -423,6 +500,7 @@ fn expire_locked(
 ) -> Result<Option<Value>, String> {
     let root = &inputs.policy.coordinator_root;
     let mut protected = BTreeSet::new();
+    retired_dependencies(observation, &mut protected)?;
     if let Some(history) = observation.history {
         protected.extend(
             history

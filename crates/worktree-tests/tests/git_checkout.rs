@@ -5243,6 +5243,11 @@ fn scoped_history_inputs(
             });
             match name {
                 "checkout-busy" => busy.push(checkout),
+                "wrong-birth" => {
+                    row["enrollment"]["receipt"]["report_path"] =
+                        json!(format!("{reports}/create-9-9-9.json"))
+                }
+                "invalid-generation" => row["ownership"]["generation"] = json!(0),
                 "pending-use" => row["uses"] = json!(["use-1-2-3"]),
                 "cache_release" | "interrupted_uses" | "terminal_history" => {
                     let missing = format!("{state}/{name}-1-2-{i}.json");
@@ -5264,9 +5269,10 @@ fn scoped_history_inputs(
                     files.push(path.join("current"));
                 }
                 "link" => symlink(root.parent().unwrap().join("missing"), &path).unwrap(),
-                "terminal" | "artifacts" | "bad-terminal" | "failed" | "missing-receipt"
-                | "changed-receipt" | "changed-intent" | "conflicting-intent" => {
-                    let artifacts = name != "terminal";
+                "terminal" | "terminal-peer" | "artifacts" | "bad-terminal" | "failed"
+                | "failed-peer" | "missing-receipt" | "changed-receipt" | "changed-intent"
+                | "conflicting-intent" => {
+                    let artifacts = !matches!(name, "terminal" | "terminal-peer");
                     let source =
                         json!({"path":format!("{state}/finish-1-2-{i}.json"),"sha256":head});
                     let mut handoff = json!({"schema":"chrono-worktree-terminal-handoff/v1","path":path,
@@ -5280,7 +5286,7 @@ fn scoped_history_inputs(
                     row["cleanup"] = json!({"stage":"pending","detail":"pending"});
                     if name == "bad-terminal" {
                         row["terminal"]["head"] = json!("b".repeat(64));
-                    } else if !matches!(name, "terminal" | "artifacts") {
+                    } else if !matches!(name, "terminal" | "terminal-peer" | "artifacts") {
                         let token = format!("cleanup-1-2-{i}");
                         let report = format!("{reports}/{token}.json");
                         let intent = format!("{report}.intent.json");
@@ -5359,6 +5365,595 @@ fn scoped_history_inputs(
         })
         .collect();
     HistoryInputs { originals, busy }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn authorize_retirement(scope: &std::path::Path) {
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(scope).unwrap()).unwrap();
+    let pins = doc["owners"][0]["historical_absences"]
+        .as_array_mut()
+        .unwrap();
+    for pin in pins {
+        pin["retire_registration"] = serde_json::json!(true);
+    }
+    fs::write(scope, doc.to_string()).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn retirement_host(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
+    let scope = scoped_producer(root, attachments);
+    let mut run = chrono_worktree::TemporaryHost::registered_allocate(
+        root,
+        ".chrono-harness/worktree.json",
+        "runs",
+        "test-",
+    )
+    .unwrap();
+    run.finish(false).unwrap();
+    scope
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn retirement_round(root: &std::path::Path, scope: &std::path::Path) -> serde_json::Value {
+    let began = std::time::Instant::now();
+    let pin = hex::encode(Sha256::digest(fs::read(scope).unwrap()));
+    let out = chrono_worktree::run(&[
+        "maintain".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--scope".into(),
+        scope.display().to_string(),
+        "--scope-sha256".into(),
+        pin.clone(),
+    ]);
+    let elapsed = began.elapsed();
+    let parent: serde_json::Value = serde_json::from_str(&out.stdout).expect(&out.stderr);
+    let scan = &parent["maintenance_scope"];
+    assert_eq!(
+        out.exit_code, 0,
+        "{} {} {}",
+        parent["error"], scan["owners"], out.stderr
+    );
+    assert_eq!(scan["sha256"], pin);
+    assert_eq!(scan["complete"], true);
+    let child = read_scoped_receipt(root, &scan["owners"][0]["receipt"]);
+    assert_eq!(child["status"], "maintained");
+    assert_eq!(child["owned_work_joined"], true);
+    assert_eq!(
+        child["worktree_status"]["namespace_issues"],
+        serde_json::json!([])
+    );
+    eprintln!(
+        "historical retirement elapsed={elapsed:?} processes={} report={} bytes",
+        child["processes"].as_array().unwrap().len(),
+        child.to_string().len()
+    );
+    child
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn historical_retirement_does_not_hide_or_take_over_a_companion() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let linked = base.join("external");
+    let meta = root.join(".git/worktrees/external");
+    let listing = format!("worktree {}\0HEAD {COMMIT}\0detached\0\0", linked.display());
+    let scope = retirement_host(&root, &listing);
+    fs::create_dir_all(&linked).unwrap();
+    fs::create_dir_all(&meta).unwrap();
+    let marker = format!("gitdir: {}\n", meta.display());
+    fs::write(linked.join(".git"), &marker).unwrap();
+    fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+    fs::write(meta.join("commondir"), "../..\n").unwrap();
+    let plan = root.join("git-plan");
+    let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let replies = git[0]["replies"].as_array_mut().unwrap();
+    let mut identity = replies
+        .iter()
+        .find(|r| r["call"]["argv"][2] == "--show-toplevel")
+        .unwrap()
+        .clone();
+    identity["call"]["cwd"] = json!(linked);
+    identity["stdout"] = json!(format!(
+        "{}\n{}\n{}\n{COMMIT}\nHEAD\n",
+        linked.display(),
+        root.join(".git").display(),
+        meta.display()
+    ));
+    replies.push(identity);
+    fs::write(plan, git.to_string()).unwrap();
+
+    let _inputs = scoped_history_inputs(&root, &scope, &["active", "failed"]);
+    authorize_retirement(&scope);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    doc["roots"] = json!([root, linked]);
+    doc["read_only_companions"] = json!(true);
+    doc["owners"][0]["expire_linked_check_slots"] =
+        json!([".chrono-harness/state/collection/check.json"]);
+    let raw = doc.to_string();
+    fs::write(&scope, &raw).unwrap();
+    let args = [
+        "maintain".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--scope".into(),
+        scope.display().to_string(),
+        "--scope-sha256".into(),
+        hex::encode(Sha256::digest(raw.as_bytes())),
+    ];
+    for expected in ["retired", "already-retired", "conflict"] {
+        if expected == "conflict" {
+            fs::create_dir(base.join("active")).unwrap();
+        }
+        let result = chrono_worktree::run(&args);
+        let parent: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        let scan = &parent["maintenance_scope"];
+        let owner = &scan["owners"][0];
+        let child = read_scoped_receipt(&root, &owner["receipt"]);
+        assert_eq!(
+            result.exit_code,
+            if expected == "conflict" { 2 } else { 0 },
+            "{owner}"
+        );
+        assert_eq!(scan["managed_success"], expected != "conflict");
+        assert_eq!(scan["complete"], false);
+        let inventory = &child["complete_inventory"];
+        assert_eq!(inventory["status"], "incomplete");
+        let raw = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            inventory["receipt"]["sha256"],
+            hex::encode(Sha256::digest(&raw))
+        );
+        assert!(
+            std::str::from_utf8(&raw).unwrap().lines().any(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["kind"] == "unknown-declarations" && row["scope"] == json!(linked)
+            }),
+            "{expected}"
+        );
+        assert_eq!(child["linked_output_retention"], json!([]));
+        assert_eq!(fs::read_to_string(linked.join(".git")).unwrap(), marker);
+        assert!(!linked.join(".chrono-harness").exists());
+        let status = &child["worktree_status"];
+        if expected == "conflict" {
+            // A namespace error means companions are no longer the only gaps.
+            assert!(owner["inventory"]["read_only_companions"].is_null());
+            assert!(
+                inventory["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains("enrollment-namespace"))
+            );
+            assert_eq!(
+                status["namespace_issues"][0]["address"],
+                json!(base.join("active"))
+            );
+            assert!(base.join("active").is_dir());
+        } else {
+            assert_eq!(
+                owner["inventory"]["read_only_companions"],
+                json!([linked]),
+                "{expected}"
+            );
+            for name in ["active", "failed"] {
+                let row = status["worktrees"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["path"] == json!(base.join(name)))
+                    .unwrap();
+                assert_eq!(row["action"], expected);
+                assert_eq!(row["task_completion"], "unknown");
+                assert_eq!(row["worktree_removal"], "not-claimed");
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn historical_retirement_transfers_once_and_protects_failures_after_scope_exit() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = retirement_host(&root, "");
+    let plain = fs::read(&scope).unwrap();
+    let names = [
+        "active",
+        "terminal",
+        "terminal-peer",
+        "failed",
+        "failed-peer",
+    ];
+    let inputs = scoped_history_inputs(&root, &scope, &names);
+    let state = root.join(".chrono-harness/state/cleanup");
+    let active = state.join("enrollments");
+    let archive = state.join("retired-enrollments");
+    let key =
+        |path: &std::path::Path| hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    let observed = retirement_round(&root, &scope);
+    inputs.assert_preserved();
+    assert!(!archive.exists());
+    assert!(
+        observed["worktree_status"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["record_kind"] == "historical-absence")
+    );
+    let ids = names.map(|name| {
+        fs::metadata(active.join(key(&base.join(name))))
+            .unwrap()
+            .ino()
+    });
+    authorize_retirement(&scope);
+    let mut receipts = Vec::new();
+    for expected in ["retired", "already-retired"] {
+        let child = retirement_round(&root, &scope);
+        let states = child["worktree_status"]["worktrees"].as_array().unwrap();
+        let mut current = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let path = base.join(name);
+            let row = states.iter().find(|s| s["path"] == json!(path)).unwrap();
+            assert_eq!(row["record_kind"], "historical-retirement");
+            assert_eq!(row["action"], expected);
+            assert_eq!(row["task_completion"], "unknown");
+            assert_eq!(row["worktree_removal"], "not-claimed");
+            assert_eq!(
+                row["enrollment_status"],
+                if i == 0 { "active" } else { "terminal" }
+            );
+            assert!(
+                !child["drain"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["path"] == json!(path))
+            );
+            assert!(!active.join(key(&path)).exists());
+            let dir = archive.join(key(&path));
+            assert_eq!(fs::metadata(&dir).unwrap().ino(), ids[i]);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+            let proof = dir.join("handoff.json");
+            assert_eq!(
+                row["handoff"]["path"],
+                json!(proof.strip_prefix(&root).unwrap())
+            );
+            let bytes = fs::read(&proof).unwrap();
+            let handoff: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(handoff["path"], json!(path));
+            assert_eq!(handoff["ledger_sha256"], row["ledger_sha256"]);
+            assert_eq!(
+                row["handoff"]["sha256"],
+                hex::encode(Sha256::digest(&bytes))
+            );
+            if name.starts_with("failed") {
+                assert_eq!(row["cleanup_progress"]["stage"], "failed");
+                assert!(handoff["failure"]["intent"]["sha256"].is_string());
+            }
+            current.push((fs::metadata(proof).unwrap().ino(), bytes));
+        }
+        if !receipts.is_empty() {
+            assert_eq!(receipts, current);
+        }
+        receipts = current;
+    }
+    // An identical path cannot turn an old receipt into authorization for a replacement.
+    let replacement = base.join("active");
+    symlink(base.join("nowhere"), &replacement).unwrap();
+    let refused = scoped_owner_result(&root, &scope);
+    assert_eq!(
+        refused["worktree_status"]["namespace_issues"][0]["address"],
+        json!(replacement)
+    );
+    assert!(replacement.is_symlink());
+    fs::remove_file(&replacement).unwrap();
+    fs::write(&scope, plain).unwrap();
+    // Positive control for ordinary expiry. These unreferenced report members
+    // have the same age as the two protected pairs, in the same report directory.
+    let reports = root.join(".chrono-harness/state/reports");
+    // Expiring the controls must pass both index and staged-deletion checks.
+    let plan = root.join("git-plan");
+    let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let replies = git[0]["replies"].as_array_mut().unwrap();
+    for directory in [
+        ".chrono-harness/state/reports",
+        ".chrono-harness/state/cleanup",
+    ] {
+        for argv in [
+            vec![
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--",
+                directory,
+            ],
+            vec![
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--diff-filter=D",
+                "--",
+                directory,
+            ],
+        ] {
+            replies.push(json!({"call":{"cwd":root,"argv":argv,"stdin":""},"stdout":"","stderr":"","exit":0}));
+        }
+    }
+    fs::write(plan, git.to_string()).unwrap();
+    let controls = ["cleanup-1-2-99.json", "cleanup-1-2-99.json.intent.json"];
+    for name in controls {
+        let path = reports.join(name);
+        fs::write(&path, b"unreferenced").unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let plain = retirement_round(&root, &scope);
+    assert_eq!(plain["standalone_report_retention"]["status"], "rotated");
+    assert_eq!(plain["standalone_report_retention"]["removed_files"], 2);
+    assert!(controls.iter().all(|name| !reports.join(name).exists()));
+    assert!(
+        plain["worktree_status"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| !names.iter().any(|n| s["path"] == json!(base.join(n))))
+    );
+    for (path, original) in &inputs.originals {
+        let new = path
+            .strip_prefix(&active)
+            .map_or_else(|_| path.clone(), |p| archive.join(p));
+        assert_eq!(&fs::read(&new).ok(), original, "{}", new.display());
+    }
+    // Even after removing the request, a new writer cannot replace the
+    // original address-based consumer, including on a later unscoped round.
+    assert!(
+        chrono_worktree::prepare_enrollment_directory(
+            &state,
+            &base.join("failed"),
+            &policy::EnrollmentAccess::Shared
+        )
+        .is_err()
+    );
+    assert!(!active.join(key(&base.join("failed"))).exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn historical_retirement_recovers_on_either_side_of_the_atomic_move() {
+    use serde_json::json;
+    for boundary in ["history-prepared", "history-published"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("primary");
+        let scope = retirement_host(&root, "");
+        let _inputs = scoped_history_inputs(&root, &scope, &["failed"]);
+        let observe_only = fs::read(&scope).unwrap();
+        authorize_retirement(&scope);
+        let path = base.join("failed");
+        let key = hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let state = root.join(".chrono-harness/state/cleanup");
+        let active = state.join("enrollments").join(&key);
+        let archived = state.join("retired-enrollments").join(&key);
+        let interrupt = path.clone();
+        let failed = chrono_worktree::with_maintenance_observer(
+            move |kind, directory| {
+                if kind == boundary {
+                    // Both kernel leases still exclude competing users, even at the new location.
+                    assert!(
+                        policy::Lease::acquire(
+                            &directory.join("metadata.lease"),
+                            None,
+                            false,
+                            false,
+                            None
+                        )
+                        .unwrap()
+                        .is_none()
+                    );
+                    let ledger: serde_json::Value =
+                        serde_json::from_slice(&fs::read(directory.join("ledger.json")).unwrap())
+                            .unwrap();
+                    let owner = ledger["entries"][0]["ownership"]["path"].as_str().unwrap();
+                    assert!(
+                        policy::Lease::acquire(
+                            &interrupt.parent().unwrap().join("primary").join(owner),
+                            None,
+                            false,
+                            false,
+                            None
+                        )
+                        .unwrap()
+                        .is_none()
+                    );
+                    fs::create_dir(&interrupt).unwrap();
+                    fs::write(interrupt.join("replacement"), b"protected").unwrap();
+                }
+            },
+            || scoped_owner_result(&root, &scope),
+        );
+        assert_eq!(failed["output_retention"]["status"], "preserved");
+        assert_eq!(
+            failed["worktree_status"]["namespace_issues"][0]["address"],
+            json!(path)
+        );
+        let moved = boundary == "history-published";
+        assert_eq!(archived.exists(), moved);
+        assert_eq!(active.exists(), !moved);
+        let proof = if moved { &archived } else { &active };
+        let issue = &failed["worktree_status"]["namespace_issues"][0];
+        assert_eq!(issue["record_path"], json!(proof));
+        assert_eq!(
+            issue["action"],
+            if moved {
+                "verify-retirement"
+            } else {
+                "preserved"
+            }
+        );
+        let bytes = fs::read(proof.join("handoff.json")).unwrap();
+        assert_eq!(fs::read(path.join("replacement")).unwrap(), b"protected");
+        fs::rename(&path, base.join("safe")).unwrap();
+        if !moved {
+            fs::write(&scope, observe_only).unwrap();
+            let unpinned = scoped_owner_result(&root, &scope);
+            assert!(
+                unpinned["worktree_status"]["namespace_issues"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("transfer is pending")
+            );
+            assert_eq!(bytes, fs::read(active.join("handoff.json")).unwrap());
+            assert!(!archived.exists());
+            authorize_retirement(&scope);
+        }
+        let retry = retirement_round(&root, &scope);
+        assert!(
+            retry["worktree_status"]["worktrees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == json!(path)
+                    && r["action"] == if moved { "already-retired" } else { "retired" })
+        );
+        assert!(!active.exists());
+        assert_eq!(bytes, fs::read(archived.join("handoff.json")).unwrap());
+        fs::remove_file(archived.join("handoff.json")).unwrap();
+        let missing = scoped_owner_result(&root, &scope);
+        assert_eq!(missing["output_retention"]["status"], "preserved");
+        assert!(!archived.join("handoff.json").exists());
+        assert!(!active.exists());
+        fs::write(archived.join("handoff.json"), b"broken").unwrap();
+        let broken = scoped_owner_result(&root, &scope);
+        assert_eq!(broken["output_retention"]["status"], "preserved");
+        assert_eq!(fs::read(archived.join("handoff.json")).unwrap(), b"broken");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn historical_retirement_refuses_gaps_and_conflicts_without_stopping_other_addresses() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = retirement_host(&root, "");
+    let names = [
+        "empty",
+        "metadata-busy",
+        "checkout-busy",
+        "pending-use",
+        "cache_release",
+        "interrupted_uses",
+        "terminal_history",
+        "reused",
+        "link",
+        "other-metadata",
+        "branch-conflict",
+        "bad-terminal",
+        "missing-receipt",
+        "changed-receipt",
+        "changed-intent",
+        "conflicting-intent",
+        "wrong-birth",
+        "invalid-generation",
+        "unknown-member",
+        "duplicate",
+        "reader",
+        "absent",
+        "drift",
+    ];
+    let inputs = scoped_history_inputs(&root, &scope, &names);
+    let state = root.join(".chrono-harness/state/cleanup");
+    let key = |name: &str| {
+        hex::encode(Sha256::digest(
+            base.join(name).as_os_str().as_encoded_bytes(),
+        ))
+    };
+    let record = |name: &str| state.join("enrollments").join(key(name));
+    let archive = state.join("retired-enrollments");
+    fs::write(record("unknown-member").join("extra"), b"keep").unwrap();
+    fs::create_dir_all(archive.join(key("duplicate"))).unwrap();
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(record("reader").join("ledger.json")).unwrap()).unwrap();
+    let _reader = policy::Lease::acquire(
+        &root.join(ledger["entries"][0]["ownership"]["path"].as_str().unwrap()),
+        None,
+        false,
+        false,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    // Include one eligible address and two invalid requests alongside the held readers.
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    let pins = doc["owners"][0]["historical_absences"]
+        .as_array_mut()
+        .unwrap();
+    pins.last_mut().unwrap()["ledger_sha256"] = json!("e".repeat(64));
+    pins.push(json!({"path":base.join("nowhere"),"ledger_sha256":"a".repeat(64)}));
+    fs::write(&scope, doc.to_string()).unwrap();
+    authorize_retirement(&scope);
+    // A malformed live registration blocks the entire owner at discovery.
+    let partial = root.join(".git/worktrees/absent");
+    fs::create_dir_all(&partial).unwrap();
+    let out = chrono_worktree::run(&[
+        "maintain".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--scope".into(),
+        scope.display().to_string(),
+    ]);
+    assert_eq!(out.exit_code, 2);
+    let parent: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        parent["maintenance_scope"]["owners"][0]["error"],
+        "incomplete owner discovery"
+    );
+    inputs.assert_preserved();
+    fs::remove_dir(partial).unwrap();
+    let child = scoped_owner_result(&root, &scope);
+    let issues = child["worktree_status"]["namespace_issues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), names.len(), "{issues:?}");
+    for name in names
+        .iter()
+        .copied()
+        .filter(|n| *n != "absent")
+        .chain(["nowhere"])
+    {
+        assert!(
+            issues
+                .iter()
+                .any(|i| i["address"] == json!(base.join(name)) && i["action"] == "preserved"),
+            "{name}"
+        );
+        assert!(!record(name).join("handoff.json").exists());
+    }
+    assert_eq!(child["producer_drains"][0]["status"], "cleaned");
+    assert_eq!(child["output_retention"]["status"], "preserved");
+    assert!(!record("absent").exists());
+    assert!(archive.join(key("absent")).join("handoff.json").is_file());
+    for (path, original) in &inputs.originals {
+        if !path.starts_with(record("absent")) {
+            assert_eq!(&fs::read(path).ok(), original, "{}", path.display());
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
