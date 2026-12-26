@@ -1203,6 +1203,93 @@ fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
     let failure = query(&cmd).err().unwrap();
     assert!(failure.contains("stdout bound (16 B)"), "{failure}");
     assert_eq!(count(root), 4);
+    // A valid participation reply authorizes the base command. It cannot
+    // replace the caller's selection or the actual target directory.
+    let config = json!({
+        "runner":{"path":"chrono-harness"},
+        "environment":{"inherit":[],"values":{"PATH":root,"HOME":root,"CHRONO_WORKTREE_CHECK":"stale"}},
+        "protocol":{"timeout_seconds":10,"stdout_limit_bytes":1024}
+    });
+    let request = json!({"mode":"participation","config":config}).to_string();
+    let prepare = |response: Value, exit| {
+        plan(
+            root,
+            json!([{
+                "call":{"cwd":source,"argv":["check-invocation-v1"],"stdin":request},
+                "environment":{"HOME":root,"PATH":root,"CHRONO_WORKTREE_CHECK":"stale"},
+                "stdout":response.to_string(),"stderr":if exit == 0 {""} else {"refused\n"},"exit":exit
+            }]),
+        );
+    };
+    for (collect, unit, expected) in [
+        (false, Some("a b"), vec!["check", "--unit", "a b"]),
+        (true, None, vec!["check", "--collect"]),
+        (false, None, vec!["check"]),
+    ] {
+        prepare(reply.clone(), 0);
+        let actual = policy::canonical_command(&source, &config, collect, unit).unwrap();
+        assert_eq!(actual.args, expected);
+        assert_eq!(Path::new(&actual.program), root.join("chrono-harness"));
+        assert_eq!(
+            actual.env["CHRONO_WORKTREE_CHECK"],
+            source.to_str().unwrap()
+        );
+        assert_eq!(actual.env["PATH"], root.to_str().unwrap());
+        assert_eq!(
+            (actual.timeout_seconds, actual.output_limit_bytes),
+            (10, 1024)
+        );
+        assert_eq!(count(root), 1);
+    }
+    let mismatch = "canonical participation must declare worktree.check with check argv";
+    for (response, exit, reason) in [
+        (
+            Value::Null,
+            0,
+            "canonical check has not adopted worktree participation",
+        ),
+        (
+            json!({"operation":"other","tool":"runner","argv":["check"]}),
+            0,
+            mismatch,
+        ),
+        (
+            json!({"operation":"worktree.check","tool":"runner","argv":[]}),
+            0,
+            mismatch,
+        ),
+        (
+            json!({"operation":"worktree.check","tool":"runner","argv":["build"]}),
+            0,
+            mismatch,
+        ),
+        (
+            json!({"operation":"worktree.check","tool":"runner","argv":["check","--collect"]}),
+            0,
+            mismatch,
+        ),
+        (reply.clone(), 27, "check-invocation-v1 exited 27: refused"),
+    ] {
+        prepare(response, exit);
+        assert_eq!(
+            policy::canonical_command(&source, &config, false, None).unwrap_err(),
+            reason
+        );
+        assert_eq!(count(root), 1);
+    }
+    prepare(reply, 0);
+    let mut broken = config;
+    broken["runner"]["path"] = Value::Null;
+    assert_eq!(
+        policy::canonical_command(&source, &broken, false, None).unwrap_err(),
+        "canonical runner path"
+    );
+    broken["runner"]["path"] = json!("missing-runner");
+    assert_eq!(
+        policy::canonical_command(&source, &broken, false, None).unwrap_err(),
+        "executable not found: missing-runner"
+    );
+    assert_eq!(count(root), 0);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -20652,6 +20739,41 @@ fn idle_restart_is_not_cleanup_authority() {
 }
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn selection_is_not_the_participation_declaration(unit:&str, command:u64, prior:String, reason:String) {
+    let plain=policy::check_arguments(false,None);
+    let collect=policy::check_arguments(true,None);
+    let selected=policy::check_arguments(false,Some(unit));
+    assert(plain@.len()==1 && plain@[0]@=="check"@);
+    assert(collect@.len()==2 && collect@[0]@=="check"@ && collect@[1]@=="--collect"@);
+    assert(selected@.len()==3 && selected@[0]@=="check"@ && selected@[1]@=="--unit"@ && selected@[2]@==unit@);
+
+    let early=policy::participating_check(Err::<u64,String>(prior),
+        |_:&u64| -> Result<Option<(String,Vec<String>)>,String> requires false {panic!();});
+    assert(early==Err::<u64,String>(prior));
+    let refused=policy::participating_check(Ok(command),
+        |c:&u64| -> (r:Result<Option<(String,Vec<String>)>,String>)
+            requires *c==command, ensures r==Err::<Option<(String,Vec<String>)>,String>(reason),
+        {Err(reason)});
+    assert(refused==Err::<u64,String>(reason));
+    let missing=policy::participating_check(Ok(command),
+        |_:&u64| -> (r:Result<Option<(String,Vec<String>)>,String>) ensures r==Ok::<Option<(String,Vec<String>)>,String>(None),
+        {Ok(None)});
+    assert(missing.is_err() && missing->Err_0@=="canonical check has not adopted worktree participation"@);
+
+    let adopted=policy::participating_check(Ok(command),
+        |c:&u64| -> (r:Result<Option<(String,Vec<String>)>,String>)
+            requires *c==command, ensures r.is_ok() && r->Ok_0.is_some()
+                && r->Ok_0.unwrap().0@=="worktree.check"@ && r->Ok_0.unwrap().1==plain,
+        {Ok(Some(("worktree.check".to_string(),plain)))});
+    assert(adopted==Ok::<u64,String>(command));
+    let extra=policy::participating_check(Ok(command),
+        |_:&u64| -> (r:Result<Option<(String,Vec<String>)>,String>)
+            ensures r.is_ok() && r->Ok_0.is_some() && r->Ok_0.unwrap().1==selected,
+        {Ok(Some(("worktree.check".to_string(),selected)))});
+    assert(extra.is_err() && extra->Err_0@=="canonical participation must declare worktree.check with check argv"@);
+}
+
 #[cfg(verus_keep_ghost)]
 fn selected_program_precedes_argument_decoding(path:&str,args:Result<Vec<String>,String>) {
     let absent = policy::selected_inputs(None, || -> (r:Result<Vec<String>,String>)
