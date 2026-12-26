@@ -10277,9 +10277,43 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
     let selector = json!({"schema":"chrono-git-configs/v1","platforms":{(platform):selected}});
     let bootstrap = ".chrono-harness/ci/bootstrap.json";
     let script = ".chrono-harness/ci/start.sh";
+    let alternate = ".chrono-harness/ci/alternate.json";
+    let unlisted = ".chrono-harness/ci/unlisted.json";
+    let other_script = ".chrono-harness/ci/other.sh";
+    let inactive = ".chrono-harness/ci/inactive.json";
+    let invalid = ".chrono-harness/ci/invalid.json";
+    let missing = ".chrono-harness/ci/no-script.json";
     let adoption = json!({"schema":"chrono-bootstrap/v1","participation":{},
         "entrypoint":{"script":script,"tool":"launcher"}})
     .to_string();
+    let unregistered = "worktree configuration is not explicitly registered in FILEMAP";
+    let rejected_bootstrap = [
+        (
+            alternate,
+            json!({"schema":"chrono-bootstrap/v1","participation":{},
+            "entrypoint":{"script":other_script,"tool":"launcher"}})
+            .to_string(),
+            unregistered,
+        ),
+        (unlisted, adoption.clone(), unregistered),
+        (
+            inactive,
+            json!({"schema":"chrono-bootstrap/v1","participation":null}).to_string(),
+            "bootstrap has not adopted participation",
+        ),
+        (
+            missing,
+            json!({"schema":"chrono-bootstrap/v1","participation":{}}).to_string(),
+            "bootstrap entrypoint script",
+        ),
+        (
+            invalid,
+            json!({"schema":"chrono-bootstrap/v1","participation":{},
+            "entrypoint":{"script":"../entry"}})
+            .to_string(),
+            "invalid relative path: \"../entry\"",
+        ),
+    ];
     let source = "exit 0\n";
     let config = json!({"schema_version":5,
         "tools":[{"id":"launcher","program":git}],
@@ -10289,7 +10323,8 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
         "artifacts":[{"path":"reports/","tracked":false}]});
     let projects = json!({"projects":[{"id":"worktree"}]});
     let workflow = json!({"target_branch":"dev"});
-    let raw = json!({"files":[{"path":"local"},{"path":bootstrap},{"path":script}]});
+    let raw =
+        json!({"files":[{"path":"local"},{"path":bootstrap},{"path":script},{"path":alternate}]});
     let effective = json!({"files":[{"path":"expanded"}]});
     let head = "a".repeat(64);
     let historical = "b".repeat(64);
@@ -10560,6 +10595,14 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     &head,
                 )
             };
+            for (file, bytes, _) in &rejected_bootstrap {
+                plan.push(at_head());
+                plan.push(step(
+                    &["--no-replace-objects", "show", &format!("{head}:{file}")],
+                    "",
+                    bytes,
+                ));
+            }
             plan.extend([
                 at_head(),
                 step(
@@ -10768,6 +10811,13 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     fs::create_dir_all(root.join(".chrono-harness/ci")).unwrap();
                     let launch=|runner:&mut policy::Runner,path:&str| policy::bootstrap_command(runner,&root,&snapshot,path);
                     assert_eq!(launch(runner,"outside").err().unwrap(),"bootstrap configuration must be a registered CI policy");
+                    assert_eq!(launch(runner,".chrono-harness/ci-other/a").err().unwrap(),"bootstrap configuration must be a registered CI policy");
+                    assert_eq!(launch(runner,"../policy").err().unwrap(),"invalid relative path: \"../policy\"");
+                    fs::write(root.join(other_script),source).unwrap();
+                    for (path,bytes,expected) in &rejected_bootstrap {
+                        fs::write(root.join(path),bytes).unwrap();
+                        assert_eq!(launch(runner,path).err().unwrap(),*expected,"{path}");
+                    }
                     fs::write(root.join(bootstrap),"changed").unwrap();
                     assert_eq!(launch(runner,bootstrap).err().unwrap(),"bootstrap configuration differs from commit");
                     fs::write(root.join(bootstrap),&adoption).unwrap();
