@@ -10,6 +10,26 @@ use vstd::vpanic as panic;
 verus! {
 fn expect(actual: bool) requires actual { if !actual { panic!(); } }
 
+fn companion_only_changes_pinned_managed_exit(
+    selected:bool, pinned:bool, missing:bool, present:bool, same:bool,
+    prior:bool, errors:usize, expected:usize, matched:usize, joined:bool,
+    maintained:bool, published:bool, before:bool, after:bool,
+) {
+    let enabled = policy::companion_mode(selected,pinned);
+    let attachment = policy::unowned_attachment(missing,false,present,true,same);
+    let eligible = policy::companion_gaps(attachment,prior,true,errors,expected,matched);
+    let status = if maintained { "maintained" } else { "failed" };
+    let success = policy::managed_owner(false,true,joined,status,published,"incomplete",matched,eligible);
+    let stable = policy::stable_companion(true,true,true,true,after);
+    let result = policy::managed_scope(false,enabled,before,stable,1,success);
+    expect(result == (selected && pinned && missing && present && same && prior && errors == 0
+        && expected > 0 && expected == matched && joined && maintained && published && before && after));
+    expect(!policy::managed_scope(false,enabled,true,true,0,true));
+    expect(!policy::managed_owner(false,true,true,"maintained",true,"",1,true));
+    expect(!policy::unowned_attachment(true,true,true,true,true));
+    expect(!policy::owner_completed(true,joined,maintained,false));
+}
+
 fn pinned_history_never_infers_retirement(uses: usize, attempts: usize, attached: bool) {
     expect(policy::history_address(true,true,true,true,true).is_ok());
     expect(policy::history_address(true,false,true,true,true).is_err());

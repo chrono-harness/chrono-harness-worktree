@@ -2860,7 +2860,7 @@ impl Manager {
 impl Observation<'_> {
     /// Observe Git's explicit owner inventory without enrolling or leasing rows.
     /// This is diagnostic input, never authority for a later cleanup effect.
-    // verus-boundary 0ee7efb4dbb456fad209347d3a18ddd3ffb7f3cb3ec957866e4e4e0ada7c8b86 Bind each fresh Git row to Scan::admit before observe_row, checkout IO and inventory publication.
+    // verus-boundary c4f4b1067aab1d882f052676c07341275eb354d6ed72a70070594702619733f9 Bind each fresh Git row to Scan::admit before observe_row, checkout IO and inventory publication.
     fn observe_inventory(
         &self,
         r: &mut Runner,
@@ -2880,7 +2880,14 @@ impl Observation<'_> {
                 if let Some(scan) = self.scan {
                     scan.admit(&self.inputs.policy.coordinator_root, &path)?;
                 }
-                addresses.insert(path.clone());
+                if !addresses.insert(path.clone())
+                    && self.scan.is_some_and(|s| s.read_only_companions)
+                {
+                    return Err(format!(
+                        "duplicate Git worktree address: {}",
+                        path.display()
+                    ));
+                }
                 if !observe_row(
                     all,
                     path == self.scope,
@@ -2921,6 +2928,15 @@ impl Observation<'_> {
                     } else {
                         attachment_at(&path, &checkout.metadata)?
                     };
+                    if let Some(scan) = self.scan.filter(|s| s.read_only_companions) {
+                        row["unmanaged_link"] = value!(scan.unowned(
+                            &self.inputs.policy.coordinator_root,
+                            &path,
+                            &attached,
+                            matches!(snapshot, Ok(None)),
+                            git.contains_key("prunable"),
+                        ));
+                    }
                     row["attachment"] = value!(attached);
                     if let Some(e) = entry {
                         if attached != e.attachment {
@@ -3118,7 +3134,7 @@ impl Observation<'_> {
         Ok(Some(ledger))
     }
     /// Project existing local state and Git inventory; never enroll or dispose.
-    // verus-boundary 8e2e39de56851622ac1c81df28c037ca87580dc3366597b37666521a95202b79 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
+    // verus-boundary 0f0d6e19d1ad9fe9d6343bee21cf8d8a7374770871510b2d9ba28bb89eb18315 Apply observation_scope, status_generation, select_record and include_retired to checked snapshots. Render classify, pending_action and complete_status before returning inventory_result.
     fn observe_attention(
         &self,
         r: &mut Runner,
@@ -3351,6 +3367,13 @@ impl Observation<'_> {
                 "terminal_handoff":entry.map(Entry::terminal_handoff).transpose()?.flatten(),
                 "cleanup_receipt":entry.and_then(|e| e.attempts.last()).and_then(|a| a.receipt.as_ref()),
                 "git_observation":git,"error":error}));
+            if let (true, Some(state)) = (
+                self.scan.is_some_and(|s| s.read_only_companions),
+                rows.last_mut(),
+            ) {
+                state["enrollment_absent"] =
+                    value!(!declared.contains(&path) && matches!(snapshot, Ok(None)));
+            }
             if let Some(ledger) = snapshot.as_ref().ok().and_then(Option::as_ref) {
                 for pending in &ledger.retired_leases {
                     let agent_attention = pending_for_agent(

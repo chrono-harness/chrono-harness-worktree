@@ -4243,6 +4243,383 @@ fn scoped_git_case(
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
+    use serde_json::{Value, json};
+    let mut strict_trace = Vec::new();
+    for case in [
+        "strict",
+        "routine",
+        "manual",
+        "producer",
+        "failed",
+        "drift",
+        "outside",
+        "broken",
+        "read-error",
+        "replace",
+        "last-scan",
+        "empty",
+        "prunable",
+        "several",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("primary");
+        let linked = base.join("task");
+        let meta = root.join(".git/worktrees/external");
+        let attachments = if case == "several" { 3 } else { 1 };
+        let extra = if case == "prunable" {
+            "prunable stale\0"
+        } else {
+            ""
+        };
+        let mut inventory = format!(
+            "worktree {}\0HEAD {COMMIT}\0detached\0{extra}\0",
+            linked.display()
+        );
+        let mut roots = vec![root.clone(), linked.clone()];
+        for n in 1..attachments {
+            let next = base.join(format!("task-{n}"));
+            let metadata = root.join(format!(".git/worktrees/other-{n}"));
+            fs::create_dir_all(&next).unwrap();
+            fs::create_dir_all(&metadata).unwrap();
+            fs::write(
+                next.join(".git"),
+                format!("gitdir: {}\n", metadata.display()),
+            )
+            .unwrap();
+            fs::write(
+                metadata.join("gitdir"),
+                format!("{}/.git\n", next.display()),
+            )
+            .unwrap();
+            fs::write(metadata.join("commondir"), "../..\n").unwrap();
+            inventory.push_str(&format!(
+                "worktree {}\0HEAD {COMMIT}\0branch refs/heads/task-{n}\0\0",
+                next.display()
+            ));
+            roots.push(next);
+        }
+        let scope = scoped_git_case(
+            &root,
+            &inventory,
+            false,
+            if case == "failed" { 7 } else { 0 },
+        );
+        fs::create_dir_all(&meta).unwrap();
+        fs::create_dir_all(linked.join(".chrono-harness")).unwrap();
+        let marker = format!("gitdir: {}\n", meta.display());
+        fs::write(linked.join(".git"), &marker).unwrap();
+        fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+        fs::write(meta.join("commondir"), "../..\n").unwrap();
+        let policy = linked.join(".chrono-harness/cleanup.json");
+        fs::write(&policy, b"untrusted configuration").unwrap();
+        let record = root
+            .join(".chrono-harness/state/cleanup/enrollments")
+            .join(hex::encode(Sha256::digest(
+                linked.as_os_str().as_encoded_bytes(),
+            )));
+        if case == "broken" {
+            fs::create_dir_all(&record).unwrap();
+            fs::write(record.join("ledger.json"), b"{").unwrap();
+        }
+        if case == "empty" {
+            fs::create_dir_all(&record).unwrap();
+            let lease =
+                policy::Lease::acquire(&record.join("metadata.lease"), None, true, true, None)
+                    .unwrap()
+                    .unwrap();
+            fs::write(record.join("owner.json"), json!({"schema":"chrono-worktree-enrollment-owner/v2",
+                "admission_id":lease.id(),"coordinator_root":root,"common":root.join(".git"),"path":linked}).to_string()).unwrap();
+            fs::write(record.join("ledger.json"), json!({"schema":"chrono-worktree-enrollment-state/v2",
+                "admission_id":lease.id(),"coordinator_root":root,"common":root.join(".git"),"entries":[]}).to_string()).unwrap();
+        }
+        if case != "producer" {
+            let store = root.join(".chrono-harness/state/objects/runs");
+            let dir = store.join("job");
+            fs::create_dir_all(dir.join("target")).unwrap();
+            let output = chrono_worktree::RetainedArtifact::begin(
+                &store,
+                "runs",
+                &dir,
+                &["target/".into()],
+                "reader",
+                "result",
+            )
+            .unwrap();
+            for name in ["stdout.bin", "stderr.bin", "binding.json"] {
+                fs::write(dir.join(name), b"held").unwrap();
+            }
+            output.seal().unwrap();
+        }
+        let plan = root.join("git-plan");
+        let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+        let replies = git[0]["replies"].as_array_mut().unwrap();
+        let mut identity = replies
+            .iter()
+            .find(|r| r["call"]["argv"][2] == "--show-toplevel")
+            .unwrap()
+            .clone();
+        identity["call"]["cwd"] = json!(linked);
+        let common = if case == "drift" {
+            meta.clone()
+        } else {
+            root.join(".git")
+        };
+        identity["stdout"] = json!(format!(
+            "{}\n{}\n{}\n{COMMIT}\nHEAD\n",
+            linked.display(),
+            common.display(),
+            meta.display()
+        ));
+        if case == "read-error" {
+            identity["exit"] = json!(128);
+            identity["stderr"] = json!("cannot read checkout");
+        }
+        for n in 1..attachments {
+            let mut observation = identity.clone();
+            observation["call"]["cwd"] = json!(roots[n + 1]);
+            observation["stdout"] = json!(format!(
+                "{}\n{}\n{}/.git/worktrees/other-{n}\n{COMMIT}\nrefs/heads/task-{n}\n",
+                roots[n + 1].display(),
+                common.display(),
+                root.display()
+            ));
+            replies.push(observation);
+        }
+        replies.push(identity);
+        fs::write(&plan, git.to_string()).unwrap();
+        let mut doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+        if case != "outside" {
+            doc["roots"] = json!(roots);
+        }
+        if case != "strict" {
+            doc["read_only_companions"] = json!(true);
+        }
+        if case == "several" {
+            // A selected linked slot still needs enrollment and terminal custody.
+            doc["owners"][0]["expire_linked_check_slots"] =
+                json!([".chrono-harness/state/collection/check.json"]);
+        }
+        let bytes = doc.to_string();
+        fs::write(&scope, &bytes).unwrap();
+        let mut args = vec![
+            "maintain".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--scope".into(),
+            scope.display().to_string(),
+        ];
+        if case != "manual" {
+            args.extend(["--scope-sha256".into(), hex::encode(Sha256::digest(&bytes))]);
+        }
+        // Fix independent report expiry to the same branch for command comparisons.
+        // Without a live reader it may reopen metadata for each enrolled address.
+        let reader = matches!(case, "strict" | "routine" | "manual" | "several").then(|| {
+            let reports = root.join(".chrono-harness/state/reports");
+            fs::create_dir_all(&reports).unwrap();
+            policy::DirectoryLease::shared(&reports).unwrap()
+        });
+        let began = std::time::Instant::now();
+        let result = if matches!(case, "replace" | "last-scan") {
+            let marker = linked.join(".git");
+            let backup = base.join("original");
+            let first = root.join(".git");
+            let mut seen = 0;
+            chrono_worktree::with_maintenance_observer(
+                move |kind, path| {
+                    if kind == "scope-entry" && path == first {
+                        seen += 1;
+                    }
+                    let trigger = if case == "replace" {
+                        kind == "disposition"
+                    } else {
+                        seen == 2
+                    };
+                    if trigger && !backup.exists() {
+                        fs::rename(&marker, &backup).unwrap();
+                        fs::copy(&backup, &marker).unwrap();
+                    }
+                },
+                || chrono_worktree::run(&args),
+            )
+        } else {
+            chrono_worktree::run(&args)
+        };
+        let elapsed = began.elapsed();
+        let trace = fs::read_to_string(root.join("git-trace")).unwrap();
+        let calls = trace.lines().count();
+        eprintln!(
+            "{case} elapsed={:?} calls={calls} parent_bytes={}",
+            elapsed,
+            result.stdout.len()
+        );
+        let success = matches!(case, "routine" | "several");
+        assert_eq!(
+            result.exit_code,
+            if success { 0 } else { 2 },
+            "{case} {} {}",
+            result.stderr,
+            result.stdout
+        );
+        let parent: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        let scan = &parent["maintenance_scope"];
+        assert_eq!(scan["complete"], false);
+        assert_eq!(scan["managed_success"], success);
+        assert_eq!(
+            scan["read_only_companions"],
+            !matches!(case, "manual" | "strict")
+        );
+        let action = &scan["owners"][0];
+        if case == "outside" {
+            assert_eq!(action["action"], "not-established");
+            assert_eq!(calls, 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&trace).unwrap(),
+                json!({"cwd":root,"argv":["--version"],"stdin":""})
+            );
+            continue;
+        }
+        let child = read_scoped_receipt(&root, &action["receipt"]);
+        assert_eq!(action["complete"], false);
+        assert_eq!(child["owned_work_joined"], true);
+        let descriptor = &child["complete_inventory"];
+        assert_eq!(descriptor["status"], "incomplete");
+        assert_eq!(descriptor["member_enumeration_complete"], false);
+        assert_eq!(descriptor["measurements_complete"], false);
+        assert_eq!(descriptor["publication_complete"], true);
+        let raw = fs::read(root.join(descriptor["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            descriptor["receipt"]["sha256"],
+            hex::encode(Sha256::digest(&raw))
+        );
+        let records: Vec<Value> = std::str::from_utf8(&raw)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            records
+                .iter()
+                .any(|row| row["kind"] == "unknown-declarations" && row["scope"] == json!(linked))
+        );
+        if let Some(reader) = &reader {
+            reader.stable().unwrap();
+            assert_eq!(
+                child["standalone_report_retention"]["status"],
+                "active-publishers"
+            );
+            assert_eq!(child["status"], "maintained", "{child}");
+            let commands: Vec<Value> = trace
+                .lines()
+                .map(|line| {
+                    let mut call = serde_json::from_str::<Value>(line).unwrap();
+                    let cwd = std::path::Path::new(call["cwd"].as_str().unwrap());
+                    call["cwd"] = json!(cwd.strip_prefix(&base).unwrap());
+                    call
+                })
+                .collect();
+            if case == "strict" {
+                strict_trace = commands;
+            } else if case == "several" {
+                assert_eq!(calls, strict_trace.len() + 6);
+            } else {
+                assert_eq!(commands, strict_trace, "{case}");
+            }
+        }
+        if case == "routine" {
+            assert_eq!(action["inventory"]["read_only_companions"], json!([linked]));
+            assert_eq!(parent["status"], "maintained");
+            assert_eq!(descriptor["physical_release_bytes"], Value::Null);
+            let commands: Vec<Value> = trace
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row["cwd"] == json!(linked))
+                .collect();
+            assert_eq!(commands.len(), 3);
+            assert!(
+                commands
+                    .iter()
+                    .all(|row| row["argv"][1] == "rev-parse" && row["stdin"] == "")
+            );
+            assert!(records.iter().any(|row| row["kind"] == "worktree-action"
+                && row["path"] == json!(linked)
+                && row["execution"] == "not-executed"));
+        }
+        if case == "last-scan" {
+            assert_eq!(action["inventory"]["read_only_companions"], json!([linked]));
+            assert_eq!(scan["remaining"]["errors"][0]["path"], json!(linked));
+            assert_eq!(scan["remaining"]["errors"][0]["action"], "preserved");
+            let resumed = chrono_worktree::run(&args);
+            assert_eq!(resumed.exit_code, 0, "{}", resumed.stdout);
+            let fresh: Value = serde_json::from_str(&resumed.stdout).unwrap();
+            assert_eq!(fresh["maintenance_scope"]["complete"], false);
+            assert_eq!(fresh["maintenance_scope"]["managed_success"], true);
+            assert_ne!(fresh["report_path"], parent["report_path"]);
+            assert_eq!(read_scoped_receipt(&root, &action["receipt"]), child);
+        }
+        if case == "several" {
+            assert_eq!(
+                action["inventory"]["read_only_companions"],
+                json!(roots[1..])
+            );
+            assert!(
+                child["drain"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| { roots[1..].iter().all(|path| row["path"] != json!(path)) })
+            );
+        }
+        if case == "producer" {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r["kind"] == "unknown-declarations" && r["scope"] == "runs")
+            );
+        }
+        if case == "failed" {
+            assert_eq!(child["git_compaction"]["status"], "failed");
+        }
+        if case == "broken" {
+            assert_eq!(fs::read(record.join("ledger.json")).unwrap(), b"{");
+        } else if case == "empty" {
+            assert!(record.join("ledger.json").is_file());
+        } else {
+            assert!(!record.exists());
+        }
+        if matches!(case, "replace" | "last-scan") {
+            assert!(base.join("original").is_file());
+        }
+        if case == "empty" {
+            assert!(
+                descriptor["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains("checkout-binding"))
+            );
+        }
+        assert_eq!(fs::read(&policy).unwrap(), b"untrusted configuration");
+        assert_eq!(fs::read_to_string(linked.join(".git")).unwrap(), marker);
+        assert!(
+            child["drain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["path"] != json!(linked))
+        );
+        assert!(
+            child["linked_output_retention"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn scoped_owner_result(root: &std::path::Path, scope: &std::path::Path) -> serde_json::Value {
     let began = std::time::Instant::now();
     let result = chrono_worktree::run(&[

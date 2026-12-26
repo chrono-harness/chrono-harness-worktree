@@ -363,6 +363,32 @@ pub fn incomplete(enumeration: &mut bool, measurements: &mut bool)
     *measurements = false;
 }
 
+pub enum LinkObservation { Companion, Other, Unresolved }
+
+/// Missing custody is distinct from unreadable, empty or stale custody.
+pub fn companion_observation(absent:bool, linked:bool, present:bool, unregistered:bool,
+    initial:Option<bool>, clean:bool, needs_binding:bool) -> (view:LinkObservation)
+    ensures (view is Companion) == (absent && linked && present && unregistered && initial == Some(true) && clean),
+        (view is Other) == (initial.is_none() && clean && !needs_binding),
+{
+    if absent && linked && present && unregistered && initial == Some(true) && clean {
+        LinkObservation::Companion
+    } else if initial.is_none() && clean && !needs_binding {
+        LinkObservation::Other
+    } else {
+        LinkObservation::Unresolved
+    }
+}
+
+/// Check the inventory *before* adding missing checkout declarations. In particular,
+/// an absent producer registry clears both flags without adding an IO error.
+pub fn companion_gaps(clean:bool, members:bool, measured:bool, errors:usize,
+    expected:usize, matched:usize) -> (only:bool)
+    ensures only == (clean && members && measured && errors == 0 && expected > 0 && matched == expected),
+{
+    clean && members && measured && errors == 0 && expected > 0 && matched == expected
+}
+
 /// Keep the incomplete descriptor visible if opening the newly created
 /// original fails. Path validation always precedes creation.
 pub fn open_inventory<P,A,W,C,D,O>(path: Result<P,String>, create: C, describe: D, open: O)
@@ -587,13 +613,14 @@ pub struct Report {
     errors: Vec<String>,
     io_error: Option<String>,
     artifact_addresses: BTreeSet<PathBuf>,
+    companions: BTreeMap<PathBuf, Value>,
     worktree_addresses: BTreeSet<PathBuf>,
     retention_records: BTreeMap<String, u64>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Report {
-    // verus-boundary 294609ad5a78f0b572fa413582bf00a67a79e815468e18b5dd47feac1325cf61 Bind path checks, adoption, descriptor JSON and file handles to open_inventory.
+    // verus-boundary 5ed14bdf172a31f6c80d3f0b3d7ff4fc3668254488c0b17029cc0e0fcdc26c94 Bind path checks, adoption, descriptor JSON and file handles to open_inventory.
     pub fn begin(root: &Path, parent: &mut Value) -> Result<Self, String> {
         let parent_path = parent["report_path"]
             .as_str()
@@ -639,6 +666,7 @@ impl Report {
             errors: vec![],
             io_error: None,
             artifact_addresses: BTreeSet::new(),
+            companions: BTreeMap::new(),
             worktree_addresses: BTreeSet::new(),
             retention_records: BTreeMap::new(),
         };
@@ -736,7 +764,7 @@ impl Report {
         measurement
     }
 
-    // verus-boundary c72fe23132174aa5a0fc9e1aad24ce430ae143f777f7d03651c4a5bd65972edd Adapt attention JSON and address storage to status_available, inventory_pass and worktree_measurement.
+    // verus-boundary 56ff0c7a8427854a9572bde4c3045ca866fbf7c58c94d97aae45085fae4cf820 Adapt attention JSON and address storage to status_available, inventory_pass and worktree_measurement.
     pub(super) fn worktrees(
         &mut self,
         observation: &Observation<'_>,
@@ -757,6 +785,30 @@ impl Report {
             return;
         }
         parent["worktree_status"] = status.clone();
+        let coexist = observation_owner
+            .scan
+            .is_some_and(|s| s.read_only_companions);
+        if coexist && phase == "before" {
+            let initial = parent["worktree_inventory"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            inventory_pass(&mut *report, initial.len(), |report, i| {
+                let git = &initial[i];
+                if let (true, Some(path)) = (git["unmanaged_link"] == true, git["path"].as_str()) {
+                    report
+                        .companions
+                        .insert(path.into(), git["attachment"].clone());
+                }
+                if let Some(error) = git["attachment_error"].as_str() {
+                    report.error(
+                        "checkout-binding",
+                        value!({"phase":"initial","path":git["path"],"cause":error}),
+                    );
+                }
+                report
+            });
+        }
         if !status["namespace_error"].is_null() {
             report.error("enrollment-namespace", &status["namespace_error"]);
         }
@@ -772,36 +824,70 @@ impl Report {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        inventory_pass(report, states.len(), |report, i| {
-            let state = &states[i];
-            let owner = worktree_owner(
-                state["git_observation"]["enrollment_match"] == true,
-                state["work_state"].as_str().unwrap_or_default(),
-            );
-            let mut row = value!({"kind":"worktree","phase":phase,"state":state,
+        let (report, matched) = inventory_pass(
+            (report, 0usize),
+            states.len(),
+            |(report, mut matched), i| {
+                let state = &states[i];
+                if coexist && state["record_kind"].is_null() {
+                    let git = &state["git_observation"];
+                    let initial = state["path"]
+                        .as_str()
+                        .and_then(|path| report.companions.get(Path::new(path)));
+                    match companion_observation(
+                        state["enrollment_absent"] == true,
+                        git["unmanaged_link"] == true,
+                        state["physical_present"] == true,
+                        state["work_state"] == "unregistered",
+                        initial.map(|a| a.is_object() && a == &git["attachment"]),
+                        state["error"].is_null(),
+                        state["git_registered"] == true
+                            && state["work_state"] != "coordinator"
+                            && git["enrollment_match"] != true,
+                    ) {
+                        LinkObservation::Companion => matched += 1,
+                        LinkObservation::Other => {}
+                        LinkObservation::Unresolved => {
+                            report.error("checkout-binding", value!({"phase":phase,"path":state["path"],
+                                "cause":state["error"],"reason":"unverified checkout or enrollment"}));
+                        }
+                    }
+                }
+                let owner = worktree_owner(
+                    state["git_observation"]["enrollment_match"] == true,
+                    state["work_state"].as_str().unwrap_or_default(),
+                );
+                let mut row = value!({"kind":"worktree","phase":phase,"state":state,
                 "reporting_owner":"worktree-lifecycle","owner":owner,
                 "qualification":"see original drain; no permission inferred"});
-            let (report, measurement, known) = worktree_measurement(
-                report,
-                state["path"].as_str(),
-                state["record_kind"].is_null(),
-                phase,
-                |report, path| {
-                    report.worktree_addresses.insert(path.into());
-                    report
-                },
-                |report, path| {
-                    let m = report.measure(Path::new(path));
-                    (report, m)
-                },
+                let (report, measurement, known) = worktree_measurement(
+                    report,
+                    state["path"].as_str(),
+                    state["record_kind"].is_null(),
+                    phase,
+                    |report, path| {
+                        report.worktree_addresses.insert(path.into());
+                        report
+                    },
+                    |report, path| {
+                        let m = report.measure(Path::new(path));
+                        (report, m)
+                    },
+                );
+                report.enumeration_complete &= known;
+                if let Some(m) = measurement {
+                    row["measurement"] = m;
+                }
+                report.record(row);
+                (report, matched)
+            },
+        );
+        if matched != report.companions.len() {
+            report.error(
+                "checkout-binding",
+                format!("inconsistent attachment observations {phase}"),
             );
-            report.enumeration_complete &= known;
-            if let Some(m) = measurement {
-                row["measurement"] = m;
-            }
-            report.record(row);
-            report
-        });
+        }
     }
 
     // verus-boundary 0ce411285796254972583a0cad87ad414489549656386c3082ca4b36d736c2a8 Project the native artifact and terminal fields at each inventory_pass index using disposition_label.
@@ -927,7 +1013,7 @@ impl Report {
         );
     }
 
-    // verus-boundary 765b46529119025510f0e31877ae4e4ea8ff26f360f6e444974dca652bb6f60e Adapt native iterators, parent JSON, writer, identity and guard to elapsed_millis, the verified passes and publication steps.
+    // verus-boundary b768c88bbec7f01271942f42d8a2cf6019cb6fdce03a3109277c76c283a4e634 Adapt native iterators, parent JSON, writer, identity and guard to elapsed_millis, the verified passes and publication steps.
     pub fn finish(mut self, parent: &mut Value) -> Result<(), String> {
         let worktrees = std::mem::take(&mut self.worktree_addresses);
         let count = worktrees.len();
@@ -952,20 +1038,33 @@ impl Report {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        inventory_pass(&mut self, rows.len(), |report, i| {
-            let row = &rows[i];
-            if let Some(path) =
-                unknown_policy(row["record_kind"].is_null(), row["path"].as_str(), |path| {
-                    report.artifact_addresses.contains(Path::new(path))
-                })
-            {
-                report.unknown(
-                    path,
-                    "no observable adopted artifact policy; do not infer declarations",
-                );
-            }
-            report
-        });
+        let prior_complete = self.enumeration_complete;
+        let prior_measured = self.measurements_complete;
+        let (_, companions, only_companions) = inventory_pass(
+            (&mut self, Vec::new(), true),
+            rows.len(),
+            |(report, mut paths, mut only), i| {
+                let row = &rows[i];
+                if let Some(path) =
+                    unknown_policy(row["record_kind"].is_null(), row["path"].as_str(), |path| {
+                        report.artifact_addresses.contains(Path::new(path))
+                            && !(row["enrollment_absent"] == false
+                                && row["work_state"] == "unregistered")
+                    })
+                {
+                    if report.companions.contains_key(Path::new(path)) {
+                        paths.push(path);
+                    } else {
+                        only = false;
+                    }
+                    report.unknown(
+                        path,
+                        "no observable adopted artifact policy; do not infer declarations",
+                    );
+                }
+                (report, paths, only)
+            },
+        );
         if let Some(error) = &self.io_error {
             self.errors.push(format!("inventory IO: {error}"));
         }
@@ -976,12 +1075,22 @@ impl Report {
             self.measurements_complete,
             self.io_error.is_some(),
         );
-        let descriptor = value!({"schema":"chrono-maintenance-inventory/v2",
+        let mut descriptor = value!({"schema":"chrono-maintenance-inventory/v2",
             "path":self.path,"format":"jsonl","rows":self.rows,"byte_length":self.bytes,
             "status":status,"member_enumeration_complete":members,"measurements_complete":measurements,
             "window_started_unix_millis":self.started,"window_finished_unix_millis":finished,
             "elapsed_millis":elapsed_millis(self.began.elapsed().as_millis()),
             "publication_complete":false,"errors":self.errors,"physical_release_bytes":null});
+        if companion_gaps(
+            only_companions,
+            prior_complete,
+            prior_measured,
+            self.errors.len(),
+            self.companions.len(),
+            companions.len(),
+        ) {
+            descriptor["read_only_companions"] = value!(companions);
+        }
         self.record(
             value!({"kind":"completion","data_rows":self.rows,"data_bytes":self.bytes,
             "member_enumeration_complete":descriptor["member_enumeration_complete"],
