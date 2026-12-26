@@ -2064,18 +2064,24 @@ fn historical_directory(directory: &Path, target: &Path) -> Result<PathBuf, Stri
     no_symlink_parents(directory, &format!("retired-{path}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f8ddeda4657a4ff257c22a8ac18fa33e203063f9cbfe3e76bc5fa55ed376e9eb Supply native directory observations to enrollment_initialization and perform its requested directory creation.
+// verus-boundary db5e47c6986b56baa49b21cdb342c8973c74ad509160d50f339dee9f2abe687b Supply native directory observations to enrollment_initialization and perform its requested directory creation.
 pub fn prepare_enrollment_directory(
     directory: &Path,
     target: &Path,
     access: &EnrollmentAccess,
 ) -> Result<PathBuf, String> {
     let record = record_directory(directory, target)?;
-    let create = enrollment_initialization(
+    let initialize = enrollment_initialization(
         access,
         || record.try_exists().map_err(|e| e.to_string()),
         "worktree is not enrolled; use exact import for existing work",
-    )? && retirement::absent(&record)?;
+    )?;
+    let create = match fs::symlink_metadata(&record) {
+        Ok(meta) if meta.is_dir() => false,
+        Ok(_) => return Err("enrollment address is not a physical directory".into()),
+        Err(e) if initialize && e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string()),
+    };
     // Check the active address first. If a transfer moves an existing
     // directory between probes, never recreate it at the old address.
     // Its path-based consumer still holds the original failure evidence.
