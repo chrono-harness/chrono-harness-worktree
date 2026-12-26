@@ -74,6 +74,54 @@ fn managed_use_keeps_structure_errors_before_match_count() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_action_selects_the_first_program_before_decoding_arguments() {
+    use policy::action_command;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut action = json!({"tool":"unit λ","argv":[7]});
+    let mut config = json!({
+        "environment":{"inherit":[],"values":{"MODE":"run"}},
+        "protocol":{"timeout_seconds":17,"stdout_limit_bytes":8192}
+    });
+    let failure = |cfg: &serde_json::Value, request: &serde_json::Value| {
+        action_command(root, cfg, request).unwrap_err()
+    };
+    assert_eq!(failure(&config, &action), "missing registered tools");
+    config["tools"] = json!([{"id":"unit","program":"fixture/other"}]);
+    assert_eq!(
+        failure(&config, &action),
+        "consuming tool is not registered"
+    );
+    config["tools"] = json!([
+        {"id":"unit","program":"fixture/other"},
+        {"id":"unit λ"},
+        {"id":"unit λ","program":"fixture/other"}
+    ]);
+    assert_eq!(failure(&config, &action), "registered program");
+    config["tools"][1]["program"] = json!("fixture/first");
+    assert_eq!(
+        failure(&config, &action),
+        "invalid type: integer `7`, expected a string"
+    );
+    fs::create_dir(root.join("fixture")).unwrap();
+    fs::write(root.join("fixture/first"), b"mock tool").unwrap();
+    action["argv"] = json!(["--item", "", "two words", "λ", "--item"]);
+    let command = action_command(root, &config, &action).unwrap();
+    assert_eq!(
+        command.program,
+        root.join("fixture/first").to_str().unwrap()
+    );
+    assert_eq!(command.args, ["--item", "", "two words", "λ", "--item"]);
+    assert_eq!(command.env["MODE"], "run");
+    assert_eq!(
+        (command.timeout_seconds, command.output_limit_bytes),
+        (17, 8192)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reminder_limit_counts_matches_and_preserves_their_order() {
     use serde_json::json;
     let mut rows = vec![json!({"path":"other","attention_required":true})];
@@ -20473,6 +20521,21 @@ fn idle_restart_is_not_cleanup_authority() {
 }
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn selected_program_precedes_argument_decoding(path:&str,args:Result<Vec<String>,String>) {
+    let absent = policy::selected_inputs(None, || -> (r:Result<Vec<String>,String>)
+        requires false,
+        { panic!(); });
+    assert(absent.is_err() && absent->Err_0@ == "registered program"@);
+    let actual = policy::selected_inputs(Some(path), || -> (r:Result<Vec<String>,String>)
+        ensures r == args,
+        { args });
+    assert(match args {
+        Ok(argv) => actual == Ok::<(&str,Vec<String>),String>((path,argv)),
+        Err(error) => actual == Err::<(&str,Vec<String>),String>(error),
+    });
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn settled_age_requires_a_live_owner_and_completed_receipts() {
     use policy::CleanupStage::*;
