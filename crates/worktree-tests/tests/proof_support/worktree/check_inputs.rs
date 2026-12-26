@@ -11,6 +11,11 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
 
+// A child launch can temporarily retain another thread's open descriptions.
+// Allow the lease tests to run together, excluding only the spawn itself.
+#[cfg(not(verus_keep_ghost))]
+static WORKSPACE_LEASES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
@@ -24,7 +29,8 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
     let Some(home) = env::var_os("PAIR_TEST_ROOT") else {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let child = Command::new(env::current_exe().unwrap())
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces",
@@ -37,8 +43,14 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             .env("PAIR_NEW", "new")
             .env("MASK_OLD", "private-old")
             .env("MASK_NEW", "private-new")
-            .output()
-            .unwrap();
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let process = {
+            let _launch = WORKSPACE_LEASES.write().unwrap();
+            command.spawn().unwrap()
+        };
+        let child = process.wait_with_output().unwrap();
         assert!(
             child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
             "{child:?}"
@@ -425,6 +437,7 @@ fn age_workspace(path: &std::path::Path) {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn expiry_reports_each_refusal_in_visit_order_and_counts_only_completed_removals() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::fs;
     let checkout = tempfile::tempdir().unwrap();
@@ -468,6 +481,7 @@ fn expiry_reports_each_refusal_in_visit_order_and_counts_only_completed_removals
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn a_recent_member_or_nested_checkout_blocks_only_its_own_directory() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::fs;
     let checkout = tempfile::tempdir().unwrap();
@@ -496,6 +510,7 @@ fn a_recent_member_or_nested_checkout_blocks_only_its_own_directory() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn maintenance_checks_nested_writes_again_after_source_validation() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, time::SystemTime};
     let checkout = tempfile::tempdir().unwrap();
@@ -529,6 +544,7 @@ fn maintenance_checks_nested_writes_again_after_source_validation() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn changed_owner_after_source_check_blocks_only_its_own_removal() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::fs;
     let checkout = tempfile::tempdir().unwrap();
@@ -558,6 +574,7 @@ fn changed_owner_after_source_check_blocks_only_its_own_removal() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn local_capture_requires_a_released_directory_and_protects_other_roots() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, os::unix::fs::symlink};
     let checkout = tempfile::tempdir().unwrap();
@@ -619,6 +636,7 @@ fn input_recheck_preserves_read_errors_and_rejects_changed_presence_hash_or_size
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn workspace_markers_bind_both_directories_and_the_leaf_before_removal() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::InputWorkspace;
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::MetadataExt, path::Path};
@@ -657,6 +675,7 @@ fn workspace_markers_bind_both_directories_and_the_leaf_before_removal() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories() {
+    let _leases = WORKSPACE_LEASES.read().unwrap();
     use chrono_worktree::{InputWorkspace, expire_input_workspaces};
     use std::{fs, os::unix::fs::symlink};
     let checkout = tempfile::tempdir().unwrap();
@@ -701,6 +720,19 @@ fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories()
     assert_eq!(expire(0), 1);
     assert!(!path.exists() && !failed_path.exists());
     assert!(target.exists() && unknown.exists() && old.exists());
+
+    // A duplicate keeps the exclusive lock alive after the first handle closes.
+    let held = InputWorkspace::allocate(root).unwrap().path().to_owned();
+    age_workspace(&held);
+    let lease = fs::File::open(&held).unwrap();
+    lease.try_lock().unwrap();
+    let duplicate = lease.try_clone().unwrap();
+    drop(lease);
+    assert_eq!(expire(0), 0);
+    assert!(held.exists());
+    drop(duplicate);
+    assert_eq!(expire(0), 1);
+    assert!(!held.exists());
 }
 
 verus! {
