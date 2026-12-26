@@ -4246,7 +4246,7 @@ fn scoped_git_case(
 #[test]
 fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
     use serde_json::{Value, json};
-    let mut strict_calls = 0;
+    let mut strict_trace = Vec::new();
     for case in [
         "strict",
         "routine",
@@ -4409,6 +4409,13 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
         if case != "manual" {
             args.extend(["--scope-sha256".into(), hex::encode(Sha256::digest(&bytes))]);
         }
+        // Fix independent report expiry to the same branch for command comparisons.
+        // Without a live reader it may reopen metadata for each enrolled address.
+        let reader = matches!(case, "strict" | "routine" | "manual" | "several").then(|| {
+            let reports = root.join(".chrono-harness/state/reports");
+            fs::create_dir_all(&reports).unwrap();
+            policy::DirectoryLease::shared(&reports).unwrap()
+        });
         let began = std::time::Instant::now();
         let result = if matches!(case, "replace" | "last-scan") {
             let marker = linked.join(".git");
@@ -4435,13 +4442,12 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
         } else {
             chrono_worktree::run(&args)
         };
-        let calls = fs::read_to_string(root.join("git-trace"))
-            .unwrap()
-            .lines()
-            .count();
+        let elapsed = began.elapsed();
+        let trace = fs::read_to_string(root.join("git-trace")).unwrap();
+        let calls = trace.lines().count();
         eprintln!(
             "{case} elapsed={:?} calls={calls} parent_bytes={}",
-            began.elapsed(),
+            elapsed,
             result.stdout.len()
         );
         let success = matches!(case, "routine" | "several");
@@ -4463,7 +4469,6 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
         let action = &scan["owners"][0];
         if case == "outside" {
             assert_eq!(action["action"], "not-established");
-            let trace = fs::read_to_string(root.join("git-trace")).unwrap();
             assert_eq!(calls, 1);
             assert_eq!(
                 serde_json::from_str::<Value>(&trace).unwrap(),
@@ -4494,18 +4499,34 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
                 .iter()
                 .any(|row| row["kind"] == "unknown-declarations" && row["scope"] == json!(linked))
         );
-        if matches!(case, "strict" | "routine" | "manual") {
+        if let Some(reader) = &reader {
+            reader.stable().unwrap();
+            assert_eq!(
+                child["standalone_report_retention"]["status"],
+                "active-publishers"
+            );
             assert_eq!(child["status"], "maintained", "{child}");
+            let commands: Vec<Value> = trace
+                .lines()
+                .map(|line| {
+                    let mut call = serde_json::from_str::<Value>(line).unwrap();
+                    let cwd = std::path::Path::new(call["cwd"].as_str().unwrap());
+                    call["cwd"] = json!(cwd.strip_prefix(&base).unwrap());
+                    call
+                })
+                .collect();
             if case == "strict" {
-                strict_calls = calls;
+                strict_trace = commands;
+            } else if case == "several" {
+                assert_eq!(calls, strict_trace.len() + 6);
+            } else {
+                assert_eq!(commands, strict_trace, "{case}");
             }
-            assert_eq!(calls, strict_calls);
         }
         if case == "routine" {
             assert_eq!(action["inventory"]["read_only_companions"], json!([linked]));
             assert_eq!(parent["status"], "maintained");
             assert_eq!(descriptor["physical_release_bytes"], Value::Null);
-            let trace = fs::read_to_string(root.join("git-trace")).unwrap();
             let commands: Vec<Value> = trace
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -4534,7 +4555,6 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
             assert_eq!(read_scoped_receipt(&root, &action["receipt"]), child);
         }
         if case == "several" {
-            assert_eq!(calls, strict_calls + 6);
             assert_eq!(
                 action["inventory"]["read_only_companions"],
                 json!(roots[1..])
