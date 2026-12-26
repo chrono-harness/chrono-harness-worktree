@@ -77,6 +77,91 @@ pub fn reminder(known:bool,agent:bool,all:bool,shown:usize) -> (choice:(bool,boo
     (required,required && shown<64)
 }
 
+// The count is over matching rows, not positions in the input. Each step
+// preserves the accumulated output or appends this row before advancing.
+#[verifier::prophetic]
+spec fn reminder_step<T,S,F:Fn(&T)->(bool,bool),W:Fn(S,&T)->S>(
+    known:bool, flags:F, write:W, row:&T, prev:(usize,S), next:(usize,S),
+) -> bool {
+    exists|pair:(bool,bool)| #[trigger] flags.ensures((row,),pair) &&
+        if (if known { pair.0 } else { pair.1 }) {
+            next.0 == prev.0 + 1 &&
+                if prev.0 < 64 { write.ensures((prev.1,row),next.1) } else { next.1 == prev.1 }
+        } else { next == prev }
+}
+
+#[verifier::prophetic]
+spec fn reminder_prefix<T,S,F:Fn(&T)->(bool,bool),W:Fn(S,&T)->S>(
+    known:bool, rows:&[T], flags:F, write:W, initial:S, trace:Seq<(usize,S)>, n:usize,
+) -> bool {
+    trace.len()==n+1 && trace[0]==(0usize,initial) &&
+    forall|i:int| 0<=i<n ==> #[trigger] reminder_step(
+        known,flags,write,&rows@[i],trace[i],trace[i+1])
+}
+
+#[verifier::prophetic]
+spec fn reminder_end<S,M:FnOnce(S,usize)->S,U:FnOnce(S)->S>(
+    last:(usize,S), complete:bool, summary:M, scope:U, text:S, out:S,
+) -> bool {
+    (if last.0>64 { summary.ensures((last.1,last.0),text) } else { last.1==text }) &&
+    (if complete { out==text } else { scope.ensures((text,),out) })
+}
+
+fn render_reminders<T,S,F,W,M,U>(
+    rows:Option<&[T]>, known:bool, complete:bool, initial:S,
+    flags:F, write:W, summary:M, scope:U,
+) -> (out:S)
+    where F:Fn(&T)->(bool,bool), W:Fn(S,&T)->S, M:FnOnce(S,usize)->S, U:FnOnce(S)->S,
+    requires
+        forall|row:&T| flags.requires((row,)),
+        forall|s:S,row:&T| write.requires((s,row)),
+        forall|s:S,n:usize| n>64 ==> summary.requires((s,n)),
+        forall|s:S| scope.requires((s,)),
+    ensures match rows {
+        None => out==initial,
+        Some(items) => exists|trace:Seq<(usize,S)>, text:S|
+            reminder_prefix(known,items,flags,write,initial,trace,items.len()) &&
+            #[trigger] reminder_end(trace.last(),complete,summary,scope,text,out),
+    },
+{
+    let rows = match rows { Some(rows)=>rows, None=>return initial };
+    let mut total=0usize;
+    let mut text=initial;
+    let mut i=0usize;
+    let ghost mut trace=seq![(total,text)];
+    while i<rows.len()
+        invariant total<=i<=rows.len(),
+            reminder_prefix(known,rows,flags,write,initial,trace,i),
+            trace[i as int]==(total,text),
+            forall|r:&T| flags.requires((r,)),
+            forall|s:S,r:&T| write.requires((s,r)),
+        decreases rows.len()-i,
+    {
+        let row=&rows[i];
+        let pair=flags(row);
+        assert(flags.ensures((row,),pair));
+        let (required,show)=reminder(known,pair.0,pair.1,total);
+        if required { total+=1; }
+        if show { text=write(text,row); }
+        proof {
+            let before=trace;
+            assert(reminder_step(known,flags,write,row,before[i as int],(total,text)));
+            trace=before.push((total,text));
+            assert forall|j:int| 0<=j<=i implies #[trigger] reminder_step(
+                known,flags,write,&rows@[j],trace[j],trace[j+1]) by {
+                if j<i { assert(reminder_step(known,flags,write,&rows@[j],before[j],before[j+1])); }
+            }
+        }
+        i+=1;
+    }
+    assert(trace.last()==(total,text));
+    if total>64 { text=summary(text,total); }
+    let out=if complete { text } else { scope(text) };
+    assert(reminder_prefix(known,rows,flags,write,initial,trace,rows.len()));
+    assert(reminder_end(trace.last(),complete,summary,scope,text,out));
+    out
+}
+
 pub fn registered_operation<T>(items:Vec<T>) -> (out:Result<T,&'static str>)
     ensures if items@.len()==1 {out==Ok::<T,&str>(items@[0])} else {
         out==Err::<T,&str>("managed use requires one exact registered project/script operation")},
@@ -8377,46 +8462,44 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
 
 /// Warnings are a projection of the already-persisted report, never new state.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2092ab36a144f67ac8c3136cc82502146671891bde6db0cc9655337336acc682 Render native report rows selected and bounded by reminder for the observed agent.
-pub(crate) fn attention_reminder(report: &Value) -> String {
-    let mut text = String::new();
+// verus-boundary fb2a6aab7f331b250acd36ef0fd4cec2694a5f8cbd2ef77a45382da89cb11aa4 Project native JSON flags and supply the detail, summary and scope formatters to render_reminders.
+pub fn attention_reminder(report: &Value) -> String {
     let status = &report["worktree_status"];
-    let known = status["agent"]["status"] == "known";
-    if let Some(rows) = status["worktrees"].as_array() {
-        let mut total = 0;
-        for row in rows {
-            let (required, show) = reminder(
-                known,
+    render_reminders(
+        status["worktrees"].as_array().map(Vec::as_slice),
+        status["agent"]["status"] == "known",
+        status["agent_observation_complete"] == true,
+        String::new(),
+        |row| {
+            (
                 row["agent_attention_required"] == true,
                 row["attention_required"] == true,
-                total,
-            );
-            if required {
-                total += 1;
-                if show {
-                    let detail: String = row["cleanup_progress"]["detail"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(512)
-                        .collect();
-                    text.push_str(&format!(
-                        "W_WORKTREE_ATTENTION: creator={} path={} branch={} work_state={} cleanup_state={} detail={} next_action={}; inspect chrono-worktree status and maintain unfinished work.\n",
-                        row["creator_agent"], row["path"], row["branch"], row["work_state"],
-                        row["cleanup_state"], value!(detail), row["next_action"]
-                    ));
-                }
-            }
-        }
-        if total > 64 {
+            )
+        },
+        |mut text, row| {
+            let detail: String = row["cleanup_progress"]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(512)
+                .collect();
+            text.push_str(&format!(
+                "W_WORKTREE_ATTENTION: creator={} path={} branch={} work_state={} cleanup_state={} detail={} next_action={}; inspect chrono-worktree status and maintain unfinished work.\n",
+                row["creator_agent"], row["path"], row["branch"], row["work_state"],
+                row["cleanup_state"], value!(detail), row["next_action"]
+            ));
+            text
+        },
+        |mut text, total| {
             text.push_str(&format!("W_WORKTREE_ATTENTION: {total} pending objects; showing 64; inspect chrono-worktree status for all rows.\n"));
-        }
-        if status["agent_observation_complete"] != true {
+            text
+        },
+        |mut text| {
             text.push_str(&format!("W_WORKTREE_AGENT_SCOPE: agent={} unknown_creator_records={} unreadable_records={} namespace_error={}; observation is incomplete; unknown ownership is preserved.\n",
                 status["agent"], status["unknown_creator_records"], status["unreadable_records"], status["namespace_error"]));
-        }
-    }
-    text
+            text
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
