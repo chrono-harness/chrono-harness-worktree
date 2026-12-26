@@ -464,6 +464,57 @@ fn canonical_adopted(operation:&str,argv:&[String]) -> (ok:bool)
     ensures ok==(operation@=="worktree.check"@ && argv@.len()==1 && argv@[0]@=="check"@),
 { operation=="worktree.check" && argv.len()==1 && argv[0].as_str()=="check" }
 
+/// The participation query describes the base check. Selection belongs to
+/// the invocation and must survive the handoff to that same command.
+pub fn check_arguments(collect:bool,unit:Option<&str>) -> (argv:Vec<String>)
+    ensures
+        argv@.len() == (if collect {2nat} else if unit.is_some() {3} else {1}),
+        argv@[0]@ == "check"@,
+        collect ==> argv@[1]@ == "--collect"@,
+        !collect && unit.is_some() ==> argv@[1]@ == "--unit"@ && argv@[2]@ == unit.unwrap()@,
+{
+    let mut argv=Vec::new();
+    argv.push("check".to_string());
+    if collect {
+        argv.push("--collect".to_string());
+    } else if let Some(name)=unit {
+        argv.push("--unit".to_string());
+        argv.push(name.to_string());
+    }
+    argv
+}
+
+pub fn participating_check<T,F>(built:Result<T,String>,query:F) -> (out:Result<T,String>)
+    where F:FnOnce(&T)->Result<Option<(String,Vec<String>)>,String>,
+    requires built.is_ok() ==> query.requires((&built.unwrap(),)),
+    ensures match built {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(command) => exists|answer:Result<Option<(String,Vec<String>)>,String>|
+            #[trigger] query.ensures((&command,),answer) && match answer {
+                Err(e) => out == Err::<T,String>(e),
+                Ok(None) => out.is_err() && out->Err_0@ ==
+                    "canonical check has not adopted worktree participation"@,
+                Ok(Some((op,args))) =>
+                    if op@=="worktree.check"@ && args@.len()==1 && args@[0]@=="check"@ {
+                        out == Ok::<T,String>(command)
+                    } else {
+                        out.is_err() && out->Err_0@ ==
+                            "canonical participation must declare worktree.check with check argv"@
+                    },
+            },
+    },
+{
+    let command=built?;
+    let reply=query(&command);
+    let Some((op,args))=reply? else {
+        return Err("canonical check has not adopted worktree participation".to_string());
+    };
+    if !canonical_adopted(&op,&args) {
+        return Err("canonical participation must declare worktree.check with check argv".to_string());
+    }
+    Ok(command)
+}
+
 
 fn resumes_import(status:&str,kind:Option<&str>,receipt:bool) -> (ok:bool)
     ensures ok==(status@=="active"@ && kind.is_some() && kind->Some_0@=="import"@ && receipt),
@@ -8154,7 +8205,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d615c0d8f052ba0aac9fadc748c0c255fb255969e627bce4b271847730383e8f Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv and cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary fcb25938e0da0fccf84d28a813d08cc045f86f975b8692d143aa9cdb39b142c3 Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv. Pass check flags to canonical_command. Apply cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8451,13 +8502,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         use_operation,
                         token,
                     )?;
-                    let selection = if flags.contains("--collect") {
-                        vec!["--collect".to_owned()]
-                    } else if let Some(unit) = values.get("--unit") {
-                        vec!["--unit".to_owned(), (*unit).to_owned()]
-                    } else {
-                        vec![]
-                    };
+                    let collect = flags.contains("--collect");
+                    let unit = values.get("--unit").copied();
                     let i = match manager.ledger.current_entry(target) {
                         Some(i) => i,
                         None if matches!(operation.as_str(), "check" | "bootstrap")
@@ -8473,8 +8519,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                             } else {
                                 canonical_command(
                                     target,
-                                    &manager.inputs.registrations,
-                                    &selection,
+                                    manager.inputs.registrations.config(),
+                                    collect,
+                                    unit,
                                 )?
                             };
                             drop(manager);
@@ -8543,7 +8590,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         |(registrations, _)| registrations,
                     );
                     let mut command = if operation == "check" {
-                        canonical_command(target, target_regs, &selection)?
+                        canonical_command(target, target_regs.config(), collect, unit)?
                     } else if operation == "bootstrap" {
                         bootstrap_command(r, target, target_regs, values["--bootstrap-config"])?
                     } else {
@@ -8946,28 +8993,21 @@ pub fn bootstrap_command(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a68ba861d90efc7cedc8aa172ff28661c289bf3320143733f505261cf2d72709 Use canonical_adopted to bind the prepared runner declaration before forwarding the native check environment.
-fn canonical_command(
+// verus-boundary feb0dd334ce000799e96d0b5c269d2d0e229da811abada1d96bc789bc40138dd Supply the registered program and check_arguments to program_command, project the participation reply for participating_check and set the native checkout root on the accepted command.
+pub fn canonical_command(
     root: &Path,
-    registrations: &Registrations,
-    selection: &[String],
+    config: &Value,
+    collect: bool,
+    unit: Option<&str>,
 ) -> Result<CommandSpec, String> {
-    let config = registrations.config();
-    let mut argv = vec!["check".to_owned()];
-    argv.extend_from_slice(selection);
-    let mut command = program_command(
-        root,
-        config,
-        config["runner"]["path"]
-            .as_str()
-            .ok_or("canonical runner path")?,
-        argv,
-    )?;
-    let participation = crate::prepared::participation(root, config, &command)?
-        .ok_or("canonical check has not adopted worktree participation")?;
-    if !canonical_adopted(&participation.operation, &participation.argv) {
-        return Err("canonical participation must declare worktree.check with check argv".into());
-    }
+    let program = config["runner"]["path"]
+        .as_str()
+        .ok_or("canonical runner path")?;
+    let built = program_command(root, config, program, check_arguments(collect, unit));
+    let mut command = participating_check(built, |cmd| {
+        Ok(crate::prepared::participation(root, config, cmd)?
+            .map(|action| (action.operation, action.argv)))
+    })?;
     command.env.insert(
         "CHRONO_WORKTREE_CHECK".into(),
         root.to_str().ok_or("check root UTF-8")?.into(),
