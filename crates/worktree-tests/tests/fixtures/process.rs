@@ -108,6 +108,26 @@ fn main() {
                     serde_json::from_str::<serde_json::Value>(&line).unwrap(),
                     expected
                 );
+                if reply == "end-responses" {
+                    use std::os::{
+                        fd::AsFd,
+                        unix::{net::UnixStream, process::CommandExt},
+                    };
+                    assert_eq!(index, 0);
+                    // Bound the negative case while the peer is still connected. The
+                    // parent may close the socket as soon as exec redirects stdout.
+                    UnixStream::from(input.as_fd().try_clone_to_owned().unwrap())
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    // Keep the same process and request socket, closing only the response pipe.
+                    panic!(
+                        "{}",
+                        Command::new(env::current_exe().unwrap())
+                            .arg("await-request-eof")
+                            .stdout(Stdio::null())
+                            .exec()
+                    );
+                }
                 if let Some(frames) = reply["frames"].as_array() {
                     for frame in frames {
                         println!("{frame}");
@@ -160,6 +180,11 @@ fn main() {
             );
             std::fs::write("exchanges-complete", b"joined").unwrap();
             trace("received EOF and wrote joined");
+        }
+        Some("await-request-eof") => {
+            assert!(args.next().is_none());
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            std::fs::write("exchanges-complete", b"joined").unwrap();
         }
         Some("--crate-type=lib") => {
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
