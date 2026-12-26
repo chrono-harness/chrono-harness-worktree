@@ -258,7 +258,7 @@ pub use crate::NativeAttempts;
 pub use crate::automatic::{
     Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
     LifecycleOriginals, ManagedProcessOriginals, Manager, Policy, PolicyInputs, Receipt,
-    RemovalAction, adopted_original, adoption_matches, anchor_files, attachment,
+    RemovalAction, action_command, adopted_original, adoption_matches, anchor_files, attachment,
     attention_reminder, bind_process, bootstrap_allowed, bootstrap_command, complete_status,
     drain_action, exceeds_history, expiry_check, explicit_generation, finish_process, gate_retry,
     generation_valid, inventory_entry, live_policy, main_admission, mark_explicit_disposed,
@@ -299,7 +299,7 @@ pub use crate::automatic::{
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{
     ManagedUseOutcome, ProcessOutcome, binds_completed_use, finish_error, managed_use_outcome,
-    may_start_managed_use, process_outcome,
+    may_start_managed_use, process_outcome, selected_inputs,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::{

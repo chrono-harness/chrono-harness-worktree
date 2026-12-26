@@ -320,6 +320,63 @@ fn registered_tool<'a,T,F>(tools:&'a [T],matches:F) -> (out:Result<&'a T,&'stati
     Err("consuming tool is not registered")
 }
 
+/// A missing program takes precedence over any argument decoding error.
+fn action_inputs<'a,T,F,P,D>(
+    tools: Option<&'a [T]>, matches: F, program: P, decode: D,
+) -> (out: Result<(&'a str, Vec<String>), String>)
+    where F: Fn(&T) -> bool, P: FnOnce(&'a T) -> Option<&'a str>,
+          D: FnOnce() -> Result<Vec<String>,String>,
+    requires forall|t:&T| matches.requires((t,)),
+        forall|t:&'a T| program.requires((t,)),
+        decode.requires(()),
+    ensures match tools {
+        None => out.is_err() && out->Err_0@ == "missing registered tools"@,
+        Some(rows) =>
+            (out.is_err() && out->Err_0@ == "consuming tool is not registered"@
+                && forall|j:int| 0 <= j < rows.len() ==> matches.ensures((&rows@[j],),false))
+            || exists|i:int| 0 <= i < rows.len()
+                && #[trigger] matches.ensures((&rows@[i],),true)
+                && (forall|j:int| 0 <= j < i ==> matches.ensures((&rows@[j],),false))
+                && match out {
+                    Ok((path,args)) => program.ensures((&rows@[i],),Some(path))
+                        && decode.ensures((),Ok(args)),
+                    Err(e) => (program.ensures((&rows@[i],),None) && e@ == "registered program"@)
+                        || ((exists|path:&str| program.ensures((&rows@[i],),Some(path)))
+                            && decode.ensures((),Err(e))),
+                },
+    },
+{
+    let Some(rows) = tools else { return Err("missing registered tools".to_string()); };
+    let tool = match registered_tool(rows, matches) {
+        Ok(t) => t,
+        Err(e) => return Err(e.to_string()),
+    };
+    let path = program(tool);
+    let result = selected_inputs(path, decode);
+    proof {
+        if path.is_some() {
+            assert(program.ensures((tool,),Some(path.unwrap())));
+        }
+    }
+    result
+}
+
+pub fn selected_inputs<'a,D:FnOnce()->Result<Vec<String>,String>>(
+    program:Option<&'a str>, decode:D,
+) -> (out:Result<(&'a str,Vec<String>),String>)
+    requires program.is_some() ==> decode.requires(()),
+    ensures match program {
+        None => out.is_err() && out->Err_0@ == "registered program"@,
+        Some(path) => match out {
+            Ok((p,args)) => p == path && decode.ensures((),Ok(args)),
+            Err(e) => decode.ensures((),Err(e)),
+        },
+    },
+{
+    let Some(path) = program else { return Err("registered program".to_string()); };
+    Ok((path, decode()?))
+}
+
 fn bootstrap_adopted(schema:bool,participation:bool) -> (ok:bool)
     ensures ok==(schema && participation),
 { schema && participation }
@@ -8697,18 +8754,15 @@ pub fn registered_action<'a>(doc: &'a Value, operation: &str) -> Result<&'a Valu
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5f3315cf92d9cdc22ff6a9e166efcd2f2fb7fc706522243954cd1a420b84a1b1 Select the first registered_tool from the decoded configuration and pass its program and argv to program_command.
-fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandSpec, String> {
-    let tools = config["tools"]
-        .as_array()
-        .ok_or("missing registered tools")?;
-    let tool = registered_tool(tools, |t| t["id"] == a["tool"])?;
-    program_command(
-        root,
-        config,
-        tool["program"].as_str().ok_or("registered program")?,
-        serde_json::from_value(a["argv"].clone()).map_err(|e| e.to_string())?,
-    )
+// verus-boundary 3505f05ece1d5b5a299325c3f8dbf819b7946424bfcbef5a6abef721ee74ed30 Project the JSON table, tool equality, program and serde argv for action_inputs. Pass its pair to program_command unchanged.
+pub fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandSpec, String> {
+    let (program, argv) = action_inputs(
+        config["tools"].as_array().map(Vec::as_slice),
+        |tool| tool["id"] == a["tool"],
+        |tool| tool["program"].as_str(),
+        || serde_json::from_value(a["argv"].clone()).map_err(|e| e.to_string()),
+    )?;
+    program_command(root, config, program, argv)
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary ba3900d604b3870260b07126f12ea51393fe396844e7e20cf73415be7e4120fa Apply replay_entries to inherited then explicit environment values before native resolution and command validation.

@@ -96,8 +96,7 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 pub struct Session {
     child: Child,
-    socket: UnixStream,
-    output: Option<BufReader<ChildStdout>>,
+    channel: Option<(UnixStream, BufReader<ChildStdout>)>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -138,17 +137,25 @@ impl<I: Iterator<Item = OwnedFd>> policy::Rights<OwnedFd> for WireRights<I> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Drop for Session {
-    // verus-boundary cac9fbe5d1f66f0ce242b5b828b83f0c899f75a03115877323245d29bceacf18 Shut down the native socket, drop the output pipe and join the child during best-effort destruction.
+    // verus-boundary 0a04a96a59eff32c3c9f97c80c85742a7ebe6d9e6013c82165e3432f91ab1b7c Use the same close-before-wait path during best-effort destruction.
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Write);
-        drop(self.output.take());
-        let _ = self.child.wait();
+        let _ = self.close_and_wait();
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Session {
-    // verus-boundary f96b10788ee0aee17583983290a7ec4597fac37343e4d30f51333369a3dfbfd2 Provide the native socket pair, round policy, context, command arguments and process launch to the maintenance_carrier decision.
+    // Even a failed half-close must not leave the parent holding a writer while
+    // the child waits for EOF. Rust caches the status if receive already joined.
+    // verus-boundary 90eaa84de7fb1693dae315fc91eae95b0f8ad83256652170e947606b6604d24c Attempt native socket shutdown if still open and supply the owned channel and OS child wait to close_diagnostic.
+    fn close_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some((socket, _)) = self.channel.as_ref() {
+            let _ = socket.shutdown(Shutdown::Write);
+        }
+        policy::close_diagnostic(&mut self.channel, &mut self.child, Child::wait)
+    }
+
+    // verus-boundary bb85f4b9c48bf41a61f6293cbfa1b68de1e4638e5823befd41560ee5466085bb Provide the native socket pair, round policy, context, command arguments and process launch to the maintenance_carrier decision.
     pub fn open(root: &Path) -> Result<Self, String> {
         let (socket, input) = UnixStream::pair().map_err(|e| e.to_string())?;
         let program = crate::installed_tool("chrono-harness");
@@ -179,39 +186,35 @@ impl Session {
         let output = BufReader::new(child.stdout.take().expect("piped runner output"));
         Ok(Self {
             child,
-            socket,
-            output: Some(output),
+            channel: Some((socket, output)),
         })
     }
 
-    // verus-boundary 2071ba3a22aeecf1137775386f0d4fe73b784a2b8588b136e661f398f9f14623 Supply the JSON writer result and socket write to finish_request.
+    // verus-boundary 81e04a63494a978c1a92a64f8f54066b2147eb5dd3fcc889f5d850d0ab0ed6e4 Supply the open socket, JSON writer result and socket write to finish_request.
     fn send(&mut self, request: Value) -> Result<(), String> {
-        let encoded = serde_json::to_writer(&mut self.socket, &request)
-            .map(|()| &mut self.socket)
+        let (socket, _) = self.channel.as_mut().ok_or("retention session closed")?;
+        let encoded = serde_json::to_writer(&mut *socket, &request)
+            .map(|()| socket)
             .map_err(|e| e.to_string());
         finish_request(encoded, |socket, newline| {
             socket.write_all(&[newline]).map_err(|e| e.to_string())
         })
     }
 
-    // verus-boundary bcc1375985c9d8a7fb2d0bbdc814dab4b745e5a797794ff49a9e759af9501039 Supply native stdout read and EOF child status to session_line.
+    // verus-boundary 2159a9bf3972e09f7c6a44419fcfeb75878c057018eda367e2e0ad8df8e4b167 Supply native stdout read and EOF close-and-wait status to session_line.
     fn receive(&mut self) -> Result<String, String> {
         let mut line = String::new();
-        let read = self
-            .output
-            .as_mut()
-            .expect("session output")
-            .read_line(&mut line)
-            .map_err(|e| e.to_string());
+        let (_, output) = self.channel.as_mut().ok_or("retention session closed")?;
+        let read = output.read_line(&mut line).map_err(|e| e.to_string());
         policy::session_line(read, line, || {
-            let status = self.child.wait().map_err(|e| e.to_string())?;
+            let status = self.close_and_wait().map_err(|e| e.to_string())?;
             Ok(format!(
                 "retained-artifacts-v1 ended without a response: {status}"
             ))
         })
     }
 
-    // verus-boundary 23a0dc00bfa1a231605d8974512527d0c1d45e057bf3b7e71c5a10866f314085 Supply JSON length acknowledgement, socket write and decoded final reply to session_request, stream_ready and stream_original.
+    // verus-boundary 6ce4a68968ccbb806fedb85c6110e9778d20953f756fcfe2ceb084f46f0a2e39 Supply JSON length acknowledgement, socket write and decoded final reply to session_request, stream_ready and stream_original.
     pub(crate) fn publish_bytes(&mut self, request: Value, bytes: &[u8]) -> Result<bool, String> {
         policy::session_request(
             self,
@@ -232,7 +235,8 @@ impl Session {
                     admitted,
                     bytes,
                     |s, original| {
-                        s.socket.write_all(original).map_err(|e| e.to_string())?;
+                        let (socket, _) = s.channel.as_mut().ok_or("retention session closed")?;
+                        socket.write_all(original).map_err(|e| e.to_string())?;
                         Ok(s)
                     },
                     |s| {
@@ -289,7 +293,7 @@ impl Session {
         )
     }
 
-    // verus-boundary 07bfdfadf101e2e8ce6c9a902d2e52e8022830b1f4232a0f84da8c5b7a313343 Supply recvmsg metadata, lazy SCM_RIGHTS iterator and per-descriptor CLOEXEC syscall to receive_rights.
+    // verus-boundary 3e523410ba5a37fc136a34325d7d4e2c5e092d75f7e522d79f40412908139c01 Supply recvmsg metadata, lazy SCM_RIGHTS iterator and per-descriptor CLOEXEC syscall to receive_rights.
     fn receive_batch(&self, received: Vec<OwnedFd>) -> Result<Vec<OwnedFd>, String> {
         let mut marker = [0u8];
         let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(DESCRIPTOR_BATCH))];
@@ -298,8 +302,9 @@ impl Session {
         let flags = RecvFlags::CMSG_CLOEXEC;
         #[cfg(not(target_os = "linux"))]
         let flags = RecvFlags::empty();
+        let (socket, _) = self.channel.as_ref().ok_or("retention session closed")?;
         let message = recvmsg(
-            &self.socket,
+            socket,
             &mut [IoSliceMut::new(&mut marker)],
             &mut controls,
             flags,
