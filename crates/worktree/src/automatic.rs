@@ -5840,7 +5840,7 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary bffb5d43fd9173978d47ef59ed483925a59c5028ad1340a4a7cef10c0628c3b1 Replay entries with select_drain, drain_target, idle_probe, drain_action, matching_effect and observed_cleanup_result on leased native records.
+    // verus-boundary 273c7538e0e120177fc0e94981a1553415f770b82c45ca7720cde4a8033ac330 Replay entries with select_drain, drain_target, idle_probe, custody_retry, drain_action, matching_effect, observed_cleanup_result and record_cache_receipt on leased native records.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -6101,6 +6101,27 @@ impl Manager {
                 }));
                     return Ok::<_, String>((manager, r, report, failures));
                 }
+                if maintenance && idle && age && observation == Ok(false)
+                    && let Some(lease) = &_lease
+                {
+                    match manager.held_cache_retry(r, i, lease) {
+                        Ok(Some(previous)) => {
+                            // Only the existing enrollment consumes this historical failure.
+                            // A new drain input would try to renew it past its creation deadline.
+                            report["drain"].as_array_mut().unwrap().push(value!({
+                                "path":e.path,"status":"preserved","previous_failure":previous,
+                                "preserved_reason":"registered originals still block all remaining cache roots"
+                            }));
+                            return Ok((manager, r, report, failures));
+                        }
+                        Ok(None) => (),
+                        Err(error) => {
+                            // This optional observation can only defer work. Keep its failure
+                            // and run the ordinary guarded path for independent effects.
+                            failures.push(format!("{}: cache retry observation: {error}", e.path.display()));
+                        }
+                    }
+                }
                 let (config, bytes) = crate::configuration(
                     &manager.inputs.policy.coordinator_root,
                     &manager.inputs.config_path,
@@ -6180,34 +6201,29 @@ impl Manager {
                             result["status"].as_str(),
                             result["worktree_removal"].as_str(),
                         );
-                        if cache_outcome {
-                            if let Some(a) = manager.ledger.entries[i]
-                                .cache_attempts
-                                .last_mut()
-                                .filter(|a| a.path == path)
-                            {
-                                a.receipt = Some(Receipt {
-                                    path: path.clone(),
-                                    sha256: sha256(&b),
-                                });
-                                if cleaned {
-                                    a.completed_at = Some(
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map_err(|error| error.to_string())?
-                                            .as_secs(),
-                                    );
-                                    manager.ledger.entries[i]
-                                        .ownership
-                                        .as_mut()
-                                        .unwrap()
-                                        .cache_pending = false;
-                                    manager.ledger.entries[i]
-                                        .enrollment
-                                        .as_object_mut()
-                                        .ok_or("enrollment object")?
-                                        .remove("cache_release");
-                                }
+                        let entry = &mut manager.ledger.entries[i];
+                        if let Some(a) = entry.cache_attempts.last_mut().filter(|a| {
+                            crate::verified_lifecycle::record_cache_receipt(
+                                cache_outcome, cleaned, a.path == path,
+                                result["cache_generation"] == a.generation,
+                                result["cache_intent"] == value!(a.intent),
+                            )
+                        }) {
+                            a.receipt = Some(Receipt {
+                                path: path.clone(),
+                                sha256: sha256(&b),
+                            });
+                            if cache_outcome && cleaned {
+                                a.completed_at = Some(
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_err(|error| error.to_string())?
+                                        .as_secs(),
+                                );
+                                entry.ownership.as_mut().unwrap().cache_pending = false;
+                                entry.enrollment.as_object_mut()
+                                    .ok_or("enrollment object")?
+                                    .remove("cache_release");
                             }
                         }
                         if let Some(a) = manager.ledger.entries[i].attempts.last_mut() {
@@ -6273,13 +6289,13 @@ impl Manager {
         )?;
         Ok(failures)
     }
-    // verus-boundary 12a5ac671debc784ddd5c9deda5b2c521c3e4faa5cbe6ea102f49376171c5928 Project original intent, result and owner fields into cache_history_result before rotation.
-    fn verify_cache_history(
+    // verus-boundary 12ffd5319e21d6b68607f3b85ee27b3284d2d7b9998ebc78e030dced1e79af9e Supply the two digest-verified JSON originals and native identity comparisons to cache_records_match.
+    fn cache_records(
         &self,
         entry: &Entry,
         owner: &Ownership,
         attempt: &CacheAttempt,
-    ) -> Result<(), String> {
+    ) -> Result<(crate::verified_lifecycle::CacheHistoryBinding, Value), String> {
         let receipt = attempt
             .receipt
             .as_ref()
@@ -6296,6 +6312,16 @@ impl Manager {
             intent_generation_matches: intent["binding"]["generation"] == attempt.generation,
             owner_matches: intent["binding"]["lease_id"] == owner.id,
         };
+        Ok((binding, result))
+    }
+    // verus-boundary eb3f788d112604cbc7f025317db007b1311f6c837c1d10e1d48010e581ee4344 Pass the retained binding and original status to cache_history_result before rotation.
+    fn verify_cache_history(
+        &self,
+        entry: &Entry,
+        owner: &Ownership,
+        attempt: &CacheAttempt,
+    ) -> Result<(), String> {
+        let (binding, result) = self.cache_records(entry, owner, attempt)?;
         if !crate::verified_lifecycle::cache_history_result(
             &binding,
             result["status"].as_str().unwrap_or(""),

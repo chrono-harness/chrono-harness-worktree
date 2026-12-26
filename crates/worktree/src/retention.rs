@@ -139,6 +139,10 @@ impl Inventory {
     fn fact<T: DeserializeOwned>(&self, fact: Value) -> Result<T, String> {
         self.call(json!({"operation":"inventory","fact":fact}))
     }
+    // verus-boundary 9f693bc43c1adcbd237a0c07b3d44becf54f29919c71b783d01f95715887243d Decode the custodian's exact enrolled-path response for a possible cache retry.
+    pub(crate) fn enrolled(&self, path: &str) -> Result<bool, String> {
+        self.fact(json!({"action":"enrolled","path":path}))
+    }
     // verus-boundary f4035d8040422e6b269d02d8a24fc9355545f23b57253ba677a0fbf9a44285ab Encode the publication RPC envelope around the supplied JSON action.
     fn publication<T: DeserializeOwned>(&self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
