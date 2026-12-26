@@ -26,6 +26,54 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_use_requires_one_exact_action_across_projects_and_scripts() {
+    use policy::registered_action;
+    use serde_json::json;
+    let mut doc = json!({
+        "projects":[{"actions":{"prefix":{"operation":"verify.more"}}},{"actions":{}}],
+        "scripts":[{"actions":{"absent":{}, "invalid":{"operation":7}}},
+                   {"actions":{"selected":{"operation":"verify","tool":"check","argv":["--exact"]}}}]
+    });
+    let missing = Err("managed use requires one exact registered project/script operation");
+    assert_eq!(registered_action(&doc, "Verify"), missing);
+    assert_eq!(registered_action(&doc, "7"), missing);
+    let exact = &doc["scripts"][1]["actions"]["selected"];
+    assert!(std::ptr::eq(
+        registered_action(&doc, "verify").unwrap(),
+        exact
+    ));
+    doc["projects"][1]["actions"]["other"] = json!({"operation":"verify","tool":"other"});
+    assert_eq!(registered_action(&doc, "verify"), missing);
+    doc["scripts"] = json!([]);
+    let project = &doc["projects"][1]["actions"]["other"];
+    assert!(std::ptr::eq(
+        registered_action(&doc, "verify").unwrap(),
+        project
+    ));
+    doc["projects"][1]["actions"]["again"] = project.clone();
+    assert_eq!(registered_action(&doc, "verify"), missing);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_use_keeps_structure_errors_before_match_count() {
+    use policy::registered_action;
+    use serde_json::json;
+    let mut doc =
+        json!({"projects":[{"actions":{"a":{"operation":"x"},"b":{"operation":"x"}}},{}]});
+    let no_group = Err("missing consuming command registrations");
+    let no_actions = Err("missing registered actions");
+    assert_eq!(registered_action(&doc, "x"), no_actions);
+    doc["projects"][1]["actions"] = json!({});
+    assert_eq!(registered_action(&doc, "x"), no_group);
+    doc["scripts"] = json!([{"actions":[]}]);
+    assert_eq!(registered_action(&doc, "x"), no_actions);
+    doc["projects"] = json!(false);
+    assert_eq!(registered_action(&doc, "x"), no_group);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reminder_limit_counts_matches_and_preserves_their_order() {
     use serde_json::json;
     let mut rows = vec![json!({"path":"other","attention_required":true})];
