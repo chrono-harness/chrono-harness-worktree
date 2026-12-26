@@ -54,6 +54,69 @@ fn terminal_option(adopt:bool,op:&str) -> (valid:bool)
     ensures valid==if adopt {op@=="migrate"@} else {op@=="finish"@},
 { if adopt {op=="migrate"} else {op=="finish"} }
 
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum ManagedRequest<'a> { Check, Bootstrap(&'a str), Registered(&'a str) }
+
+/// Scope follows the selected command. A named operation can have the same
+/// spelling as a built-in scope and still requires an enrolled worktree.
+pub fn managed_request<'a>(op:&str, policy:Option<&'a str>, name:Option<&'a str>)
+    -> (out:Option<(ManagedRequest<'a>, &'a str)>)
+    ensures if op@=="check"@ {
+        out matches Some((ManagedRequest::Check, scope)) && scope@=="validate.delta"@
+    } else if op@=="bootstrap"@ {
+        match policy {
+            Some(path) => out matches Some((ManagedRequest::Bootstrap(p), scope))
+                && p==path && scope@=="bootstrap.build"@,
+            None => out is None,
+        }
+    } else if op@=="use"@ {
+        match name {
+            Some(id) => out==Some((ManagedRequest::Registered(id),id)),
+            None => out is None,
+        }
+    } else { out is None },
+{
+    if op=="check" { return Some((ManagedRequest::Check,"validate.delta")); }
+    if op=="bootstrap" { return Some((ManagedRequest::Bootstrap(policy?),"bootstrap.build")); }
+    if op=="use" { let id=name?; return Some((ManagedRequest::Registered(id),id)); }
+    None
+}
+
+pub fn managed_entry(request:&ManagedRequest, entry:Option<usize>, main:bool)
+    -> (out:Result<Option<usize>,&'static str>)
+    ensures if entry is Some || (main && !(request is Registered)) {
+        out==Ok::<Option<usize>,&str>(entry)
+    } else {
+        out==Err::<Option<usize>,&str>("managed use requires an enrolled worktree")
+    },
+{
+    if entry.is_none() && (!main || matches!(request,ManagedRequest::Registered(_))) {
+        return Err("managed use requires an enrolled worktree");
+    }
+    Ok(entry)
+}
+
+pub fn managed_command<'a,T,C,B,U>(request:&ManagedRequest<'a>, check:C, bootstrap:B, registered:U)
+    -> (out:T)
+    where C:FnOnce()->T, B:FnOnce(&'a str)->T, U:FnOnce(&'a str)->T,
+    requires match *request {
+        ManagedRequest::Check => check.requires(()),
+        ManagedRequest::Bootstrap(path) => bootstrap.requires((path,)),
+        ManagedRequest::Registered(id) => registered.requires((id,)),
+    },
+    ensures match *request {
+        ManagedRequest::Check => check.ensures((),out),
+        ManagedRequest::Bootstrap(path) => bootstrap.ensures((path,),out),
+        ManagedRequest::Registered(id) => registered.ensures((id,),out),
+    },
+{
+    match request {
+        ManagedRequest::Check => check(),
+        ManagedRequest::Bootstrap(path) => bootstrap(path),
+        ManagedRequest::Registered(id) => registered(id),
+    }
+}
+
 fn cache_start(vacant:bool,anchor:bool,adopted:bool) -> (admit:bool)
     ensures admit==(vacant && anchor && adopted),
 { vacant && anchor && adopted }
@@ -8205,7 +8268,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fcb25938e0da0fccf84d28a813d08cc045f86f975b8692d143aa9cdb39b142c3 Apply value_step, terminal_option, scope_allowed, bootstrap_allowed and use_allowed to argv. Pass check flags to canonical_command. Apply cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary 3145600fc6b972327a017110bb90d4f2a5193c56a9ce77bf832f553faac84b1b Project CLI and ledger observations to managed_request, managed_entry and managed_command. Use the selected scope and builders with the native checkout and registrations. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8490,11 +8553,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                             value!({"report_path":report["report_path"]}),
                         )?;
                     }
-                    let use_operation = match operation.as_str() {
-                        "check" => "validate.delta",
-                        "bootstrap" => "bootstrap.build",
-                        _ => values["--operation"],
-                    };
+                    let (request, use_operation) = managed_request(
+                        operation,
+                        values.get("--bootstrap-config").copied(),
+                        values.get("--operation").copied(),
+                    )
+                    .ok_or("invalid lifecycle command arguments")?;
                     let _scope = operation_scopes::enter(
                         &manager.directory,
                         &manager.inputs.anchor_policy.operation_scopes,
@@ -8504,26 +8568,22 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     )?;
                     let collect = flags.contains("--collect");
                     let unit = values.get("--unit").copied();
-                    let i = match manager.ledger.current_entry(target) {
+                    let build = |r: &mut Runner, regs: &Registrations| {
+                        managed_command(
+                            &request,
+                            || canonical_command(target, regs.config(), collect, unit),
+                            |path| bootstrap_command(r, target, regs, path),
+                            |name| registered_command(target, regs, name),
+                        )
+                    };
+                    let i = match managed_entry(
+                        &request,
+                        manager.ledger.current_entry(target),
+                        target == &manager.inputs.policy.coordinator_root,
+                    )? {
                         Some(i) => i,
-                        None if matches!(operation.as_str(), "check" | "bootstrap")
-                            && target == &manager.inputs.policy.coordinator_root =>
-                        {
-                            let command = if operation == "bootstrap" {
-                                bootstrap_command(
-                                    r,
-                                    target,
-                                    &manager.inputs.registrations,
-                                    values["--bootstrap-config"],
-                                )?
-                            } else {
-                                canonical_command(
-                                    target,
-                                    manager.inputs.registrations.config(),
-                                    collect,
-                                    unit,
-                                )?
-                            };
+                        None => {
+                            let command = build(r, &manager.inputs.registrations)?;
                             drop(manager);
                             let process = ManagedProcessOriginals::begin(report)?
                                 .run(target, command, report)?;
@@ -8553,7 +8613,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                             }
                             return Ok(());
                         }
-                        None => return Err("managed use requires an enrolled worktree".into()),
                     };
                     let e = manager.ledger.entries[i].clone();
                     if !may_start_managed_use(&e.status) {
@@ -8589,13 +8648,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         manager.inputs.registrations.as_ref(),
                         |(registrations, _)| registrations,
                     );
-                    let mut command = if operation == "check" {
-                        canonical_command(target, target_regs.config(), collect, unit)?
-                    } else if operation == "bootstrap" {
-                        bootstrap_command(r, target, target_regs, values["--bootstrap-config"])?
-                    } else {
-                        registered_command(target, target_regs, values["--operation"])?
-                    };
+                    let mut command = build(r, target_regs)?;
                     let artifact_producer = manager
                         .inputs
                         .policy

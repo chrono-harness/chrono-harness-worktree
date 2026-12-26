@@ -257,11 +257,12 @@ pub use crate::NativeAttempts;
 #[doc(hidden)]
 pub use crate::automatic::{
     Attempt as CleanupAttempt, DrainAction, Entry as LifecycleEntry, Ledger as LifecycleLedger,
-    LifecycleOriginals, ManagedProcessOriginals, Manager, Policy, PolicyInputs, Receipt,
-    RemovalAction, action_command, adopted_original, adoption_matches, anchor_files, attachment,
-    attention_reminder, bind_process, bootstrap_allowed, bootstrap_command, canonical_command,
-    complete_status, drain_action, exceeds_history, expiry_check, explicit_generation,
-    finish_process, gate_retry, generation_valid, inventory_entry, live_policy, main_admission,
+    LifecycleOriginals, ManagedProcessOriginals, ManagedRequest, Manager, Policy, PolicyInputs,
+    Receipt, RemovalAction, action_command, adopted_original, adoption_matches, anchor_files,
+    attachment, attention_reminder, bind_process, bootstrap_allowed, bootstrap_command,
+    canonical_command, complete_status, drain_action, exceeds_history, expiry_check,
+    explicit_generation, finish_process, gate_retry, generation_valid, inventory_entry,
+    live_policy, main_admission, managed_command, managed_entry, managed_request,
     mark_explicit_disposed, namespace_write, open_records, owner_binding, pending_action,
     persist_record, policy_format, policy_namespace, probe_evidence, process_stream,
     protect_adoption, record_disposal, registered_action, registered_operation, reminder,
@@ -298,9 +299,9 @@ pub use crate::automatic::{
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{
-    ManagedUseOutcome, ProcessOutcome, binds_completed_use, check_arguments, finish_error,
-    managed_use_outcome, may_start_managed_use, participating_check, process_outcome,
-    selected_inputs,
+    ManagedRequest, ManagedUseOutcome, ProcessOutcome, binds_completed_use, check_arguments,
+    finish_error, managed_command, managed_entry, managed_request, managed_use_outcome,
+    may_start_managed_use, participating_check, process_outcome, selected_inputs,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::{
