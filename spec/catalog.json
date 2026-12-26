@@ -510,6 +510,17 @@
   ],
   "deliveries": [
     {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.3.1",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/585",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/587",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/51984627062"
+      ]
+    },
+    {
       "requirement": "worktree/maintenance-round",
       "tag": "v0.3.0",
       "change": "changed",
