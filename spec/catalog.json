@@ -137,7 +137,8 @@
       "behavior": "automatic_cleanup/v2 uses target metadata leases and shared or exclusive leases on physical attachment generations for use and reclamation. Ordinary operations, check and bootstrap pass protection to descendants still accessing resources. Unified maintenance takes exclusive access before recovering missed finish disposal.",
       "acceptance": [
         "Releasing the parent while an active child holds a lease leaves the target ineligible.",
-        "After exclusivity, reclaim only dispose or finish-dispose artifacts registered at both endpoints that meet their respective release conditions. Each recovery has independent originals and a disposal receipt."
+        "After exclusivity, reclaim only dispose or finish-dispose artifacts registered at both endpoints that meet their respective release conditions. Each recovery has independent originals and a disposal receipt.",
+        "Before a new idle disposal, defer each root with a currently confirmed enrolled member. When all remaining roots are held, report preservation without a new cache intent or generation. Continue independent eligible work and retain pending custody, previous failures and interrupted recovery. Absence of proof never grants removal. A refused attempt still fails."
       ],
       "details": "finish-dispose eligibility comes from explicit finish release, actual checkout disposal or strictly exceeding the host deletion threshold with source preserved. Checkouts retained solely for bin or evidence can still release other eligible caches. With an idle policy, finish --artifacts-only binds releasable outputs to their physical generation. At the first eligible maintenance opportunity release unchanged outputs under exclusive lease even before the idle window. Preserve unbound, replaced and still needed outputs. Whole checkout retirement still requires idle eligibility and source preservation.",
       "requires": []

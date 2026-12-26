@@ -15676,6 +15676,138 @@ fn idle_cache_retry_needs_a_bound_current_failure() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_cache_plan_distinguishes_custody_from_a_refused_attempt() {
+    use chrono_worktree::dispose_generations;
+    use serde_json::{Value, json};
+    let Some(root) =
+        retention_child("idle_cache_plan_distinguishes_custody_from_a_refused_attempt")
+    else {
+        return;
+    };
+    let names = ["cache/", "results/"].map(String::from);
+    let held = vec![names[1].clone()];
+    let plan = |recovering| policy::idle_cache_plan(&root, &names, recovering);
+    let receipt = root.join("exchanges-complete");
+    let prepare = |frames: Value| {
+        if receipt.exists() {
+            assert_eq!(fs::read(&receipt).unwrap(), b"joined");
+            fs::remove_file(&receipt).unwrap();
+        }
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&frames).unwrap(),
+        )
+        .unwrap();
+    };
+    let read = |path: &str, response: Value| json!([{"operation":"inventory","fact":{"action":"enrolled","path":path}}, response]);
+    let init = json!([{"operation":"explicit-read-scopes"},{"Ok":null}]);
+    let original = root.join("results/input");
+    fs::create_dir(root.join("results")).unwrap();
+    fs::write(&original, b"keep").unwrap();
+    assert_eq!(plan(false), Ok((vec![], false)));
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    assert_eq!(plan(true), Ok((vec![], false)));
+    // The previous attempt stopped after cache/. It cannot witness results/.
+    let prefix = [json!({"path":"cache/","status":"verified-absent"})];
+    assert_eq!(policy::held_cache_roots(&root, &names, &prefix), Ok(false));
+    // Replay the actual unfiltered v0.3.0 request against the removal boundary.
+    let refusal =
+        "final-original publication overlaps fixture effect; retain until its owner retires it";
+    prepare(json!([[{"operation":"open-removal","paths":["results"]},{"Err":refusal}]]));
+    let mut previous = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let paths = names.each_ref().map(|p| root.join(p.trim_end_matches('/')));
+    let start = std::time::Instant::now();
+    let before = dispose_generations(&root, &names, &paths, &mut previous, None, || Ok(()));
+    eprintln!("unfiltered disposal {:?} {before:?}", start.elapsed());
+    assert_eq!(before, Err(format!("results/: {refusal}")));
+    assert_eq!(
+        previous["artifact_disposals"][0]["status"],
+        "already-absent"
+    );
+    assert_eq!(previous["artifact_disposals"][1]["status"], "preserved");
+    assert_eq!(previous["artifact_disposals"][1]["error"], refusal);
+    let enrolled = read("results/input", json!({"Ok":true}));
+    for _ in 0..2 {
+        prepare(json!([init, enrolled]));
+        let start = std::time::Instant::now();
+        let observed = plan(false);
+        eprintln!(
+            "two roots, one current original: {:?}, {observed:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            observed,
+            Ok((held.clone(), true)),
+            "no cache intent is eligible"
+        );
+        assert!(receipt.exists());
+    }
+    fs::create_dir(root.join("cache")).unwrap();
+    fs::write(root.join("cache/free"), b"release").unwrap();
+    let free = read("cache/free", json!({"Ok":false}));
+    prepare(json!([init, free, enrolled]));
+    assert_eq!(plan(false), Ok((held.clone(), false)));
+    prepare(json!([init, enrolled, free]));
+    let reverse = [names[1].clone(), names[0].clone()];
+    let (protected, defer) = policy::idle_cache_plan(&root, &reverse, false).unwrap();
+    assert!(!defer);
+    assert_eq!(protected, held);
+    let selected = policy::cache_targets(&reverse, &protected);
+    assert_eq!(selected, ["cache/"]);
+    assert_eq!(policy::cache_targets(&names, &protected), selected);
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    prepare(json!([
+        [{"operation":"open-removal","paths":["cache"]},{"Ok":true}],
+        [{"operation":"scoped-descriptors","offset":0},
+            {"response":{"Ok":1},"marker":1,"rights":["results/input"]}],
+        [{"operation":"check-removal"},{"Ok":null}]
+    ]));
+    assert_eq!(
+        dispose_generations(
+            &root,
+            &selected,
+            &[root.join("cache")],
+            &mut report,
+            None,
+            || Ok(())
+        ),
+        Ok(())
+    );
+    assert!(!root.join("cache").exists());
+    assert_eq!(report["artifact_disposals"][0]["status"], "verified-absent");
+    prepare(json!([
+        init,
+        read("results/input", json!({"Err":"inventory unavailable"}))
+    ]));
+    assert_eq!(plan(false), Err("inventory unavailable".into()));
+    prepare(json!([init, read("results/input", json!({"Ok":false}))]));
+    assert_eq!(plan(false), Ok((vec![], false)));
+    // A release observation never grants removal. A later refusal is still a failure.
+    prepare(json!([[{"operation":"open-removal","paths":["results"]},{"Err":"protected again"}]]));
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    assert_eq!(
+        dispose_generations(
+            &root,
+            &names[1..],
+            &[root.join("results")],
+            &mut report,
+            None,
+            || Ok(())
+        ),
+        Err("results/: protected again".into())
+    );
+    assert_eq!(report["artifact_disposals"][0]["status"], "preserved");
+    assert_eq!(fs::read(&original).unwrap(), b"keep");
+    prepare(json!([init]));
+    fs::rename(&original, root.join("outside")).unwrap();
+    symlink("../outside", &original).unwrap();
+    assert_eq!(plan(false), Ok((vec![], false)));
+    assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn idle_cache_retry_needs_a_fresh_original_in_every_remaining_root() {
     use serde_json::json;
     let Some(root) =

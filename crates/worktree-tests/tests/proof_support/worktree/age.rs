@@ -9,6 +9,35 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn idle_cache_admission_never_settles_an_interruption_or_a_refusal() {
+    expect(!policy::needs_cache_recovery(false, false, false, false));
+    expect(policy::needs_cache_recovery(true, false, false, false));
+    expect(policy::needs_cache_recovery(false, true, false, false));
+    expect(policy::needs_cache_recovery(false, false, true, false));
+    expect(policy::needs_cache_recovery(false, false, false, true));
+    expect(policy::cache_subset(true, true, 1));
+    expect(!policy::cache_subset(true, true, 0));
+    expect(!policy::cache_subset(false, true, 1));
+    expect(!policy::cache_subset(true, false, 1));
+    expect(policy::cache_selection_ready(true, 2, 2, "failed", false, true));
+    expect(policy::cache_selection_ready(true, 2, 3, "failed", false, true));
+    expect(policy::cache_selection_ready(true, 2, 2, "cleaned", true, true));
+    expect(!policy::cache_selection_ready(false, 2, 2, "failed", false, true));
+    expect(!policy::cache_selection_ready(true, 3, 2, "failed", false, true));
+    expect(!policy::cache_selection_ready(true, 2, 2, "failed", false, false));
+    expect(!policy::cache_selection_ready(true, 2, 2, "failed", true, true));
+    expect(!policy::cache_selection_ready(true, 2, 2, "cleaned", false, true));
+    expect(!policy::cache_selection_ready(true, 2, 2, "unknown", false, true));
+    expect(policy::known_cache_effect("verified-absent", false, false));
+    expect(policy::known_cache_effect("already-absent", false, true));
+    expect(policy::known_cache_effect("preserved", true, false));
+    expect(!policy::known_cache_effect("preserved", false, false));
+    expect(!policy::known_cache_effect("preserved", true, true));
+    expect(!policy::known_cache_effect("failed-partial-effects-possible", true, false));
+    expect(!policy::known_cache_effect("attempted-unverified", false, false));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn idle_requires_a_known_quiet_window_including_the_last_write() {
     let end = 21_600_000_000_001u64;
     expect(!policy::idle_due(end, None, 0, 21600));

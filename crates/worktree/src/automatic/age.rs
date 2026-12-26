@@ -456,6 +456,43 @@ pub fn cache_generation(old: u64) -> (out: Result<u64,&'static str>)
     Ok(old + 1)
 }
 
+/// Only a fresh selection can omit a protected root. Never reinterpret a
+/// pending publication or an interrupted removal as a new selection.
+pub fn needs_cache_recovery(handoff: bool, cleanup: bool, cache: bool, in_progress: bool)
+    -> (resume: bool)
+    ensures resume == (handoff || cleanup || cache || in_progress),
+{
+    handoff || cleanup || cache || in_progress
+}
+
+/// A completed subset has its own receipt. The ownership obligation stays open.
+pub fn cache_subset(cleaned: bool, cache: bool, held: usize) -> (partial: bool)
+    ensures partial == (cleaned && cache && held > 0),
+{
+    cleaned && cache && held > 0
+}
+
+/// An existing intent must have a bound, known result. A failed operation
+/// can have reached only a prefix. An uncertain effect still needs recovery.
+pub fn cache_selection_ready(bound: bool, generation: u64, current: u64, status: &str,
+    completed: bool, effects_known: bool) -> (ready: bool)
+    ensures ready == (bound && generation <= current && effects_known &&
+        (if completed { status@ == "cleaned"@ } else { status@ == "failed"@ })),
+{
+    bound && generation <= current && effects_known &&
+        if completed { status == "cleaned" } else { status == "failed" }
+}
+
+/// A stopped pass may have published just the prefix preceding a refusal.
+/// Uncertain effects cannot be skipped. A completed pass must cover its intent.
+pub fn known_cache_effect(status: &str, error: bool, completed: bool) -> (known: bool)
+    ensures known == (status@ == "verified-absent"@ || status@ == "already-absent"@
+        || (!completed && status@ == "preserved"@ && error)),
+{
+    status == "verified-absent" || status == "already-absent"
+        || (!completed && status == "preserved" && error)
+}
+
 /// Deletion failure defers only retirement. A failed source check must never
 /// authorize deletion, and a failed intent publication must never run cleanup.
 pub enum AgeAction { Reuse, Defer(String), Retire }
@@ -880,19 +917,90 @@ fn verify_source(
     })
 }
 
+/// Some(false) means absent, Some(true) means an exact member is enrolled.
+/// None supplies no evidence of custody and never authorizes removal.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary eb2675190abc9f26689323d7af47ff75a71e76c13febab6fa40dea22e314385c Supply no_age_effect with symlink-safe physical observations and an exact enrolled-path answer from the custodian.
+fn cache_root_observation(
+    root: &Path,
+    name: &str,
+    inventory: &crate::retention::Inventory,
+    probe: bool,
+) -> Result<Option<bool>, String> {
+    let path = no_symlink_parents(root, name.trim_end_matches('/'))?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+        Err(e) => return Err(e.to_string()),
+        Ok(meta) if !meta.is_dir() || !probe => return Ok(None),
+        Ok(_) => (),
+    }
+    let first = fs::read_dir(&path)
+        .map_err(|e| e.to_string())?
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let Some(member) = first else { return Ok(None) };
+    if !member.file_type().map_err(|e| e.to_string())?.is_file() {
+        return Ok(None);
+    }
+    let Some(file) = member.file_name().to_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    Ok(inventory
+        .enrolled(&format!("{name}{file}"))?
+        .then_some(true))
+}
+
+/// A new selection cannot stand in for recovery. Observe each selected root
+/// once so a held root cannot hide independent work in either order.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d539598a07e0456683536d4561aa3a8657060fd4c7f612746f957908905fa2bb Collect native inventory replies once with replay_entries and project no_age_effect and action_indices onto the declared paths.
+pub fn idle_cache_plan(
+    root: &Path,
+    names: &[String],
+    recovering: bool,
+) -> Result<(Vec<String>, bool), String> {
+    if recovering || names.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let Some(inventory) = crate::retention::Inventory::adopted(root)? else {
+        return Ok((Vec::new(), false));
+    };
+    let facts = crate::verified_lifecycle::replay_entries(
+        Vec::with_capacity(names.len()),
+        names.len(),
+        |mut facts, i| {
+            facts.push(cache_root_observation(root, &names[i], &inventory, true)?);
+            Ok::<_, String>(facts)
+        },
+    )?;
+    let defer = no_age_effect(recovering, facts.len(), |i| Ok(facts[i]))?;
+    let held = super::inventory::action_indices(facts.len(), |i| facts[i] == Some(true));
+    Ok((held.into_iter().map(|i| names[i].clone()).collect(), defer))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2b9d2c74d34a1a6409bc6d252d6a82d3cbe1ba038720bacfd51565f0854a7672 Project action_indices in declaration order, comparing exact names against the observed holds.
+pub fn cache_targets(names: &[String], held: &[String]) -> Vec<String> {
+    super::inventory::action_indices(names.len(), |i| !held.contains(&names[i]))
+        .into_iter()
+        .map(|i| names[i].clone())
+        .collect()
+}
+
 /// A single enrolled original prevents removal of its containing directory.
 /// A miss proves nothing. Let the ordinary guarded path decide in that case.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 33d283f4428566e1beacc5bd64a388150bbbcbda674a3032b93f757ff5ca4c32 Supply no_age_effect with physical root observations, the previous preserved effect and one exact inventory fact per remaining root.
+// verus-boundary 53732411edc744b81390305bf8ca86378292718b8972415354a2e9a7e4d8ab61 Supply no_age_effect with physical root observations, the previous preserved effect and one exact inventory fact per remaining root.
 pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Result<bool, String> {
     if effects.len() != names.len()
         || !crate::verified_lifecycle::all_recovery_rows(names.len(), |i| {
             effects[i]["path"] == names[i]
-                && match effects[i]["status"].as_str() {
-                    Some("already-absent" | "verified-absent") => true,
-                    Some("preserved") => effects[i]["error"].is_string(),
-                    _ => false,
-                }
+                && known_cache_effect(
+                    effects[i]["status"].as_str().unwrap_or(""),
+                    effects[i]["error"].is_string(),
+                    false,
+                )
         })
     {
         return Ok(false);
@@ -901,32 +1009,12 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
         return Ok(false);
     };
     no_age_effect(false, names.len(), |i| {
-        let name = &names[i];
-        let path = no_symlink_parents(root, name.trim_end_matches('/'))?;
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
-            Err(e) => return Err(e.to_string()),
-            Ok(meta) if !meta.is_dir() => return Ok(None),
-            Ok(_) => (),
-        }
-        if effects[i]["status"] != "preserved" {
-            return Ok(None);
-        }
-        let first = fs::read_dir(&path)
-            .map_err(|e| e.to_string())?
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let Some(member) = first else { return Ok(None) };
-        if !member.file_type().map_err(|e| e.to_string())?.is_file() {
-            return Ok(None);
-        }
-        let Some(file) = member.file_name().to_str().map(str::to_owned) else {
-            return Ok(None);
-        };
-        Ok(inventory
-            .enrolled(&format!("{name}{file}"))?
-            .then_some(true))
+        cache_root_observation(
+            root,
+            &names[i],
+            &inventory,
+            effects[i]["status"] == "preserved",
+        )
     })
 }
 
@@ -1118,7 +1206,7 @@ impl Manager {
     }
 
     /// Retry eligibility is distinct from successful cleanup. Never settle this generation.
-    // verus-boundary 585f35ba148a2e15e13349daa680b60e3bb8f005cf1dbac48be8f2c074585c7f Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
+    // verus-boundary e6549ba9850b252e3d3b1b0acafdbdf3fcf4cc2fe770fe976f0f65391f800f7d Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
     pub(super) fn held_cache_retry(
         &mut self,
         r: &mut Runner,
@@ -1144,7 +1232,7 @@ impl Manager {
             return Ok(None);
         }
         let previous = attempt.receipt.clone();
-        let (binding, prior) = self.cache_records(e, owner, attempt)?;
+        let (binding, prior, _) = self.cache_records(e, owner, attempt)?;
         let saved = &prior["source_preservation"];
         let head = r.oid(&e.path, "HEAD")?;
         let candidate = crate::verified_lifecycle::custody_retry(
@@ -1195,6 +1283,97 @@ impl Manager {
             },
         )?;
         Ok(if held { previous } else { None })
+    }
+
+    /// This is an admission decision for new work, not evidence of a previous
+    /// result. Keep the original progress untouched on a custody-only visit.
+    // verus-boundary 68dd9125b4a48a6eb86eed8f7c5cce933bfa9214a532b4df5d6d65284409f422 Apply needs_cache_recovery and idle_cache_plan under the enrollment lease. Supply both registries, live Git paths, source and lease observations before deferral.
+    pub(super) fn idle_selection(
+        &mut self,
+        r: &mut Runner,
+        i: usize,
+        lease: &Lease,
+    ) -> Result<(Vec<String>, Option<Value>), String> {
+        let e = &self.ledger.entries[i];
+        let recovering = needs_cache_recovery(
+            e.report_handoff_pending(),
+            e.attempts.last().is_some_and(|a| a.receipt.is_none()),
+            e.cache_attempts.last().is_some_and(|a| a.receipt.is_none()),
+            e.cleanup.as_ref().is_some_and(|p| {
+                matches!(p.stage, crate::verified_lifecycle::CleanupStage::InProgress)
+            }),
+        );
+        let names: Vec<_> = self
+            .inputs
+            .policy
+            .artifacts
+            .iter()
+            .filter(|a| select_artifact(&a.disposition, true, false))
+            .map(|a| a.path.clone())
+            .collect();
+        let (held, defer) = idle_cache_plan(&e.path, &names, recovering)?;
+        if held.is_empty() {
+            return Ok((held, None));
+        }
+        if let (Some(owner), Some(attempt)) = (&e.ownership, e.cache_attempts.last()) {
+            let (binding, prior, intent) = self.cache_records(e, owner, attempt)?;
+            let completed = attempt.completed_at.is_some();
+            let known = prior["artifact_disposals"]
+                .as_array()
+                .zip(intent["binding"]["artifacts"].as_array())
+                .is_some_and(|(rows, selected)| {
+                    rows.len() <= selected.len()
+                        && (!completed || rows.len() == selected.len())
+                        && crate::verified_lifecycle::all_recovery_rows(rows.len(), |j| {
+                            selected[j].is_string()
+                                && rows[j]["path"] == selected[j]
+                                && known_cache_effect(
+                                    rows[j]["status"].as_str().unwrap_or(""),
+                                    rows[j]["error"].is_string(),
+                                    completed,
+                                )
+                        })
+                });
+            if !cache_selection_ready(
+                crate::verified_lifecycle::cache_records_match(&binding)
+                    && prior["report_path"] == attempt.path,
+                attempt.generation,
+                owner.generation,
+                prior["status"].as_str().unwrap_or(""),
+                completed,
+                known,
+            ) {
+                return Ok((Vec::new(), None));
+            }
+        }
+        if !defer {
+            // execute_age checks both registries and source before any effect.
+            return Ok((held, None));
+        }
+        self.reconcile_birth(r, i, lease)?;
+        let e = &self.ledger.entries[i];
+        let head = r.oid(&e.path, "HEAD")?;
+        self.check_entry(r, e, &head, None)?;
+        let (regs, _) = start::registrations(r, &e.path, &head, &r.config.host_config.clone())?;
+        artifact_disposal::registered(
+            &names,
+            &[self.inputs.registrations.config(), regs.config()],
+        )?;
+        artifact_disposal::paths(r, &e.path, &head, &names)?;
+        self.cache_release_generation(e)?;
+        lease.stable()?;
+        self.originals().birth_ready(e)?;
+        require_reuse_age(self.age_eligible(e, true))?;
+        let mut row = value!({"path":e.path,"head":head,"status":"preserved",
+            "held_cache_roots":held,"worktree_removal":"preserved",
+            "preserved_reason":"registered originals block all remaining cache roots before disposal"});
+        if let Some(a) = e.cache_attempts.last().filter(|a| a.completed_at.is_none()) {
+            row["previous_failure"] = value!(a.receipt);
+        }
+        self.preserve_age_source(r, e, &mut row)?;
+        self.check_entry(r, e, &head, None)?;
+        lease.stable()?;
+        Ok((held, Some(row)))
     }
 
     // verus-boundary 3198322611d93952f46a6c218ef5340327152fdcf439356201eae060d01f405b Invoke age_after_disposals before any output has been removed.
@@ -1477,13 +1656,14 @@ impl Manager {
         Ok((head, original_ref))
     }
 
-    // verus-boundary 34893775d6c9ddd060703afec50d4d9371d701dad4ff0e5ce7de1046c1af0774 Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
+    // verus-boundary 45a8be16519f94d3d97ea658164ac1228c479d9fb790cfea22e8d013a7bc2afa Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
         i: usize,
         token: &str,
         report: &mut Value,
+        held: &[String],
     ) -> Result<(), String> {
         let e = self.ledger.entries[i].clone();
         require_reuse_age(self.age_eligible(&e, false))?;
@@ -1495,7 +1675,9 @@ impl Manager {
             "physical-checkout-creation"
         });
         report["age_policy"]["task_completion"] = value!("not-claimed");
-        let clean = self.age_has_no_effect(&e);
+        let clean = self
+            .age_has_no_effect(&e)
+            .map(|clean| clean && held.is_empty());
         let Some((head, reference)) = preserve_or_settle(
             (&mut *self, &mut *r, &mut *report),
             clean,
@@ -1541,6 +1723,10 @@ impl Manager {
         match action {
             AgeAction::Reuse => (),
             AgeAction::Defer(error) => report["age_deletion_deferred"] = value!(error),
+            AgeAction::Retire if !held.is_empty() => {
+                report["age_deletion_deferred"] =
+                    value!("registered originals require this checkout");
+            }
             AgeAction::Retire => {
                 let mut record = value!({
                     "schema":"chrono-worktree-age-retirement/v1","binding":e.birth_binding(),
@@ -1599,7 +1785,7 @@ impl Manager {
         owner.generation = cache_generation(owner.generation)?;
         owner.cache_pending = true;
         self.save()?;
-        self.execute_cache(r, i, token, report, expired_source_preserved)?;
+        self.execute_cache(r, i, token, report, expired_source_preserved, held)?;
         report["age_outcome"] = value!("reusable-source-preserved");
         Ok(())
     }

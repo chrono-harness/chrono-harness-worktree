@@ -198,6 +198,8 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 首次取得排他租约并核实附件后开始观察。受管使用、忙碌或无法核实的租约重置观察。工作树文件、目录、索引、HEAD 和 HEAD 日志的修改或状态变更也推迟回收。维护轮次在窗口满六小时后才可处置，未声明的忽略文件和未完成的 Git 操作留在原处。
 
+开始新的空闲处置前，维护程序对每个候选目录至多取一个直接子项中的普通文件，向保管方核实登记。确认登记后保留整个目录。若全部剩余目录均受保护，本轮报告 `preserved` 和 `held_cache_roots`，不新建缓存代次。有独立工作时，回执只覆盖选中的目录，检出仍有待办。保管方退役原件后，后续合格轮次重新核验。未命中不授予删除权。中断操作仍按原路径恢复，实际处置遭拒仍报告失败并保留原意图和回执。
+
 **恢复两份修改。** 从回执 `source_preservation` 取出 `original_ref`、`index_ref` 和 `retained_ref`。在全新目录用 `git worktree add --detach "$new_path" "$original_ref"` 取回原 HEAD，在该目录用 `git read-tree --reset -u "$retained_ref"` 取回工作区，再用 `git read-tree "$index_ref"` 仅恢复暂存区。用 `git status` 查看暂存、未暂存和未跟踪文件。若 Git 配置了检出过滤器，可用 `git cat-file blob "$retained_ref:$file"` 读取原始字节。恢复分支仅在本地创建。
 
 **按创建时间回收。** 以下 R、D 规则只适用于另一种独立配置。
