@@ -26,6 +26,58 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn reminder_limit_counts_matches_and_preserves_their_order() {
+    use serde_json::json;
+    let mut rows = vec![json!({"path":"other","attention_required":true})];
+    for i in 0..65 {
+        rows.push(json!({"path":i,"agent_attention_required":true}));
+    }
+    let report = json!({"worktree_status":{
+        "agent":{"status":"known"},"worktrees":rows,"agent_observation_complete":true
+    }});
+    let text = policy::attention_reminder(&report);
+    let mut lines = text.lines();
+    for i in 0..64 {
+        assert_eq!(
+            lines.next(),
+            Some(format!("W_WORKTREE_ATTENTION: creator=null path={i} branch=null work_state=null cleanup_state=null detail=\"\" next_action=null; inspect chrono-worktree status and maintain unfinished work.").as_str())
+        );
+    }
+    assert_eq!(
+        lines.next(),
+        Some(
+            "W_WORKTREE_ATTENTION: 65 pending objects; showing 64; inspect chrono-worktree status for all rows."
+        )
+    );
+    assert_eq!(lines.next(), None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reminder_incomplete_scope_follows_the_last_visible_row() {
+    use serde_json::json;
+    let scope = "W_WORKTREE_AGENT_SCOPE: agent=null unknown_creator_records=2 unreadable_records=1 namespace_error=\"bad\"; observation is incomplete; unknown ownership is preserved.\n";
+    let mut report = json!({"worktree_status":{
+        "unknown_creator_records":2,"unreadable_records":1,"namespace_error":"bad"
+    }});
+    assert_eq!(policy::attention_reminder(&report), "");
+    report["worktree_status"]["worktrees"] = json!([]);
+    assert_eq!(policy::attention_reminder(&report), scope);
+    let detail = "界".repeat(512);
+    let selected = json!({"attention_required":true,"path":"visible",
+        "cleanup_progress":{"detail":format!("{detail}!") }});
+    let mut rows = vec![json!({"agent_attention_required":true,"path":"hidden"})];
+    rows.extend(vec![selected; 64]);
+    report["worktree_status"]["agent_observation_complete"] = json!(false);
+    report["worktree_status"]["worktrees"] = json!(rows);
+    let row = format!(
+        "W_WORKTREE_ATTENTION: creator=null path=\"visible\" branch=null work_state=null cleanup_state=null detail=\"{detail}\" next_action=null; inspect chrono-worktree status and maintain unfinished work.\n"
+    );
+    assert_eq!(policy::attention_reminder(&report), row.repeat(64) + scope);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn stream_writes_retry_only_the_original_suffix_and_stop_on_first_error() {
     use chrono_worktree::write_stream;
     use std::io::{ErrorKind, Write};
