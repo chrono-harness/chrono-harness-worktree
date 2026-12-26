@@ -5840,7 +5840,7 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary 273c7538e0e120177fc0e94981a1553415f770b82c45ca7720cde4a8033ac330 Replay entries with select_drain, drain_target, idle_probe, custody_retry, drain_action, matching_effect, observed_cleanup_result and record_cache_receipt on leased native records.
+    // verus-boundary 62264bc1854bc6c20eadaaedfc27071156aaa25084acf5d13530f63219e0017e Replay entries with select_drain, drain_target, idle_probe, custody_retry, drain_action, matching_effect, observed_cleanup_result and record_cache_receipt on leased native records.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -6101,9 +6101,9 @@ impl Manager {
                 }));
                     return Ok::<_, String>((manager, r, report, failures));
                 }
-                if maintenance && idle && age && observation == Ok(false)
-                    && let Some(lease) = &_lease
-                {
+                if let Some(lease) = _lease.as_ref().filter(|_| {
+                    maintenance && idle && age && observation == Ok(false)
+                }) {
                     match manager.held_cache_retry(r, i, lease) {
                         Ok(Some(previous)) => {
                             // Only the existing enrollment consumes this historical failure.
