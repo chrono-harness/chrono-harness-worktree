@@ -8765,44 +8765,48 @@ pub fn action_command(root: &Path, config: &Value, a: &Value) -> Result<CommandS
     program_command(root, config, program, argv)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba3900d604b3870260b07126f12ea51393fe396844e7e20cf73415be7e4120fa Apply replay_entries to inherited then explicit environment values before native resolution and command validation.
+// verus-boundary e5f90fe6199f2b19062ac6bc40cd3b9970e1bb10be68609e66ac41b15bde19f5 Supply JSON lists, OS reads and map insertion to command_environment and command_variable. Resolve via the resulting PATH and validate the command with command_limits.
 fn program_command(
     root: &Path,
     config: &Value,
     program: &str,
     argv: Vec<String>,
 ) -> Result<CommandSpec, String> {
-    let inherit = config["environment"]["inherit"]
-        .as_array()
-        .ok_or("missing command environment")?;
-    let environment = crate::verified_lifecycle::replay_entries(
-        BTreeMap::new(),
-        inherit.len(),
-        |mut environment, i| {
-            let key = &inherit[i];
-            let key = key.as_str().ok_or("environment name")?;
-            match std::env::var(key) {
-                Ok(v) => {
-                    environment.insert(key.into(), v);
-                }
-                Err(std::env::VarError::NotPresent) => (),
-                Err(e) => return Err(e.to_string()),
-            }
-            Ok::<_, String>(environment)
-        },
-    )?;
-    let values: Vec<_> = config["environment"]["values"]
+    use crate::verified_lifecycle::{command_environment, command_limits, command_variable};
+    let inherit = config["environment"]["inherit"].as_array();
+    let values = config["environment"]["values"]
         .as_object()
-        .ok_or("missing command environment values")?
-        .iter()
-        .collect();
-    let environment = crate::verified_lifecycle::replay_entries(
-        environment,
-        values.len(),
-        |mut environment, i| {
-            let (k, v) = values[i];
-            environment.insert(k.clone(), v.as_str().ok_or("environment value")?.into());
-            Ok::<_, String>(environment)
+        .map(|table| table.iter().collect::<Vec<_>>());
+    let put = |mut env: BTreeMap<String, String>, key: &str, value| {
+        env.insert(key.to_owned(), value);
+        env
+    };
+    let environment = command_environment(
+        BTreeMap::new(),
+        inherit.map(Vec::len),
+        values.as_ref().map(Vec::len),
+        |env, i| {
+            command_variable(
+                env,
+                inherit.unwrap()[i].as_str(),
+                false,
+                |key| match std::env::var(key) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(std::env::VarError::NotPresent) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                },
+                put,
+            )
+        },
+        |env, i| {
+            let (key, value) = values.as_ref().unwrap()[i];
+            command_variable(
+                env,
+                Some(key.as_str()),
+                true,
+                |_| Ok(value.as_str().map(str::to_owned)),
+                put,
+            )
         },
     )?;
     let program = crate::process::resolve_program(
@@ -8810,16 +8814,17 @@ fn program_command(
         program,
         environment.get("PATH").map(String::as_str),
     )?;
+    let (path, timeout_seconds, output_limit_bytes) = command_limits(
+        program.to_str(),
+        config["protocol"]["timeout_seconds"].as_u64(),
+        config["protocol"]["stdout_limit_bytes"].as_u64(),
+    )?;
     let command = CommandSpec {
-        program: program.to_str().ok_or("command path UTF-8")?.into(),
+        program: path.into(),
         args: argv,
         env: environment,
-        timeout_seconds: config["protocol"]["timeout_seconds"]
-            .as_u64()
-            .ok_or("registered command timeout")?,
-        output_limit_bytes: config["protocol"]["stdout_limit_bytes"]
-            .as_u64()
-            .ok_or("registered output limit")? as usize,
+        timeout_seconds,
+        output_limit_bytes,
     };
     crate::process::validate_command(&command)?;
     Ok(command)

@@ -992,6 +992,86 @@ pub fn replay_entries<S,E,F: Fn(S, usize) -> Result<S,E>>(
     Ok(state)
 }
 
+/// A missing OS variable leaves the accumulated map untouched. Native
+/// lookups distinguish absence from a read error. Explicit values use the
+/// same insertion operation, after the inherited pass has completed.
+pub(crate) fn command_variable<'a,S,R,P>(
+    state:S, name:Option<&'a str>, required:bool, read:R, put:P,
+) -> (out:Result<S,String>)
+    where R:FnOnce(&'a str)->Result<Option<String>,String>,
+          P:FnOnce(S,&'a str,String)->S,
+    requires name matches Some(key) ==> read.requires((key,)),
+        forall|key:&'a str,v:String| name == Some(key) &&
+            #[trigger] read.ensures((key,),Ok(Some(v))) ==> put.requires((state,key,v)),
+    ensures match name {
+        None => out.is_err() && out->Err_0@ == "environment name"@,
+        Some(key) => match out {
+            Err(e) => read.ensures((key,),Err(e)) || (required && read.ensures((key,),Ok(None))
+                && e@ == "environment value"@),
+            Ok(next) => (!required && read.ensures((key,),Ok(None)) && next == state)
+                || exists|v:String| #[trigger] read.ensures((key,),Ok(Some(v)))
+                    && put.ensures((state,key,v),next),
+        },
+    },
+{
+    let Some(key) = name else { return Err("environment name".to_string()); };
+    match read(key)? {
+        None if required => Err("environment value".to_string()),
+        None => Ok(state),
+        Some(v) => Ok(put(state,key,v)),
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn replay_failure<S,F:Fn(S,usize)->Result<S,String>>(
+    initial:S, visit:F, count:usize, out:Result<S,String>,
+) -> bool {
+    out matches Err(e) && exists|states:Seq<S>,i:usize| i < count &&
+        #[trigger] visited_prefix(initial,visit,states,i) &&
+        visit.ensures((states[i as int],i),Err(e))
+}
+
+/// Both lists are mandatory. Finish inherited reads before handling a
+/// missing values table, and start overrides with the entire inherited map.
+pub(crate) fn command_environment<S,I,V>(
+    initial:S, inherit:Option<usize>, values:Option<usize>, read:I, assign:V,
+) -> (out:Result<S,String>)
+    where I:Fn(S,usize)->Result<S,String>, V:Fn(S,usize)->Result<S,String>,
+    requires forall|s:S,i:usize| inherit.is_some() && i<inherit.unwrap()
+            ==> read.requires((s,i)),
+        forall|s:S,i:usize| values.is_some() && i<values.unwrap()
+            ==> assign.requires((s,i)),
+    ensures match inherit {
+        None => out.is_err() && out->Err_0@ == "missing command environment"@,
+        Some(n) => replay_failure(initial,read,n,out) ||
+            exists|before:Seq<S>| #[trigger] visited_prefix(initial,read,before,n) &&
+                match values {
+                    None => out.is_err() && out->Err_0@ == "missing command environment values"@,
+                    Some(m) => replay_failure(before[n as int],assign,m,out) ||
+                        exists|after:Seq<S>| #[trigger] visited_prefix(before[n as int],assign,after,m)
+                            && out == Ok(after[m as int]),
+                },
+    },
+{
+    let Some(n) = inherit else { return Err("missing command environment".to_string()); };
+    let inherited = replay_entries(initial,n,read)?;
+    let Some(m) = values else { return Err("missing command environment values".to_string()); };
+    replay_entries(inherited,m,assign)
+}
+
+pub(crate) fn command_limits<'a>(program:Option<&'a str>, seconds:Option<u64>, limit:Option<u64>)
+    -> (out:Result<(&'a str,u64,usize),&'static str>)
+    ensures out == if program.is_none() { Err("command path UTF-8") }
+        else if seconds.is_none() { Err("registered command timeout") }
+        else if limit.is_none() { Err("registered output limit") }
+        else { Ok((program.unwrap(),seconds.unwrap(),limit.unwrap() as usize)) },
+{
+    Ok((program.ok_or("command path UTF-8")?,
+        seconds.ok_or("registered command timeout")?,
+        limit.ok_or("registered output limit")? as usize))
+}
+
+
 pub fn pending_terminal<T,H,E>(handoff: Result<Option<H>,E>, retired: bool, terminal: Option<T>)
     -> (out: Result<Option<T>,E>)
     ensures out == match handoff {

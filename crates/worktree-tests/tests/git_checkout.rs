@@ -122,6 +122,49 @@ fn managed_action_selects_the_first_program_before_decoding_arguments() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_command_reads_inheritance_before_explicit_overrides_and_bounds() {
+    use policy::action_command;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let action = json!({"tool":"unit","argv":["one","two"]});
+    let mut config = json!({
+        "tools":[{"id":"unit","program":"fixture-env-411"}],
+        "environment":{"inherit":["PATH",7]}
+    });
+    let failure = |cfg: &serde_json::Value| action_command(root, cfg, &action).unwrap_err();
+    assert_eq!(failure(&config), "environment name");
+    config["environment"]["inherit"] = json!(false);
+    assert_eq!(failure(&config), "missing command environment");
+    config["environment"]["inherit"] = json!(["PATH", "PATH", "CHRONO_TEST_MISSING_λ"]);
+    assert_eq!(failure(&config), "missing command environment values");
+    config["environment"]["values"] = json!({"PATH":"mock-bin","LABEL":false});
+    assert_eq!(failure(&config), "environment value");
+    config["environment"]["values"]["LABEL"] = json!("λ");
+    assert_eq!(failure(&config), "executable not found: fixture-env-411");
+    fs::create_dir(root.join("mock-bin")).unwrap();
+    let fixture = root.join("mock-bin/fixture-env-411");
+    fs::write(&fixture, b"mock tool").unwrap();
+    assert_eq!(failure(&config), "registered command timeout");
+    config["protocol"] = json!({"timeout_seconds":7});
+    assert_eq!(failure(&config), "registered output limit");
+    config["protocol"]["stdout_limit_bytes"] = json!(0);
+    assert_eq!(failure(&config), "invalid command or resource bounds");
+    config["protocol"]["stdout_limit_bytes"] = json!(8192);
+    let command = action_command(root, &config, &action).unwrap();
+    assert_eq!(command.program, fixture.to_str().unwrap());
+    assert_eq!(command.args, ["one", "two"]);
+    assert_eq!(command.env["PATH"], "mock-bin");
+    assert_eq!(command.env["LABEL"], "λ");
+    assert!(!command.env.contains_key("CHRONO_TEST_MISSING_λ"));
+    assert_eq!(
+        (command.timeout_seconds, command.output_limit_bytes),
+        (7, 8192)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reminder_limit_counts_matches_and_preserves_their_order() {
     use serde_json::json;
     let mut rows = vec![json!({"path":"other","attention_required":true})];
