@@ -12062,9 +12062,12 @@ fn nested_receipts_use_the_enrollment_role_once_per_identity() {
 fn retention_child(child: &str) -> Option<std::path::PathBuf> {
     use std::{
         env,
-        io::{Read, Seek},
+        io::{Read, Seek, Write},
         path::Path,
         process::{Command, Stdio},
+    };
+    let trace = |stage: &str| {
+        let _ = std::io::stderr().write_all(format!("retention test {child} {stage}\n").as_bytes());
     };
     let Some(home) = env::var_os("CHRONO_RETENTION_TEST_HOME") else {
         let tmp = tempfile::tempdir().unwrap();
@@ -12077,8 +12080,10 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
         )
         .unwrap();
         // Join the selected test independently of pipe writers held across concurrent forks.
-        let stdout = tempfile::tempfile().unwrap();
-        let stderr = tempfile::tempfile().unwrap();
+        let mut stdout = tempfile::tempfile().unwrap();
+        // A timed-out test never returns to read a private stderr file. Keep the
+        // last exchange visible in the native operation's existing error stream.
+        trace("starting");
         let status = Command::new(env::current_exe().unwrap())
             .args(["--exact", child, "--nocapture"])
             .env_clear()
@@ -12087,22 +12092,17 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
             .env("CHRONO_RETENTION_TEST_HOME", &home)
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap())
+            .stderr(Stdio::inherit())
             .status()
             .unwrap();
-        let read = |mut file: fs::File| {
-            file.rewind().unwrap();
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            bytes
-        };
-        let stdout = read(stdout);
+        trace(&format!("exited {status}"));
+        stdout.rewind().unwrap();
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        let output = String::from_utf8_lossy(&bytes);
         assert!(
-            status.success() && String::from_utf8_lossy(&stdout).contains("1 passed;"),
-            "{}\n{}\n{}",
-            status,
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&read(stderr))
+            status.success() && output.contains("1 passed;"),
+            "{child} {status}\n{output}"
         );
         assert_eq!(
             fs::read(home.join("exchanges-complete")).unwrap(),
@@ -12110,6 +12110,7 @@ fn retention_child(child: &str) -> Option<std::path::PathBuf> {
         );
         return None;
     };
+    trace(&format!("entered pid={}", std::process::id()));
     let root = Path::new(&home);
     assert_eq!(Path::new(&env::var_os("PATH").unwrap()), root.join("bin"));
     assert_eq!(
