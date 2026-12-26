@@ -377,9 +377,61 @@ pub fn selected_inputs<'a,D:FnOnce()->Result<Vec<String>,String>>(
     Ok((path, decode()?))
 }
 
-fn bootstrap_adopted(schema:bool,participation:bool) -> (ok:bool)
-    ensures ok==(schema && participation),
-{ schema && participation }
+fn bootstrap_location(relative:Result<(),String>,path:&[u8]) -> (out:Result<(),String>)
+    ensures match relative {
+        Err(err)=>out==Err::<(),String>(err),
+        Ok(())=>if super::rebind::path_within_spec(path@,b".chrono-harness/ci/"@) {
+            out.is_ok()
+        } else { out.is_err() && out->Err_0@=="bootstrap configuration must be a registered CI policy"@ },
+    },
+{
+    relative?;
+    if !super::rebind::path_within(path,b".chrono-harness/ci/") {
+        return Err("bootstrap configuration must be a registered CI policy".to_string());
+    }
+    Ok(())
+}
+
+fn bootstrap_entry<'a>(schema:Option<&str>,participation:bool,script:Option<&'a str>)
+    -> (out:Result<&'a str,String>)
+    ensures if !participation || schema.is_none() || schema->Some_0@!="chrono-bootstrap/v1"@ {
+        out.is_err() && out->Err_0@=="bootstrap has not adopted participation"@
+    } else { match script {
+        None=>out.is_err() && out->Err_0@=="bootstrap entrypoint script"@,
+        Some(path)=>out==Ok::<&str,String>(path),
+    } },
+{
+    if !matches!(schema,Some(s) if s=="chrono-bootstrap/v1") || !participation {
+        return Err("bootstrap has not adopted participation".to_string());
+    }
+    match script {
+        Some(path)=>Ok(path),
+        None=>Err("bootstrap entrypoint script".to_string()),
+    }
+}
+
+/// Check both owners before reading any script bytes. A policy's FILEMAP
+/// entry supplies no authority for its script, even at the same commit.
+fn bootstrap_script<'a,F,V>(relative:Result<(),String>,policy:&'a str,script:&'a str,head:&'a str,
+    registered:F,verify:V) -> (out:Result<(),String>)
+    where F:Fn(&'a str)->Result<(),String>, V:FnOnce(&'a str,&'a str)->Result<(),String>,
+    requires
+        relative.is_ok() ==> registered.requires((policy,)),
+        relative.is_ok() && registered.ensures((policy,),Ok(())) ==> registered.requires((script,)),
+        relative.is_ok() && registered.ensures((policy,),Ok(())) && registered.ensures((script,),Ok(()))
+            ==> verify.requires((head,script)),
+    ensures match relative {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(())=>(out.is_err() && registered.ensures((policy,),out)) ||
+            (registered.ensures((policy,),Ok(())) && ((out.is_err() && registered.ensures((script,),out))
+                || (registered.ensures((script,),Ok(())) && verify.ensures((head,script),out)))),
+    },
+{
+    relative?;
+    registered(policy)?;
+    registered(script)?;
+    verify(head,script)
+}
 
 fn bootstrap_bytes(local:&[u8], committed:Result<Vec<u8>,String>, mismatch:&str)
     -> (out:Result<(),String>)
@@ -8831,17 +8883,14 @@ fn program_command(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4754f26d504441a2557e92239a72c736e351ac875d4211b200fac0a59c13933d Apply bootstrap_bytes to both committed inputs and bootstrap_adopted to the decoded registration.
+// verus-boundary f952591f68aed3565a193277319f6962d4bad5fb7e17bd8030f32d287d78d128 Supply native paths, JSON fields, registrations and fixed Git reads to bootstrap_location, bootstrap_entry, bootstrap_script and bootstrap_bytes.
 fn bootstrap_policy(
     r: &mut Runner,
     root: &Path,
     registrations: &Registrations,
     path: &str,
 ) -> Result<Value, String> {
-    relative_path(path)?;
-    if !path.starts_with(".chrono-harness/ci/") {
-        return Err("bootstrap configuration must be a registered CI policy".into());
-    }
+    bootstrap_location(relative_path(path), path.as_bytes())?;
     let head = r.oid(root, "HEAD")?;
     let bytes = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
     bootstrap_bytes(
@@ -8850,23 +8899,26 @@ fn bootstrap_policy(
         "bootstrap configuration differs from commit",
     )?;
     let policy = json(&bytes)?;
-    if !bootstrap_adopted(
-        policy["schema"] == "chrono-bootstrap/v1",
+    let script = bootstrap_entry(
+        policy["schema"].as_str(),
         !policy["participation"].is_null(),
-    ) {
-        return Err("bootstrap has not adopted participation".into());
-    }
-    let script = policy["entrypoint"]["script"]
-        .as_str()
-        .ok_or("bootstrap entrypoint script")?;
-    relative_path(script)?;
-    start::registered_policy(registrations, path, &r.config.report_directory)?;
-    start::registered_policy(registrations, script, &r.config.report_directory)?;
-    let source = fs::read(no_symlink_parents(root, script)?).map_err(|e| e.to_string())?;
-    bootstrap_bytes(
-        &source,
-        r.blob(root, &head, script),
-        "bootstrap entrypoint differs from commit",
+        policy["entrypoint"]["script"].as_str(),
+    )?;
+    let reports = r.config.report_directory.clone();
+    bootstrap_script(
+        relative_path(script),
+        path,
+        script,
+        &head,
+        |file| start::registered_policy(registrations, file, &reports),
+        |oid, file| {
+            let source = fs::read(no_symlink_parents(root, file)?).map_err(|e| e.to_string())?;
+            bootstrap_bytes(
+                &source,
+                r.blob(root, oid, file),
+                "bootstrap entrypoint differs from commit",
+            )
+        },
     )?;
     Ok(policy)
 }
