@@ -18285,9 +18285,30 @@ fn disk_receipts_keep_paths_and_cover_refusal_and_override_without_side_effects(
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor() {
-    use std::{path::Path, process::Command};
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    use serde_json::json;
+    use std::{env, path::Path, process::Command};
+    const CASE: &str =
+        "require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor";
+    let Some(dir) = env::var_os("WORKTREE_COMMON_DIR_CASE") else {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        symlink(env!("CARGO_BIN_EXE_mock-worktree-child"), root.join("git")).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env_clear()
+            .env("PATH", &root)
+            .env("WORKTREE_COMMON_DIR_CASE", &root)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+            "{child:?}"
+        );
+        assert!(!root.join("unexpected").exists());
+        return;
+    };
+    let root = Path::new(&dir);
+    assert_eq!(env::var_os("PATH").as_deref(), Some(root.as_os_str()));
     let anchor = root.join("primary checkout");
     let linked = root.join("linked checkout");
     let foreign = root.join("other clone");
@@ -18295,57 +18316,36 @@ fn require_common_dir_checks_unregistered_checkouts_from_an_independent_anchor()
     let missing = root.join("missing");
     let plain = root.join("plain directory");
     fs::create_dir(&plain).unwrap();
-    // The registered test runner can place its temporary directory inside a checkout.
-    fs::write(plain.join(".git"), "gitdir: missing-metadata\n").unwrap();
-    let git = |cwd: &Path, args: &[&str]| {
-        let result = Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    };
-    git(&root, &["init", "--quiet", anchor.to_str().unwrap()]);
-    git(
-        &anchor,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-            "--allow-empty",
-        ],
-    );
-    git(
-        &anchor,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "--detach",
-            linked.to_str().unwrap(),
-        ],
-    );
-    git(
-        &root,
-        &[
-            "clone",
-            "--quiet",
-            anchor.to_str().unwrap(),
-            foreign.to_str().unwrap(),
-        ],
-    );
+    fs::create_dir(&linked).unwrap();
+    fs::create_dir_all(anchor.join(".git")).unwrap();
+    fs::create_dir_all(foreign.join(".git")).unwrap();
     symlink(&anchor, &alias).unwrap();
     let common = anchor.join(".git");
+    let lookup = |cwd: &Path, target: Option<&Path>, result: Option<&Path>| {
+        let mut args = Vec::new();
+        if let Some(path) = target {
+            args.extend(["-C", path.to_str().unwrap()]);
+        }
+        args.extend(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let stdout = result.map_or_else(String::new, |dir| format!("{}\n", dir.display()));
+        json!({"cwd":cwd, "args":args, "code":if result.is_some() {0} else {128}, "stdout":stdout})
+    };
+    let replies = [
+        lookup(&anchor, None, Some(&common)),
+        lookup(&linked, None, Some(&common)),
+        lookup(&plain, None, None),
+        lookup(&anchor, Some(&anchor), Some(&common)),
+        lookup(&linked, Some(&alias), Some(&alias.join(".git"))),
+        lookup(&common, Some(&linked), Some(&common)),
+        lookup(&linked, Some(&foreign), Some(&foreign.join(".git"))),
+        lookup(&common, Some(&foreign), Some(&foreign.join(".git"))),
+        lookup(&anchor, Some(&plain), None),
+    ];
+    fs::write(
+        root.join("replies.json"),
+        serde_json::to_vec(&replies).unwrap(),
+    )
+    .unwrap();
     let call = |mode: &str, source: &Path, target: &Path| {
         chrono_worktree::run(
             &[
