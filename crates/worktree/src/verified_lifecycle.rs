@@ -487,6 +487,10 @@ pub use automatic_verification::producer::{
     producer_namespace_member, producer_namespace_retired, producer_visit_prefix,
     take_resolved_store, visit_producer_stores,
 };
+#[cfg(verus_keep_ghost)]
+pub(crate) use automatic_verification::producer::{
+    ProducerPolicy, declares, declares_operation, operation_names, operation_producer,
+};
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]

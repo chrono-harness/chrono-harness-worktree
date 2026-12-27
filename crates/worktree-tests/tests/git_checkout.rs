@@ -4360,7 +4360,7 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 
 #[cfg(not(verus_keep_ghost))]
 fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
-    scoped_git_case(root, attachments, false, 0)
+    scoped_git_case(root, attachments, false, 0, false)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -4369,6 +4369,7 @@ fn scoped_git_case(
     attachments: &str,
     redirected: bool,
     git_exit: u8,
+    separate_producers: bool,
 ) -> std::path::PathBuf {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
@@ -4385,7 +4386,7 @@ fn scoped_git_case(
     if redirected {
         settings["environment"]["values"]["GIT_OBJECT_DIRECTORY"] = json!("/another/store");
     }
-    let cleanup = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":"git-main-worktree",
+    let mut cleanup = json!({"schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":"git-main-worktree",
         "state_directory":state,"retained_ref":"refs/heads/dev","retention":"ancestor",
         "remove_branch":false,"allow_evidence_disposal":false,
         "artifacts":[{"path":objects,"disposition":"evidence-retain"}],
@@ -4394,6 +4395,16 @@ fn scoped_git_case(
             "operations":["test.ok","test.fail"],
             "generated_outputs":["target/"],"rolling_directory":{"success_keep_seconds":0,
             "failure_keep_seconds":86400,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
+    if separate_producers {
+        let mut other = cleanup["retained_producers"][0].clone();
+        other["id"] = json!("other");
+        other["directory"] = json!(format!("{objects}other/"));
+        other["operations"] = json!(["test.ok.extra", "test.other"]);
+        cleanup["retained_producers"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, other);
+    }
     let host = json!({"schema_version":5,
         "tools":[{"id":"child","program":env!("CARGO_BIN_EXE_mock-worktree-child")}],
         "protocol":{"timeout_seconds":30,"stdout_limit_bytes":1048576},
@@ -4437,7 +4448,9 @@ fn scoped_git_case(
             "projects",
             json!({"scripts":[],"projects":[{"actions":{
                 "ok":{"operation":"test.ok","tool":"child","argv":["temporary-result","0"]},
-                "fail":{"operation":"test.fail","tool":"child","argv":["temporary-result","7"]}
+                "fail":{"operation":"test.fail","tool":"child","argv":["temporary-result","7"]},
+                "other":{"operation":"test.other","tool":"child","argv":["temporary-result","0"]},
+                "plain":{"operation":"test.plain","tool":"child","argv":["streams"]}
             }}]}),
         ),
         ("files", json!({"files":[{"path":config},{"path":policy}]})),
@@ -4623,6 +4636,7 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
             &inventory,
             false,
             if case == "failed" { 7 } else { 0 },
+            false,
         );
         fs::create_dir_all(&meta).unwrap();
         fs::create_dir_all(linked.join(".chrono-harness")).unwrap();
@@ -4972,8 +4986,13 @@ fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> s
 fn rolling_managed_operation_hands_off_command_outcomes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("primary");
-    scoped_producer(&root, "");
-    for (operation, code) in [("test.ok", 0), ("test.fail", 7)] {
+    scoped_git_case(&root, "", false, 0, true);
+    for (operation, code, owner) in [
+        ("test.ok", 0, Some("runs")),
+        ("test.fail", 7, Some("runs")),
+        ("test.other", 0, Some("other")),
+        ("test.plain", 7, None),
+    ] {
         let result = chrono_worktree::run(&[
             "use".into(),
             "--host-root".into(),
@@ -4989,8 +5008,17 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
             report["error"]
         );
         let artifact = &report["artifact_directory"];
-        assert_eq!(artifact["producer"], "runs", "{}", report["error"]);
+        let Some(owner) = owner else {
+            assert!(report.get("artifact_directory").is_none(), "{report}");
+            assert_eq!(report["managed_process"]["exit_code"], code);
+            continue;
+        };
+        assert_eq!(artifact["producer"], owner, "{}", report["error"]);
         let path = std::path::Path::new(artifact["path"].as_str().unwrap());
+        assert!(
+            path.starts_with(root.join(".chrono-harness/state/objects").join(owner)),
+            "{path:?}"
+        );
         assert_eq!(
             fs::read_to_string(path.join("result")).unwrap(),
             code.to_string()
@@ -5211,7 +5239,7 @@ fn rolling_scan_thousand() {
 fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("primary");
-    let scope = scoped_git_case(&root, "", false, 7);
+    let scope = scoped_git_case(&root, "", false, 7, false);
     let child = scoped_owner_result(&root, &scope);
     let result = &child["git_compaction"];
     assert_eq!(result["status"], "failed", "{}", child["error"]);
@@ -5230,7 +5258,7 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     let time = root.join(".chrono-harness/state/cleanup/git-compaction.json");
     assert!(!time.exists());
 
-    let scope = scoped_git_case(&root, "", true, 0);
+    let scope = scoped_git_case(&root, "", true, 0, false);
     let refused = scoped_owner_result(&root, &scope);
     assert_eq!(
         refused["git_compaction"]["error"], "Git object directory redirection is unsupported",
@@ -20787,6 +20815,49 @@ fn idle_restart_is_not_cleanup_authority() {
 }
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn managed_producer_requires_a_complete_operation_name() {
+    proof {
+        reveal_strlit("test.ok");
+        reveal_strlit("test.ok.extra");
+        reveal_strlit("Test.ok");
+        assert("test.ok"@.len() != "test.ok.extra"@.len());
+        assert("test.ok"@[0] != "Test.ok"@[0]);
+    }
+    let mut ops = Vec::<String>::new();
+    let absent = policy::declares_operation(&ops,"test.ok");
+    assert(!absent);
+    ops.push("test.ok.extra".to_string());
+    ops.push("Test.ok".to_string());
+    let nearby = policy::declares_operation(&ops,"test.ok");
+    assert(!nearby);
+    ops.push("test.ok".to_string());
+    assert(ops@[2]@ == "test.ok"@);
+    assert(policy::declares(ops@,"test.ok"@));
+    let exact = policy::declares_operation(&ops,"test.ok");
+    assert(exact);
+}
+
+#[cfg(verus_keep_ghost)]
+fn managed_producer_uses_the_declared_owner(rows:&Vec<policy::ProducerPolicy>, op:&str)
+    requires rows.len() == 2,
+        !policy::declares(policy::operation_names(rows@[0]), op@),
+        policy::declares(policy::operation_names(rows@[1]), op@),
+{
+    use policy::ProducerDeclarations;
+    let owner = policy::operation_producer(rows,op);
+    assert(owner matches Some(id) && id@ == rows.name_at(1));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unclaimed_operation_has_no_directory(rows:&Vec<policy::ProducerPolicy>, op:&str)
+    requires forall|i:int| 0 <= i < rows.len() ==>
+        !policy::declares(#[trigger] policy::operation_names(rows@[i]), op@),
+{
+    let owner = policy::operation_producer(rows,op);
+    assert(owner.is_none());
+}
+
 #[cfg(verus_keep_ghost)]
 fn managed_scope_requires_the_original_checkout(index:usize, path:&str) {
     use policy::{managed_request,managed_entry,managed_command};
