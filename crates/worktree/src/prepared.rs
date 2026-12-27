@@ -130,7 +130,7 @@ pub(crate) fn artifact_path(path: &str) -> Result<(), String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 495af32fd5bdfe14233f3f3bdd64980d013d2ac19d9f2eadaef61d47e802a534 Resolve and identify the runner, forward custody and supply native command results and JSON decoding to command_response.
+// verus-boundary 628d583ad02ceb582df822b6966a696c82626974fe8edd7f6efd709ea9ddd2d9 Resolve and identify the runner, forward custody and supply native command results and JSON decoding to command_response.
 fn query<T: serde::de::DeserializeOwned>(
     root: &Path,
     request: Value,
@@ -162,7 +162,7 @@ fn query<T: serde::de::DeserializeOwned>(
     policy::command_response(
         result.failure,
         result.exit_code,
-        &result.stdout_bytes,
+        result.stdout_bytes.as_slice(),
         |code| {
             format!(
                 "check-invocation-v1 exited {}: {}",

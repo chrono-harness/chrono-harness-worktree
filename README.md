@@ -231,6 +231,8 @@ In [historical macOS acceptance](https://github.com/chrono-harness/chrono-harnes
 
 Local units and collection use `chrono-inputs capture-delta` on both endpoints of the fixed DELTA. Explicit units join selected units before capture. Native full checks use the full input contract.
 
+Install Registration v0.2.9 and an Inputs release supporting the bulk exchange for `capture`, `capture-delta` and `pair` before upgrading Worktree. Roll Worktree back first. Requests and replies below 64 MiB use pipes if they fit the host budget. Otherwise each command exchanges a short receipt and a private file bound to the operation, length and SHA-256. Worktree preserves the process result, checks the registration reply limit and compares each decoded Inputs result with its published file. The outer context still carries original paths.
+
 To reuse a context for units or collection, install the selected `chrono-judge-workflow` release outside the worktree on its PATH or configure `check_inputs.observation_age_program`. Its `check-observation-age` compares original UTC time against host `max_age_hours`. Identical valid context keeps its original observation time. Expiry creates a new context. Invalid timestamps, thresholds or command failures preserve the original cause.
 
 Optionally commit `check_inputs.optional_input_file` in the same worktree configuration, for example `.chrono-harness/state/tool-selection/versions.toml` for installer selections. Omission keeps existing checks. The file may be absent. When present its dedicated directory accepts only that named regular file. Preparation reads it before and after work, compares SHA-256 and size and records both observations.

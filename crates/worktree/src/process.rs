@@ -284,6 +284,14 @@ pub(crate) fn transport_limit(bytes: usize) -> (valid: bool)
     bytes > 0 && bytes <= 64 * 1024 * 1024
 }
 
+/// The child can always return a smaller inline result. The protocol's
+/// logical bound and the host's capture budget both constrain stdout.
+fn reply_pipe(host: usize, logical: usize) -> (bytes: usize)
+    ensures bytes <= host, bytes <= logical, bytes == host || bytes == logical,
+{
+    if host < logical { host } else { logical }
+}
+
 pub(crate) fn executable_matches(expected: Option<&str>, actual: &str) -> (accepted: bool)
     ensures accepted == match expected { None => true, Some(digest) => digest@ == actual@ },
 {
@@ -660,6 +668,33 @@ pub fn run_process_observed_data(
 ) -> Result<ProcessResult, String> {
     observed(root, s, input, Some(digest), limit, None)
 }
+
+/// Keep the observed process bytes intact. The caller checks completion before
+/// resolving the response, and keeps its original publication lease throughout.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d786a8bf7e60760957c3b16691a546f07b4f2a0e63fa98a5671d5878131242ad Bind the first command argument, serialized input and reply_pipe to one private exchange and pass its exact bytes to run_process_observed_data.
+pub(crate) fn run_bulk(
+    root: &Path,
+    mut command: CommandSpec,
+    input: &[u8],
+    digest: &str,
+    logical: usize,
+) -> Result<(ProcessResult, chrono_bulk::Exchange), String> {
+    let operation = command.args.first().ok_or("missing bulk operation")?;
+    let limit = reply_pipe(command.output_limit_bytes, logical);
+    let exchange = chrono_bulk::Exchange::new(
+        operation,
+        input,
+        command.output_limit_bytes as u64,
+        limit as u64,
+        chrono_bulk::MAX_BYTES,
+        logical as u64,
+    )?;
+    exchange.configure(&mut command.env);
+    let process = run_process_observed_data(root, &command, exchange.input(input), digest, limit)?;
+    Ok((process, exchange))
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Serialize)]
 pub(crate) struct Tool {
