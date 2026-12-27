@@ -793,6 +793,12 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cached_check_inputs_leaves_an_unscoped_request_without_a_manifest() {
+    check_inputs_cli_cases(&["cached-all"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
     check_inputs_cli_cases(&["cached-unit", "cached-collect"]);
 }
@@ -993,6 +999,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             }
             "unit"
             | "collect"
+            | "cached-all"
             | "cached-unit"
             | "cached-collect"
             | "cached-base"
@@ -1003,7 +1010,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-stale-unit"
             | "cached-late"
             | "cached-error" => {
-                request["selection"] = if case.ends_with("unit") {
+                request["selection"] = if case == "cached-all" {
+                    json!({"kind":"all"})
+                } else if case.ends_with("unit") {
                     json!({"kind":"unit","unit":"worktree"})
                 } else {
                     json!({"kind":"collect"})
@@ -1098,6 +1107,12 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     // Stop at the failing query, without allowing a later
                     // successful call to hide which identity was checked.
                     match case {
+                        "cached-all" => {
+                            // An unscoped check never asks the age of a cached contribution.
+                            steps.pop();
+                            steps.extend_from_slice(&plan[resolve..]);
+                            None
+                        }
                         "cached-base" => {
                             steps.truncate(steps.len() - 4);
                             steps.last_mut().unwrap()["stdout"] = json!("c".repeat(64));
@@ -1247,7 +1262,22 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             if case.starts_with("cached-") {
                 assert_eq!(result["initial"], false);
                 assert_eq!(result["base"], expected["base"]);
-                assert_eq!(result["scope"]["kind"], request["selection"]["kind"]);
+                let wanted = match case {
+                    "cached-all" => Value::Null,
+                    "cached-changed-unit" | "cached-stale-unit" => {
+                        json!({"kind":"unit","unit":"worktree"})
+                    }
+                    _ => json!({"kind":"collect","manifest":".chrono-harness/state/collection"}),
+                };
+                if case != "cached-all" {
+                    assert_eq!(result["scope"]["kind"], request["selection"]["kind"]);
+                }
+                let path = result["evidence"]["report_path"].as_str().unwrap();
+                let bytes = fs::read(root.join(path)).unwrap();
+                let report: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result["evidence"]["report_sha256"], hash(&bytes));
+                assert_eq!(report.get("scope"), Some(&wanted), "{case}");
+                assert_eq!(result.get("scope"), Some(&wanted), "{case}");
                 let bound = &result["context"];
                 let raw = fs::read(root.join(bound["path"].as_str().unwrap())).unwrap();
                 assert_eq!(
@@ -1264,7 +1294,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 if case != "cached-match" {
                     let stamp = actual["observed_at"].as_str().unwrap();
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
-                    if case != "cached-changed-unit" {
+                    if !matches!(case, "cached-changed-unit" | "cached-all") {
                         assert_eq!(now.as_deref(), Some(stamp));
                     }
                     expected["observed_at"] = json!(stamp);
