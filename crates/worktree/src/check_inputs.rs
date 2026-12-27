@@ -1,12 +1,14 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
-use super::{all_recovery_rows, facts};
+use super::{all_recovery_rows, facts, start_verification as start};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_lifecycle::all_recovery_rows;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 
@@ -30,16 +32,60 @@ fn finish_preparation<S,E,C,I,V>(head: bool, changed: E, state: S, clean: C, inp
     validate(checked)
 }
 
-/// Remove only the fetched reference at the OID that was checked as a commit.
-fn release_fetch<S,T: Copy,E,C,D>(state: S, oid: T, commit: C, remove: D) -> (out: Result<(),E>)
-    where C: FnOnce(S,T) -> Result<S,E>, D: FnOnce(S,T) -> Result<(),E>,
+/// A successful peel alone can also mean that a tag points at a commit.
+pub(crate) fn release_fetch<'a,S,C,D>(state:S, oid:&'a str, commit:C, remove:D)
+    -> (out:Result<(),String>)
+    where C:FnOnce(S,&'a str)->Result<(S,String),String>, D:FnOnce(S,&'a str)->Result<(),String>,
     requires commit.requires((state,oid)), forall|s:S| remove.requires((s,oid)),
-    ensures (out.is_err() && commit.ensures((state,oid),Err(out->Err_0))) ||
-        (exists|s:S| #[trigger] commit.ensures((state,oid),Ok(s)) && remove.ensures((s,oid),out)),
+    ensures (out matches Err(e) && commit.ensures((state,oid),Err(e))) ||
+        (exists|s:S,p:String| #[trigger] commit.ensures((state,oid),Ok((s,p)))
+            && if p@ == oid@ { remove.ensures((s,oid),out) }
+               else { out matches Err(e) && e@ == "fetched target is not a commit"@ }),
 {
-    let checked = commit(state,oid)?;
-    assert(commit.ensures((state,oid),Ok(checked)));
-    remove(checked,oid)
+    let (checked,peeled) = commit(state,oid)?;
+    assert(commit.ensures((state,oid),Ok((checked,peeled))));
+    let delete = || -> (result:Result<(),String>)
+        ensures remove.ensures((checked,oid),result),
+    { remove(checked,oid) };
+    let answer = start::release_fetched_ref(oid,peeled.as_str(),delete);
+    assert(peeled@ == oid@ ==> remove.ensures((checked,oid),answer));
+    answer
+}
+
+pub(crate) fn birth_context<'a,T,F>(
+    recorded:Option<&str>, branch:Result<String,String>, fork:Option<&'a str>, started:T, peel:F,
+) -> (out:Result<(String,&'a str,T),String>)
+    where F:FnOnce(&'a str)->Result<String,String>,
+    requires fork.is_some() ==> peel.requires((fork.unwrap(),)),
+    ensures match branch {
+        Err(e) => out == Err::<(String,&str,T),String>(e),
+        Ok(name) => if !facts::names(recorded,name@) {
+            out matches Err(e) && e@ == "full check branch differs from original birth association"@
+        } else { match fork {
+            None => out matches Err(e) && e@ == "origin fork point missing"@,
+            Some(oid) => if !facts::git_oid(oid.spec_bytes()) {
+                out matches Err(e) && e@ == "expected full nonzero lowercase commit OID"@
+            } else {
+                (out matches Err(e) && peel.ensures((oid,),Err(e))) ||
+                exists|p:String| #[trigger] peel.ensures((oid,),Ok(p)) &&
+                    if p@ == oid@ { out == Ok::<(String,&str,T),String>((name,oid,started)) }
+                    else { out matches Err(e) && e@ == "origin fork point is not a commit"@ }
+            },
+        } },
+    },
+{
+    let name = branch?;
+    if !facts::identity_text(recorded,name.as_str()) {
+        return Err("full check branch differs from original birth association".to_string());
+    }
+    let Some(oid) = fork else { return Err("origin fork point missing".to_string()); };
+    facts::full_oid(oid)?;
+    let peeled = peel(oid)?;
+    assert(peel.ensures((oid,),Ok(peeled)));
+    if peeled.as_str() != oid {
+        return Err("origin fork point is not a commit".to_string());
+    }
+    Ok((name,oid,started))
 }
 
 
@@ -697,7 +743,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 477af68633a28eb494cff8bb546a41f24b9c3bc6e2e86c434645d219aa18f390 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary b996a277222e6efef973715d38207695bfac6719083898f68cab43039252dcac Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -831,8 +877,8 @@ fn produce(
                 &mut *r,
                 base.as_str(),
                 |r, oid| {
-                    r.oid(root, &format!("{oid}^{{commit}}"))?;
-                    Ok(r)
+                    let peeled = r.oid(root, &format!("{oid}^{{commit}}"))?;
+                    Ok((r, peeled))
                 },
                 |r, oid| {
                     r.git(root, &["update-ref", "-d", &fetched, oid])
@@ -901,20 +947,16 @@ fn produce(
                 ) {
                     return Err("full check origin does not reference successful creation".into());
                 }
-                let branch = r
-                    .text(root, &["symbolic-ref", "--short", "HEAD"])?
-                    .trim()
-                    .to_string();
-                if !facts::identity_text(birth["branch_ref"].as_str(), &branch) {
-                    return Err("full check branch differs from original birth association".into());
-                }
-                let fork = birth["context"]["fork_point"]
-                    .as_str()
-                    .ok_or("origin fork point missing")?;
-                facts::full_oid(fork)?;
-                r.oid(root, &format!("{fork}^{{commit}}"))?;
+                let (branch, fork, started) = birth_context(
+                    birth["branch_ref"].as_str(),
+                    r.text(root, &["symbolic-ref", "--short", "HEAD"])
+                        .map(|name| name.trim().to_string()),
+                    birth["context"]["fork_point"].as_str(),
+                    &birth["branch_started_at"],
+                    |oid| r.oid(root, &format!("{oid}^{{commit}}")),
+                )?;
                 let observed = OffsetDateTime::now_utc();
-                let mut ctx = json!({"schema_version":2,"base":base,"candidate":candidate,"dev_tip":base,"branch_ref":branch,"fork_point":fork,"branch_started_at":birth["branch_started_at"],"observed_at":observed.format(&Rfc3339).map_err(|e|e.to_string())?,"operation":"validate.delta","run_kind":origin["run_kind"],"integration_evidence":origin["integration_evidence"]});
+                let mut ctx = json!({"schema_version":2,"base":base,"candidate":candidate,"dev_tip":base,"branch_ref":branch,"fork_point":fork,"branch_started_at":started,"observed_at":observed.format(&Rfc3339).map_err(|e|e.to_string())?,"operation":"validate.delta","run_kind":origin["run_kind"],"integration_evidence":origin["integration_evidence"]});
                 let mut pair_guard = None;
                 if let Some(program) = &p.inputs_program {
                     let (pair, guard) = local_pair::capture(

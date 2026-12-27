@@ -7,6 +7,8 @@ use vstd::prelude::verus;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
@@ -775,6 +777,60 @@ fn replay_never_substitutes_a_new_report_on_failure() {
     assert(fresh is Ok);
     assert(prior matches Err(e) && e@ == "first"@);
     assert(conflict matches Err(e) && e@ == "existing origin belongs to a different start"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn fetched_identity_is_checked_before_deleting_a_temporary_ref(
+    base:&str, other:&str, fail:bool, deny:bool,
+)
+    requires base@ != other@,
+{
+    use input_policy::check_inputs::release_fetch;
+    let same = |s:u8,id:&str| -> (r:Result<(u8,String),String>)
+        ensures s == 1 && id == base ==> if fail { r matches Err(e) && e@ == "read"@ }
+            else { r matches Ok((n,p)) && n == 2 && p@ == base@ },
+    { if fail { Err("read".to_string()) } else { Ok((2,id.to_string())) } };
+    let changed = |s:u8,id:&str| -> (r:Result<(u8,String),String>)
+        ensures s == 1 && id == base ==> (r matches Ok((n,p)) && n == 2 && p@ == other@),
+    { Ok((2,other.to_string())) };
+    let remove = |s:u8,id:&str| -> (r:Result<(),String>)
+        ensures s == 2 && id == base ==> if deny { r matches Err(e) && e@ == "delete"@ }
+            else { r is Ok },
+    { if deny { Err("delete".to_string()) } else { Ok(()) } };
+    let result = release_fetch(1u8,base,same,remove);
+    let mismatch = release_fetch(1u8,base,changed,remove);
+    assert(mismatch matches Err(e) && e@ == "fetched target is not a commit"@);
+    if fail { assert(result matches Err(e) && e@ == "read"@); }
+    else if deny { assert(result matches Err(e) && e@ == "delete"@); }
+    else { assert(result is Ok); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn birth_keeps_the_original_time_and_exact_fork<'a>(
+    fork:&'a str, other:&'a str, name:&str, started:u64,
+)
+    requires input_policy::facts::git_oid(fork.spec_bytes()), fork@ != other@,
+{
+    use input_policy::check_inputs::birth_context;
+    let read = |id:&str| -> (r:Result<String,String>)
+        ensures id == fork ==> (r matches Ok(s) && s@ == fork@), { Ok(id.to_string()) };
+    let changed = |id:&str| -> (r:Result<String,String>)
+        ensures id == fork ==> (r matches Ok(s) && s@ == other@), { Ok(other.to_string()) };
+    let failed = |id:&str| -> (r:Result<String,String>)
+        ensures id == fork ==> (r matches Err(e) && e@ == "read"@), { Err("read".to_string()) };
+    let good = birth_context(Some(name),Ok(name.to_string()),Some(fork),started,read);
+    assert(good matches Ok((n,f,t)) && n@ == name@ && f == fork && t == started);
+    let bad = birth_context(Some(name),Ok(name.to_string()),Some(fork),started,changed);
+    assert(bad matches Err(e) && e@ == "origin fork point is not a commit"@);
+    let missing = birth_context(Some(name),Ok(name.to_string()),None,started,failed);
+    assert(missing matches Err(e) && e@ == "origin fork point missing"@);
+    let read_error = birth_context(Some(name),Ok(name.to_string()),Some(fork),started,failed);
+    assert(read_error matches Err(e) && e@ == "read"@);
+    let wrong_branch = birth_context(None,Ok(name.to_string()),None,started,failed);
+    assert(wrong_branch matches Err(e)
+        && e@ == "full check branch differs from original birth association"@);
+    let first = birth_context(None,Err("branch".to_string()),None,started,failed);
+    assert(first matches Err(e) && e@ == "branch"@);
 }
 
 #[cfg(verus_keep_ghost)]
