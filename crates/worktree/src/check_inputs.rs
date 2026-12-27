@@ -2,9 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::prepared::{Scope, Selection};
 #[cfg(verus_keep_ghost)]
-use super::{all_recovery_rows, facts, reuse_cached_observation, start_verification as start};
+use super::{
+    all_recovery_rows, facts, remote_target, reuse_cached_observation, start_verification as start,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_lifecycle::{all_recovery_rows, reuse_cached_observation};
+use crate::verified_lifecycle::{all_recovery_rows, remote_target, reuse_cached_observation};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -32,6 +34,58 @@ fn finish_preparation<S,E,C,I,V>(head: bool, changed: E, state: S, clean: C, inp
     assert(input.ensures((),stable));
     if stable.is_err() { return stable; }
     validate(checked)
+}
+
+/// Resolve the registered branch before fetching, then read only this run's ref.
+pub(crate) fn local_fetch<S,C,F,R>(
+    state:S, branch:Option<&str>, token:&str, check:C, fetch:F, read:R,
+) -> (out:Result<(S,String,String),String>)
+    where C:FnOnce(S,&str)->Result<S,String>,
+        F:FnOnce(S,&str,&str,&str)->Result<S,String>,
+        R:FnOnce(S,&str)->Result<(S,String),String>,
+    requires forall|s:S,h:&str| check.requires((s,h)) && read.requires((s,h)),
+        forall|s:S,h:&str,t:&str,p:&str| fetch.requires((s,h,t,p)),
+    ensures match branch {
+        None => out matches Err(e) && e@ == "local input target branch missing"@,
+        Some(name) => {
+            let source = "refs/heads/"@ + name@;
+            let target = "refs/chrono-harness/check/"@ + token@;
+            (exists|h:&str| h@ == source && out.is_err()
+                && #[trigger] check.ensures((state,h),Err(out->Err_0))) ||
+            (exists|h:&str,s:S,t:&str,p:&str| h@ == source && t@ == target
+                && p@ == h@ + ":"@ + t@ && check.ensures((state,h),Ok(s))
+                && out.is_err() && #[trigger] fetch.ensures((s,h,t,p),Err(out->Err_0))) ||
+            (exists|h:&str,s:S,t:&str,p:&str,next:S| h@ == source && t@ == target
+                && p@ == h@ + ":"@ + t@ && check.ensures((state,h),Ok(s))
+                && #[trigger] fetch.ensures((s,h,t,p),Ok(next))
+                && match out {
+                    Err(e) => read.ensures((next,t),Err(e)),
+                    Ok((last,path,oid)) => path@ == t@ && read.ensures((next,t),Ok((last,oid))),
+                })
+        },
+    },
+{
+    let reference = match remote_target(branch) {
+        Ok(name) => name,
+        Err(_) => return Err("local input target branch missing".to_string()),
+    };
+    let h = reference.as_str();
+    let ready = check(state,h)?;
+    assert(check.ensures((state,h),Ok(ready)));
+    let mut target = "refs/chrono-harness/check/".to_string();
+    target.push_str(token);
+    let t = target.as_str();
+    let mut refspec = h.to_string();
+    refspec.push_str(":");
+    refspec.push_str(t);
+    let p = refspec.as_str();
+    assert(p@ == h@ + ":"@ + t@);
+    assert(t@ == "refs/chrono-harness/check/"@ + token@);
+    let loaded = fetch(ready,h,t,p)?;
+    assert(fetch.ensures((ready,h,t,p),Ok(loaded)));
+    let (last,oid) = read(loaded,t)?;
+    assert(read.ensures((loaded,t),Ok((last,oid))));
+    Ok((last,target,oid))
 }
 
 /// A successful peel alone can also mean that a tag points at a commit.
@@ -927,7 +981,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1334ba60e0f0cfe80bc9fd11b280a9f28e1ea966ebe6ab3049f19d87f2333a0e Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 0808bf764e94f5973775d2fd222929439a3d39922b142fdfc623a9ef4bc360a0 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1033,31 +1087,38 @@ fn produce(
                 report["scope"] = Value::Null;
                 return Ok(());
             }
-            let target_branch = registrations.workflow()["target_branch"]
-                .as_str()
-                .ok_or("local input target branch missing")?
-                .to_string();
-            let reference = format!("refs/heads/{target_branch}");
-            r.git(root, &["check-ref-format", &reference])?;
-            let remote = r.config.remote.clone();
-            let fetched = format!("refs/chrono-harness/check/{token}");
-            let spec = format!("{reference}:{fetched}");
-            report["remote"] = json!(remote);
-            report["target_ref"] = json!(reference);
-            report["fetch_ref"] = json!(fetched);
-            r.git(
-                root,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "--",
-                    &remote,
-                    &spec,
-                ],
+            let (r, fetched, base) = local_fetch(
+                r,
+                registrations.workflow()["target_branch"].as_str(),
+                token,
+                |r, reference| {
+                    r.git(root, &["check-ref-format", reference])?;
+                    Ok(r)
+                },
+                |r, reference, fetched, spec| {
+                    let remote = r.config.remote.clone();
+                    report["remote"] = json!(remote);
+                    report["target_ref"] = json!(reference);
+                    report["fetch_ref"] = json!(fetched);
+                    r.git(
+                        root,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            "--refmap=",
+                            "--",
+                            &remote,
+                            spec,
+                        ],
+                    )?;
+                    Ok(r)
+                },
+                |r, fetched| {
+                    let oid = r.oid(root, fetched)?;
+                    Ok((r, oid))
+                },
             )?;
-            let base = r.oid(root, &fetched)?;
             release_fetch(
                 &mut *r,
                 base.as_str(),

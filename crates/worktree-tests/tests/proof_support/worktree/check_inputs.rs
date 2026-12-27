@@ -1295,4 +1295,39 @@ fn committed_profile_reads_keep_the_revision_keys_and_first_error(stage:u8) {
         _ => assert(answer == Ok::<u8,String>(2)),
     }
 }
+
+#[cfg(verus_keep_ghost)]
+fn local_target_keeps_the_selected_ref_and_stops_on_error(branch:&str, token:&str, stage:u8) {
+    use input_policy::check_inputs::local_fetch;
+    let check = |s:u8,h:&str| -> (r:Result<u8,String>)
+        ensures s == 0 && h@ == "refs/heads/"@ + branch@ ==>
+            if stage == 1 { r matches Err(e) && e@ == "check"@ } else { r == Ok::<u8,String>(1) },
+    {
+        if stage == 1 { Err("check".to_string()) } else { Ok(1) }
+    };
+    let fetch = |s:u8,h:&str,t:&str,p:&str| -> (r:Result<u8,String>)
+        ensures s == 1 && h@ == "refs/heads/"@ + branch@
+            && t@ == "refs/chrono-harness/check/"@ + token@ && p@ == h@ + ":"@ + t@ ==>
+            if stage == 2 { r matches Err(e) && e@ == "fetch"@ } else { r == Ok::<u8,String>(2) },
+    {
+        if stage == 2 { Err("fetch".to_string()) } else { Ok(2) }
+    };
+    let read = |s:u8,t:&str| -> (r:Result<(u8,String),String>)
+        ensures s == 2 && t@ == "refs/chrono-harness/check/"@ + token@ ==>
+            if stage == 3 { r matches Err(e) && e@ == "read"@ }
+            else { r matches Ok((n,oid)) && n == 3 && oid@ == "base"@ },
+    {
+        if stage == 3 { Err("read".to_string()) } else { Ok((3,"base".to_string())) }
+    };
+    let target = if stage == 0 { None } else { Some(branch) };
+    let result = local_fetch(0u8,target,token,check,fetch,read);
+    match stage {
+        0 => assert(result matches Err(e) && e@ == "local input target branch missing"@),
+        1 => assert(result matches Err(e) && e@ == "check"@),
+        2 => assert(result matches Err(e) && e@ == "fetch"@),
+        3 => assert(result matches Err(e) && e@ == "read"@),
+        _ => assert(result matches Ok((s,path,oid)) && s == 3
+            && path@ == "refs/chrono-harness/check/"@ + token@ && oid@ == "base"@),
+    }
+}
 }
