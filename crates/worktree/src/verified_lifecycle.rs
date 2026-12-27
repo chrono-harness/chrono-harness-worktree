@@ -423,8 +423,9 @@ pub use automatic_verification::scope::{
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::service::{
-    history_generation, history_record, maintenance_exclusions, maintenance_has_events,
-    maintenance_retention_phase, next_enrollment, validate_activation_sequence,
+    history_generation, history_obligations, history_record, history_use, maintenance_exclusions,
+    maintenance_has_events, maintenance_retention_phase, next_enrollment,
+    validate_activation_sequence,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
