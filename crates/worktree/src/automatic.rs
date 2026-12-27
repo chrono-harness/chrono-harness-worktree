@@ -7982,7 +7982,7 @@ pub fn mark_explicit_disposed(
 
 /// Recover an already published explicit removal. This path never removes a checkout or a ref.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 87c5639d6ae8dd5edca22e91323ecbc22b8b140338d019e627e7173db816893f Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before mark_explicit_disposed and native custody transfer.
+// verus-boundary ee276409e21497083307f0da0c6af67ef7fd8907d3fc63d6ef2993ae7b5369f7 Supply JSON text and inventory reads to cleanup_intent and cleanup_custody. Consume explicit_generation, original_removal, explicit_removal_binding, recover_entries and recover_attempt before mark_explicit_disposed and native custody transfer.
 pub(crate) fn reconcile_explicit_cleanup(
     r: &mut Runner,
     root: &Path,
@@ -8087,37 +8087,22 @@ pub(crate) fn reconcile_explicit_cleanup(
     let intent_sha = sha256(&intent_bytes);
     let intent = json(&intent_bytes)?;
     if original["recovery_intent"] != value!({"path":intent_path,"sha256":intent_sha})
-        || intent["schema"] != "chrono-worktree-recovery-intent/v1"
-        || [
-            "operation",
-            "source_root",
-            "source_commit",
-            "config_path",
-            "config_sha256",
-            "registry_digest",
-            "report_path",
-            "lock_reason",
-            "destination",
-            "branch_ref",
-            "base",
-        ]
-        .iter()
-        .any(|k| intent[*k] != original[*k])
+        || !crate::verified_lifecycle::cleanup_intent(intent["schema"].as_str(), |key| {
+            (intent[key].as_str(), original[key].as_str())
+        })
     {
         return Err("explicit removal does not bind its original intent".into());
     }
     if let Some(inventory) = crate::retention::Inventory::adopted(root)? {
-        if !inventory.published_original(
-            &receipt.path,
-            &receipt.sha256,
-            original_bytes.len() as u64,
-        )? || !inventory.published_original(
-            &intent_path,
-            &intent_sha,
-            intent_bytes.len() as u64,
-        )? {
-            return Err("original explicit cleanup or intent publication is incomplete".into());
-        }
+        crate::verified_lifecycle::cleanup_custody(
+            inventory.published_original(
+                &receipt.path,
+                &receipt.sha256,
+                original_bytes.len() as u64,
+            ),
+            || inventory.published_original(&intent_path, &intent_sha, intent_bytes.len() as u64),
+            "original explicit cleanup or intent publication is incomplete",
+        )?;
     }
     use crate::verified_lifecycle::{ExplicitRemovalBinding, explicit_removal_binding};
     let binding = explicit_removal_binding(

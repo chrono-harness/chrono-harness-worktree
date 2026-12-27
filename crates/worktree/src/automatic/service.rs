@@ -1730,7 +1730,7 @@ pub(super) struct HeldHistory {
 
 #[cfg(not(verus_keep_ghost))]
 impl HeldHistory {
-    // verus-boundary 94c9e1e0ce96a1f75d7ed9440626ca06104e12875b258f40b7ab0e0d2f6749ce Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
+    // verus-boundary 0846346fc14a6f998a40e4955d11756d6ede14668c4a71a8e1eca07058755ae6 Supply retained JSON text and inventory observations to cleanup_intent and cleanup_custody. Bind automatic report and original intent bytes to cleanup_path, published_cleanup_receipt and history_failure.
     fn check_failure(
         m: &Manager,
         entry: &Entry,
@@ -1784,34 +1784,17 @@ impl HeldHistory {
                 report["head"] == terminal.head,
                 status,
                 report["worktree_removal"].as_str().unwrap_or_default(),
-                original["schema"] == "chrono-worktree-recovery-intent/v1"
-                    && [
-                        "operation",
-                        "source_root",
-                        "source_commit",
-                        "config_path",
-                        "config_sha256",
-                        "registry_digest",
-                        "base",
-                        "branch_ref",
-                        "report_path",
-                        "destination",
-                        "lock_reason",
-                    ]
-                    .iter()
-                    .all(|key| original[*key] == report[*key]),
+                policy::cleanup_intent(original["schema"].as_str(), |key| {
+                    (original[key].as_str(), report[key].as_str())
+                }),
             ),
             "historical cleanup failure does not bind this enrollment".to_owned(),
         )?;
         if retire {
             if let Some(owner) = crate::retention::Inventory::adopted(root)? {
-                policy::require_match(
-                    owner.published_original(&receipt.path, &receipt.sha256, bytes.len() as u64)?
-                        && owner.published_original(
-                            &intent.path,
-                            &intent.sha256,
-                            request.len() as u64,
-                        )?,
+                policy::cleanup_custody(
+                    owner.published_original(&receipt.path, &receipt.sha256, bytes.len() as u64),
+                    || owner.published_original(&intent.path, &intent.sha256, request.len() as u64),
                     "historical failure or intent is not under verified custody",
                 )?;
             }
