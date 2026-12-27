@@ -3532,9 +3532,9 @@ pub fn registration_bound(length: usize, tree: bool, limit: usize) -> (out: Resu
 
 /// Both protocol clients must prefer a capture failure to an exit diagnostic.
 /// Decode the original stdout only after a clean exit.
-pub fn command_response<'a,T,E,D>(failure: Option<String>, code: i32,
-    bytes: &'a [u8], diagnostic: E, decode: D) -> (out: Result<T,String>)
-    where E: FnOnce(i32) -> String, D: FnOnce(&'a [u8]) -> Result<T,String>,
+pub fn command_response<B,T,E,D>(failure: Option<String>, code: i32,
+    bytes: B, diagnostic: E, decode: D) -> (out: Result<T,String>)
+    where E: FnOnce(i32) -> String, D: FnOnce(B) -> Result<T,String>,
     requires
         failure.is_none() && code != 0 ==> diagnostic.requires((code,)),
         failure.is_none() && code == 0 ==> decode.requires((bytes,)),

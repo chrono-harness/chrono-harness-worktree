@@ -338,6 +338,15 @@
   {"requirement":"worktree/local-check-input-pair","criterion":"b79a42e550552c545b1f73ab2b9362b36ff2a565","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/check_inputs.rs","owner":"worktree-tests"},
   {"requirement":"worktree/local-check-input-pair","criterion":"b79a42e550552c545b1f73ab2b9362b36ff2a565","kind":"rule","rule":"delta.selection","repository":"chrono-harness/chrono-harness-instructions","sha256":"3f854b02922cd2dbedd9bfc577dc5f526c161836032282031cdc178b4372a78c"},
 
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"source","path":"crates/worktree/src/check_inputs/local_pair.rs","owner":"worktree"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"source","path":"crates/worktree/src/registration.rs","owner":"worktree"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"source","path":"crates/worktree/src/process.rs","owner":"worktree"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"test","path":"crates/worktree-tests/tests/fixtures/publication_git.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"test","path":"crates/worktree-tests/tests/proof_support/worktree/check_inputs.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/local-check-input-pair","criterion":"6dd6669dd7b07b6adee0b64c8a332baefac12bd1","kind":"rule","rule":"delta.selection","repository":"chrono-harness/chrono-harness-instructions","sha256":"3f854b02922cd2dbedd9bfc577dc5f526c161836032282031cdc178b4372a78c"},
+
   {"requirement":"worktree/maintenance-round","criterion":"40a67e9a94562675737dad9d6f377c752a506436","kind":"source","path":"crates/worktree/src/automatic/producer/rolling.rs","owner":"worktree"},
   {"requirement":"worktree/maintenance-round","criterion":"40a67e9a94562675737dad9d6f377c752a506436","kind":"source","path":"crates/worktree/src/check_inputs/local_pair.rs","owner":"worktree"},
   {"requirement":"worktree/maintenance-round","criterion":"40a67e9a94562675737dad9d6f377c752a506436","kind":"proof","path":"crates/worktree/src/verified_lifecycle.rs","owner":"worktree"},

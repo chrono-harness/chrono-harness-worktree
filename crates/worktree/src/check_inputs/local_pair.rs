@@ -404,7 +404,7 @@ mod native {
     use crate::document::{decode, digest, file_identity, no_symlink_parents, sha256};
     use crate::ownership::DirectoryLease;
     use crate::prepared::Scope;
-    use crate::process::{CommandSpec, resolve_program, run_process_observed};
+    use crate::process::{CommandSpec, resolve_program, run_bulk};
     use crate::retention::{self, Guard, Inventory};
     use crate::start::Runner;
     use serde_json::{Value, json};
@@ -675,7 +675,7 @@ mod native {
     }
 
     impl Inputs {
-        // verus-boundary ff8ad535e1f5746b54b7cc1a6b50a676d209759025e5ded47cab0cdbe39e83eb Pass native adoption to output_arguments. Record command evidence and use capture_exit, capture_reply and capture_matches for exit and original equality.
+        // verus-boundary 4849eff8ff3a4e5ecfa05991747116d806813d2a8dfeb392abbd252bbaaec364 Bind the original command and input to run_bulk, record the process, then verify its reply after capture_exit and compare capture_reply with the published original using capture_matches.
         fn produce(
             &self,
             cwd: &Path,
@@ -696,7 +696,8 @@ mod native {
                 consumer,
             );
             let _scope = retention::forward_scope()?;
-            let result = run_process_observed(cwd, &cmd, &[], &self.digest)?;
+            let (result, exchange) =
+                run_bulk(cwd, cmd, &[], &self.digest, chrono_bulk::MAX_BYTES as usize)?;
             report["input_processes"]
                 .as_array_mut()
                 .unwrap()
@@ -719,7 +720,7 @@ mod native {
             } else {
                 None
             };
-            let reply: Value = decode(&result.stdout_bytes)?;
+            let reply: Value = decode(&exchange.finish(result.stdout_bytes)?)?;
             let retained = super::capture_reply(adopted, &reply, &reply["result"]);
             let original: Value =
                 decode(&fs::read(no_symlink_parents(cwd, output)?).map_err(|e| e.to_string())?)?;

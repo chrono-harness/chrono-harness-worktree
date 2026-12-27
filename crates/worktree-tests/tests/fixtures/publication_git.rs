@@ -32,6 +32,14 @@ fn main() -> ExitCode {
         serde_json::from_slice(&fs::read(home.join("git-plan")).unwrap()).unwrap();
     let mut stdin = String::new();
     io::stdin().read_to_string(&mut stdin).unwrap();
+    let operation = env::args().nth(1).unwrap_or_default();
+    let offer =
+        chrono_bulk::Receiver::from_env(&operation, chrono_bulk::MAX_BYTES, chrono_bulk::MAX_BYTES)
+            .unwrap();
+    let wire_len = stdin.len();
+    if let Some(receiver) = &offer {
+        stdin = String::from_utf8(receiver.read(stdin.as_bytes()).unwrap()).unwrap();
+    }
     let call = json!({
         "cwd": env::current_dir().unwrap(),
         "argv": env::args().skip(1).collect::<Vec<_>>(),
@@ -96,7 +104,36 @@ fn main() -> ExitCode {
     if let Some(path) = step["save_stdin"].as_str() {
         fs::write(path, stdin).unwrap();
     }
-    if let Some(path) = step["stdout_file"].as_str() {
+    if let Some(mode) = step["bulk"].as_str() {
+        let offer = offer.expect("child needs a new exchange");
+        let text = env::var(chrono_bulk::ENV).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        let directory = PathBuf::from(config["directory"].as_str().unwrap());
+        let response = directory.join("response");
+        let bytes = step["stdout"].as_str().unwrap().as_bytes();
+        let mut wire = Vec::new();
+        offer.write(&mut wire, bytes).unwrap();
+        assert_eq!(wire_len, if mode == "both" { 80 } else { 0 });
+        assert_eq!(wire.len(), 80);
+        assert_eq!(fs::read(&response).unwrap(), bytes);
+        match mode {
+            "both" | "file" => (),
+            "missing" => fs::remove_file(response).unwrap(),
+            "short" => {
+                wire.pop();
+            }
+            "conflict" => wire = b"{}".to_vec(),
+            "changed" => fs::write(response, b"{}").unwrap(),
+            _ => panic!("unexpected transfer mode"),
+        }
+        let mut paths = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(home.join("transfers"))
+            .unwrap();
+        writeln!(paths, "{}", directory.display()).unwrap();
+        io::stdout().write_all(&wire).unwrap();
+    } else if let Some(path) = step["stdout_file"].as_str() {
         io::stdout().write_all(&fs::read(path).unwrap()).unwrap();
     } else {
         print!("{}", step["stdout"].as_str().unwrap());

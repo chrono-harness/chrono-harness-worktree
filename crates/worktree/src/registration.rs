@@ -106,7 +106,7 @@ pub(crate) fn ordered_paths(request: &[String], reply: &[String]) -> (accepted: 
 #[cfg(not(verus_keep_ghost))]
 use crate::document::{decode, file_identity};
 #[cfg(not(verus_keep_ghost))]
-use crate::process::{CommandSpec, resolve_program, run_process_observed_data};
+use crate::process::{CommandSpec, resolve_program, run_bulk};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_lifecycle as policy;
 #[cfg(not(verus_keep_ghost))]
@@ -351,7 +351,7 @@ pub fn registered_snapshot_request(
 
 #[cfg(not(verus_keep_ghost))]
 impl Registered {
-    // verus-boundary aa84ad9569b4d3500d9d7058dc05a864812f025c6e5f40e0300a032fc061c42c Serialize the native request, enforce registration_bound and supply captured bytes and diagnostics to command_response.
+    // verus-boundary 6418682319c301fd6faa3e38f622cb47539b28cbd28b83af679dc4878ff66435 Serialize the native request, apply registration_bound and invoke exchange verification from command_response after a successful observed process.
     pub fn query<T: serde::de::DeserializeOwned>(&self, request: &Value) -> Result<T, String> {
         let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         // A resolved reservation can repeat its declaration for many tracked files.
@@ -362,11 +362,17 @@ impl Registered {
             self.command.output_limit_bytes,
         )?;
         let _custody = crate::retention::forward_scope()?;
-        let r = run_process_observed_data(&self.root, &self.command, &bytes, &self.digest, bound)?;
+        let (r, exchange) = run_bulk(
+            &self.root,
+            self.command.clone(),
+            &bytes,
+            &self.digest,
+            bound,
+        )?;
         policy::command_response(
             r.failure,
             r.exit_code,
-            &r.stdout_bytes,
+            r.stdout_bytes,
             |code| {
                 format!(
                     "worktree-inputs-v1 exited {}: {}",
@@ -374,7 +380,7 @@ impl Registered {
                     r.stderr.trim_end()
                 )
             },
-            decode,
+            |bytes| decode(&exchange.finish(bytes)?),
         )
     }
 }

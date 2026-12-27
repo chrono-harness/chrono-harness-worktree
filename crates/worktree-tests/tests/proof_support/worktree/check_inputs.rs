@@ -85,6 +85,14 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
         "conflict",
         "unit",
         "collection",
+        "pair-over-budget",
+        "missing",
+        "short",
+        "changed",
+        "conflict-file",
+        "nonzero-file",
+        "file",
+        "delta-file",
         "wrong-commit",
         "different-reply",
         "capture-failed",
@@ -118,7 +126,7 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
         let mut previous = json!({"context_digest":digest(&context).unwrap(),(side):base,
             "status":"warn","scope":"configured-judges","preparation":{"result":{"source":"local","scope":null}},
             "request":{"config_path":profile,"observations":{"retained":pair}}});
-        if case == "not-full" {
+        if matches!(case, "not-full" | "pair-over-budget") {
             previous["preparation"]["result"]["scope"] = json!({"kind":"unit","unit":"old"});
         }
         if matches!(case, "conflict" | "not-full" | "unit" | "collection") {
@@ -145,19 +153,34 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             "unit" => Some(CaptureScope::Unit {
                 unit: "book".into(),
             }),
-            "collection" => Some(CaptureScope::Collect {
+            "collection" | "delta-file" => Some(CaptureScope::Collect {
                 manifest: "manifest".into(),
             }),
             _ => None,
         };
-        let current = json!({"commit":if case=="wrong-commit"{&base}else{&candidate},
+        let mut current = json!({"commit":if case=="wrong-commit"{&base}else{&candidate},
             "config_path":profile,"selection":{"platform":"test"}});
-        let fresh = matches!(case, "unit" | "collection" | "not-full");
-        let baseline = if fresh {
+        let fresh = matches!(
+            case,
+            "unit" | "collection" | "not-full" | "pair-over-budget" | "delta-file"
+        );
+        let mut baseline = if fresh {
             json!({"commit":base,"config_path":profile,"kind":"fresh"})
         } else {
             retained
         };
+        if case == "pair-over-budget" {
+            let digest = hash("artifact");
+            let entry = json!({"sha256":digest,"blob":format!("inputs/{digest}"),"length":8});
+            let files: serde_json::Map<_, _> = (0..3072)
+                .map(|i| (format!("input-{i}"), entry.clone()))
+                .collect();
+            current["files"] = Value::Object(files);
+            baseline["files"] = current["files"].clone();
+            assert!(current.to_string().len() < 1_048_576);
+            assert!(baseline.to_string().len() < 1_048_576);
+            assert!(current.to_string().len() + baseline.to_string().len() > 1_048_576);
+        }
         let pair_key = hash(&(hash(&baseline.to_string()) + &hash(&current.to_string())));
         let target = format!(".chrono-harness/state/inputs/local/{pair_key}.json");
         let snapshot = format!("{stage}/candidate.json");
@@ -196,13 +219,31 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             }
             match case {
                 "unit" => args.extend(["--unit", "book"]),
-                "collection" => args.extend(["--scope", "collection"]),
+                "collection" | "delta-file" => args.extend(["--scope", "collection"]),
                 _ => (),
             }
             args.extend(["--output", file]);
             let mut row = step(cwd, &args, &bytes);
             row["write"] = json!({"path":cwd.join(file),"bytes":bytes});
             row["environment"] = environment.clone();
+            if matches!(
+                case,
+                "missing"
+                    | "short"
+                    | "changed"
+                    | "conflict-file"
+                    | "nonzero-file"
+                    | "file"
+                    | "delta-file"
+            ) {
+                row["bulk"] = json!(match case {
+                    "conflict-file" => "conflict",
+                    "nonzero-file" => "missing",
+                    "delta-file" => "file",
+                    _ => case,
+                });
+                row["stdout"] = json!(format!("{bytes:2048}"));
+            }
             row
         };
         let failure = match case {
@@ -212,6 +253,11 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             "different-reply" => Some("capture reply differs from"),
             "wrong-commit" => Some("wrong endpoint or profile"),
             "conflict" => Some("E_INPUT_IDENTITY:"),
+            "missing" => Some("bulk channel or receipt mismatch"),
+            "changed" | "short" | "conflict-file" => {
+                Some("bulk response length or receipt mismatch")
+            }
+            "nonzero-file" => Some("capture exited 23: refused"),
             _ => None,
         };
         if !case.starts_with("bad-") {
@@ -219,10 +265,12 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             if case == "different-reply" {
                 row["stdout"] = json!("{}");
             }
-            if case == "capture-failed" {
+            if matches!(case, "capture-failed" | "nonzero-file") {
                 row["exit"] = json!(23);
                 row["stderr"] = json!("refused\n");
-                row["stdout"] = json!("not JSON");
+                if case == "capture-failed" {
+                    row["stdout"] = json!("not JSON");
+                }
             }
             plan.push(row);
         }
@@ -279,6 +327,9 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
             );
             row["write"] = json!({"path":root.join(&target),"bytes":output.to_string()});
             row["environment"] = environment.clone();
+            if case == "pair-over-budget" {
+                row["bulk"] = json!("file");
+            }
             plan.push(row);
         }
         for row in &mut plan[2..] {
@@ -286,6 +337,11 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
         }
         fs::write(home.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
         fs::write(home.join("git-trace"), []).unwrap();
+        fs::write(home.join("transfers"), []).unwrap();
+        let mut settings = settings.clone();
+        if plan.get(2).is_some_and(|step| step["bulk"].is_string()) {
+            settings["output_limit_bytes"] = json!(1024);
+        }
         let report = with_report(
             &root,
             ".chrono-harness/worktree.json",
@@ -314,6 +370,13 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
         )
         .unwrap();
         let trace = fs::read_to_string(home.join("git-trace")).unwrap();
+        let transfers = fs::read_to_string(home.join("transfers")).unwrap();
+        assert_eq!(
+            transfers.lines().count(),
+            plan.iter().filter(|s| s["bulk"].is_string()).count(),
+            "{case}: {report}"
+        );
+        assert!(transfers.lines().all(|dir| !Path::new(dir).exists()));
         assert_eq!(
             trace.lines().count(),
             plan.len(),
@@ -335,7 +398,13 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
                 continue;
             }
         } else {
-            assert_eq!(report["status"], "observed", "{case}: {report}");
+            assert_eq!(
+                report["status"],
+                "observed",
+                "{case} (pair {} bytes) failed: {}",
+                output.to_string().len(),
+                report["error"]
+            );
             assert_eq!(
                 fs::read_to_string(root.join(&target)).unwrap(),
                 output.to_string()
@@ -367,7 +436,11 @@ fn local_pair_capture_checks_both_endpoints_and_keeps_failed_workspaces() {
         );
         assert_eq!(
             processes[0]["exit_code"],
-            if case == "capture-failed" { 23 } else { 0 }
+            if matches!(case, "capture-failed" | "nonzero-file") {
+                23
+            } else {
+                0
+            }
         );
     }
 }

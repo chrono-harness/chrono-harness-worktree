@@ -10274,6 +10274,14 @@ fn registered_custody_checks_each_reply_and_limits_the_actual_capture() {
         step(request, format!("{:limit$}", "true"), 0);
         step(request, format!("{:limit$} ", "true"), 17);
     }
+    let large_paths = (0..128)
+        .map(|i| format!("src/part-{i}.rs"))
+        .collect::<Vec<_>>();
+    let large = json!({"operation":"nonartifact-paths","config":{"artifacts":config["artifacts"]},"paths":large_paths});
+    plan.push(
+        json!({"call":{"cwd":root,"argv":["worktree-inputs-v1"],"stdin":large.to_string()},
+        "stdout":json!({"paths":large_paths}).to_string(),"bulk":"both","exit":0}),
+    );
     fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(root.join("git-trace"), []).unwrap();
     let no_read = |_: &str| panic!("path not admitted");
@@ -10322,7 +10330,7 @@ fn registered_custody_checks_each_reply_and_limits_the_actual_capture() {
         client.nonartifact_paths(&config, &paths).unwrap_err(),
         "worktree-inputs-v1 exited 17: diagnostic"
     );
-    let policy::RegistrationClient::Registered(registered) = client else {
+    let policy::RegistrationClient::Registered(ref registered) = client else {
         panic!("explicit registration");
     };
     for (request, limit) in limits {
@@ -10340,6 +10348,13 @@ fn registered_custody_checks_each_reply_and_limits_the_actual_capture() {
             json!([program, "worktree-inputs-v1"])
         );
     }
+    assert_eq!(
+        client.nonartifact_paths(&config, &large_paths).unwrap(),
+        large_paths
+    );
+    let dirs = fs::read_to_string(root.join("transfers")).unwrap();
+    assert_eq!(dirs.lines().count(), 1);
+    assert!(!std::path::Path::new(dirs.trim()).exists());
     let trace = fs::read_to_string(root.join("git-trace")).unwrap();
     let calls: Vec<Value> = trace
         .lines()

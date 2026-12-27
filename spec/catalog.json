@@ -394,12 +394,14 @@
         "Use the official worktree start and ordinary check to deliver both commits, configurations and original paths. Recollect against new endpoints when the candidate advances.",
         "Full and scoped baseline capture pass the absolute candidate root and both commits to Inputs. The baseline checkout remains the data source. Current capture uses its own root.",
         "Concurrent requests for the same inputs bind the same pair. Wrong endpoints, mismatched installation or failed collection cannot be delivered as success.",
-        "For local unit and collection requests with execution units, collect against a fixed DELTA projection. Explicit units add their own obligations. Selected units share one context."
+        "For local unit and collection requests with execution units, collect against a fixed DELTA projection. Explicit units add their own obligations. Selected units share one context.",
+        "For worktree-inputs-v1, capture, capture-delta and pair, use a pipe per direction within budget below 64 MiB. Verify the private file and receipt for larger messages before decoding. Preserve process errors, the registration response bound and comparison with the published original."
       ],
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/180",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/364"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/364",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/609"
       ]
     },
     {
@@ -630,6 +632,13 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/375#issuecomment-7695932327"
       ]
+    },
+    {
+      "requirement": "worktree/local-check-input-pair",
+      "tag": "v0.3.3",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/609"]
     }
   ]
 }
