@@ -867,6 +867,17 @@ fn check_inputs_rejects_a_peeled_tag_before_releasing_the_fetched_ref() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn check_inputs_resolves_scope_before_requiring_full_context() {
+    check_inputs_cli_cases(&[
+        "cached-no-manifest",
+        "cached-no-policy-unit",
+        "cached-wrong-policy",
+        "cached-light",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn check_inputs_rejects_a_peeled_tag_before_publishing_a_fork_point() {
     check_inputs_cli_cases(&["cached-fork"]);
 }
@@ -1086,6 +1097,10 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-ref-error"
             | "cached-fetch-error"
             | "cached-oid-error"
+            | "cached-no-manifest"
+            | "cached-no-policy-unit"
+            | "cached-wrong-policy"
+            | "cached-light"
             | "cached-schema"
             | "cached-changed-unit"
             | "cached-match"
@@ -1108,6 +1123,22 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     full["check_inputs"]["context_path"] = json!(".chrono-harness/state/context");
                     full["check_inputs"]["roles"] = json!({"feature":"delivery"});
                     full["check_inputs"]["observation_age_program"] = json!(mock);
+                    match case {
+                        "cached-no-manifest" | "cached-no-policy-unit" => {
+                            full.as_object_mut().unwrap().remove("check_inputs");
+                        }
+                        "cached-wrong-policy" | "cached-light" => {
+                            full["check_inputs"] = settings["check_inputs"].clone();
+                        }
+                        _ => {}
+                    }
+                    let profile_bytes = if case == "cached-light" {
+                        r#"{"schema":"chrono-ci-check/v3"}"#
+                    } else {
+                        "{}"
+                    };
+                    request["profile_sha256"] = json!(hash(profile_bytes.as_bytes()));
+                    steps[4] = show(profile, profile_bytes);
                     let value = (case == "cached-unit").then_some("'core.fsmonitor'='true'");
                     if let Some(original) = value {
                         full["environment"]["values"]["GIT_CONFIG_PARAMETERS"] = json!(original);
@@ -1117,7 +1148,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     steps[0] = invoke;
                     fs::write(root.join(config), full.to_string()).unwrap();
                     steps[3] = show(config, &full.to_string());
-                    fs::write(root.join(profile), "{}").unwrap();
+                    fs::write(root.join(profile), profile_bytes).unwrap();
                     let base = "b".repeat(64);
                     let birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
                         "base":base,"branch_ref":"dev","processes":[],"branch_started_at":"start"});
@@ -1189,6 +1220,28 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     // Stop at the failing query, without allowing a later
                     // successful call to hide which identity was checked.
                     match case {
+                        "cached-no-manifest"
+                        | "cached-no-policy-unit"
+                        | "cached-wrong-policy"
+                        | "cached-light" => {
+                            // Release the temporary ref, but never consult branch or age.
+                            steps.truncate(resolve + 5);
+                            match case {
+                                "cached-no-manifest" => {
+                                    Some("local collection manifest binding missing")
+                                }
+                                "cached-no-policy-unit" => {
+                                    Some("full local check context/origin binding missing")
+                                }
+                                "cached-wrong-policy" => Some(
+                                    "full local check requires a registered branch origin and context",
+                                ),
+                                _ => {
+                                    steps.extend_from_slice(&plan[resolve..]);
+                                    None
+                                }
+                            }
+                        }
                         "cached-ref-error" | "cached-fetch-error" | "cached-oid-error" => {
                             let (offset, reason) = match case {
                                 "cached-ref-error" => (0, "Git check-ref-format exited 19: denied"),
@@ -1389,6 +1442,16 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 assert_eq!(result["evidence"]["report_sha256"], hash(&bytes));
                 assert_eq!(report.get("scope"), Some(&wanted), "{case}");
                 assert_eq!(result.get("scope"), Some(&wanted), "{case}");
+                if case == "cached-light" {
+                    assert_eq!(result["context"], Value::Null);
+                    assert_eq!(report["check_context"], Value::Null);
+                    assert_eq!(result["originals"].as_array().unwrap().len(), 1);
+                    assert_eq!(
+                        fs::read(root.join(".chrono-harness/state/context")).unwrap(),
+                        previous.to_string().as_bytes()
+                    );
+                    continue;
+                }
                 let bound = &result["context"];
                 let raw = fs::read(root.join(bound["path"].as_str().unwrap())).unwrap();
                 assert_eq!(

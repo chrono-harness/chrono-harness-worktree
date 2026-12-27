@@ -1144,6 +1144,48 @@ fn local_selection_keeps_unit_names_and_uses_the_registered_manifest(
     assert(flags == Some(("--scope","collection")));
 }
 
+#[cfg(verus_keep_ghost)]
+fn profile_keeps_collection_priority_and_distinguishes_both_missing_origins(name:String, path:String) {
+    use input_policy::check_inputs::{InputPolicy,profile_scope};
+    use input_policy::prepared::{Scope,Selection};
+    proof { reveal_strlit("chrono-ci-check/v3"); }
+    let collect = Selection::Collect;
+    let first = profile_scope::<()>(None,&collect,None);
+    assert(first matches Err(e) && e@ == "local collection manifest binding missing"@);
+    let unit = Selection::Unit { unit:name };
+    let missing = profile_scope::<()>(None,&unit,None);
+    assert(missing matches Err(e) && e@ == "full local check context/origin binding missing"@);
+    let scoped:InputPolicy<()> = InputPolicy::Scoped {
+        collection_manifest:path, optional_input_file:None,
+    };
+    let wrong = profile_scope(None,&collect,Some(&scoped));
+    assert(wrong matches Err(e) && e@ == "full local check requires a registered branch origin and context"@);
+    let light = profile_scope(Some("chrono-ci-check/v3"),&collect,Some(&scoped)).unwrap();
+    assert(light.0 matches Some(Scope::Collect { manifest }) && manifest@ == path@);
+    assert(light.1.is_none());
+    let selected = profile_scope::<()>(Some("chrono-ci-check/v3"),&unit,None).unwrap();
+    assert(selected.0 matches Some(Scope::Unit { unit: u }) && u@ == name@);
+    assert(selected.1.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn full_profile_retains_the_registered_origin_and_requested_scope(
+    policy:&input_policy::check_inputs::InputPolicy<()>,
+)
+    requires policy is Full,
+{
+    use input_policy::check_inputs::{InputPolicy,profile_scope};
+    use input_policy::prepared::{Scope,Selection};
+    let all = profile_scope(None,&Selection::All,Some(policy)).unwrap();
+    let collect = profile_scope(None,&Selection::Collect,Some(policy)).unwrap();
+    assert(all.0.is_none());
+    if let InputPolicy::Full(p) = policy {
+        assert(all.1 == Some(p) && collect.1 == Some(p));
+        assert(collect.0 matches Some(Scope::Collect { manifest })
+            && manifest@ == p.collection_manifest@);
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn requested_capture_preserves_unit_and_collection_scopes() {
     let full = input_policy::input_capture_scope(false, None);
