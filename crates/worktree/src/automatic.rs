@@ -3094,7 +3094,7 @@ fn load_policy(
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary c78c66d250deba77e65befa90b1579b30a8ab5c86a7dcc426371e13b3daf04da Use policy_format, policy_features, bounded_history, artifact_member, recover_entries and direct_branch on decoded declarations and Git output.
-fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
+pub fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
     let mut p: Policy = decode(policy_bytes)?;
     let kernel = policy_format(
         &p.schema,

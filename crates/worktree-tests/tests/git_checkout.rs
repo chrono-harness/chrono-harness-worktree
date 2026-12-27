@@ -19116,6 +19116,126 @@ fn snapshot_projection_follows_selected_filemap_and_marker_presence() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
+    use serde_json::{Value, json};
+    if run_lease_test_in_child(
+        "cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let other = root.join("other");
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry","remote":"origin",
+        "git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
+        "timeout_seconds":30,"output_limit_bytes":4096,"report_directory":"reports/"});
+    let policy = |reference: &str| {
+        serde_json::to_vec(&json!({
+            "schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":root,
+            "state_directory":".chrono-harness/state/cleanup/","retained_ref":reference,
+            "retention":"ancestor","remove_branch":false,"allow_evidence_disposal":false,
+            "artifacts":[]
+        }))
+        .unwrap()
+    };
+    let dev = policy("refs/heads/dev");
+    let next = policy("refs/heads/next");
+    let format = |name: &str, exit| {
+        json!({"call":{"cwd":root,"argv":[
+        "--no-replace-objects","check-ref-format",name],"stdin":""},
+        "stdout":"","stderr":if exit == 0 { "" } else { "bad name" },"exit":exit})
+    };
+    let live = |cwd: &std::path::Path, name: &str, exit: i32| {
+        json!({"call":{"cwd":cwd,"argv":[
+        "--no-replace-objects","symbolic-ref","--quiet",name],"stdin":""},"stdout":"","exit":exit})
+    };
+    let plan = [
+        json!({"call":{"cwd":root,"argv":["--version"],"stdin":""},"stdout":"git version 2.49.0\n","exit":0}),
+        format("refs/heads/dev", 0),
+        live(&root, "refs/heads/dev", 1),
+        json!({"call":{"cwd":other,"argv":["--no-replace-objects","check-ref-format","refs/heads/dev"],"stdin":""},"stdout":"","exit":0}),
+        live(&other, "refs/heads/dev", 0),
+        format("refs/heads/next", 1),
+        format("refs/heads/next", 0),
+        live(&root, "refs/heads/next", 1),
+    ];
+    let mut plan = plan.to_vec();
+    for _ in 0..9 {
+        plan.splice(
+            1..1,
+            [
+                format("refs/heads/dev", 0),
+                live(&root, "refs/heads/dev", 1),
+            ],
+        );
+    }
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    chrono_worktree::identity_reads();
+    let start = std::time::Instant::now();
+    let report = policy::with_report(
+        &root,
+        ".chrono-harness/worktree.json",
+        serde_json::from_value(settings.clone()).unwrap(),
+        &serde_json::to_vec(&settings).unwrap(),
+        "inspect",
+        "observed",
+        |r, _, _| {
+            for _ in 0..10 {
+                policy::parse_policy(r, &root, &dev)?;
+            }
+            assert_eq!(
+                policy::parse_policy(r, &other, &dev).err().as_deref(),
+                Some("automatic retention requires a direct registered local branch")
+            );
+            assert_eq!(
+                policy::parse_policy(r, &root, &next).err().as_deref(),
+                Some("Git check-ref-format exited 1: bad name")
+            );
+            policy::parse_policy(r, &root, &next)?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(report["status"], "observed", "{report}");
+    let trace = fs::read_to_string(root.join("git-trace")).unwrap();
+    assert_eq!(
+        trace
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>(),
+        plan.iter()
+            .map(|row| row["call"].clone())
+            .collect::<Vec<_>>()
+    );
+    let records = report["processes"].as_array().unwrap();
+    assert_eq!(records.len(), plan.len() - 1);
+    for (record, step) in records.iter().zip(&plan[1..]) {
+        assert_eq!(record["process"]["exit_code"], step["exit"]);
+    }
+    let elapsed = start.elapsed();
+    let reads: Vec<_> = chrono_worktree::identity_reads()
+        .into_iter()
+        .filter(|(p, _)| p == std::path::Path::new(git))
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["argv"][1] == "check-ref-format")
+            .count(),
+        3,
+        "total={} reads={} bytes={} elapsed={elapsed:?}",
+        plan.len(),
+        reads.len(),
+        reads.iter().map(|r| r.1).sum::<u64>()
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn checkout_cache_never_publishes_a_failed_read_or_reopens_a_hit() {
     use policy::{cached_input, select_blob};
     assert_eq!(
