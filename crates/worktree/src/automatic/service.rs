@@ -1374,7 +1374,7 @@ fn round(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dfc2909bfae9185b86b296c1b690c6dab8999b8bcbceb00fea9f0461a7562126 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
+// verus-boundary 2be9e2a959e7c45ef4b050349aeee93282e927ec7961d7a50d7b93c3e6892eb4 Supply lstat, ledger, original JSON and Git attachment observations to linked_probe, retry_attachment and locked_cleanup.
 fn linked_retention_status(
     r: &mut Runner,
     token: &str,
@@ -1447,51 +1447,77 @@ fn linked_retention_status(
         owner.stable(r)?;
     }
     let entry = &owner.ledger.entries[index];
-    let mut check = |lock: Option<&str>| {
+    let check = |lock: Option<&str>| {
         if lease.is_some() {
             owner.check_entry(r, entry, &head, lock)
         } else {
             owner.check_attachment(r, entry, &head, lock)
         }
     };
-    let attempt = entry.attempts.last();
-    retry_attachment(
-        check(None),
-        entry.terminal.as_ref().filter(|t| t.head == head),
-        attempt,
-        attempt.and_then(|a| a.receipt.as_ref()),
-        |terminal, attempt, receipt| {
-            let original = crate::document::decode::<Value>(&owner.originals().receipt(receipt)?)?;
-            let handoff = original.get("terminal_handoff");
-            let terminal_matches = terminal_binding(
-                handoff.is_some(),
-                || Ok(entry.terminal_handoff()?.as_ref() == handoff),
-                || original["terminal_receipt"] == value!(terminal.receipt),
-            )?;
-            Ok(locked_cleanup(
-                receipt.path == attempt.path,
-                original["schema"].as_str().unwrap_or_default(),
-                original["operation"].as_str().unwrap_or_default(),
-                original["status"].as_str().unwrap_or_default(),
-                original["automatic_cleanup"] == true,
-                original["source_root"] == value!(inputs.policy.coordinator_root),
-                original["config_path"] == inputs.config_path,
-                original["destination"] == value!(path),
-                original["branch_ref"] == entry.current_branch(),
-                original["base"] == head,
-                original["head"] == head,
-                original["report_path"] == attempt.path,
-                original["lock_reason"] == attempt.token,
-                terminal_matches,
-            ))
-        },
-        |attempt| check(Some(&attempt.token)),
+    entry.retry_terminal_attachment(
+        &head,
+        &inputs.policy.coordinator_root,
+        &inputs.config_path,
+        false,
+        check,
+        |receipt| owner.originals().receipt(receipt),
     )?;
     if lease.is_some() {
         owner.pinned_retention(r, entry.terminal.as_ref().ok_or("missing terminal")?)?;
     }
     *slot_lease = lease;
     Ok("ready")
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Entry {
+    // verus-boundary b22c41d9ec90352594a62056c1ca5a84a0cbe87b89a7d5b29acd11cb70066c4e Supply the current attachment, receipt bytes and terminal facts to retry_attachment, terminal_binding and locked_cleanup.
+    pub(super) fn retry_terminal_attachment(
+        &self,
+        head: &str,
+        coordinator: &Path,
+        config: &str,
+        require_handoff: bool,
+        mut check: impl FnMut(Option<&str>) -> Result<(), String>,
+        read: impl FnOnce(&Receipt) -> Result<Vec<u8>, String>,
+    ) -> Result<bool, String> {
+        let attempt = self.attempts.last();
+        let unlocked = check(None);
+        let retry = unlocked.is_err();
+        retry_attachment(
+            unlocked,
+            self.terminal.as_ref().filter(|t| t.head == head),
+            attempt,
+            attempt.and_then(|a| a.receipt.as_ref()),
+            |terminal, attempt, receipt| {
+                let original = crate::document::decode::<Value>(&read(receipt)?)?;
+                let handoff = original.get("terminal_handoff");
+                let terminal_matches = terminal_binding(
+                    handoff.is_some(),
+                    || Ok(self.terminal_handoff()?.as_ref() == handoff),
+                    || !require_handoff && original["terminal_receipt"] == value!(terminal.receipt),
+                )?;
+                Ok(locked_cleanup(
+                    receipt.path == attempt.path,
+                    original["schema"].as_str().unwrap_or_default(),
+                    original["operation"].as_str().unwrap_or_default(),
+                    original["status"].as_str().unwrap_or_default(),
+                    original["automatic_cleanup"] == true,
+                    original["source_root"] == value!(coordinator),
+                    original["config_path"] == config,
+                    original["destination"] == value!(self.path),
+                    original["branch_ref"] == self.current_branch(),
+                    original["base"] == head,
+                    original["head"] == head,
+                    original["report_path"] == attempt.path,
+                    original["lock_reason"] == attempt.token,
+                    terminal_matches,
+                ))
+            },
+            |attempt| check(Some(&attempt.token)),
+        )?;
+        Ok(retry)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

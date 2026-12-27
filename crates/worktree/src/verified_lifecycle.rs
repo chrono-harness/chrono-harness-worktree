@@ -5985,6 +5985,19 @@ pub fn prompt_artifacts(status: &str, artifacts_only: bool, evidence: bool,
     status == "terminal" && artifacts_only && !evidence && bound && exclusive
 }
 
+/// A live hold can defer a new disposition, but cannot settle an outstanding lock.
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum ArtifactAction { Proceed, Defer, ReleaseOnly }
+
+pub fn artifact_action(held: usize, all_remaining: bool, locked: bool) -> (action: ArtifactAction)
+    ensures action == if held == 0 || !all_remaining { ArtifactAction::Proceed }
+        else if locked { ArtifactAction::ReleaseOnly } else { ArtifactAction::Defer },
+{
+    if held == 0 || !all_remaining { ArtifactAction::Proceed }
+    else if locked { ArtifactAction::ReleaseOnly }
+    else { ArtifactAction::Defer }
+}
+
 pub fn select_cleanup(status: &str, cache_pending: bool, maintenance: bool, artifacts_only: bool) -> (selected: bool)
     ensures selected <==> (status@ == "terminal"@
         || (status@ == "active"@ && cache_pending)
