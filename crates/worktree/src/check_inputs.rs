@@ -709,6 +709,49 @@ pub(crate) fn requested_scope<R>(selection:&Selection, policy:Option<&InputPolic
     }
 }
 
+/// A missing collection manifest is the first error even when the full
+/// profile also lacks an origin. Lightweight profiles need no origin.
+pub(crate) fn profile_scope<'a,R>(schema:Option<&str>, selection:&Selection,
+    policy:Option<&'a InputPolicy<R>>)
+    -> (out:Result<(Option<Scope>,Option<&'a FullInputs<R>>),&'static str>)
+    ensures ({
+        let light = facts::names(schema, "chrono-ci-check/v1"@)
+            || facts::names(schema, "chrono-ci-check/v2"@)
+            || facts::names(schema, "chrono-ci-check/v3"@);
+        if selection is Collect && policy is None {
+            out matches Err(e) && e@ == "local collection manifest binding missing"@
+        } else if !light && policy is None {
+            out matches Err(e) && e@ == "full local check context/origin binding missing"@
+        } else if !light && policy.unwrap() is Scoped {
+            out matches Err(e) && e@ == "full local check requires a registered branch origin and context"@
+        } else {
+            out matches Ok((scope,full))
+                && (if light { full.is_none() } else {
+                    policy.unwrap() matches InputPolicy::Full(p) && full matches Some(f) && *f == p
+                })
+                && match selection {
+                    Selection::All => scope.is_none(),
+                    Selection::Unit { unit } => scope matches Some(Scope::Unit { unit: name })
+                        && name@ == unit@,
+                    Selection::Collect => scope matches Some(Scope::Collect { manifest })
+                        && manifest@ == match policy.unwrap() {
+                            InputPolicy::Full(p) => p.collection_manifest@,
+                            InputPolicy::Scoped { collection_manifest, .. } => collection_manifest@,
+                        },
+                }
+        }
+    }),
+{
+    let scope = requested_scope(selection,policy)?;
+    if scoped_check_profile(schema) { return Ok((scope,None)); }
+    match policy {
+        None => Err("full local check context/origin binding missing"),
+        Some(InputPolicy::Scoped { .. }) =>
+            Err("full local check requires a registered branch origin and context"),
+        Some(InputPolicy::Full(p)) => Ok((scope,Some(p))),
+    }
+}
+
 /// Each path check refers to the actual policy field. The native adapters
 /// project path components, UTF-8 program bytes and the ordered role map.
 #[verifier::prophetic]
@@ -981,7 +1024,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0808bf764e94f5973775d2fd222929439a3d39922b142fdfc623a9ef4bc360a0 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary e7485e97d3c755fd291a178b1c5bd80527a12fa327aa19f08c3779d1e6076430 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1135,21 +1178,12 @@ fn produce(
             let profile: Value = decode(
                 &fs::read(no_symlink_parents(root, &req.profile)?).map_err(|e| e.to_string())?,
             )?;
-            let scoped = scoped_check_profile(profile["schema"].as_str());
-            let scope = requested_scope(&req.selection, r.config.check_inputs.as_ref())?;
-            let context = if scoped {
-                None
-            } else {
-                let policy = r
-                    .config
-                    .check_inputs
-                    .as_ref()
-                    .ok_or("full local check context/origin binding missing")?;
-                let Policy::Full(p) = policy else {
-                    return Err(
-                        "full local check requires a registered branch origin and context".into(),
-                    );
-                };
+            let (scope, full) = profile_scope(
+                profile["schema"].as_str(),
+                &req.selection,
+                r.config.check_inputs.as_ref(),
+            )?;
+            let context = if let Some(p) = full {
                 let p = p.clone();
                 let origin_bytes =
                     fs::read(no_symlink_parents(root, &p.origin_path)?).map_err(|e| {
@@ -1273,6 +1307,8 @@ fn produce(
                     semantic_digest: wire::digest(&ctx)?,
                     raw: retained_raw,
                 })
+            } else {
+                None
             };
             finish(r)?;
             report["registry_digest"] = json!(digest);
