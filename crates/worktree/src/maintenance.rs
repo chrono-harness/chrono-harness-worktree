@@ -1,7 +1,11 @@
 //! Explicit saved-state maintenance; this produces observations, never judge verdicts.
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
+use super::automatic_verification as history;
+#[cfg(verus_keep_ghost)]
 use super::facts;
+#[cfg(not(verus_keep_ghost))]
+use crate::automatic as history;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -332,11 +336,24 @@ pub fn start_context(destination: bool, branch: bool, context: bool) -> (valid: 
     destination && branch && context
 }
 
-pub fn joined_effect(root: bool, success: bool, no_failure: bool, joined: bool, argv: bool)
+pub fn joined_effect(root: bool, cwd: bool, completed: bool, exact: bool, argv: bool)
     -> (valid: bool)
-    ensures valid == (root && success && no_failure && joined && argv),
+    ensures valid == (root && cwd && completed && exact && argv),
 {
-    root && success && no_failure && joined && argv
+    root && cwd && completed && exact && argv
+}
+
+/// A checkout needs the actual command in the coordinator, bound to
+/// the tool in the start receipt. The outer argument list alone is insufficient.
+pub(crate) fn checkout_process(
+    path:Option<&str>, hash:Option<&str>, process:&history::GitProcess,
+    root:bool, cwd:bool, exact:Option<bool>, releasing:bool, add:bool, unlock:bool,
+) -> (valid:bool)
+    ensures valid == (history::recorded_git(path,hash,process) && root && cwd
+        && exact == Some(true) && (if releasing { unlock } else { add })),
+{
+    joined_effect(root,cwd,history::git_process(path,hash,process),exact == Some(true),
+        if releasing { unlock } else { add })
 }
 
 /// A successful unlock must follow the first completed add in this receipt.
@@ -1244,7 +1261,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3bec1817665fe5dfb609587cc2b14f66100ac98c8d788900e6be296bf8d2a1a1 Supply the actual Git argv, process completion and checkout context to checkout_effects, joined_effect and start_context.
+// verus-boundary f67c3c753dd92b7d1c80f0034343d21ddb1e317cddedad8994544df72670f36e Project the original start context, process directory and add and unlock commands into start_context, checkout_process and checkout_effects.
 pub fn verify_completed_checkout(
     original: &Value,
     path: &Path,
@@ -1281,15 +1298,22 @@ pub fn verify_completed_checkout(
         base
     ]);
     let unlock = value!(["--no-replace-objects", "worktree", "unlock", path]);
+    let source = field(original, "source_root")?;
+    let tool = &original["tool"];
+    let (git, digest) = history::git_tool_fields(tool);
     if !checkout_effects(processes.len(), |i, releasing| {
         let row = &processes[i];
         let process = &row["process"];
-        joined_effect(
-            row["root"] == original["source_root"],
-            process["exit_code"] == 0,
-            process["failure"].is_null(),
-            process["owned_work_joined"] == true,
-            &row["argv"] == if releasing { &unlock } else { &add },
+        checkout_process(
+            git,
+            digest,
+            &history::git_process_fields(process),
+            row["root"] == source,
+            process["cwd"] == source,
+            history::git_arguments(tool, row),
+            releasing,
+            row["argv"] == add,
+            row["argv"] == unlock,
         )
     }) {
         return Err("start receipt has no completed Git creation and unlock".into());

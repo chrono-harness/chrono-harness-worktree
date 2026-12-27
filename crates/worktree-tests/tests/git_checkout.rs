@@ -18629,9 +18629,14 @@ fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
     let path = Path::new("/task");
     let branch = "integration/42-repair";
     let started = "2026-12-03T08:09:10Z";
-    let process = |argv| {
+    let git = "/tools/git";
+    let digest = "a".repeat(64);
+    let process = |argv: serde_json::Value| {
+        let mut actual = vec![json!(git)];
+        actual.extend_from_slice(argv.as_array().unwrap());
         json!({"root":"/source","argv":argv,
-        "process":{"exit_code":0,"failure":null,"owned_work_joined":true}})
+        "process":{"exit_code":0,"failure":null,"owned_work_joined":true,
+            "cwd":"/source","executable":git,"sha256":digest,"argv":actual}})
     };
     let add = process(json!([
         "--no-replace-objects",
@@ -18648,7 +18653,7 @@ fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
         COMMIT
     ]));
     let unlock = process(json!(["--no-replace-objects", "worktree", "unlock", path]));
-    let original = json!({"base":COMMIT,"destination":path,"source_root":"/source","branch_ref":branch,
+    let original = json!({"tool":{"path":git,"sha256":digest},"base":COMMIT,"destination":path,"source_root":"/source","branch_ref":branch,
         "branch_started_at":started,"lock_reason":"token","processes":[add,unlock],
         "context":{"base":COMMIT,"candidate":COMMIT,"dev_tip":COMMIT,"fork_point":COMMIT,
             "branch_ref":branch,"branch_started_at":started}});
@@ -18670,6 +18675,70 @@ fn resume_requires_the_original_checkout_and_joined_git_effects_in_order() {
             "{pointer}"
         );
     }
+    // Keep the completed pair even when other Git calls are present.
+    let mut other = original.clone();
+    let mut failed = add.clone();
+    failed["process"]["exit_code"] = json!(1);
+    other["processes"] = json!([unlock, failed, add, failed, unlock]);
+    assert_eq!(verify_completed_checkout(&other, path, branch), Ok(()));
+
+    let mut accepted = Vec::new();
+    let mut reject = |v, label: String| match verify_completed_checkout(&v, path, branch) {
+        Err(error) => assert_eq!(
+            error, "start receipt has no completed Git creation and unlock",
+            "{label}"
+        ),
+        Ok(()) => accepted.push(label),
+    };
+    for i in 0..2 {
+        for key in ["failure", "cwd", "executable", "sha256", "argv"] {
+            let mut v = original.clone();
+            v["processes"][i]["process"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            reject(v, format!("row {i} missing {key}"));
+        }
+        for (key, bad) in [
+            ("failure", json!(false)),
+            ("cwd", json!("/other")),
+            ("executable", json!("/other/git")),
+            ("sha256", json!("b".repeat(64))),
+            ("argv", json!([git, "status"])),
+        ] {
+            let mut v = original.clone();
+            v["processes"][i]["process"][key] = bad;
+            reject(v, format!("row {i} wrong {key}"));
+        }
+        for index in [0, 3] {
+            let mut v = original.clone();
+            v["processes"][i]["process"]["argv"][index] = json!("other");
+            reject(v, format!("row {i} changed argv {index}"));
+        }
+    }
+    for (key, value) in [("path", json!("git")), ("sha256", json!("a".repeat(63)))] {
+        let mut v = original.clone();
+        v["tool"][key] = value.clone();
+        for row in v["processes"].as_array_mut().unwrap() {
+            if key == "path" {
+                row["process"]["executable"] = value.clone();
+                row["process"]["argv"][0] = value.clone();
+            } else {
+                row["process"][key] = value.clone();
+            }
+        }
+        reject(v, format!("invalid matching {key}"));
+    }
+    for key in ["path", "sha256"] {
+        let mut v = original.clone();
+        v["tool"].as_object_mut().unwrap().remove(key).unwrap();
+        reject(v, format!("missing tool {key}"));
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted incomplete start evidence {accepted:?}"
+    );
 }
 
 #[test]

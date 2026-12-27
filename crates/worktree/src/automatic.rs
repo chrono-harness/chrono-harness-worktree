@@ -661,7 +661,7 @@ fn recover_attempt(count:usize,terminal:bool,pending:bool,path:bool,token:bool,r
 
 /// Filesystem syntax and the digest format come from the same native
 /// projections as the producer. Both are mandatory before matching rows.
-pub(crate) fn removal_tool<'a>(path:Option<(&'a str,bool,bool,bool)>, hash:Option<(&'a str,bool)>)
+pub(crate) fn recorded_tool<'a>(path:Option<(&'a str,bool,bool,bool)>, hash:Option<(&'a str,bool)>)
     -> (out:(Option<&'a str>,Option<&'a str>))
     ensures out.0 == match path {
             Some((p,true,true,false)) => Some(p),
@@ -682,7 +682,7 @@ pub(crate) fn removal_tool<'a>(path:Option<(&'a str,bool,bool,bool)>, hash:Optio
 
 /// Resolve the observation against the recorded tool, without consulting
 /// today's installation. Missing JSON fields cannot supply an identity.
-pub(crate) struct RemovalProcess<'a> {
+pub(crate) struct GitProcess<'a> {
     pub(crate) exit: Option<i64>,
     pub(crate) failure_is_null: Option<bool>,
     pub(crate) joined: Option<bool>,
@@ -691,19 +691,62 @@ pub(crate) struct RemovalProcess<'a> {
 }
 
 pub(crate) open spec fn recorded_git(
-    path:Option<&str>, hash:Option<&str>, p:&RemovalProcess,
+    path:Option<&str>, hash:Option<&str>, p:&GitProcess,
 ) -> bool {
     p.exit == Some(0i64) && p.failure_is_null == Some(true) && p.joined == Some(true)
         && path is Some && hash is Some
         && facts::names(p.executable,path.unwrap()@) && facts::names(p.digest,hash.unwrap()@)
 }
 
-fn git_process(path:Option<&str>, hash:Option<&str>, p:&RemovalProcess) -> (accept:bool)
+pub(crate) fn git_process(path:Option<&str>, hash:Option<&str>, p:&GitProcess) -> (accept:bool)
     ensures accept == recorded_git(path,hash,p),
 {
     let (Some(exe),Some(sha)) = (path,hash) else { return false; };
     p.exit == Some(0) && p.failure_is_null == Some(true) && p.joined == Some(true)
         && facts::identity_text(p.executable,exe) && facts::identity_text(p.digest,sha)
+}
+
+/// Match the original program and every argument in order. A missing
+/// outer command cannot describe either checkout or removal.
+pub(crate) fn git_invocation<T,F:Fn(&T,&T)->bool>(
+    program:&T, command:Option<&[T]>, actual:Option<&[T]>, same:F,
+) -> (out:Option<bool>)
+    requires forall|a:&T,b:&T| same.requires((a,b)),
+        forall|a:&T,b:&T,r:bool| #[trigger] same.ensures((a,b),r) ==> r == (*a == *b),
+    ensures match command {
+        None => out == None::<bool>,
+        Some(args) => match actual {
+            None => out == Some(false),
+            Some(argv) => out == Some(argv@ == seq![*program] + args@),
+        }
+    },
+{
+    let Some(args) = command else { return None; };
+    let Some(argv) = actual else { return Some(false); };
+    if argv.len() == 0 || argv.len()-1 != args.len() || !same(program,&argv[0]) {
+        return Some(false);
+    }
+    let mut i = 0usize;
+    while i < args.len()
+        invariant command == Some(args), actual == Some(argv),
+            i <= args.len(), argv.len() == args.len()+1, argv@[0] == *program,
+            forall|j:int| 0 <= j < i ==> argv@[j+1] == args@[j],
+            forall|a:&T,b:&T| same.requires((a,b)),
+            forall|a:&T,b:&T,r:bool| #[trigger] same.ensures((a,b),r) ==> r == (*a == *b),
+        decreases args.len()-i,
+    {
+        let equal = same(&args[i],&argv[i+1]);
+        assert(same.ensures((&args[i as int],&argv[i+1]),equal));
+        if !equal {
+            assert(argv@[i+1] != args@[i as int]);
+            assert((seq![*program] + args@)[i+1] == args@[i as int]);
+            assert(argv@ != seq![*program] + args@);
+            return Some(false);
+        }
+        i += 1;
+    }
+    assert(argv@ =~= seq![*program] + args@);
+    Some(true)
 }
 
 pub(crate) struct RemovalArguments {
@@ -722,7 +765,7 @@ pub(crate) struct RemovalArguments {
 /// Only a successful, joined invocation of the recorded tool can provide
 /// an observation. An unreadable argument list on that invocation is fatal.
 pub(crate) fn removal_step<F:FnOnce()->Option<RemovalArguments>>(
-    path:Option<&str>, hash:Option<&str>, p:&RemovalProcess, args:F,
+    path:Option<&str>, hash:Option<&str>, p:&GitProcess, args:F,
 ) -> (out:Result<(bool,bool),String>)
     requires recorded_git(path,hash,p) ==> args.requires(()),
     ensures if !recorded_git(path,hash,p) { out == Ok::<_,String>((false,false)) }
@@ -8325,7 +8368,49 @@ pub(crate) fn reconcile_explicit_cleanup(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 495f77612adc0fad46d50b9975e6f9782d3e37a43c4d8dfa869254cfa21689fb Project JSON fields, native path syntax, valid_digest and exact Git argument and output comparisons for removal_tool, removal_step and removal_trace.
+// verus-boundary cb5527dd00aa9a00497aa1e9e90f73e80cf07edbc1d35c205d8b9abc46a96a8c Supply the original Git tool path, native path syntax and digest validity to recorded_tool.
+pub(crate) fn git_tool_fields(tool: &Value) -> (Option<&str>, Option<&str>) {
+    recorded_tool(
+        tool["path"].as_str().map(|text| {
+            let path = Path::new(text);
+            (
+                text,
+                path.is_absolute(),
+                path.file_name().is_some(),
+                text.contains('\0'),
+            )
+        }),
+        tool["sha256"]
+            .as_str()
+            .map(|d| (d, crate::document::valid_digest(d))),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary f7f3b482915b86832f3a96d8ad4100c5d0fe3e5498d879f6d539ed521b8d535e Read the producer's process fields while preserving an absent failure separately from explicit null.
+pub(crate) fn git_process_fields(p: &Value) -> GitProcess<'_> {
+    GitProcess {
+        exit: p["exit_code"].as_i64(),
+        failure_is_null: p.get("failure").map(Value::is_null),
+        joined: p["owned_work_joined"].as_bool(),
+        executable: p["executable"].as_str(),
+        digest: p["sha256"].as_str(),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 397dd1af43b44a985e88aeeead66d1fe91e333fa4d1aeea24931544e535368d6 Supply original JSON arrays, program and native value equality to git_invocation.
+pub(crate) fn git_arguments(tool: &Value, action: &Value) -> Option<bool> {
+    git_invocation(
+        &tool["path"],
+        action["argv"].as_array().map(Vec::as_slice),
+        action["process"]["argv"].as_array().map(Vec::as_slice),
+        |a, b| a == b,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 327aba51aaf7bfba6b295b8b41a253b8107e40331b76edf2c36c020778b28fd0 Project original rows, path and output comparisons to removal_trace and removal_step with the shared Git process fields.
 pub fn verify_explicit_git_removal(
     original: &Value,
     root: &Path,
@@ -8365,37 +8450,14 @@ pub fn verify_explicit_git_removal(
         .as_array()
         .ok_or("missing original Git observations")?;
     let tool = &original["tool"];
-    let (path, hash) = removal_tool(
-        tool["path"].as_str().map(|text| {
-            let path = Path::new(text);
-            (
-                text,
-                path.is_absolute(),
-                path.file_name().is_some(),
-                text.contains('\0'),
-            )
-        }),
-        tool["sha256"]
-            .as_str()
-            .map(|d| (d, crate::document::valid_digest(d))),
-    );
+    let (path, hash) = git_tool_fields(tool);
     if removal_trace(processes.len(), |i| {
         let action = &processes[i];
         let p = &action["process"];
-        let process = RemovalProcess {
-            exit: p["exit_code"].as_i64(),
-            failure_is_null: p.get("failure").map(Value::is_null),
-            joined: p["owned_work_joined"].as_bool(),
-            executable: p["executable"].as_str(),
-            digest: p["sha256"].as_str(),
-        };
+        let process = git_process_fields(p);
         removal_step(path, hash, &process, || {
-            let args = action["argv"].as_array()?;
-            let expected = std::iter::once(&tool["path"]).chain(args);
             Some(RemovalArguments {
-                exact: p["argv"]
-                    .as_array()
-                    .is_some_and(|argv| argv.iter().eq(expected)),
+                exact: git_arguments(tool, action)?,
                 checkout: action["root"] == value!(entry.path),
                 checkout_cwd: p["cwd"] == value!(entry.path),
                 observed: action["argv"] == observed,
