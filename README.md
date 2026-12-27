@@ -283,6 +283,8 @@ Once enabled, missing scopes reserve the checkout, its Git metadata and common r
 
 After all readers and writers have joined, call `finish --artifacts-only` on an enrolled linked checkout with a v2 idle policy. Its next eligible `maintain` can release disposable outputs while keeping the checkout. Inspect the terminal receipt and each cleanup receipt's `artifact_disposals`. Release requires both registrations, exclusive use and unchanged directory membership, device, inode, mode, length and modification and change times. The original report directory, links, nested repositories, other volumes and outputs without a matching handoff stay outside early release. Existing retention obligations still apply. An older handoff lacking generation evidence waits for ordinary idle preservation. Replaced outputs cannot reuse the old handoff. Checkout expiry and source preservation follow the original clock.
 
+If an earlier attempt failed while holding the Git lock, keep its receipt. On the next maintenance round, Worktree verifies the failed attempt, handoff and current checkout under an exclusive lease before releasing that lock. Check `cleanup_lock_recovery` in the new cleanup receipt. Roots listed in `held_cache_roots` still contain protected originals. When only the lock was released, `artifact_disposals` is empty and the checkout stays in place.
+
 ## Recover interrupted maintenance
 
 Read the exit status and original report path first. Inspect each recorded effect before retrying.
