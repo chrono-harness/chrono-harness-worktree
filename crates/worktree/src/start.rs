@@ -912,6 +912,7 @@ pub struct Runner {
     tool: observation::Tool,
     processes: Vec<Value>,
     reconstruction: bool,
+    pub(crate) valid_retained_ref: Option<String>,
     immutable_blobs: BTreeMap<(PathBuf, String, String), Vec<u8>>,
     immutable_trees: BTreeMap<(PathBuf, String), Arc<facts::Tree>>,
 }
@@ -2014,6 +2015,7 @@ pub(crate) fn with_report_for_consumer<T>(
         tool,
         processes: vec![],
         reconstruction: reconstructing(operation),
+        valid_retained_ref: None,
         immutable_blobs: BTreeMap::new(),
         immutable_trees: BTreeMap::new(),
     };

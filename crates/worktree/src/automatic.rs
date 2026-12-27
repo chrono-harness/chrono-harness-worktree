@@ -1265,6 +1265,15 @@ fn artifact_member<F>(directory:bool,insert:F) -> (valid:bool)
     ensures if directory {insert.ensures((),valid)} else {!valid},
 { directory && insert() }
 
+fn retained_format_hit(previous:Option<&str>, name:&str) -> (hit:Option<()>)
+    ensures hit.is_some() == (previous.is_some() && previous->Some_0@ == name@),
+{
+    match previous {
+        Some(prior) if prior == name => Some(()),
+        _ => None,
+    }
+}
+
 fn direct_branch(status:i32) -> (ok:bool)
     ensures ok==(status==1),
 { status==1 }
@@ -3147,7 +3156,18 @@ pub fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<
             Ok(())
         })
     })?;
-    r.git(root, &["check-ref-format", &p.retained_ref])?;
+    // Plain check-ref-format on a full name only asks about syntax. The
+    // immediately following symbolic-ref still observes the current repository.
+    let hit = retained_format_hit(r.valid_retained_ref.as_deref(), &p.retained_ref);
+    start::cached_input(
+        &mut *r,
+        hit,
+        |runner| {
+            runner.git(root, &["check-ref-format", &p.retained_ref])?;
+            Ok((runner, ()))
+        },
+        |runner, _| runner.valid_retained_ref = Some(p.retained_ref.clone()),
+    )?;
     if !direct_branch(
         r.command(root, &["symbolic-ref", "--quiet", &p.retained_ref])?
             .exit_code,
