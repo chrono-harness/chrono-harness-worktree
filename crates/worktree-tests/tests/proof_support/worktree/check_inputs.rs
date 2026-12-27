@@ -837,6 +837,45 @@ fn replay_binds_the_original_start_fields(i:usize,receipt:bool,source:bool)
 }
 
 #[cfg(verus_keep_ghost)]
+fn origin_fields_keep_the_first_missing_binding(step:u8) {
+    use input_policy::check_inputs::publish_fields;
+    let result = publish_fields(
+        if step == 0 { None } else { Some("target") },
+        if step <= 1 { None } else { Some("feature") },
+        None,
+        |_kind:&str| -> (r:Option<&'static str>)
+            ensures if step <= 2 { r.is_none() } else { r == Some("delivery") },
+            { if step <= 2 { None } else { Some("delivery") } },
+        |_dst:&str,_role:&str,_path:&str| -> (r:Result<(),String>)
+            ensures r.is_ok(), { Ok(()) },
+    );
+    match step {
+        0 => assert(result matches Err(e) && e@ == "origin destination missing"@),
+        1 => assert(result matches Err(e) && e@ == "origin creation kind missing"@),
+        2 => assert(result matches Err(e)
+            && e@ == "creation kind lacks explicit run-role mapping"@),
+        _ => assert(result matches Err(e) && e@ == "origin original report missing"@),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn origin_fields_preserve_the_exact_request_and_write_failure<'a>(
+    dst:&'a str, kind:&'a str, path:&'a str, role:&'a str, fails:bool,
+) {
+    use input_policy::check_inputs::publish_fields;
+    let lookup = |key:&'a str| -> (r:Option<&'a str>)
+        ensures key == kind ==> r == Some(role),
+        { Some(role) };
+    let write = |dest:&str, selected:&str, original:&str| -> (r:Result<(),String>)
+        ensures dest == dst && selected == role && original == path ==>
+            if fails { r matches Err(e) && e@ == "write"@ } else { r.is_ok() },
+        { if fails { Err("write".to_string()) } else { Ok(()) } };
+    let answer = publish_fields(Some(dst),Some(kind),Some(path),lookup,write);
+    if fails { assert(answer matches Err(e) && e@ == "write"@); }
+    else { assert(answer.is_ok()); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn replay_never_substitutes_a_new_report_on_failure() {
     use input_policy::check_inputs::publish_resumption;
     let write = |id:u8| -> (out:Result<(),String>)
