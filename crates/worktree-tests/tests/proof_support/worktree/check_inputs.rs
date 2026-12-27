@@ -1247,4 +1247,52 @@ fn full_check_artifacts_have_separate_paths() {
     let context_manifest = input_policy::full_paths_distinct("a", "bb", "bb");
     if !ok || origin_context || origin_manifest || context_manifest { panic!(); }
 }
+
+#[cfg(verus_keep_ghost)]
+fn committed_policy_stops_before_any_profile(a:u8,b:u8)
+    requires a != b,
+{
+    let check = input_policy::check_inputs::committed_inputs(
+        (), "head", &[a], &[b], ("ordinary","hash"), None,
+        |_:(),_:&str,_:&str| -> (r:Result<((),String),String>)
+            requires false, { Err(String::new()) });
+    assert(check matches Err(e) && e@ == "local input policy/profile differs from committed HEAD"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn committed_profile_reads_keep_the_revision_keys_and_first_error(stage:u8) {
+    use input_policy::check_inputs::committed_inputs;
+    proof {
+        reveal_strlit("A"); reveal_strlit("B"); reveal_strlit("X");
+        reveal_strlit("normal"); reveal_strlit("first");
+    }
+    let read = |n:u8,head:&str,key:&str| -> (r:Result<(u8,String),String>)
+        ensures head == "rev" && n == 0 && key == "normal" ==>
+            if stage == 0 { r matches Err(e) && e@ == "read ordinary"@ }
+            else { r matches Ok((count,digest)) && count == 1
+                && digest@ == if stage == 1 { "X"@ } else { "A"@ } },
+            head == "rev" && n == 1 && key == "first" ==>
+            if stage == 2 { r matches Err(e) && e@ == "read initial"@ }
+            else { r matches Ok((count,digest)) && count == 2
+                && digest@ == if stage == 3 { "X"@ } else { "B"@ } },
+    {
+        if n == 0 {
+            if stage == 0 { Err("read ordinary".to_string()) }
+            else { Ok((1,if stage == 1 { "X" } else { "A" }.to_string())) }
+        } else if stage == 2 { Err("read initial".to_string()) }
+        else { Ok((2,if stage == 3 { "X" } else { "B" }.to_string())) }
+    };
+    let first = if stage == 4 { None } else { Some(("first","B")) };
+    let answer = committed_inputs(0,"rev",&[7u8],&[7u8],("normal","A"),first,read);
+    match stage {
+        0 => assert(answer matches Err(e) && e@ == "read ordinary"@),
+        1 => assert(answer matches Err(e)
+            && e@ == "local input policy/profile differs from committed HEAD"@),
+        2 => assert(answer matches Err(e) && e@ == "read initial"@),
+        3 => assert(answer matches Err(e)
+            && e@ == "local initial profile differs from committed HEAD"@),
+        4 => assert(answer == Ok::<u8,String>(1)),
+        _ => assert(answer == Ok::<u8,String>(2)),
+    }
+}
 }
