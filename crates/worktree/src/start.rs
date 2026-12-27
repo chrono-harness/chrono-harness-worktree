@@ -912,6 +912,7 @@ pub struct Runner {
     tool: observation::Tool,
     processes: Vec<Value>,
     reconstruction: bool,
+    pub(crate) valid_retained_ref: Option<String>,
     immutable_blobs: BTreeMap<(PathBuf, String, String), Vec<u8>>,
     immutable_trees: BTreeMap<(PathBuf, String), Arc<facts::Tree>>,
 }
@@ -1948,7 +1949,7 @@ pub fn with_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8432372f99698c6638c42792420a915e431fee36e0d38e32c63f9bfc213eefb9 Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
+// verus-boundary 86e3f35281957f3e86835d26f61cb75284a71fb221f6cf3b5f473cb4120476ce Start with no validated ref name. Bind Git version and filesystem facts to prepare_report, report_lease and dispatch_prepared. Use report_status, seal_required, write_report and publication_result for native JSON and durable publication.
 pub(crate) fn with_report_for_consumer<T>(
     root: &Path,
     config_path: &str,
@@ -2014,6 +2015,7 @@ pub(crate) fn with_report_for_consumer<T>(
         tool,
         processes: vec![],
         reconstruction: reconstructing(operation),
+        valid_retained_ref: None,
         immutable_blobs: BTreeMap::new(),
         immutable_trees: BTreeMap::new(),
     };

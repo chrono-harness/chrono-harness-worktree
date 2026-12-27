@@ -263,11 +263,12 @@ pub use crate::automatic::{
     canonical_command, complete_status, drain_action, exceeds_history, expiry_check,
     explicit_generation, finish_process, gate_retry, generation_valid, inventory_entry,
     live_policy, main_admission, managed_command, managed_entry, managed_request,
-    mark_explicit_disposed, namespace_write, open_records, owner_binding, pending_action,
-    persist_record, policy_format, policy_namespace, probe_evidence, process_stream,
-    protect_adoption, record_disposal, registered_action, registered_operation, reminder,
-    removal_action, removal_trace, replace_prepared, row_status, scope_allowed, selected_owner,
-    settle_adoption, status_pass, validate_stage, verify_explicit_git_removal, write_json,
+    mark_explicit_disposed, namespace_write, open_records, owner_binding, parse_policy,
+    pending_action, persist_record, policy_format, policy_namespace, probe_evidence,
+    process_stream, protect_adoption, record_disposal, registered_action, registered_operation,
+    reminder, removal_action, removal_trace, replace_prepared, row_status, scope_allowed,
+    selected_owner, settle_adoption, status_pass, validate_stage, verify_explicit_git_removal,
+    write_json,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]

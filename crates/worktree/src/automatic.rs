@@ -1265,6 +1265,15 @@ fn artifact_member<F>(directory:bool,insert:F) -> (valid:bool)
     ensures if directory {insert.ensures((),valid)} else {!valid},
 { directory && insert() }
 
+fn retained_format_hit(previous:Option<&str>, name:&str) -> (hit:Option<()>)
+    ensures hit.is_some() == (previous.is_some() && previous->Some_0@ == name@),
+{
+    match previous {
+        Some(prior) if prior == name => Some(()),
+        _ => None,
+    }
+}
+
 fn direct_branch(status:i32) -> (ok:bool)
     ensures ok==(status==1),
 { status==1 }
@@ -3093,8 +3102,8 @@ fn load_policy(
     Ok(Some((p, path, policy_bytes)))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c78c66d250deba77e65befa90b1579b30a8ab5c86a7dcc426371e13b3daf04da Use policy_format, policy_features, bounded_history, artifact_member, recover_entries and direct_branch on decoded declarations and Git output.
-fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
+// verus-boundary f5aaffe4e24599be286a3c5fc2097898f9d5115ea9e89a90b63e871d72f5e565 Bind decoded declarations to policy_format, policy_features, bounded_history, artifact_member and recover_entries. Use retained_format_hit and cached_input only for successful full-name syntax under the bound Git. Feed fresh symbolic-ref results to direct_branch.
+pub fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
     let mut p: Policy = decode(policy_bytes)?;
     let kernel = policy_format(
         &p.schema,
@@ -3147,7 +3156,18 @@ fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Poli
             Ok(())
         })
     })?;
-    r.git(root, &["check-ref-format", &p.retained_ref])?;
+    // Plain check-ref-format on a full name only asks about syntax. The
+    // immediately following symbolic-ref still observes the current repository.
+    let hit = retained_format_hit(r.valid_retained_ref.as_deref(), &p.retained_ref);
+    start::cached_input(
+        &mut *r,
+        hit,
+        |runner| {
+            runner.git(root, &["check-ref-format", &p.retained_ref])?;
+            Ok((runner, ()))
+        },
+        |runner, _| runner.valid_retained_ref = Some(p.retained_ref.clone()),
+    )?;
     if !direct_branch(
         r.command(root, &["symbolic-ref", "--quiet", &p.retained_ref])?
             .exit_code,
