@@ -659,24 +659,114 @@ fn recover_attempt(count:usize,terminal:bool,pending:bool,path:bool,token:bool,r
     Err("conflicting disposal attempt or enrollment status")
 }
 
-fn git_process(success:bool,failed:bool,joined:bool,exe:bool,digest:bool) -> (accept:bool)
-    ensures accept==(success && !failed && joined && exe && digest),
-{ success && !failed && joined && exe && digest }
+/// Filesystem syntax and the digest format come from the same native
+/// projections as the producer. Both are mandatory before matching rows.
+pub(crate) fn removal_tool<'a>(path:Option<(&'a str,bool,bool,bool)>, hash:Option<(&'a str,bool)>)
+    -> (out:(Option<&'a str>,Option<&'a str>))
+    ensures out.0 == match path {
+            Some((p,true,true,false)) => Some(p),
+            _ => None,
+        },
+        out.1 == match hash {
+            Some((d,true)) => Some(d),
+            _ => None,
+        },
+{
+    let path = match path {
+        Some((text,absolute,name,nul)) if literal_path(absolute,nul) && name => Some(text),
+        _ => None,
+    };
+    let hash = match hash { Some((d,true)) => Some(d), _ => None };
+    (path,hash)
+}
+
+/// Resolve the observation against the recorded tool, without consulting
+/// today's installation. Missing JSON fields cannot supply an identity.
+pub(crate) struct RemovalProcess<'a> {
+    pub(crate) exit: Option<i64>,
+    pub(crate) failure_is_null: Option<bool>,
+    pub(crate) joined: Option<bool>,
+    pub(crate) executable: Option<&'a str>,
+    pub(crate) digest: Option<&'a str>,
+}
+
+pub(crate) open spec fn recorded_git(
+    path:Option<&str>, hash:Option<&str>, p:&RemovalProcess,
+) -> bool {
+    p.exit == Some(0i64) && p.failure_is_null == Some(true) && p.joined == Some(true)
+        && path is Some && hash is Some
+        && facts::names(p.executable,path.unwrap()@) && facts::names(p.digest,hash.unwrap()@)
+}
+
+fn git_process(path:Option<&str>, hash:Option<&str>, p:&RemovalProcess) -> (accept:bool)
+    ensures accept == recorded_git(path,hash,p),
+{
+    let (Some(exe),Some(sha)) = (path,hash) else { return false; };
+    p.exit == Some(0) && p.failure_is_null == Some(true) && p.joined == Some(true)
+        && facts::identity_text(p.executable,exe) && facts::identity_text(p.digest,sha)
+}
+
+pub(crate) struct RemovalArguments {
+    pub(crate) exact:bool,
+    pub(crate) checkout:bool,
+    pub(crate) checkout_cwd:bool,
+    pub(crate) observed:bool,
+    pub(crate) complete:bool,
+    pub(crate) digest:bool,
+    pub(crate) length:bool,
+    pub(crate) coordinator:bool,
+    pub(crate) coordinator_cwd:bool,
+    pub(crate) remove:bool,
+}
+
+/// Only a successful, joined invocation of the recorded tool can provide
+/// an observation. An unreadable argument list on that invocation is fatal.
+pub(crate) fn removal_step<F:FnOnce()->Option<RemovalArguments>>(
+    path:Option<&str>, hash:Option<&str>, p:&RemovalProcess, args:F,
+) -> (out:Result<(bool,bool),String>)
+    requires recorded_git(path,hash,p) ==> args.requires(()),
+    ensures if !recorded_git(path,hash,p) { out == Ok::<_,String>((false,false)) }
+        else { exists|reply:Option<RemovalArguments>| #[trigger] args.ensures((),reply) &&
+            match reply {
+                None => out matches Err(e) && e@ == "missing Git command arguments"@,
+                Some(a) => out == Ok::<_,String>((
+                    a.exact && a.checkout && a.checkout_cwd && a.observed && a.complete && a.digest && a.length,
+                    a.exact && a.coordinator && a.coordinator_cwd && a.remove)),
+            }
+        },
+{
+    if !git_process(path,hash,p) { return Ok((false,false)); }
+    let Some(a) = args() else { return Err("missing Git command arguments".to_string()); };
+    if !a.exact { return Ok((false,false)); }
+    Ok((attachment_proof(a.checkout,a.checkout_cwd,a.observed,a.complete,a.digest,a.length),
+        a.coordinator && a.coordinator_cwd && a.remove))
+}
 
 fn attachment_proof(root:bool,cwd:bool,argv:bool,complete:bool,digest:bool,length:bool) -> (observed:bool)
     ensures observed==(root && cwd && argv && complete && digest && length),
 { root && cwd && argv && complete && digest && length }
 
+#[verifier::prophetic]
+pub open spec fn incomplete_removal<F:Fn(usize)->Result<(bool,bool),String>>(
+    read:F, steps:Seq<(bool,bool)>, n:usize,
+) -> bool {
+    steps.len() == n &&
+    (forall|j:usize| j<n ==> #[trigger] read.ensures((j,),Ok(steps[j as int]))) &&
+    (forall|j:int,k:int| 0<=j<k<n ==> !(#[trigger] steps[j].0 && #[trigger] steps[k].1))
+}
+
+/// Up to the first unreadable invocation or complete ordered pair, every
+/// earlier row was read successfully and no earlier pair was complete.
 pub fn removal_trace<F>(count:usize,read:F) -> (out:Result<bool,String>)
     where F:Fn(usize)->Result<(bool,bool),String>,
     requires forall|i:usize| i<count ==> read.requires((i,)),
     ensures match out {
-        Err(e)=>exists|i:usize| i<count && #[trigger] read.ensures((i,),Err(e)),
-        Ok(true)=>exists|i:usize,j:usize,a:bool,b:bool| i<j && j<count &&
-            #[trigger] read.ensures((i,),Ok((true,a))) && #[trigger] read.ensures((j,),Ok((b,true))),
-        Ok(false)=>exists|steps:Seq<(bool,bool)>| steps.len()==count &&
-            (forall|i:usize| i<count ==> #[trigger] read.ensures((i,),Ok(steps[i as int]))) &&
-            (forall|i:int,j:int| 0<=i<j<count ==> !(#[trigger] steps[i].0 && #[trigger] steps[j].1)),
+        Err(e)=>exists|i:usize,steps:Seq<(bool,bool)>| i<count &&
+            #[trigger] incomplete_removal(read,steps,i) && read.ensures((i,),Err(e)),
+        Ok(true)=>exists|j:usize,steps:Seq<(bool,bool)>,b:bool| j<count &&
+            #[trigger] incomplete_removal(read,steps,j) && #[trigger] read.ensures((j,),Ok((b,true)))
+            && exists|i:int| 0<=i<j && #[trigger] steps[i].0,
+        Ok(false)=>exists|steps:Seq<(bool,bool)>| #[trigger] incomplete_removal(read,steps,count),
     },
 {
     let mut i=0usize;
@@ -690,7 +780,12 @@ pub fn removal_trace<F>(count:usize,read:F) -> (out:Result<bool,String>)
             forall|j:int,k:int| 0<=j<k<i ==> !(#[trigger] steps[j].0 && #[trigger] steps[k].1),
         decreases count-i,
     {
+        assert(incomplete_removal(read,steps,i));
         let pair=read(i)?;
+        if seen && pair.1 {
+            assert(read.ensures((i,),Ok((pair.0,true))));
+            return Ok(true);
+        }
         proof {
             let prev=steps;
             steps=steps.push(pair);
@@ -707,17 +802,10 @@ pub fn removal_trace<F>(count:usize,read:F) -> (out:Result<bool,String>)
                 if j<i {assert(read.ensures((j,),Ok(prev[j as int])));}
             }
         }
-        if seen && pair.1 {
-            proof {
-                let j=choose|j:int| 0<=j<i && steps[j].0;
-                assert(read.ensures((j as usize,),Ok((true,steps[j].1))));
-                assert(read.ensures((i,),Ok((pair.0,true))));
-            }
-            return Ok(true);
-        }
         seen=seen || pair.0;
         i+=1;
     }
+    assert(incomplete_removal(read,steps,count));
     Ok(false)
 }
 
@@ -8237,8 +8325,8 @@ pub(crate) fn reconcile_explicit_cleanup(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 65b196afc4561d7d065090b2205c8f462befb482dae99145753619c64b5c07a7 Decode process and argv records into git_process, attachment_proof and removal_trace for ordered Git evidence.
-fn verify_explicit_git_removal(
+// verus-boundary 495f77612adc0fad46d50b9975e6f9782d3e37a43c4d8dfa869254cfa21689fb Project JSON fields, native path syntax, valid_digest and exact Git argument and output comparisons for removal_tool, removal_step and removal_trace.
+pub fn verify_explicit_git_removal(
     original: &Value,
     root: &Path,
     entry: &Entry,
@@ -8276,41 +8364,49 @@ fn verify_explicit_git_removal(
     let processes = original["processes"]
         .as_array()
         .ok_or("missing original Git observations")?;
+    let tool = &original["tool"];
+    let (path, hash) = removal_tool(
+        tool["path"].as_str().map(|text| {
+            let path = Path::new(text);
+            (
+                text,
+                path.is_absolute(),
+                path.file_name().is_some(),
+                text.contains('\0'),
+            )
+        }),
+        tool["sha256"]
+            .as_str()
+            .map(|d| (d, crate::document::valid_digest(d))),
+    );
     if removal_trace(processes.len(), |i| {
         let action = &processes[i];
         let p = &action["process"];
-        if !git_process(
-            p["exit_code"] == 0,
-            !p["failure"].is_null(),
-            p["owned_work_joined"] == true,
-            p["executable"] == original["tool"]["path"],
-            p["sha256"] == original["tool"]["sha256"],
-        ) {
-            return Ok((false, false));
-        }
-        let mut expected_argv = vec![original["tool"]["path"].clone()];
-        expected_argv.extend(
-            action["argv"]
-                .as_array()
-                .ok_or("missing Git command arguments")?
-                .iter()
-                .cloned(),
-        );
-        if p["argv"] != Value::Array(expected_argv) {
-            return Ok((false, false));
-        }
-        let attached = attachment_proof(
-            action["root"] == value!(entry.path),
-            p["cwd"] == value!(entry.path),
-            action["argv"] == observed,
-            p["stdout_complete"] == true,
-            p["stdout_sha256"] == output_digest,
-            p["stdout_length"] == output.len(),
-        );
-        Ok((
-            attached,
-            action["root"] == value!(root) && p["cwd"] == value!(root) && action["argv"] == remove,
-        ))
+        let process = RemovalProcess {
+            exit: p["exit_code"].as_i64(),
+            failure_is_null: p.get("failure").map(Value::is_null),
+            joined: p["owned_work_joined"].as_bool(),
+            executable: p["executable"].as_str(),
+            digest: p["sha256"].as_str(),
+        };
+        removal_step(path, hash, &process, || {
+            let args = action["argv"].as_array()?;
+            let expected = std::iter::once(&tool["path"]).chain(args);
+            Some(RemovalArguments {
+                exact: p["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().eq(expected)),
+                checkout: action["root"] == value!(entry.path),
+                checkout_cwd: p["cwd"] == value!(entry.path),
+                observed: action["argv"] == observed,
+                complete: p["stdout_complete"] == true,
+                digest: p["stdout_sha256"] == output_digest,
+                length: p["stdout_length"] == output.len(),
+                coordinator: action["root"] == value!(root),
+                coordinator_cwd: p["cwd"] == value!(root),
+                remove: action["argv"] == remove,
+            })
+        })
     })? {
         return Ok(());
     }

@@ -11,6 +11,81 @@ use vstd::prelude::*;
 use vstd::vpanic as panic;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn an_earlier_error_beats_a_pair_and_a_later_error_cannot_undo_it(early:bool) {
+    let read = |i:usize| -> (r:Result<(bool,bool),String>)
+        ensures if i == 0 { r == Ok::<_,String>((true,false)) }
+            else if i == 1 && !early { r == Ok::<_,String>((false,true)) }
+            else { r matches Err(s) && s@ == "unreadable"@ },
+    {
+        if i == 0 { Ok((true,false)) }
+        else if i == 1 && !early { Ok((false,true)) }
+        else { Err("unreadable".to_string()) }
+    };
+    let result = policy::removal_trace(3,read);
+    proof {
+        match &result {
+            Err(e) => {
+                let (i,steps) = choose|i:usize,steps:Seq<(bool,bool)>| i < 3 &&
+                    #[trigger] policy::incomplete_removal(read,steps,i) && read.ensures((i,),Err(*e));
+                if i == 2 {
+                    assert(read.ensures((0usize,),Ok(steps[0])));
+                    assert(read.ensures((1usize,),Ok(steps[1])));
+                    assert(steps[0].0 && steps[1].1);
+                    assert(false);
+                }
+                assert(early && e@ == "unreadable"@);
+            },
+            Ok(true) => { assert(!early); },
+            Ok(false) => {
+                let steps = choose|steps:Seq<(bool,bool)>| #[trigger] policy::incomplete_removal(read,steps,3);
+                assert(read.ensures((2usize,),Ok(steps[2])));
+                assert(false);
+            },
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_partial_tool_or_process_cannot_supply_arguments(abs:bool, name:bool, nul:bool, valid:bool) {
+    let (path,hash) = policy::removal_tool(Some(("git",abs,name,nul)),Some(("sha",valid)));
+    assert(path.is_some() == (abs && name && !nul));
+    assert(hash.is_some() == valid);
+    let never = || -> Option<policy::RemovalArguments> requires false { panic!(); };
+    let mut p = policy::RemovalProcess { exit:Some(0), failure_is_null:Some(true),
+        joined:Some(true), executable:Some("git"), digest:Some("sha") };
+    if !abs || !name || nul || !valid {
+        let skip = policy::removal_step(path,hash,&p,never);
+        assert(skip == Ok::<_,String>((false,false)));
+    }
+    p.digest = None;
+    let missing = policy::removal_step(Some("git"),None,&p,never);
+    assert(missing == Ok::<_,String>((false,false)));
+    p.digest = Some("sha");
+    p.failure_is_null = None;
+    let omitted = policy::removal_step(Some("git"),Some("sha"),&p,never);
+    assert(omitted == Ok::<_,String>((false,false)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_exact_arguments_can_witness_either_role(exact:bool, complete:bool, observe:bool) {
+    let p = policy::RemovalProcess { exit:Some(0), failure_is_null:Some(true),
+        joined:Some(true), executable:Some("git"), digest:Some("sha") };
+    let absent = || -> (out:Option<policy::RemovalArguments>) ensures out is None { None };
+    let error = policy::removal_step(Some("git"),Some("sha"),&p,absent);
+    assert(error matches Err(e) && e@ == "missing Git command arguments"@);
+    let get = || -> (out:Option<policy::RemovalArguments>)
+        ensures out matches Some(a) && a.exact == exact && a.complete == complete &&
+            a.checkout && a.checkout_cwd && a.observed == observe && a.digest && a.length &&
+            a.coordinator && a.coordinator_cwd && a.remove == !observe,
+    {
+        Some(policy::RemovalArguments { exact, checkout:true, checkout_cwd:true, observed:observe,
+            complete, digest:true, length:true, coordinator:true, coordinator_cwd:true, remove:!observe })
+    };
+    let result = policy::removal_step(Some("git"),Some("sha"),&p,get);
+    assert(result == Ok::<_,String>((observe && exact && complete,!observe && exact)));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn explicit_cleanup_requires_the_same_claimed_physical_generation() {
     use policy::ExplicitRemovalBinding::*;

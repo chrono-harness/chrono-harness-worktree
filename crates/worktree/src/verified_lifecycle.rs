@@ -267,7 +267,7 @@ pub use crate::automatic::{
     persist_record, policy_format, policy_namespace, probe_evidence, process_stream,
     protect_adoption, record_disposal, registered_action, registered_operation, reminder,
     removal_action, removal_trace, replace_prepared, row_status, scope_allowed, selected_owner,
-    settle_adoption, status_pass, validate_stage, write_json,
+    settle_adoption, status_pass, validate_stage, verify_explicit_git_removal, write_json,
 };
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
@@ -299,10 +299,11 @@ pub use crate::automatic::{
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{
-    ManagedRequest, ManagedUseOutcome, ProcessOutcome, attach_completion, authorize_completion,
-    binds_completed_use, check_arguments, complete_managed_use, finish_error, managed_command,
-    managed_entry, managed_request, managed_use_outcome, may_start_managed_use,
-    participating_check, process_outcome, selected_inputs,
+    ManagedRequest, ManagedUseOutcome, ProcessOutcome, RemovalArguments, RemovalProcess,
+    attach_completion, authorize_completion, binds_completed_use, check_arguments,
+    complete_managed_use, finish_error, incomplete_removal, managed_command, managed_entry,
+    managed_request, managed_use_outcome, may_start_managed_use, participating_check,
+    process_outcome, removal_step, removal_tool, removal_trace, selected_inputs,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::{
