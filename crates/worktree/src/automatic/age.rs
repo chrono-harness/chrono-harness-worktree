@@ -1019,6 +1019,90 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl Entry {
+    // verus-boundary 7e6014c067a9f42e380e5fe809e44255d4defacaa31b849582dfdacde8427a74 Project the terminal handoff and current lease into prompt_artifacts.
+    pub(super) fn bound_artifacts(&self, exclusive: bool) -> bool {
+        self.terminal.as_ref().is_some_and(|t| {
+            crate::verified_lifecycle::prompt_artifacts(
+                &self.status,
+                t.artifacts_only,
+                t.dispose_evidence,
+                t.established.is_some() && t.artifact_generations.is_some(),
+                exclusive,
+            )
+        })
+    }
+
+    // verus-boundary c08b5f64db1def73b623a9c9c465d496845f9190111eb9282824f325a59bdfb0 Use original_idle_lock only for retirement. A bound terminal needs the complete failed original before checking its actual Git lock.
+    pub fn check_idle_attachment(
+        &self,
+        head: &str,
+        coordinator: &Path,
+        config: &str,
+        mut check: impl FnMut(Option<&str>) -> Result<(), String>,
+        read: impl FnOnce(&Receipt) -> Result<Vec<u8>, String>,
+    ) -> Result<bool, String> {
+        if self.enrollment["age_retirement"].is_null() && self.bound_artifacts(true) {
+            return self.retry_terminal_attachment(head, coordinator, config, true, check, read);
+        }
+        let lock = self
+            .attempts
+            .last()
+            .filter(|_| !self.enrollment["age_retirement"].is_null())
+            .and_then(|a| {
+                let raw = fs::read(self.attachment.metadata.join("locked")).ok()?;
+                crate::verified_lifecycle::original_idle_lock(&raw, a.token.as_bytes())
+                    .then_some(a.token.as_str())
+            });
+        check(lock)?;
+        Ok(false)
+    }
+
+    // verus-boundary 1e2902df411e412c2700d2b5150ff88c4a4319ec8475beead470541a1970739f Bind the current attempts, transfer state and progress to needs_cache_recovery.
+    fn pending_recovery(&self) -> bool {
+        needs_cache_recovery(
+            self.report_handoff_pending(),
+            self.attempts.last().is_some_and(|a| a.receipt.is_none()),
+            self.cache_attempts
+                .last()
+                .is_some_and(|a| a.receipt.is_none()),
+            self.cleanup.as_ref().is_some_and(|p| {
+                matches!(p.stage, crate::verified_lifecycle::CleanupStage::InProgress)
+            }),
+        )
+    }
+
+    // verus-boundary cbfb9177473b527819be6bf1ae0cba4dd868d3e3ce5bf498d6555cc5464b73a3 Project only declared handed roots into idle_cache_plan and bind live custody and the confirmed lock to artifact_action.
+    pub fn terminal_selection(
+        &self,
+        policy: &Policy,
+        locked: bool,
+    ) -> Result<(Vec<String>, crate::verified_lifecycle::ArtifactAction), String> {
+        use crate::verified_lifecycle::{ArtifactAction, artifact_action};
+        if !self.enrollment["age_retirement"].is_null() || !self.bound_artifacts(true) {
+            return Ok((Vec::new(), ArtifactAction::Proceed));
+        }
+        self.terminal_handoff()?.ok_or("missing terminal handoff")?;
+        let generations = self
+            .terminal
+            .as_ref()
+            .and_then(|t| t.artifact_generations.as_ref())
+            .ok_or("missing artifact generations")?;
+        let names = policy
+            .artifacts
+            .iter()
+            .filter(|a| {
+                select_artifact(&a.disposition, true, false) && generations.contains_key(&a.path)
+            })
+            .map(|a| a.path.clone())
+            .collect::<Vec<_>>();
+        let (held, defer) = idle_cache_plan(&self.path, &names, self.pending_recovery())?;
+        let action = artifact_action(held.len(), defer, locked);
+        Ok((held, action))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Manager {
     // verus-boundary 2b3873fccd81b625c0165aff79e8410a0a13aced85ea64c5853475c7b40a7b5f Replay required refs and trees with direct_commit and retained_identity over observed Git values.
     fn verify_age_refs(&self, r: &mut Runner, saved: &Value) -> Result<(), String> {
@@ -1091,26 +1175,26 @@ impl Manager {
         )
     }
 
-    // verus-boundary 74e7e17811a57b981d02af3d9467ea009e065111c9abe0143f5bd32892ed4bc6 Read the lease, Git lock and attachment for original_idle_lock and idle_observation, then persist or recheck age.
+    // verus-boundary 287e9e22ee211f3ecb9a8d25a8673dd46d80c2674aa38504338118100aec1750 Under the stable lease, check the attachment and defer age for terminal lock recovery. Otherwise persist or recheck the idle_observation.
     pub(super) fn observe_idle(
         &mut self,
         r: &mut Runner,
         i: usize,
         lease: &Lease,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         let e = &self.ledger.entries[i];
         lease.stable()?;
         let head = r.oid(&e.path, "HEAD")?;
-        let lock = e
-            .attempts
-            .last()
-            .filter(|_| !e.enrollment["age_retirement"].is_null())
-            .and_then(|a| {
-                let raw = fs::read(e.attachment.metadata.join("locked")).ok()?;
-                crate::verified_lifecycle::original_idle_lock(&raw, a.token.as_bytes())
-                    .then_some(a.token.as_str())
-            });
-        self.check_entry(r, e, &head, lock)?;
+        if e.check_idle_attachment(
+            &head,
+            &self.inputs.policy.coordinator_root,
+            &self.inputs.config_path,
+            |lock| self.check_entry(r, e, &head, lock),
+            |receipt| self.originals().receipt(receipt),
+        )? {
+            // Reconcile the terminal lock before taking any age-based action.
+            return Ok(None);
+        }
         let observation = &e.enrollment["idle_observation"];
         let attached = observation["attachment"] == value!(e.attachment);
         let previous = observation["head"].as_str().map(str::to_owned);
@@ -1130,6 +1214,7 @@ impl Manager {
             },
             |manager| manager.age_eligible(&manager.ledger.entries[i], false),
         )
+        .map(Some)
     }
 
     // Sufficient evidence that this attempt has no physical effect. Probe only
@@ -1287,7 +1372,7 @@ impl Manager {
 
     /// This is an admission decision for new work, not evidence of a previous
     /// result. Keep the original progress untouched on a custody-only visit.
-    // verus-boundary 68dd9125b4a48a6eb86eed8f7c5cce933bfa9214a532b4df5d6d65284409f422 Apply needs_cache_recovery and idle_cache_plan under the enrollment lease. Supply both registries, live Git paths, source and lease observations before deferral.
+    // verus-boundary 2950a7dd391b7aaea7b3c06f5faba7f20ed3edfd450f86d6680e66c43e578296 Apply needs_cache_recovery and idle_cache_plan under the enrollment lease. Supply both registries, live Git paths, source and lease observations before deferral.
     pub(super) fn idle_selection(
         &mut self,
         r: &mut Runner,
@@ -1295,14 +1380,7 @@ impl Manager {
         lease: &Lease,
     ) -> Result<(Vec<String>, Option<Value>), String> {
         let e = &self.ledger.entries[i];
-        let recovering = needs_cache_recovery(
-            e.report_handoff_pending(),
-            e.attempts.last().is_some_and(|a| a.receipt.is_none()),
-            e.cache_attempts.last().is_some_and(|a| a.receipt.is_none()),
-            e.cleanup.as_ref().is_some_and(|p| {
-                matches!(p.stage, crate::verified_lifecycle::CleanupStage::InProgress)
-            }),
-        );
+        let recovering = e.pending_recovery();
         let names: Vec<_> = self
             .inputs
             .policy

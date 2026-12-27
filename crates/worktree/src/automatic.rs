@@ -6641,7 +6641,7 @@ impl Manager {
         )?;
         Ok(())
     }
-    // verus-boundary 59fc61953c2df6b9be2c345568c171233ab9ad6c12d290711a525f6e868ad1cc Replay leased native entries with select_drain, custody_retry, idle_selection and drain_action. Project observed_cleanup_result, record_cache_receipt and cache_subset into the enrollment and drain.
+    // verus-boundary ad5be4c3b28ce7e9da2c6693b231f6432caf56df0af9ac62d191c625f90da565 Replay leased entries through select_drain, after_idle, artifact_action and drain_action. Project observed_cleanup_result, record_cache_receipt and cache_subset into enrollment and drain.
     fn drain_entries(
         &mut self,
         r: &mut Runner,
@@ -6854,25 +6854,47 @@ impl Manager {
                         }
                     }
                 }
+                let mut held = Vec::new();
+                let mut release_only = false;
                 if idle_probe(idle, age, || retirement::absent(&e.path)) {
                     let result = _lease
                         .as_ref()
                         .ok_or_else(|| "idle observation requires exclusive lease".to_string())
                         .and_then(|lease| manager.observe_idle(r, i, lease));
                     use crate::verified_lifecycle::IdleAction;
-                    let prompt = e.terminal.as_ref().is_some_and(|t| {
-                        crate::verified_lifecycle::prompt_artifacts(
-                            &e.status,
-                            t.artifacts_only,
-                            t.dispose_evidence,
-                            t.established.is_some() && t.artifact_generations.is_some(),
-                            _lease.is_some(),
-                        )
-                    });
-                    let reason = match crate::verified_lifecycle::after_idle(result, prompt) {
+                    let prompt = e.bound_artifacts(_lease.is_some());
+                    // No idle verdict was taken when a terminal lock needs reconciliation.
+                    let locked = result == Ok(None);
+                    let reason = match crate::verified_lifecycle::after_idle(
+                        result.map(Option::unwrap_or_default),
+                        prompt,
+                    ) {
                         IdleAction::Continue => None,
                         IdleAction::BoundArtifacts => {
                             age = false;
+                            if maintenance {
+                                use crate::verified_lifecycle::ArtifactAction;
+                                match e.terminal_selection(&manager.inputs.policy, locked) {
+                                    Ok((roots, action)) => {
+                                        if action == ArtifactAction::Defer {
+                                            let mut row = value!({"path":e.path,"status":"preserved",
+                                                "held_cache_roots":roots,"worktree_removal":"preserved",
+                                                "preserved_reason":"registered originals block all remaining handed artifacts"});
+                                            if let Some(prior) = e.attempts.last() {
+                                                row["previous_attempt"] = value!(prior.receipt);
+                                            }
+                                            report["drain"].as_array_mut().unwrap().push(row);
+                                            return Ok((manager, r, report, failures));
+                                        }
+                                        held = roots;
+                                        release_only = action == ArtifactAction::ReleaseOnly;
+                                    }
+                                    Err(error) => failures.push(format!(
+                                        "{}: terminal artifact observation: {error}",
+                                        e.path.display()
+                                    )),
+                                }
+                            }
                             None
                         }
                         IdleAction::Preserve => {
@@ -6902,7 +6924,6 @@ impl Manager {
                 }));
                     return Ok::<_, String>((manager, r, report, failures));
                 }
-                let mut held = Vec::new();
                 if let Some(lease) = _lease
                     .as_ref()
                     .filter(|_| maintenance && idle && age && observation == Ok(false))
@@ -6975,9 +6996,15 @@ impl Manager {
                             DrainAction::Cache => {
                                 manager.execute_cache(r, i, token, attempt, false, &[])
                             }
-                            DrainAction::Terminal => {
-                                manager.execute_entry(r, i, token, attempt, _lease.as_ref())
-                            }
+                            DrainAction::Terminal => manager.execute_entry(
+                                r,
+                                i,
+                                token,
+                                attempt,
+                                _lease.as_ref(),
+                                &held,
+                                release_only,
+                            ),
                         }
                     },
                 );
@@ -7017,7 +7044,11 @@ impl Manager {
                             result["status"].as_str(),
                             result["worktree_removal"].as_str(),
                         );
-                        let partial = age::cache_subset(cleaned, cache_outcome, held.len());
+                        let partial = age::cache_subset(
+                            cleaned,
+                            cache_outcome || (!age && !cache),
+                            held.len(),
+                        );
                         let entry = &mut manager.ledger.entries[i];
                         if let Some(a) = entry.cache_attempts.last_mut().filter(|a| {
                             crate::verified_lifecycle::record_cache_receipt(
@@ -7097,8 +7128,11 @@ impl Manager {
                         });
                         if !held.is_empty() {
                             row["held_cache_roots"] = value!(held);
-                            row["preserved_reason"] =
-                                value!("registered originals block part of cache disposal");
+                            row["preserved_reason"] = if release_only {
+                                value!("registered originals block all remaining handed artifacts")
+                            } else {
+                                value!("registered originals block part of cache disposal")
+                            };
                             if partial {
                                 row["status"] = value!("preserved");
                             }
@@ -7455,7 +7489,7 @@ impl Manager {
         });
         self.save()
     }
-    // verus-boundary 6aa0bbc1c014790a78c76d1e729c47f3d3312ab1d0764a438b20103348e82ad5 Apply age_candidate, binds_interrupted_cleanup, retain_evidence and permitted_lock to Git and custody inputs before native disposal.
+    // verus-boundary 9d1b0ac24842f2c83f5db9eae2fab3140f2346c2a34477281090b85757b97adc Apply age_candidate, binds_interrupted_cleanup and permitted_lock before disposal. Reconcile the prior lock under exclusion before omitting live holds through cache_targets.
     fn execute_entry(
         &mut self,
         r: &mut Runner,
@@ -7463,6 +7497,8 @@ impl Manager {
         token: &str,
         report: &mut Value,
         lease: Option<&Lease>,
+        held: &[String],
+        release_only: bool,
     ) -> Result<(), String> {
         if !self.ledger.entries[i].enrollment["age_retirement"].is_null() {
             return self.execute_age_retirement(r, i, token, report);
@@ -7620,6 +7656,11 @@ impl Manager {
             .filter(|a| select_artifact(&a.disposition, true, t.dispose_evidence))
             .map(|a| a.path.clone())
             .collect();
+        let names = if held.is_empty() {
+            names
+        } else {
+            age::cache_targets(&names, held)
+        };
         let mut preserved = None;
         if t.artifacts_only {
             preserved = Some("terminal owner requested artifacts only".to_owned());
@@ -7637,6 +7678,23 @@ impl Manager {
         }
         if e.path.exists() {
             self.check_entry(r, &e, &t.head, None)?;
+            if !held.is_empty() {
+                report["held_cache_roots"] = value!(held);
+            }
+            if release_only {
+                lease
+                    .ok_or("terminal recovery requires exclusive ownership")?
+                    .stable()?;
+                if report["cleanup_lock_recovery"].is_null() {
+                    return Err("terminal cleanup lock changed before recovery".into());
+                }
+                report["worktree_removal"] = value!("preserved");
+                report["branch_removal"] = value!("not-requested");
+                report["artifact_disposals"] = value!([]);
+                report["preserved_reason"] =
+                    value!("registered originals block all remaining handed artifacts");
+                return Ok(());
+            }
             if preserved.is_none() {
                 if let Err(error) = maintenance::saved_commit_with_reference(
                     |args| r.git(&self.inputs.policy.coordinator_root, args),

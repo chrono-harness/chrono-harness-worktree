@@ -644,6 +644,15 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/609#issuecomment-8119123565",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/609#issuecomment-8119145541"
       ]
+    },
+    {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.3.4",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/618#issuecomment-8124153631"
+      ]
     }
   ]
 }

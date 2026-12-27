@@ -21427,6 +21427,245 @@ fn observed_git_replies_control_dispatch_and_the_final_absence_receipt() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_terminal_reopens_only_the_original_failed_artifact_lock() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let metadata = tmp.path();
+    let mut row = lifecycle_row();
+    row["attachment"]["metadata"] = json!(metadata);
+    row["status"] = json!("terminal");
+    let source = json!({"path":"terminal","sha256":"terminal-digest"});
+    let mut handoff = json!({"schema":"chrono-worktree-terminal-handoff/v1","path":"/checkout",
+        "attachment":row["attachment"],"head":"head","retained_commit":"retained",
+        "dispose_evidence":false,"artifacts_only":true,"source":source,
+        "artifact_generations":{"output/":"v1"}});
+    handoff["established"] = json!(policy::digest(&handoff).unwrap());
+    row["terminal"] = json!({"head":"head","retained_commit":"retained","dispose_evidence":false,
+        "artifacts_only":true,"receipt":source,"artifact_generations":handoff["artifact_generations"],
+        "established":handoff["established"]});
+    row["attempts"] = json!([{"path":"report","token":"owner",
+        "receipt":{"path":"report","sha256":"report-digest"}}]);
+    let original = json!({"schema":"chrono-worktree-report/v1","operation":"cleanup","status":"failed",
+        "automatic_cleanup":true,"source_root":"/owner","config_path":"config","destination":"/checkout",
+        "branch_ref":row["branch"],"base":"head","head":"head","report_path":"report",
+        "lock_reason":"owner","terminal_handoff":handoff});
+    fs::write(metadata.join("locked"), b"owner\n").unwrap();
+    let entry: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    let observe =
+        |entry: &policy::LifecycleEntry, original: &serde_json::Value, actual: Option<&str>| {
+            entry.check_idle_attachment(
+                "head",
+                std::path::Path::new("/owner"),
+                "config",
+                |lock| {
+                    if lock == actual {
+                        Ok(())
+                    } else {
+                        Err("worktree identity or ownership lock mismatch".into())
+                    }
+                },
+                |_| serde_json::to_vec(original).map_err(|e| e.to_string()),
+            )
+        };
+    assert_eq!(observe(&entry, &original, Some("owner")), Ok(true));
+    assert_eq!(fs::read(metadata.join("locked")).unwrap(), b"owner\n");
+    let mismatch = Err("worktree identity or ownership lock mismatch".to_string());
+    assert_eq!(observe(&entry, &original, Some("other")), mismatch);
+    assert_eq!(observe(&entry, &original, None), Ok(false));
+    let mut stale = original.clone();
+    stale["terminal_handoff"]["artifact_generations"]["output/"] = json!("v2");
+    assert_eq!(observe(&entry, &stale, Some("owner")), mismatch);
+    stale.as_object_mut().unwrap().remove("terminal_handoff");
+    stale["terminal_receipt"] = source;
+    assert_eq!(observe(&entry, &stale, Some("owner")), mismatch);
+    for key in [
+        "destination",
+        "head",
+        "report_path",
+        "lock_reason",
+        "status",
+    ] {
+        let mut other = original.clone();
+        other[key] = json!("wrong");
+        assert_eq!(observe(&entry, &other, Some("owner")), mismatch);
+    }
+    assert_eq!(
+        entry.check_idle_attachment(
+            "head",
+            std::path::Path::new("/owner"),
+            "config",
+            |lock| {
+                assert_eq!(lock, None);
+                Err("locked".into())
+            },
+            |_| Err("missing original".into()),
+        ),
+        Err("missing original".into())
+    );
+    row["attempts"][0]["receipt"] = serde_json::Value::Null;
+    let interrupted: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    assert_eq!(observe(&interrupted, &original, Some("owner")), mismatch);
+    row["enrollment"]["age_retirement"] = json!({"intent":"prior"});
+    let retired: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
+    assert_eq!(observe(&retired, &original, Some("owner")), Ok(false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn terminal_custody_defers_only_held_generations_and_never_skips_lock_recovery() {
+    use chrono_worktree::{artifact_generation, dispose_generations};
+    use policy::ArtifactAction::{Defer, Proceed, ReleaseOnly};
+    use serde_json::{Value, json};
+    let Some(root) = retention_child(
+        "terminal_custody_defers_only_held_generations_and_never_skips_lock_recovery",
+    ) else {
+        return;
+    };
+    let policy: policy::Policy = serde_json::from_value(json!({
+        "schema":"chrono-worktree-automatic-cleanup/v2","coordinator_root":"/owner",
+        "state_directory":"state/", "retained_ref":"refs/heads/dev","retention":"ancestor",
+        "allow_evidence_disposal":false,"remove_branch":false,"artifacts":[
+            {"path":"new/","disposition":"dispose"},
+            {"path":"results/","disposition":"finish-dispose"},
+            {"path":"cache/","disposition":"dispose"}]
+    }))
+    .unwrap();
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let results = root.join("results");
+    let cache = root.join("cache");
+    fs::create_dir(&results).unwrap();
+    fs::create_dir(root.join("new")).unwrap();
+    fs::write(root.join("new/later"), b"new").unwrap();
+    fs::write(results.join("input"), b"held").unwrap();
+    let generation = artifact_generation(&results).unwrap();
+    let mut row = lifecycle_row();
+    row["path"] = json!(root);
+    row["status"] = json!("terminal");
+    let source = json!({"path":"terminal","sha256":"terminal-digest"});
+    let handoff = json!({"schema":"chrono-worktree-terminal-handoff/v1","path":root,
+        "attachment":row["attachment"],"head":"head","retained_commit":"retained",
+        "dispose_evidence":false,"artifacts_only":true,"source":source,
+        "artifact_generations":{"results/":generation, "cache/":"old"}});
+    row["terminal"] = json!({"head":"head","retained_commit":"retained","dispose_evidence":false,
+        "artifacts_only":true,"receipt":source,"artifact_generations":handoff["artifact_generations"],
+        "established":policy::digest(&handoff).unwrap()});
+    let entry: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    let init = json!([{"operation":"explicit-read-scopes"},{"Ok":null}]);
+    let read = |path: &str, reply: Value| json!([{"operation":"inventory","fact":{"action":"enrolled","path":path}},reply]);
+    let enrolled = read("results/input", json!({"Ok":true}));
+    let held = vec![String::from("results/")];
+    let exchanges = |plan: Value| {
+        let receipt = root.join("exchanges-complete");
+        if receipt.exists() {
+            assert_eq!(fs::read(&receipt).unwrap(), b"joined");
+            fs::remove_file(&receipt).unwrap();
+        }
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
+    };
+    exchanges(json!([init, enrolled]));
+    assert_eq!(
+        entry.terminal_selection(&policy, false),
+        Ok((held.clone(), Defer))
+    );
+    row["attempts"] =
+        json!([{"path":"report","token":"owner","receipt":{"path":"report","sha256":"hash"}}]);
+    let failed: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    for (locked, action) in [(true, ReleaseOnly), (false, Defer)] {
+        exchanges(json!([init, enrolled]));
+        assert_eq!(
+            failed.terminal_selection(&policy, locked),
+            Ok((held.clone(), action))
+        );
+        assert_eq!(fs::read(results.join("input")).unwrap(), b"held");
+    }
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("free"), b"independent").unwrap();
+    let mut updated = handoff;
+    updated["artifact_generations"]["cache/"] = json!(artifact_generation(&cache).unwrap());
+    row["terminal"]["artifact_generations"] = updated["artifact_generations"].clone();
+    row["terminal"]["established"] = json!(policy::digest(&updated).unwrap());
+    let mixed: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    exchanges(json!([
+        init,
+        enrolled,
+        read("cache/free", json!({"Ok":false}))
+    ]));
+    let (protected, action) = mixed.terminal_selection(&policy, true).unwrap();
+    assert_eq!((&protected, action), (&held, Proceed));
+    let selected = policy::cache_targets(&["results/".into(), "cache/".into()], &protected);
+    assert_eq!(selected, ["cache/"]);
+    exchanges(json!([
+        [{"operation":"open-removal","paths":["cache"]},{"Ok":true}],
+        [{"operation":"scoped-descriptors","offset":0},
+            {"response":{"Ok":1},"marker":1,"rights":["results/input"]}],
+        [{"operation":"check-removal"},{"Ok":null}]
+    ]));
+    let generations = serde_json::from_value(updated["artifact_generations"].clone()).unwrap();
+    let mut effect = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    dispose_generations(
+        &root,
+        &selected,
+        &[cache.clone()],
+        &mut effect,
+        Some(&generations),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(effect["artifact_disposals"][0]["status"], "verified-absent");
+    assert!(!cache.exists());
+    assert_eq!(fs::read(results.join("input")).unwrap(), b"held");
+    exchanges(json!([
+        init,
+        read("results/input", json!({"Err":"unavailable"}))
+    ]));
+    assert_eq!(
+        failed.terminal_selection(&policy, false),
+        Err("unavailable".into())
+    );
+    exchanges(json!([init, read("results/input", json!({"Ok":false}))]));
+    assert_eq!(
+        failed.terminal_selection(&policy, false),
+        Ok((vec![], Proceed))
+    );
+    row["attempts"][0]["receipt"] = Value::Null;
+    let interrupted: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
+    assert_eq!(
+        interrupted.terminal_selection(&policy, false),
+        Ok((vec![], Proceed))
+    );
+    // Custody ended. A replacement still cannot inherit the old generation.
+    fs::write(results.join("input"), b"newer generation").unwrap();
+    exchanges(json!([
+        [{"operation":"open-removal","paths":["results"]},{"Ok":true}],
+        [{"operation":"scoped-descriptors","offset":0},
+            {"response":{"Ok":1},"marker":1,"rights":["results/input"]}],
+        [{"operation":"check-removal"},{"Ok":null}]
+    ]));
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let generations = std::collections::BTreeMap::from([("results/".to_string(), generation)]);
+    dispose_generations(
+        &root,
+        &held,
+        &[results.clone()],
+        &mut report,
+        Some(&generations),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(report["artifact_disposals"][0]["status"], "preserved");
+    assert_eq!(
+        fs::read(results.join("input")).unwrap(),
+        b"newer generation"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn idle_restart_is_not_cleanup_authority() {
     use policy::{IdleAction, after_idle, idle_observation, observe_idle_mode, original_idle_lock};
     assert!(observe_idle_mode(false, false, true, "terminal"));
