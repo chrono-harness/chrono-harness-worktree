@@ -19384,6 +19384,16 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
             .collect::<Vec<_>>()
     );
     let records = report["processes"].as_array().unwrap();
+    let (rejected, records) = records.split_last().unwrap();
+    assert_eq!(
+        rejected,
+        &json!({
+            "root": root,
+            "argv": ["--no-replace-objects", "symbolic-ref", "--quiet", "refs/heads/next"],
+            "process": null,
+            "error": "prelaunch executable digest mismatch"
+        })
+    );
     assert_eq!(records.len(), plan.len() - 1);
     for (record, step) in records.iter().zip(&plan[1..]) {
         assert_eq!(record["process"]["exit_code"], step["exit"]);
