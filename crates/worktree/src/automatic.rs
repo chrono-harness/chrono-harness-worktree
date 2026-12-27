@@ -3102,7 +3102,7 @@ fn load_policy(
     Ok(Some((p, path, policy_bytes)))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c78c66d250deba77e65befa90b1579b30a8ab5c86a7dcc426371e13b3daf04da Use policy_format, policy_features, bounded_history, artifact_member, recover_entries and direct_branch on decoded declarations and Git output.
+// verus-boundary f5aaffe4e24599be286a3c5fc2097898f9d5115ea9e89a90b63e871d72f5e565 Bind decoded declarations to policy_format, policy_features, bounded_history, artifact_member and recover_entries. Use retained_format_hit and cached_input only for successful full-name syntax under the bound Git. Feed fresh symbolic-ref results to direct_branch.
 pub fn parse_policy(r: &mut Runner, root: &Path, policy_bytes: &[u8]) -> Result<Policy, String> {
     let mut p: Policy = decode(policy_bytes)?;
     let kernel = policy_format(
