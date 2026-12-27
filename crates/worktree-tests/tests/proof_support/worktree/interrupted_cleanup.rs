@@ -12,6 +12,50 @@ use vstd::vpanic as panic;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn a_checkout_uses_the_actual_invocation() {
+    let same = |a:&u8,b:&u8| -> (r:bool) ensures r == (*a == *b) { *a == *b };
+    let git = 7u8;
+    let args = [4u8,3,4];
+    let actual = [7u8,4,3,4];
+    let exchanged = [7u8,4,4,3];
+    let shorter = [7u8,4,3];
+    let longer = [7u8,4,3,4,0];
+    let cmd:Option<&[u8]> = Some(&args);
+    let valid = policy::git_invocation(&git,cmd,Some(&actual),same);
+    let no_command = policy::git_invocation(&git,None,Some(&actual),same);
+    let no_process = policy::git_invocation(&git,cmd,None,same);
+    let reordered = policy::git_invocation(&git,cmd,Some(&exchanged),same);
+    let truncated = policy::git_invocation(&git,cmd,Some(&shorter),same);
+    let extra = policy::git_invocation(&git,cmd,Some(&longer),same);
+    let other = policy::git_invocation(&9u8,cmd,Some(&actual),same);
+    assert(actual@ =~= seq![git] + args@);
+    assert(valid == Some(true) && no_command.is_none() && no_process == Some(false));
+    assert(exchanged@[2] != (seq![git] + args@)[2]);
+    assert(reordered == Some(false) && truncated == Some(false) && extra == Some(false));
+    assert(other == Some(false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn only_the_requested_role_in_the_coordinator_counts(release:bool,add:bool,unlock:bool,
+    root:bool,cwd:bool,argv:Option<bool>) {
+    use policy::maintenance_verification::checkout_process;
+    let mut p = policy::GitProcess { exit:Some(0), failure_is_null:Some(true),
+        joined:Some(true), executable:Some("git"), digest:Some("sha") };
+    let allowed = checkout_process(Some("git"),Some("sha"),&p,root,cwd,argv,release,add,unlock);
+    assert(allowed == (root && cwd && argv == Some(true) && ((release && unlock) || (!release && add))));
+    let missing = checkout_process(None,Some("sha"),&p,true,true,Some(true),release,true,true);
+    assert(!missing);
+    p.failure_is_null = None;
+    let omitted = checkout_process(Some("git"),Some("sha"),&p,true,true,Some(true),release,true,true);
+    assert(!omitted);
+    p.failure_is_null = Some(true);
+    p.joined = Some(false);
+    let unjoined = checkout_process(Some("git"),Some("sha"),&p,true,true,Some(true),release,true,true);
+    assert(!unjoined);
+}
+
+
+#[cfg(verus_keep_ghost)]
 fn an_earlier_error_beats_a_pair_and_a_later_error_cannot_undo_it(early:bool) {
     let read = |i:usize| -> (r:Result<(bool,bool),String>)
         ensures if i == 0 { r == Ok::<_,String>((true,false)) }
@@ -48,11 +92,11 @@ fn an_earlier_error_beats_a_pair_and_a_later_error_cannot_undo_it(early:bool) {
 
 #[cfg(verus_keep_ghost)]
 fn a_partial_tool_or_process_cannot_supply_arguments(abs:bool, name:bool, nul:bool, valid:bool) {
-    let (path,hash) = policy::removal_tool(Some(("git",abs,name,nul)),Some(("sha",valid)));
+    let (path,hash) = policy::recorded_tool(Some(("git",abs,name,nul)),Some(("sha",valid)));
     assert(path.is_some() == (abs && name && !nul));
     assert(hash.is_some() == valid);
     let never = || -> Option<policy::RemovalArguments> requires false { panic!(); };
-    let mut p = policy::RemovalProcess { exit:Some(0), failure_is_null:Some(true),
+    let mut p = policy::GitProcess { exit:Some(0), failure_is_null:Some(true),
         joined:Some(true), executable:Some("git"), digest:Some("sha") };
     if !abs || !name || nul || !valid {
         let skip = policy::removal_step(path,hash,&p,never);
@@ -69,7 +113,7 @@ fn a_partial_tool_or_process_cannot_supply_arguments(abs:bool, name:bool, nul:bo
 
 #[cfg(verus_keep_ghost)]
 fn only_exact_arguments_can_witness_either_role(exact:bool, complete:bool, observe:bool) {
-    let p = policy::RemovalProcess { exit:Some(0), failure_is_null:Some(true),
+    let p = policy::GitProcess { exit:Some(0), failure_is_null:Some(true),
         joined:Some(true), executable:Some("git"), digest:Some("sha") };
     let absent = || -> (out:Option<policy::RemovalArguments>) ensures out is None { None };
     let error = policy::removal_step(Some("git"),Some("sha"),&p,absent);

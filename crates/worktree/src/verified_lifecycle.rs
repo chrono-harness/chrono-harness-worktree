@@ -299,11 +299,12 @@ pub use crate::automatic::{
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::{
-    ManagedRequest, ManagedUseOutcome, ProcessOutcome, RemovalArguments, RemovalProcess,
+    GitProcess, ManagedRequest, ManagedUseOutcome, ProcessOutcome, RemovalArguments,
     attach_completion, authorize_completion, binds_completed_use, check_arguments,
-    complete_managed_use, finish_error, incomplete_removal, managed_command, managed_entry,
-    managed_request, managed_use_outcome, may_start_managed_use, participating_check,
-    process_outcome, removal_step, removal_tool, removal_trace, selected_inputs,
+    complete_managed_use, finish_error, git_invocation, incomplete_removal, managed_command,
+    managed_entry, managed_request, managed_use_outcome, may_start_managed_use,
+    participating_check, process_outcome, recorded_tool, removal_step, removal_trace,
+    selected_inputs,
 };
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::{
