@@ -22,7 +22,7 @@ Setup selects the latest stable releases by default. See [version overrides](.ch
 
 [Rule selection](.chrono-harness/rules.json) defaults to all current and future rules with `{"mode":"all"}`. Set `exclude` in all mode to omit specific rules, use `only` with `include` for an explicit subset or `off` to disable inheritance.
 
-At task start run `mise run harness-setup` to install tools and refresh the selected rules. Reread this file on success. If the upstream source is unavailable, setup reports failure and retains the existing text. Keep repository additions outside the generated block. See the [Chinese counterpart](AGENTS.zh-CN.md), [pinned source](https://github.com/chrono-harness/chrono-harness-instructions/blob/e6b5d669d9aaade06d9b050307a77c44b256cb61/assets/instructions/catalog.json), [attribution](docs/licenses/methodology-attribution.md) and [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt).
+At task start run `mise run harness-setup` to install tools and refresh the selected rules. Reread this file on success. If the upstream source is unavailable, setup reports failure and retains the existing text. Keep repository additions outside the generated block. See the [Chinese counterpart](AGENTS.zh-CN.md), [pinned source](https://github.com/chrono-harness/chrono-harness-instructions/blob/1fce129a6b12835407dc8548ab2e7f4d0ea04fd4/assets/instructions/catalog.json), [attribution](docs/licenses/methodology-attribution.md) and [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt).
 
 <!-- chrono-instructions:begin -->
 Generated from registered rules. Edit sources and regenerate, not this file alone. Generation proves neither compliance nor executed checks.
