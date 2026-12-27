@@ -42,6 +42,34 @@ fn managed_use_requires_one_exact_action_across_projects_and_scripts() {
         registered_action(&doc, "verify").unwrap(),
         exact
     ));
+    for name in ["verify", "bootstrap.build", "validate.delta"] {
+        let (request, scope) = policy::managed_request("use", None, Some(name)).unwrap();
+        assert_eq!(scope, name);
+        for main in [true, false] {
+            assert_eq!(
+                policy::managed_entry(&request, None, main),
+                Err("managed use requires an enrolled worktree")
+            );
+            assert_eq!(policy::managed_entry(&request, Some(7), main), Ok(Some(7)));
+        }
+        let actual = policy::managed_command(
+            &request,
+            || panic!("unexpected check"),
+            |_| panic!("unexpected bootstrap"),
+            |id| {
+                assert_eq!(id, name);
+                registered_action(&doc, id)
+            },
+        );
+        if name == "verify" {
+            assert_eq!(actual.unwrap()["tool"], "check");
+        } else {
+            assert_eq!(actual, missing);
+        }
+    }
+    assert!(policy::managed_request("use", None, None).is_none());
+    assert!(policy::managed_request("bootstrap", None, None).is_none());
+    assert!(policy::managed_request("unknown", None, Some("verify")).is_none());
     doc["projects"][1]["actions"]["other"] = json!({"operation":"verify","tool":"other"});
     assert_eq!(registered_action(&doc, "verify"), missing);
     doc["scripts"] = json!([]);
@@ -1227,7 +1255,18 @@ fn manifest_and_participation_use_the_observed_root_and_preserve_failures() {
         (false, None, vec!["check"]),
     ] {
         prepare(reply.clone(), 0);
-        let actual = policy::canonical_command(&source, &config, collect, unit).unwrap();
+        let (request, scope) = policy::managed_request("check", None, None).unwrap();
+        assert_eq!(scope, "validate.delta");
+        assert_eq!(policy::managed_entry(&request, None, true), Ok(None));
+        assert!(policy::managed_entry(&request, None, false).is_err());
+        assert_eq!(policy::managed_entry(&request, Some(0), false), Ok(Some(0)));
+        let actual = policy::managed_command(
+            &request,
+            || policy::canonical_command(&source, &config, collect, unit),
+            |_| panic!("unexpected bootstrap"),
+            |_| panic!("unexpected registered operation"),
+        )
+        .unwrap();
         assert_eq!(actual.args, expected);
         assert_eq!(Path::new(&actual.program), root.join("chrono-harness"));
         assert_eq!(
@@ -10896,7 +10935,16 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                     assert_eq!(fs::read_to_string(&saved).unwrap(),bytes);
 
                     fs::create_dir_all(root.join(".chrono-harness/ci")).unwrap();
-                    let launch=|runner:&mut policy::Runner,path:&str| policy::bootstrap_command(runner,&root,&snapshot,path);
+                    let launch=|runner:&mut policy::Runner,path:&str| {
+                        let (request,scope)=policy::managed_request("bootstrap",Some(path),None).unwrap();
+                        assert_eq!(scope,"bootstrap.build");
+                        assert_eq!(policy::managed_entry(&request,None,true),Ok(None));
+                        assert!(policy::managed_entry(&request,None,false).is_err());
+                        assert_eq!(policy::managed_entry(&request,Some(9),true),Ok(Some(9)));
+                        policy::managed_command(&request,||panic!("unexpected check"),
+                            |config| policy::bootstrap_command(runner,&root,&snapshot,config),
+                            |_|panic!("unexpected registered operation"))
+                    };
                     assert_eq!(launch(runner,"outside").err().unwrap(),"bootstrap configuration must be a registered CI policy");
                     assert_eq!(launch(runner,".chrono-harness/ci-other/a").err().unwrap(),"bootstrap configuration must be a registered CI policy");
                     assert_eq!(launch(runner,"../policy").err().unwrap(),"invalid relative path: \"../policy\"");
@@ -20739,6 +20787,50 @@ fn idle_restart_is_not_cleanup_authority() {
 }
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn managed_scope_requires_the_original_checkout(index:usize, path:&str) {
+    use policy::{managed_request,managed_entry,managed_command};
+    let never = |_:&str| -> u8 requires false, { panic!() };
+    let no_check = || -> u8 requires false, { panic!() };
+    let (check,scope)=managed_request("check",None,None).unwrap();
+    assert(scope@=="validate.delta"@);
+    let result=managed_entry(&check,None,true);
+    assert(result==Ok::<Option<usize>,&str>(None));
+    let result=managed_entry(&check,None,false);
+    assert(result.is_err());
+    let built=managed_command(&check,|| -> (v:u8) ensures v==8, { 8 },never,never);
+    assert(built==8);
+    let (boot,claim)=managed_request("bootstrap",Some(path),None).unwrap();
+    assert(claim@=="bootstrap.build"@);
+    let result=managed_entry(&boot,None,true);
+    assert(result==Ok::<Option<usize>,&str>(None));
+    let result=managed_entry(&boot,Some(index),false);
+    assert(result==Ok::<Option<usize>,&str>(Some(index)));
+    let r=managed_command(&boot,no_check,
+        |p:&str| -> (v:u8) requires p==path, ensures v==9, { 9 },never);
+    assert(r==9);
+}
+
+#[cfg(verus_keep_ghost)]
+fn named_operation_never_inherits_main_exemption(index:usize, main:bool, id:&str, reason:u8) {
+    use policy::{managed_request,managed_entry,managed_command};
+    let (request,scope)=managed_request("use",None,Some(id)).unwrap();
+    assert(scope==id);
+    let denied=managed_entry(&request,None,main);
+    assert(denied matches Err(msg) && msg@=="managed use requires an enrolled worktree"@);
+    let accepted=managed_entry(&request,Some(index),main);
+    assert(accepted==Ok::<Option<usize>,&str>(Some(index)));
+    let result=managed_command(&request,
+        || -> Result<(),u8> requires false, { panic!() },
+        |_:&str| -> Result<(),u8> requires false, { panic!() },
+        |name:&str| -> (r:Result<(),u8>) requires name==id, ensures r==Err(reason), { Err(reason) });
+    assert(result==Err::<(),u8>(reason));
+    let result=managed_request("use",None,None);
+    assert(result.is_none());
+    let result=managed_request("bootstrap",None,None);
+    assert(result.is_none());
+}
+
 #[cfg(verus_keep_ghost)]
 fn selection_is_not_the_participation_declaration(unit:&str, command:u64, prior:String, reason:String) {
     let plain=policy::check_arguments(false,None);
