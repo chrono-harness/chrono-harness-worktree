@@ -25906,6 +25906,169 @@ fn lifecycle_row() -> serde_json::Value {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn historical_removal_binds_both_original_git_processes() {
+    use serde_json::json;
+    let mut row = lifecycle_row();
+    row["branch"] = json!("dev");
+    let entry: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
+    let head = "a".repeat(40);
+    let output = format!("/checkout\n/common\n/meta\n{head}\nrefs/heads/dev\n");
+    let digest = "d".repeat(64);
+    let executable = "/tools/git";
+    let action = |root: &str, args: &[&str]| {
+        let mut argv = vec![executable];
+        argv.extend_from_slice(args);
+        json!({"root":root,"argv":args,"process":{
+            "exit_code":0,"failure":null,"owned_work_joined":true,
+            "executable":executable,"sha256":digest,"argv":argv,"cwd":root
+        }})
+    };
+    let mut observe = action(
+        "/checkout",
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    );
+    observe["process"]["stdout_complete"] = json!(true);
+    observe["process"]["stdout_sha256"] = json!(hex::encode(Sha256::digest(output.as_bytes())));
+    observe["process"]["stdout_length"] = json!(output.len());
+    let remove = action(
+        "/root",
+        &[
+            "--no-replace-objects",
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            "/checkout",
+        ],
+    );
+    let original = json!({"tool":{"path":executable,"sha256":digest},"processes":[observe,remove]});
+    let check = |report: &serde_json::Value| {
+        policy::verify_explicit_git_removal(
+            report,
+            std::path::Path::new("/root"),
+            &entry,
+            std::path::Path::new("/common"),
+            &head,
+        )
+    };
+    assert_eq!(check(&original), Ok(()));
+    let denied = Err(
+        "original Git process evidence does not establish removal of this attachment".to_string(),
+    );
+    let mut missing = original.clone();
+    missing["tool"].as_object_mut().unwrap().remove("sha256");
+    for record in missing["processes"].as_array_mut().unwrap() {
+        record["process"].as_object_mut().unwrap().remove("sha256");
+    }
+    let mut failures = Vec::new();
+    let mut rejected = |label: &str, report: &serde_json::Value| {
+        let actual = check(report);
+        if actual != denied {
+            failures.push((label.to_string(), actual));
+        }
+    };
+    rejected("missing tool and process digests", &missing);
+    for bad in [
+        json!(null),
+        json!(""),
+        json!(7),
+        json!("short"),
+        json!("A".repeat(64)),
+    ] {
+        let mut changed = original.clone();
+        changed["tool"]["sha256"] = bad.clone();
+        for i in 0..2 {
+            changed["processes"][i]["process"]["sha256"] = bad.clone();
+        }
+        rejected(&format!("digest {bad}"), &changed);
+    }
+    for bad in [
+        json!(null),
+        json!(""),
+        json!(7),
+        json!("relative"),
+        json!("/git\0"),
+    ] {
+        let mut changed = original.clone();
+        changed["tool"]["path"] = bad.clone();
+        for i in 0..2 {
+            changed["processes"][i]["process"]["executable"] = bad.clone();
+            changed["processes"][i]["process"]["argv"][0] = bad.clone();
+        }
+        rejected(&format!("executable {bad}"), &changed);
+    }
+    for i in 0..2 {
+        for (field, bad) in [
+            ("executable", json!("/other/git")),
+            ("sha256", json!("a".repeat(64))),
+            ("owned_work_joined", json!(false)),
+            ("failure", json!("timeout")),
+            ("exit_code", json!(1)),
+            ("cwd", json!("/elsewhere")),
+            ("argv", json!([])),
+        ] {
+            let mut changed = original.clone();
+            changed["processes"][i]["process"][field] = bad;
+            rejected(&format!("{i} {field}"), &changed);
+        }
+        let mut missing_status = original.clone();
+        missing_status["processes"][i]["process"]
+            .as_object_mut()
+            .unwrap()
+            .remove("failure");
+        rejected(&format!("{i} missing failure"), &missing_status);
+        let mut invalid = original.clone();
+        invalid["processes"][i]["argv"] = json!(null);
+        assert_eq!(check(&invalid), Err("missing Git command arguments".into()));
+        invalid["processes"][i]["process"]["exit_code"] = json!(1);
+        rejected("failed process does not supply argv", &invalid);
+    }
+    for (field, bad) in [
+        ("stdout_complete", json!(false)),
+        ("stdout_length", json!(0)),
+        ("stdout_sha256", json!("b".repeat(64))),
+    ] {
+        let mut changed = original.clone();
+        changed["processes"][0]["process"][field] = bad;
+        rejected(field, &changed);
+    }
+    let mut out_of_order = original.clone();
+    out_of_order["processes"].as_array_mut().unwrap().reverse();
+    rejected("removal first", &out_of_order);
+    let mut noise = original.clone();
+    let mut failed = original["processes"][0].clone();
+    failed["process"]["failure"] = json!("failed");
+    failed["argv"] = json!(null);
+    noise["processes"].as_array_mut().unwrap().insert(1, failed);
+    assert_eq!(check(&noise), Ok(()));
+
+    let mut unreadable = original["processes"][1].clone();
+    unreadable["argv"] = json!(null);
+    let mut ordered = original.clone();
+    ordered["processes"]
+        .as_array_mut()
+        .unwrap()
+        .push(unreadable.clone());
+    assert_eq!(check(&ordered), Ok(()));
+    ordered["processes"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, unreadable);
+    assert_eq!(check(&ordered), Err("missing Git command arguments".into()));
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn missing_explicit_owner_preserves_the_entire_terminal_entry() {
     let mut row = lifecycle_row();
     row["status"] = serde_json::json!("terminal");
