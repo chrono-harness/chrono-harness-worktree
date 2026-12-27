@@ -5684,6 +5684,24 @@ fn scoped_history_inputs(
                 }
                 "invalid-generation" => row["ownership"]["generation"] = json!(0),
                 "pending-use" => row["uses"] = json!(["use-1-2-3"]),
+                "pending_explicit_cleanup" | "observed_explicit_removal" | "age_retirement" => {
+                    row["enrollment"][name] = json!({"path":"unresolved"});
+                }
+                "malformed-history" => row["enrollment"]["terminal_history"] = json!({}),
+                "malformed-uses" => row["enrollment"]["interrupted_uses"] = json!(false),
+                "unresolved-stage" | "unexpected-report" => {
+                    let stage = if name == "unresolved-stage" {
+                        "in-progress"
+                    } else {
+                        "pending"
+                    };
+                    row["cleanup"] =
+                        json!({"stage":stage,"detail":"pending","report_path":"other"});
+                }
+                "absent" => {
+                    row["enrollment"]["terminal_history"] = json!([]);
+                    row["enrollment"]["interrupted_uses"] = json!([]);
+                }
                 "cache_release" | "interrupted_uses" | "terminal_history" => {
                     let missing = format!("{state}/{name}-1-2-{i}.json");
                     files.push(root.join(&missing));
@@ -6292,6 +6310,13 @@ fn historical_retirement_refuses_gaps_and_conflicts_without_stopping_other_addre
         "metadata-busy",
         "checkout-busy",
         "pending-use",
+        "pending_explicit_cleanup",
+        "observed_explicit_removal",
+        "age_retirement",
+        "malformed-history",
+        "malformed-uses",
+        "unresolved-stage",
+        "unexpected-report",
         "cache_release",
         "interrupted_uses",
         "terminal_history",
@@ -6365,6 +6390,36 @@ fn historical_retirement_refuses_gaps_and_conflicts_without_stopping_other_addre
     let issues = child["worktree_status"]["namespace_issues"]
         .as_array()
         .unwrap();
+    for name in [
+        "age_retirement",
+        "pending_explicit_cleanup",
+        "observed_explicit_removal",
+        "cache_release",
+        "malformed-history",
+        "malformed-uses",
+        "interrupted_uses",
+        "terminal_history",
+    ] {
+        let error = issues
+            .iter()
+            .find(|i| i["address"] == json!(base.join(name)))
+            .map(|i| &i["error"]);
+        assert_eq!(
+            error,
+            Some(&json!("unknown or busy historical generation")),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("unresolved-stage", "unresolved historical cleanup stage"),
+        ("unexpected-report", "historical cleanup record mismatch"),
+        ("reader", "historical enrollment is busy"),
+    ] {
+        let issue = issues
+            .iter()
+            .find(|i| i["address"] == json!(base.join(name)));
+        assert_eq!(issue.unwrap()["error"], expected, "{name}");
+    }
     assert_eq!(issues.len(), names.len(), "{issues:?}");
     for name in names
         .iter()

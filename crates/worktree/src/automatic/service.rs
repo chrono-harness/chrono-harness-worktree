@@ -1,4 +1,8 @@
 //! One executor per physical coordinator. Events never carry business authority.
+#[cfg(verus_keep_ghost)]
+use super::super::{CleanupStage, pending_handoff};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::{CleanupStage, pending_handoff};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -69,15 +73,93 @@ pub fn history_record(kernel: bool, pinned: bool, generations: usize, retiring: 
     kernel && pinned && generations <= 1 && retiring == 0 && absent && !attached
 }
 
+/// Historical rows may still owe evidence even if a checkout no longer exists.
+/// Unknown non-null history shapes are not proof of an empty list.
+pub fn history_obligations(reports: bool, cache_only: bool, migrations: usize, cache_attempts: usize,
+    adoptions: usize, disposed: bool, cleanup: bool, removal: bool, age: bool, release: bool,
+    uses_null: bool, uses: Option<usize>, history_null: bool, history: Option<usize>) -> (busy: bool)
+    ensures !busy == (!reports && !cache_only && migrations == 0 && cache_attempts == 0 &&
+        adoptions == 0 && !disposed && !cleanup && !removal && !age && !release &&
+        (uses_null || uses == Some(0usize)) && (history_null || history == Some(0usize))),
+{
+    reports || cache_only || migrations > 0 || cache_attempts > 0 || adoptions > 0 || disposed
+        || cleanup || removal || age || release || pending_handoff(uses_null,uses,history_null,history)
+}
+
+pub open spec fn eligible_history(status: Seq<char>, handoff: bool, established: bool, uses: usize,
+    pending: bool, metadata: bool, attempts: usize, failed: bool) -> bool
+{
+    established && uses == 0 && !pending && metadata &&
+        ((status == "active"@ && !handoff && attempts == 0 && !failed) ||
+        (status == "terminal"@ && handoff && (if failed { attempts == 1 } else { attempts == 0 })))
+}
+
 pub fn history_generation(status: &str, handoff: bool, established: bool, uses: usize,
     pending: bool, metadata: bool, attempts: usize, failed: bool) -> (ok: bool)
-    ensures ok == (established && uses == 0 && !pending && metadata &&
-        ((status@ == "active"@ && !handoff && attempts == 0 && !failed) ||
-        (status@ == "terminal"@ && handoff && (if failed { attempts == 1 } else { attempts == 0 })))),
+    ensures ok == eligible_history(status@,handoff,established,uses,pending,metadata,attempts,failed),
 {
     established && uses == 0 && !pending && metadata &&
         ((status == "active" && !handoff && attempts == 0 && !failed) ||
         (status == "terminal" && handoff && (if failed { attempts == 1 } else { attempts == 0 })))
+}
+
+/// Only a known stage can request a handoff. The exclusive lease comes last,
+/// after generation checks and the exact optional attempt path.
+pub fn history_use<L,H,A>(stage: Option<&CleanupStage>, status: &str, birth: bool, established: bool,
+    uses: usize, pending: bool, in_directory: bool, named: bool, normalized: bool, attempts: usize,
+    report: Option<&str>, last: Option<&str>, handoff: H, acquire: A) -> (out: Result<L,String>)
+    where H: FnOnce()->Result<bool,String>, A: FnOnce(bool)->Result<Option<L>,String>,
+    requires handoff.requires(()), acquire.requires((true,)),
+    ensures ({
+        let allowed = match stage { None => true, Some(s) =>
+            *s == CleanupStage::Pending || *s == CleanupStage::Failed };
+        let failed = stage is Some && *stage.unwrap() == CleanupStage::Failed;
+        let same_path = match (report,last) {
+            (None,None) => true, (Some(a),Some(b)) => a@ == b@, _ => false,
+        };
+        if !allowed {
+            out matches Err(e) && e@ == "unresolved historical cleanup stage"@
+        } else {
+            (out matches Err(e) && handoff.ensures((),Err(e))) ||
+            exists|bound:bool| #[trigger] handoff.ensures((),Ok(bound)) && (
+                if !eligible_history(status@,bound,birth && established,uses,pending,
+                    in_directory && named && normalized,attempts,failed) {
+                    out matches Err(e) && e@ == "unknown or busy historical generation"@
+                } else if !same_path {
+                    out matches Err(e) && e@ == "historical cleanup record mismatch"@
+                } else {
+                    match out {
+                        Ok(lease) => acquire.ensures((true,),Ok(Some(lease))),
+                        Err(e) => acquire.ensures((true,),Err(e)) ||
+                            (acquire.ensures((true,),Ok(None)) && e@ == "historical enrollment is busy"@),
+                    }
+                })
+        }
+    }),
+{
+    let failed = match stage {
+        None | Some(CleanupStage::Pending) => false,
+        Some(CleanupStage::Failed) => true,
+        _ => return Err("unresolved historical cleanup stage".to_string()),
+    };
+    let bound = handoff()?;
+    assert(handoff.ensures((),Ok(bound)));
+    if !history_generation(status,bound,birth && established,uses,pending,
+        in_directory && named && normalized,attempts,failed) {
+        return Err("unknown or busy historical generation".to_string());
+    }
+    let same = match (report,last) {
+        (None,None) => true,
+        (Some(a),Some(b)) => a == b,
+        _ => false,
+    };
+    if !same { return Err("historical cleanup record mismatch".to_string()); }
+    let result = acquire(true);
+    assert(acquire.ensures((true,),result));
+    match result? {
+        Some(lease) => Ok(lease),
+        None => Err("historical enrollment is busy".to_string()),
+    }
 }
 
 fn history_failure(publication: bool, target: bool, head: bool, status: &str, removal: &str,
@@ -1681,57 +1763,43 @@ impl HeldHistory {
         Ok(value!({"receipt":receipt,"intent":intent}))
     }
 
-    // verus-boundary 29276c64c3d453e932e68f939ce95e4983ac8da1c297e326c0ef809e00028cfd Project the v2 entry, exact native metadata path and outstanding JSON obligations into history_generation before acquiring exclusive use.
+    // verus-boundary 8d537a93061f4fbffa6514542562917513497a2bf0f73ab12ebaa127514defd5 Project the ledger fields, JSON shapes and native path components for history_obligations and history_use. Supply terminal binding and the kernel lease on demand.
     fn acquire_use(m: &Manager, e: &Entry) -> Result<Lease, String> {
-        use crate::verified_lifecycle::{CleanupStage, require_match};
         let metadata = &e.attachment.metadata;
-        let failed = match e.cleanup.as_ref().map(|c| &c.stage) {
-            None | Some(CleanupStage::Pending) => false,
-            Some(CleanupStage::Failed) => true,
-            _ => return Err("unresolved historical cleanup stage".into()),
-        };
-        let pending = e.report_handoff_pending()
-            || e.cache_only
-            || !e.policy_migrations.is_empty()
-            || !e.cache_attempts.is_empty()
-            || !e.main_cache_adoptions.is_empty()
-            || e.disposed_at.is_some()
-            || [
-                "pending_explicit_cleanup",
-                "observed_explicit_removal",
-                "age_retirement",
-                "cache_release",
-            ]
-            .iter()
-            .any(|k| !e.enrollment[*k].is_null())
-            || ["interrupted_uses", "terminal_history"].iter().any(|k| {
-                !e.enrollment[*k].is_null()
-                    && !e.enrollment[*k].as_array().is_some_and(Vec::is_empty)
-            });
-        require_match(
-            history_generation(
-                &e.status,
-                e.terminal_handoff()?.is_some(),
-                e.enrollment["kind"] == "birth"
-                    && matches!(e.adopted_birth, Some(AdoptedBirth::Established)),
-                e.uses.len(),
-                pending,
-                metadata.parent() == Some(m.inputs.common.join("worktrees").as_path())
-                    && metadata.file_name().is_some()
-                    && metadata.components().collect::<PathBuf>().as_os_str()
-                        == metadata.as_os_str(),
-                e.attempts.len(),
-                failed,
-            ),
-            "unknown or busy historical generation",
-        )?;
-        require_match(
-            e.cleanup.as_ref().and_then(|c| c.report_path.as_ref())
-                == e.attempts.last().map(|attempt| &attempt.path),
-            "historical cleanup record mismatch",
-        )?;
-        m.lease(e, true)?
-            .ok_or_else(|| "historical enrollment is busy".into())
+        let interrupted = &e.enrollment["interrupted_uses"];
+        let history = &e.enrollment["terminal_history"];
+        let pending = history_obligations(
+            e.report_handoff_pending(),
+            e.cache_only,
+            e.policy_migrations.len(),
+            e.cache_attempts.len(),
+            e.main_cache_adoptions.len(),
+            e.disposed_at.is_some(),
+            !e.enrollment["pending_explicit_cleanup"].is_null(),
+            !e.enrollment["observed_explicit_removal"].is_null(),
+            !e.enrollment["age_retirement"].is_null(),
+            !e.enrollment["cache_release"].is_null(),
+            interrupted.is_null(),
+            interrupted.as_array().map(Vec::len),
+            history.is_null(),
+            history.as_array().map(Vec::len),
+        );
+        history_use(
+            e.cleanup.as_ref().map(|c| &c.stage),
+            &e.status,
+            e.enrollment["kind"] == "birth",
+            matches!(e.adopted_birth, Some(AdoptedBirth::Established)),
+            e.uses.len(),
+            pending,
+            metadata.parent() == Some(m.inputs.common.join("worktrees").as_path()),
+            metadata.file_name().is_some(),
+            metadata.components().collect::<PathBuf>().as_os_str() == metadata.as_os_str(),
+            e.attempts.len(),
+            e.cleanup.as_ref().and_then(|c| c.report_path.as_deref()),
+            e.attempts.last().map(|attempt| attempt.path.as_str()),
+            || e.terminal_handoff().map(|value| value.is_some()),
+            |exclusive| m.lease(e, exclusive),
+        )
     }
 
     // verus-boundary 7a27a0bdf5bf9c20010a53c7bd51fcf428b69727fc552cfb96448f5b90f3837f Bind existing-only metadata and enrollment leases to history_record and the guard held by hold_history. Reference only required originals without pruning.

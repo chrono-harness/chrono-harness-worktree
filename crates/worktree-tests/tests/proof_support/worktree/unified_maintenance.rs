@@ -50,6 +50,75 @@ fn pinned_history_never_infers_retirement(uses: usize, attempts: usize, attached
 }
 
 
+fn history_lists_and_each_outstanding_obligation_block_retirement(
+    n: usize, reports: bool, cache: bool, clean: bool, removed: bool, age: bool, release: bool,
+) {
+    use policy::history_obligations;
+    expect(!history_obligations(false,false,0,0,0,false,false,false,false,false,
+        true,None,false,Some(0)));
+    expect(history_obligations(false,false,0,0,0,false,false,false,false,false,
+        false,None,true,None));
+    expect(history_obligations(false,false,0,0,0,false,false,false,false,false,
+        false,Some(0),false,None));
+    expect(history_obligations(false,false,0,0,0,false,false,false,false,false,
+        false,Some(n),true,None) == (n != 0));
+    expect(history_obligations(false,false,0,0,0,false,false,false,false,false,
+        true,None,false,Some(n)) == (n != 0));
+    expect(history_obligations(reports,cache,0,0,0,false,clean,removed,age,release,
+        true,None,true,None) == (reports || cache || clean || removed || age || release));
+    expect(history_obligations(false,false,0,0,n,false,false,false,false,false,
+        true,None,true,None) == (n != 0));
+    expect(history_obligations(false,false,n,0,0,false,false,false,false,false,
+        true,None,true,None) == (n != 0));
+    expect(history_obligations(false,false,0,n,0,false,false,false,false,false,
+        true,None,true,None) == (n != 0));
+    expect(history_obligations(false,false,0,0,0,true,false,false,false,false,
+        true,None,true,None));
+}
+
+fn history_takes_exclusive_use_only_after_stage_handoff_and_tail() {
+    use policy::{CleanupStage,history_use};
+    let bound = || -> (r:Result<bool,String>) ensures r == Ok(true), { Ok(true) };
+    let active = || -> (r:Result<bool,String>) ensures r == Ok(false), { Ok(false) };
+    let invalid = || -> (r:Result<bool,String>) ensures r matches Err(e) && e@ == "handoff"@,
+        { Err("handoff".to_string()) };
+    let grant = |exclusive:bool| -> (r:Result<Option<bool>,String>)
+        ensures r == Ok(Some(exclusive)), { Ok(Some(exclusive)) };
+    let busy = |_:bool| -> (r:Result<Option<bool>,String>) ensures r == Ok(None), { Ok(None) };
+    let error = |_:bool| -> (r:Result<Option<bool>,String>)
+        ensures r matches Err(e) && e@ == "lease"@, { Err("lease".to_string()) };
+    let stage = history_use(Some(&CleanupStage::Retained),"terminal",true,true,0,true,
+        true,true,true,0,Some("other"),None,invalid,error);
+    let handoff = history_use(Some(&CleanupStage::Pending),"terminal",true,true,0,true,
+        true,true,true,0,Some("other"),None,invalid,error);
+    let pending = history_use(None,"active",true,true,0,true,
+        true,true,true,0,Some("other"),None,active,error);
+    let wrong = history_use(Some(&CleanupStage::Failed),"terminal",true,true,0,false,
+        true,true,true,1,Some("first"),Some("last"),bound,error);
+    let missing = history_use(Some(&CleanupStage::Failed),"terminal",true,true,0,false,
+        true,true,true,1,None,Some("last"),bound,error);
+    let held = history_use(None,"active",true,true,0,false,
+        true,true,true,0,None,None,active,busy);
+    let failed = history_use(None,"active",true,true,0,false,
+        true,true,true,0,None,None,active,error);
+    let terminal = history_use(Some(&CleanupStage::Failed),"terminal",true,true,0,false,
+        true,true,true,1,Some("last"),Some("last"),bound,grant);
+    let live = history_use(None,"active",true,true,0,false,
+        true,true,true,0,None,None,active,grant);
+    proof {
+        reveal_strlit("first"); reveal_strlit("last");
+        assert(stage matches Err(e) && e@ == "unresolved historical cleanup stage"@);
+        assert(handoff matches Err(e) && e@ == "handoff"@);
+        assert(pending matches Err(e) && e@ == "unknown or busy historical generation"@);
+        assert(wrong matches Err(e) && e@ == "historical cleanup record mismatch"@);
+        assert(missing matches Err(e) && e@ == "historical cleanup record mismatch"@);
+        assert(held matches Err(e) && e@ == "historical enrollment is busy"@);
+        assert(failed matches Err(e) && e@ == "lease"@);
+        assert(terminal == Ok(true));
+        assert(live == Ok(true));
+    }
+}
+
 fn maintenance_wakes_keep_the_boundaries_and_the_original_failure(length: usize, error: u64) {
     use policy::maintenance_signal::{valid_hint_length, wake_receipt};
     let allowed = valid_hint_length(length);
