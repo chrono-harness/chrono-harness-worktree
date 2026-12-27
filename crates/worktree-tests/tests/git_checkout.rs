@@ -5724,7 +5724,8 @@ fn scoped_history_inputs(
                 "link" => symlink(root.parent().unwrap().join("missing"), &path).unwrap(),
                 "terminal" | "terminal-peer" | "artifacts" | "bad-terminal" | "failed"
                 | "failed-peer" | "missing-receipt" | "changed-receipt" | "changed-intent"
-                | "conflicting-intent" => {
+                | "conflicting-intent" | "missing-base" | "empty-base" | "numeric-base"
+                | "changed-base" | "intent-schema" => {
                     let artifacts = !matches!(name, "terminal" | "terminal-peer");
                     let source =
                         json!({"path":format!("{state}/finish-1-2-{i}.json"),"sha256":head});
@@ -5747,9 +5748,22 @@ fn scoped_history_inputs(
                             "operation":"cleanup","source_root":root,"config_path":config,
                             "config_sha256":owner["config_sha256"],"source_commit":head,"registry_digest":head,
                             "report_path":report,"lock_reason":token,"destination":path,"branch_ref":branch,"base":head});
+                        // Recompute both receipts below. Matching hashes do not imply
+                        // that the pair has the fields required by the publisher.
+                        match name {
+                            "missing-base" => {
+                                original.as_object_mut().unwrap().remove("base");
+                            }
+                            "empty-base" => original["base"] = json!(""),
+                            "numeric-base" => original["base"] = json!(7),
+                            _ => (),
+                        }
                         let mut request = original.clone();
-                        if name == "conflicting-intent" {
-                            request["destination"] = json!(root);
+                        match name {
+                            "conflicting-intent" => request["destination"] = json!(root),
+                            "changed-base" => request["base"] = json!("b".repeat(64)),
+                            "intent-schema" => request["schema"] = json!("other"),
+                            _ => (),
                         }
                         let request = request.to_string();
                         original["schema"] = json!("chrono-worktree-report/v1");
@@ -6349,6 +6363,11 @@ fn historical_retirement_refuses_gaps_and_conflicts_without_stopping_other_addre
         "changed-receipt",
         "changed-intent",
         "conflicting-intent",
+        "missing-base",
+        "empty-base",
+        "numeric-base",
+        "changed-base",
+        "intent-schema",
         "wrong-birth",
         "invalid-generation",
         "unknown-member",
@@ -6439,6 +6458,26 @@ fn historical_retirement_refuses_gaps_and_conflicts_without_stopping_other_addre
             .iter()
             .find(|i| i["address"] == json!(base.join(name)));
         assert_eq!(issue.unwrap()["error"], expected, "{name}");
+    }
+    for name in [
+        "missing-base",
+        "empty-base",
+        "numeric-base",
+        "changed-base",
+        "intent-schema",
+        "conflicting-intent",
+    ] {
+        let issue = issues
+            .iter()
+            .find(|i| i["address"] == json!(base.join(name)));
+        assert_eq!(
+            issue.map(|i| &i["error"]),
+            Some(&json!(
+                "historical cleanup failure does not bind this enrollment"
+            )),
+            "{name}, archived={}",
+            archive.join(key(name)).exists()
+        );
     }
     assert_eq!(issues.len(), names.len(), "{issues:?}");
     for name in names

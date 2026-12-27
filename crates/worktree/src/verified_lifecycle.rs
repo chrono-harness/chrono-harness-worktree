@@ -1510,9 +1510,13 @@ pub fn outcome_error<T,F>(present: bool, original: F) -> (out: Option<T>)
     if present { Some(original()) } else { None }
 }
 
+pub open spec fn intent_keys() -> Seq<&'static str> {
+    seq!["operation","source_root","source_commit","config_path","config_sha256",
+        "registry_digest","base","destination","branch_ref","lock_reason","report_path"]
+}
+
 pub fn intent_fields() -> (keys: [&'static str;11])
-    ensures keys@ == seq!["operation","source_root","source_commit","config_path","config_sha256",
-        "registry_digest","base","destination","branch_ref","lock_reason","report_path"],
+    ensures keys@ == intent_keys(),
 {
     ["operation","source_root","source_commit","config_path","config_sha256",
         "registry_digest","base","destination","branch_ref","lock_reason","report_path"]
@@ -1528,6 +1532,80 @@ pub fn intent_text(text: Option<&str>) -> (field: Option<&str>)
         Some(t) if !t.is_empty() => Some(t),
         _ => None,
     }
+}
+
+/// A JSON projection can be absent or non-text on either side. An intent
+/// must carry each nonempty text field that the publisher requires.
+#[verifier::prophetic]
+pub open spec fn intent_read<'a,F:Fn(&'static str)->(Option<&'a str>,Option<&'a str>)>(
+    read:&F, i:usize, valid:bool,
+) -> bool {
+    exists|pair:(Option<&'a str>,Option<&'a str>)|
+        #[trigger] read.ensures((intent_keys()[i as int],),pair) &&
+        valid == (pair.0 is Some && pair.1 is Some && pair.0.unwrap()@.len() > 0
+            && pair.0.unwrap()@ == pair.1.unwrap()@)
+}
+
+pub fn cleanup_intent<'a,F:Fn(&'static str)->(Option<&'a str>,Option<&'a str>)>(
+    schema:Option<&str>, read:F,
+) -> (valid:bool)
+    requires forall|key:&'static str| read.requires((key,)),
+    ensures if schema matches Some(s) && s@ == "chrono-worktree-recovery-intent/v1"@ {
+        if valid { forall|i:usize| i < 11 ==> #[trigger] intent_read(&read,i,true) }
+        else { exists|i:usize| i < 11 && #[trigger] intent_read(&read,i,false)
+            && (forall|j:usize| j < i ==> #[trigger] intent_read(&read,j,true)) }
+    } else { !valid },
+{
+    if !facts::identity_text(schema,"chrono-worktree-recovery-intent/v1") { return false; }
+    let keys = intent_fields();
+    let check = |i:usize| -> (ok:bool)
+        requires i < 11,
+        ensures intent_read(&read,i,ok),
+    {
+        let pair = read(keys[i]);
+        let ok = match intent_text(pair.0) {
+            Some(value) => facts::identity_text(pair.1,value),
+            None => false,
+        };
+        assert(intent_read(&read,i,ok));
+        ok
+    };
+    let valid = all_recovery_rows(keys.len(),check);
+    proof {
+        if valid {
+            assert forall|i:usize| i < 11 implies #[trigger] intent_read(&read,i,true) by {
+                assert(check.ensures((i,),true));
+            }
+        } else {
+            let i = choose|i:usize| i < 11 && #[trigger] check.ensures((i,),false)
+                && (forall|j:usize| j < i ==> check.ensures((j,),true));
+            assert(intent_read(&read,i,false));
+            assert forall|j:usize| j < i implies #[trigger] intent_read(&read,j,true) by {
+                assert(check.ensures((j,),true));
+            }
+        }
+    }
+    valid
+}
+
+/// A report without its intent cannot establish custody. Preserve the
+/// first observation error and skip the second lookup after a refusal.
+pub fn cleanup_custody<F:FnOnce()->Result<bool,String>>(
+    report:Result<bool,String>, intent:F, missing:&str,
+) -> (out:Result<(),String>)
+    requires report == Ok(true) ==> intent.requires(()),
+    ensures match report {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(false) => out matches Err(e) && e@ == missing@,
+        Ok(true) => match out {
+            Ok(()) => intent.ensures((),Ok(true)),
+            Err(e) => intent.ensures((),Err(e)) ||
+                (intent.ensures((),Ok(false)) && e@ == missing@),
+        },
+    },
+{
+    if !report? || !intent()? { return Err(missing.to_string()); }
+    Ok(())
 }
 
 pub fn intent_creator<T,E,F>(schema: &str, operation: Option<&str>, load: F)

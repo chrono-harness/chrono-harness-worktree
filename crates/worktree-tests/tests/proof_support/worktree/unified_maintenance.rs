@@ -30,6 +30,63 @@ fn companion_only_changes_pinned_managed_exit(
     expect(!policy::owner_completed(true,joined,maintained,false));
 }
 
+fn cleanup_checks_every_published_field(
+    left:Option<&'static str>, right:Option<&'static str>,
+) {
+    let field = |key:&'static str| -> (out:(Option<&'static str>,Option<&'static str>))
+        ensures out == (left,right),
+    { (left,right) };
+    let valid = policy::cleanup_intent(Some("chrono-worktree-recovery-intent/v1"),field);
+    let wrong = policy::cleanup_intent(Some("other"),field);
+    let missing = policy::cleanup_intent(None,field);
+    assert(!wrong && !missing);
+    proof {
+        if valid { assert(policy::intent_read(&field,0,true)); }
+        else {
+            let i = choose|i:usize| i < 11 && #[trigger] policy::intent_read(&field,i,false);
+            assert(policy::intent_read(&field,i,false));
+        }
+    }
+    assert(valid == (left is Some && right is Some && left.unwrap()@.len() > 0
+        && left.unwrap()@ == right.unwrap()@));
+}
+
+fn a_single_conflicting_field_is_not_hidden(i:usize)
+    requires i < 11,
+{
+    let names = ["operation","source_root","source_commit","config_path","config_sha256",
+        "registry_digest","base","destination","branch_ref","lock_reason","report_path"];
+    let bad = names[i];
+    let field = |key:&'static str| -> (out:(Option<&'static str>,Option<&'static str>))
+        ensures out.0 == Some("expected") &&
+            out.1 == (if key@ == bad@ { Some("different") } else { Some("expected") }),
+    { (Some("expected"),Some(if key == bad { "different" } else { "expected" })) };
+    let accepted = policy::cleanup_intent(Some("chrono-worktree-recovery-intent/v1"),field);
+    proof {
+        assert(names@ =~= policy::intent_keys());
+        if accepted { assert(policy::intent_read(&field,i,true)); }
+    }
+    assert(!accepted);
+}
+
+fn report_custody_precedes_intent_custody() {
+    let stop = || -> Result<bool,String> requires false { panic!(); };
+    let lost = || -> (v:Result<bool,String>) ensures v matches Err(e) && e@ == "intent"@
+        { Err("intent".to_string()) };
+    let absent = || -> (v:Result<bool,String>) ensures v == Ok::<bool,String>(false) { Ok(false) };
+    let present = || -> (v:Result<bool,String>) ensures v == Ok::<bool,String>(true) { Ok(true) };
+    let a = policy::cleanup_custody(Err("report".to_string()),stop,"missing");
+    let b = policy::cleanup_custody(Ok(false),stop,"missing");
+    let c = policy::cleanup_custody(Ok(true),lost,"missing");
+    let d = policy::cleanup_custody(Ok(true),absent,"missing");
+    let e = policy::cleanup_custody(Ok(true),present,"missing");
+    assert(a matches Err(s) && s@ == "report"@);
+    assert(b matches Err(s) && s@ == "missing"@);
+    assert(c matches Err(s) && s@ == "intent"@);
+    assert(d matches Err(s) && s@ == "missing"@);
+    assert(e is Ok);
+}
+
 fn handoff_compares_exact_bytes_before_and_after_publication(staged:bool, retired:bool) {
     let read = || -> (v:Result<Vec<u8>,String>) ensures v matches Ok(x) && x@ == seq![10u8,32u8]
         { Ok(vec![10u8,32]) };
