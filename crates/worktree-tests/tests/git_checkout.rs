@@ -798,6 +798,18 @@ fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_rejects_a_peeled_tag_before_releasing_the_fetched_ref() {
+    check_inputs_cli_cases(&["cached-base"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_rejects_a_peeled_tag_before_publishing_a_fork_point() {
+    check_inputs_cli_cases(&["cached-fork"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
@@ -954,7 +966,8 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
                 Some("declared input changed during local preparation")
             }
-            "unit" | "collect" | "cached-unit" | "cached-collect" => {
+            "unit" | "collect" | "cached-unit" | "cached-collect" | "cached-base"
+            | "cached-fork" => {
                 request["selection"] = if case.ends_with("unit") {
                     json!({"kind":"unit","unit":"worktree"})
                 } else {
@@ -1035,7 +1048,22 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                             call["environment"] = json!({"GIT_CONFIG_PARAMETERS":guarded});
                         }
                     }
-                    Some("E_LOCAL_CONTEXT: age diagnostic")
+                    // Git can peel a tag to a commit with another full OID.
+                    // Stop at the failing query, without allowing a later
+                    // successful call to hide which identity was checked.
+                    match case {
+                        "cached-base" => {
+                            steps.truncate(steps.len() - 4);
+                            steps.last_mut().unwrap()["stdout"] = json!("c".repeat(64));
+                            Some("fetched target is not a commit")
+                        }
+                        "cached-fork" => {
+                            steps.pop();
+                            steps.last_mut().unwrap()["stdout"] = json!("d".repeat(64));
+                            Some("origin fork point is not a commit")
+                        }
+                        _ => Some("E_LOCAL_CONTEXT: age diagnostic"),
+                    }
                 } else {
                     Some("initial inventory requires a bare check")
                 }
