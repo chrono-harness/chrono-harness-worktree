@@ -872,6 +872,18 @@ fn check_inputs_rejects_a_peeled_tag_before_publishing_a_fork_point() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_stops_at_the_first_unbound_committed_blob() {
+    check_inputs_cli_cases(&[
+        "policy-bytes",
+        "policy-read",
+        "profile-bytes",
+        "profile-read",
+        "initial-read",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
@@ -1026,6 +1038,34 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         let mut previous = Value::Null;
         let mut expected = Value::Null;
         let error = match case {
+            "policy-bytes" | "policy-read" | "profile-bytes" | "profile-read" | "initial-read" => {
+                request["initial_profile"] = json!({"path":initial,"sha256":hash(b"[]")});
+                steps.insert(5, show(initial, "[]"));
+                let index = match case {
+                    "policy-bytes" | "policy-read" => 3,
+                    "initial-read" => 5,
+                    _ => 4,
+                };
+                steps.truncate(index + 1);
+                // The later initial read must not mask the first error.
+                if case.ends_with("-read") {
+                    steps[index]["exit"] = json!(19);
+                    steps[index]["stderr"] = json!("blob unavailable");
+                    Some("Git show exited 19: blob unavailable")
+                } else {
+                    // Equal length must not be enough for either comparison.
+                    let changed = if index == 3 {
+                        settings.to_string().replace("origin", "mirror")
+                    } else {
+                        "[]".to_owned()
+                    };
+                    let prior = steps[index]["stdout"].as_str().unwrap();
+                    assert_eq!(prior.len(), changed.len());
+                    assert_ne!(prior, changed);
+                    steps[index]["stdout"] = json!(changed);
+                    Some("local input policy/profile differs from committed HEAD")
+                }
+            }
             "drift" => {
                 steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
                 Some("declared input changed during local preparation")

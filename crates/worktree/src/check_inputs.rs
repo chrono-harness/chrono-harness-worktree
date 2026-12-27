@@ -256,11 +256,58 @@ fn publish_output<E,R,W,C>(exists: bool, replace: bool, same: R, persist: W, col
     persist(replace)
 }
 
-fn committed_inputs<E,P>(policy: bool, profile: P) -> (out: Result<bool,E>)
-    where P: FnOnce() -> Result<bool,E>,
-    requires policy ==> profile.requires(()),
-    ensures if policy { profile.ensures((),out) } else { out == Ok::<bool,E>(false) },
-{ Ok(policy && profile()?) }
+/// The caller reads the policy at the captured HEAD. Only after its exact
+/// bytes match may we read the ordinary and optional initial profile there.
+#[verifier::prophetic]
+pub(crate) open spec fn profile_result<'a,S,F:Fn(S,&'a str,&'a str)->Result<(S,String),String>>(
+    read:&F, state:S, head:&'a str, expected:(&'a str,&'a str), mismatch:&str, out:Result<S,String>,
+) -> bool {
+    (out matches Err(e) && read.ensures((state,head,expected.0),Err(e))) ||
+    exists|s:S,hash:String| #[trigger] read.ensures((state,head,expected.0),Ok((s,hash)))
+        && if hash@ == expected.1@ { out == Ok(s) }
+           else { out matches Err(e) && e@ == mismatch@ }
+}
+
+fn committed_profile<'a,S,F:Fn(S,&'a str,&'a str)->Result<(S,String),String>>(
+    read:&F, state:S, head:&'a str, expected:(&'a str,&'a str), mismatch:&str,
+) -> (out:Result<S,String>)
+    requires read.requires((state,head,expected.0)),
+    ensures profile_result(read,state,head,expected,mismatch,out),
+{
+    let result = read(state,head,expected.0);
+    assert(read.ensures((state,head,expected.0),result));
+    let (next,hash) = result?;
+    if !facts::identity_text(Some(hash.as_str()),expected.1) {
+        return Err(mismatch.to_string());
+    }
+    Ok(next)
+}
+
+pub(crate) fn committed_inputs<'a,S,F:Fn(S,&'a str,&'a str)->Result<(S,String),String>>(
+    state:S, head:&'a str, policy:&[u8], committed:&[u8],
+    profile:(&'a str,&'a str), initial:Option<(&'a str,&'a str)>, read:F,
+) -> (out:Result<S,String>)
+    requires policy@ == committed@ ==> read.requires((state,head,profile.0)),
+        forall|s:S| initial is Some ==> #[trigger] read.requires((s,head,initial.unwrap().0)),
+    ensures if policy@ != committed@ {
+        out matches Err(e) && e@ == "local input policy/profile differs from committed HEAD"@
+    } else {
+        (out is Err && profile_result(&read,state,head,profile,
+            "local input policy/profile differs from committed HEAD",out)) ||
+        exists|s:S| #[trigger] profile_result(&read,state,head,profile,
+            "local input policy/profile differs from committed HEAD",Ok(s))
+            && match initial {
+                None => out == Ok(s),
+                Some(p) => profile_result(&read,s,head,p,"local initial profile differs from committed HEAD",out),
+            }
+    },
+{
+    let mismatch = "local input policy/profile differs from committed HEAD";
+    if !facts::equal_bytes(policy,committed) { return Err(mismatch.to_string()); }
+    let next = committed_profile(&read,state,head,profile,mismatch)?;
+    let Some(first) = initial else { return Ok(next); };
+    committed_profile(&read,next,head,first,"local initial profile differs from committed HEAD")
+}
 
 fn physical_root(parents: usize) -> (initial: bool)
     ensures initial == (parents == 0),
@@ -880,7 +927,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 45e8928f515e0bf21babb7821731ede460db12710a4ae1c1bc0adef9c3ed76f8 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 1334ba60e0f0cfe80bc9fd11b280a9f28e1ea966ebe6ab3049f19d87f2333a0e Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -917,20 +964,21 @@ fn produce(
             if top != *root {
                 return Err("short check cwd must be the actual host root".into());
             }
-            if !committed_inputs(r.blob(root, &candidate, path)? == bytes, || {
-                r.blob(root, &candidate, &req.profile)
-                    .map(|bytes| sha256(&bytes) == req.profile_sha256)
-            })? {
-                return Err("local input policy/profile differs from committed HEAD".into());
-            }
-            if let Some(p) = &req.initial_profile {
-                if !facts::identity_text(
-                    Some(&sha256(&r.blob(root, &candidate, &p.path)?)),
-                    &p.sha256,
-                ) {
-                    return Err("local initial profile differs from committed HEAD".into());
-                }
-            }
+            let committed = r.blob(root, &candidate, path)?;
+            let r = committed_inputs(
+                r,
+                &candidate,
+                bytes,
+                &committed,
+                (&req.profile, &req.profile_sha256),
+                req.initial_profile
+                    .as_ref()
+                    .map(|p| (p.path.as_str(), p.sha256.as_str())),
+                |runner, head, path| {
+                    let bytes = runner.blob(root, head, path)?;
+                    Ok((runner, sha256(&bytes)))
+                },
+            )?;
             let (registrations, digest) =
                 start::registrations(r, root, &candidate, &req.host_config)?;
             start::registered_policy(&registrations, path, &r.config.report_directory)?;
