@@ -2054,6 +2054,38 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
         save(&host);
         reject(&outside, "plan must be under");
         if full {
+            // Use an invalid plan to stop before any external command even if
+            // configuration admission accidentally lets a bad binding through.
+            let origin = ".chrono-harness/state/origin.json";
+            for (changes, expected) in [
+                (
+                    json!({"context_path":"elsewhere/context.json"}),
+                    "check artifact must be in .chrono-harness/state/",
+                ),
+                (
+                    json!({"inputs_program":"","origin_path":"elsewhere/origin.json"}),
+                    "full input capture requires a nonempty program",
+                ),
+                (
+                    json!({"context_path":origin}),
+                    "invalid local check origin/context/role binding",
+                ),
+                (
+                    json!({"origin_path":"../origin.json","context_path":"../context.json"}),
+                    "invalid relative path: \"../origin.json\"",
+                ),
+            ] {
+                let mut invalid = host.clone();
+                for (field, value) in changes.as_object().unwrap() {
+                    invalid["check_inputs"][field] = value.clone();
+                }
+                save(&invalid);
+                let out = chrono_worktree::run(&outside);
+                assert_eq!(out.exit_code, 2);
+                assert_eq!(out.stderr, format!("E_WORKTREE: {expected}\n"));
+                assert!(!root.join("destination").exists());
+                assert!(!root.join(".chrono-harness/state/worktrees").exists());
+            }
             for (field, value, diagnostic) in [
                 ("inputs_program", json!(""), "nonempty program"),
                 ("inputs_program", json!("a\0b"), "nonempty program"),
