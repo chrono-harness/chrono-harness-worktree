@@ -1,4 +1,8 @@
 //! Gather the two originals used by an ordinary full local check.
+#[cfg(verus_keep_ghost)]
+use super::prepared::Scope;
+#[cfg(not(verus_keep_ghost))]
+use crate::prepared::Scope;
 use vstd::prelude::*;
 
 verus! {
@@ -329,6 +333,22 @@ pub fn input_capture_scope<'a>(scoped: bool, unit: Option<&'a str>) -> (args: Op
     if !scoped { None } else { match unit {
         Some(name) => Some(("--unit", name)), None => Some(("--scope", "collection")),
     } }
+}
+
+/// The manifest stays in the report. Both captures receive the collection flag.
+pub(crate) fn capture_selector(scope:Option<&Scope>) -> (out:Option<(&str,&str)>)
+    ensures match scope {
+        None => out.is_none(),
+        Some(Scope::Unit { unit }) => out matches Some((flag,value))
+            && flag@ == "--unit"@ && value@ == unit@,
+        Some(Scope::Collect { .. }) => out == Some(("--scope", "collection")),
+    },
+{
+    let name = match scope {
+        Some(Scope::Unit { unit }) => Some(unit.as_str()),
+        _ => None,
+    };
+    input_capture_scope(scope.is_some(), name)
 }
 
 /// The checkout under observation need not be the producer of current Git facts.
@@ -731,7 +751,7 @@ mod native {
         }
     }
 
-    // verus-boundary df942ff80d2862ad4dd40499eb393f7f5201b1f47ecebea34ad95f73f3f278c7 Replay environment_steps and apply_name over native JSON, environment and map operations. Bind capture_arguments, registered_address, reuse_candidate and verified_prior to both endpoints. Use endpoint_keys before pair publication and dispose_capture for independent cleanup.
+    // verus-boundary e5de314b06e0e59f917f7d22f1221f87c9d04fa22babb7e3091dbec4fc51564e Replay environment_steps and apply_name over native JSON, environment and map operations. Bind capture_selector, capture_arguments, registered_address, reuse_candidate and verified_prior to both endpoints. Use endpoint_keys before pair publication and dispose_capture for independent cleanup.
     pub fn capture(
         r: &mut Runner,
         root: &Path,
@@ -813,13 +833,7 @@ mod native {
         // It checks out data only. Every command executed during capture comes from the candidate installation.
         let root_arg = root.to_str().ok_or("non-UTF-8 input root")?;
         let result = (|| {
-            let selector = super::input_capture_scope(
-                scope.is_some(),
-                scope.and_then(|scope| match scope {
-                    Scope::Unit { unit } => Some(unit.as_str()),
-                    Scope::Collect { .. } => None,
-                }),
-            );
+            let selector = super::capture_selector(scope);
             let args = |historical| {
                 super::capture_arguments(historical, root_arg, profile, base, candidate, selector)
             };

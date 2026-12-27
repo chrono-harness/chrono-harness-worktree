@@ -1001,6 +1001,32 @@ fn restore_only_a_complete_successful_local_acquisition() {
         || eligible(true, true, Some("pass"), true, true, false) { panic!(); }
 }
 
+#[cfg(verus_keep_ghost)]
+fn local_selection_keeps_unit_names_and_uses_the_registered_manifest(
+    name:String, path:String, policy:Option<&input_policy::check_inputs::InputPolicy<()>>,
+) {
+    use input_policy::check_inputs::{InputPolicy,requested_scope};
+    use input_policy::prepared::{Selection,Scope};
+    use input_policy::local_pair::capture_selector;
+    let full = requested_scope(&Selection::All,policy).unwrap();
+    assert(full.is_none());
+    let bare = capture_selector(full.as_ref());
+    assert(bare.is_none());
+    let selected = Selection::Unit { unit: name };
+    let one = requested_scope(&selected,policy).unwrap();
+    let args = capture_selector(one.as_ref());
+    assert(args matches Some((flag,value)) && flag@ == "--unit"@ && value@ == name@);
+    let missing = requested_scope::<()>(&Selection::Collect,None);
+    assert(missing matches Err(e) && e@ == "local collection manifest binding missing"@);
+    let inputs:InputPolicy<()> = InputPolicy::Scoped {
+        collection_manifest: path, optional_input_file: None,
+    };
+    let collection = requested_scope(&Selection::Collect,Some(&inputs)).unwrap();
+    assert(collection matches Some(Scope::Collect { manifest }) && manifest@ == path@);
+    let flags = capture_selector(collection.as_ref());
+    assert(flags == Some(("--scope","collection")));
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn requested_capture_preserves_unit_and_collection_scopes() {
     let full = input_policy::input_capture_scope(false, None);

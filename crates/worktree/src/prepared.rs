@@ -46,21 +46,22 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const RESPONSE: &str = "chrono-check-inputs/v1";
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case"))]
 pub(crate) enum Selection {
     All,
     Unit { unit: String },
     Collect,
 }
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case"))]
 pub enum Scope {
     Unit { unit: String },
     Collect { manifest: String },
 }
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

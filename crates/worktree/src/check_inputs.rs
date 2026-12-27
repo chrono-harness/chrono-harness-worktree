@@ -1,5 +1,7 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
+use super::prepared::{Scope, Selection};
+#[cfg(verus_keep_ghost)]
 use super::{all_recovery_rows, facts, reuse_cached_observation, start_verification as start};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_lifecycle::{all_recovery_rows, reuse_cached_observation};
@@ -545,6 +547,33 @@ impl<R> InputPolicy<R> {
     }
 }
 
+/// A unit carries the request's name. Only collection needs the registered manifest.
+pub(crate) fn requested_scope<R>(selection:&Selection, policy:Option<&InputPolicy<R>>)
+    -> (out:Result<Option<Scope>,&'static str>)
+    ensures match selection {
+        Selection::All => out == Ok::<_,&str>(None),
+        Selection::Unit { unit } => out matches Ok(Some(Scope::Unit { unit: name }))
+            && name@ == unit@,
+        Selection::Collect => match policy {
+            None => out matches Err(e) && e@ == "local collection manifest binding missing"@,
+            Some(p) => out matches Ok(Some(Scope::Collect { manifest }))
+                && manifest@ == match p {
+                    InputPolicy::Full(full) => full.collection_manifest@,
+                    InputPolicy::Scoped { collection_manifest, .. } => collection_manifest@,
+                },
+        },
+    },
+{
+    match selection {
+        Selection::All => Ok(None),
+        Selection::Unit { unit } => Ok(Some(Scope::Unit { unit: unit.clone() })),
+        Selection::Collect => {
+            let Some(p) = policy else { return Err("local collection manifest binding missing"); };
+            Ok(Some(Scope::Collect { manifest: p.collection_manifest().to_string() }))
+        },
+    }
+}
+
 fn identity(value: &(String, u64)) -> (out: (&str, u64))
     ensures out.0@ == value.0@ && out.1 == value.1,
 { (value.0.as_str(), value.1) }
@@ -755,7 +784,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 624da4d8ef24b8bd8b47448d0eea059662ef26d243ffb721a734a6c270fd4fb1 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 45e8928f515e0bf21babb7821731ede460db12710a4ae1c1bc0adef9c3ed76f8 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the decoded selection and policy to requested_scope for capture and report serialization. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -902,19 +931,7 @@ fn produce(
                 &fs::read(no_symlink_parents(root, &req.profile)?).map_err(|e| e.to_string())?,
             )?;
             let scoped = scoped_check_profile(profile["schema"].as_str());
-            let scope = match &req.selection {
-                Selection::All => None,
-                Selection::Unit { unit } => Some(Scope::Unit { unit: unit.clone() }),
-                Selection::Collect => Some(Scope::Collect {
-                    manifest: r
-                        .config
-                        .check_inputs
-                        .as_ref()
-                        .ok_or("local collection manifest binding missing")?
-                        .collection_manifest()
-                        .to_owned(),
-                }),
-            };
+            let scope = requested_scope(&req.selection, r.config.check_inputs.as_ref())?;
             let context = if scoped {
                 None
             } else {
