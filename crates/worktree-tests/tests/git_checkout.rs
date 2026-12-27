@@ -3514,6 +3514,9 @@ fn expiry_rejects_unbound_reports_and_changed_inventory_receipts() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn paged_activation_rechecks_prepared_bytes_after_archiving() {
+    if run_lease_test_in_child("paged_activation_rechecks_prepared_bytes_after_archiving") {
+        return;
+    }
     use chrono_worktree::TemporaryHost;
     use serde_json::{Value, json};
     use std::fs;
@@ -5008,6 +5011,32 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
             if code == 0 { 0 } else { 2 },
             "{}",
             report["error"]
+        );
+        // The pending reference belongs to this checkout, including when the
+        // command fails or has no artifact producer. Read it before recovery.
+        let key = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let ledger: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                root.join(".chrono-harness/state/cleanup/enrollments")
+                    .join(key)
+                    .join("ledger.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let row = ledger["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["path"], serde_json::json!(root));
+        assert_eq!(row["uses"], serde_json::json!([]));
+        let usage = &report["managed_use_receipt"];
+        let completed = &row["enrollment"]["completed_uses"];
+        assert_eq!(completed.as_array().and_then(|v| v.last()), Some(usage));
+        let original = read_scoped_receipt(&root, usage);
+        assert_eq!(original["operation"], operation);
+        assert_eq!(original["report_path"], report["report_path"]);
+        assert_eq!(original["process"], report["managed_process"]);
+        assert_eq!(
+            original["managed_process_original"],
+            report["managed_process_original"]
         );
         let artifact = &report["artifact_directory"];
         let Some(owner) = owner else {
@@ -7537,6 +7566,11 @@ fn linked_slots_are_separate_from_primary_requests_and_checked_before_dispatch()
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn linked_selection_requires_a_handed_off_generation_and_a_stable_exclusive_lease() {
+    if run_lease_test_in_child(
+        "linked_selection_requires_a_handed_off_generation_and_a_stable_exclusive_lease",
+    ) {
+        return;
+    }
     use policy::{explicit_generation, linked_observation, linked_slot_lease};
     let settled = explicit_generation(true, false, true, false, 0, false);
     for (requested, state, generation, handed_off) in [

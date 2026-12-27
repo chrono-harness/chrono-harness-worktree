@@ -1808,6 +1808,70 @@ pub(crate) fn binds_completed_use(attachment: bool, enrollment_receipt: bool, to
     attachment && enrollment_receipt && token
 }
 
+/// A completion may only change the entry that still holds this exact use.
+pub(crate) fn authorize_completion(
+    attachment: bool, enrollment_receipt: bool, uses: &[String], token: &str,
+) -> (result: Result<(), &'static str>)
+    ensures if attachment && enrollment_receipt &&
+        (exists|i:int| 0 <= i < uses.len() && #[trigger] uses@[i]@ == token@) {
+        result == Ok::<(),&str>(())
+    } else { result == Err::<(),&str>("managed use identity disappeared") },
+{
+    let mut i = 0;
+    while i < uses.len() && uses[i].as_str() != token
+        invariant
+            i <= uses.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] uses@[j]@ != token@,
+        decreases uses.len() - i,
+    {
+        i += 1;
+    }
+    if !binds_completed_use(attachment, enrollment_receipt, i < uses.len()) {
+        return Err("managed use identity disappeared");
+    }
+    assert(uses@[i as int]@ == token@);
+    Ok(())
+}
+
+/// Preserve the history and all other uses in order, without cloning their strings.
+pub(crate) fn attach_completion<T>(
+    history: &mut Vec<T>, receipt: T, uses: &mut Vec<String>, token: &str,
+)
+    ensures
+        final(history)@ == old(history)@.push(receipt),
+        final(uses)@ == old(uses)@.filter(|s:String| s@ != token@),
+{
+    history.push(receipt);
+    let ghost original = uses@;
+    let mut read = 0;
+    let mut write = 0;
+    while read < uses.len()
+        invariant
+            original == old(uses)@, uses.len() == original.len(),
+            write <= read <= uses.len(),
+            uses@.take(write as int) == original.take(read as int).filter(|s:String| s@ != token@),
+            forall|j:int| read <= j < uses.len() ==> #[trigger] uses@[j] == original[j],
+        decreases uses.len() - read,
+    {
+        let ghost before = uses@;
+        assert(uses@[read as int] == original[read as int]);
+        proof {
+            let prefix = original.take(read as int);
+            assert(original.take(read+1) =~= prefix.push(original[read as int]));
+            prefix.lemma_filter_push(original[read as int], |s:String| s@ != token@);
+        }
+        if uses[read].as_str() != token {
+            if read != write { uses.as_mut_slice().swap(write, read); }
+            assert(uses@.take(write+1) =~= before.take(write as int).push(original[read as int]));
+            write += 1;
+        }
+        read += 1;
+    }
+    assert(original.take(read as int) =~= original);
+    uses.truncate(write);
+    assert(uses@ =~= original.filter(|s:String| s@ != token@));
+}
+
 /// A reusable main-cache receipt identifies the first publisher only.
 /// Unknown publishers retain the original entry-wide protection.
 fn report_obligations<F:FnOnce(&str)->(bool,bool)>(
@@ -8312,7 +8376,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 32a358f6e775477256055912164818e7f86365d579a8dec63fd4bd808f06d4bd Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Supply complete_managed_use with the process result and native finish reporting. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary 857e641de0bfacf4888604cedbc85c34b686c9e516a28b1837eaba7c41ff4aef Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Supply complete_managed_use with the process result and native finish reporting. Bind result_fields to the original JSON, supply ledger identities and uses to authorize_completion and attach_completion, and persist before maintenance through record_recovery. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8787,33 +8851,46 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     )?;
                     manager.restore_absent_policy(r)?;
                     let receipt=manager.originals().immutable(&format!("use-{token}.json"),&value!({"schema":"chrono-worktree-managed-use-result/v1","path":target,"operation":use_operation,"report_path":report["report_path"],"process":report["managed_process"],"managed_process_original":report["managed_process_original"]}))?;
-                    report["managed_use_receipt"] = value!(receipt);
+                    let (history, binding) = crate::verified_lifecycle::result_fields(0);
+                    report[binding] = value!(receipt);
                     crate::recovery::bind_report_inputs(&coordinator, report)?;
                     let i = manager
                         .ledger
                         .current_entry(target)
                         .ok_or("managed enrollment disappeared")?;
                     let current = &manager.ledger.entries[i];
-                    if !binds_completed_use(
+                    authorize_completion(
                         current.attachment == e.attachment,
                         current.enrollment["receipt"] == e.enrollment["receipt"],
-                        current.uses.iter().any(|s| s == token),
-                    ) {
-                        return Err("managed use identity disappeared".into());
-                    }
-                    manager.ledger.entries[i]
-                        .enrollment
-                        .as_object_mut()
-                        .ok_or("enrollment object")?
-                        .entry("completed_uses")
-                        .or_insert(value!([]))
-                        .as_array_mut()
-                        .ok_or("completed use history")?
-                        .push(value!(receipt));
-                    manager.ledger.entries[i].uses.retain(|s| s != token);
-                    manager.save()?;
-                    report["maintenance_request"] =
-                        service::handoff(&manager.inputs, "use-completed");
+                        &current.uses,
+                        token,
+                    )?;
+                    crate::verified_lifecycle::record_recovery(
+                        &mut manager,
+                        value!(receipt),
+                        |manager, receipt| {
+                            let entry = &mut manager.ledger.entries[i];
+                            let pending = entry
+                                .enrollment
+                                .as_object_mut()
+                                .ok_or("enrollment object")?
+                                .entry(history)
+                                .or_insert(value!([]))
+                                .as_array_mut()
+                                .ok_or("completed use history")?;
+                            attach_completion(pending, receipt, &mut entry.uses, token);
+                            Ok::<_, String>(manager)
+                        },
+                        |manager| {
+                            manager.save()?;
+                            Ok(manager)
+                        },
+                        |manager| {
+                            report["maintenance_request"] =
+                                service::handoff(&manager.inputs, "use-completed");
+                            Ok(manager)
+                        },
+                    )?;
                     match outcome {
                         ManagedUseOutcome::Succeeded => Ok(()),
                         ManagedUseOutcome::CommandFailed => {
