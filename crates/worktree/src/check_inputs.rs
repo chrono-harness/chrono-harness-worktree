@@ -1,6 +1,8 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
-use super::facts;
+use super::{all_recovery_rows, facts};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_lifecycle::all_recovery_rows;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -97,13 +99,45 @@ fn input_roles(roles: &[(&str,&str)]) -> (valid: bool)
     i != 0
 }
 
-fn same_resumption(operation: Option<&str>, status: Option<&str>, receipt: bool,
-    destination: bool, source: bool, context: bool) -> (same: bool)
-    ensures same == (facts::names(operation,"resume-start"@) && facts::names(status,"created"@)
-        && receipt && destination && source && context),
+pub(crate) fn resumption_fields() -> (keys:[&'static str;7])
+    ensures keys@ == seq!["base","base_tree","branch_ref","branch_started_at",
+        "context","creation_kind","destination"],
+{
+    ["base","base_tree","branch_ref","branch_started_at","context","creation_kind","destination"]
+}
+
+pub(crate) fn same_resumption<F:Fn(usize)->bool>(
+    operation:Option<&str>, status:Option<&str>, receipt:bool, source:bool, matches:F,
+) -> (same:bool)
+    requires forall|i:usize| i < 7 ==> matches.requires((i,)),
+    ensures if facts::names(operation,"resume-start"@) && facts::names(status,"created"@)
+        && receipt && source {
+        if same { forall|i:usize| i < 7 ==> matches.ensures((i,),true) }
+        else { exists|i:usize| i < 7 && matches.ensures((i,),false)
+            && forall|j:usize| j < i ==> matches.ensures((j,),true) }
+    } else { !same },
 {
     facts::identity_text(operation,"resume-start") && facts::identity_text(status,"created")
-        && receipt && destination && source && context
+        && receipt && source && all_recovery_rows(resumption_fields().len(),matches)
+}
+
+/// Only an absent association selects the new report. A conflict cannot fall back.
+pub(crate) fn publish_resumption<T,P:FnOnce(T)->Result<(),String>>(
+    current:T, first:Option<(T,bool)>, publish:P,
+) -> (out:Result<(),String>)
+    requires forall|doc:T| publish.requires((doc,)),
+    ensures match first {
+        None => publish.ensures((current,),out),
+        Some((birth,true)) => publish.ensures((birth,),out),
+        Some((_,false)) => out matches Err(e) && e@ == "existing origin belongs to a different start"@,
+    },
+{
+    let selected = match first {
+        None => current,
+        Some((birth,true)) => birth,
+        Some((_,false)) => return Err("existing origin belongs to a different start".to_string()),
+    };
+    publish(selected)
 }
 
 fn publish_association<E,W,A>(matches: bool, mismatch: E, write: W, associate: A)
@@ -549,7 +583,7 @@ pub fn observe_input_directory(root: &Path, path: &str) -> Result<Option<(String
 
 /// Replaying a completed recovery reuses the first finalized producer report.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 17c93a394178fc388393579fdbdaee5260ef0b41fcc85aa792db827770cea11d Pass native NotFound to optional_read and decoded receipt, roots and context equality to same_resumption before replaying the original report.
+// verus-boundary 0e5f42c3128bc7be756f3aa75eb14d8af8df4dd3c294ab58a66b32018c5d0d55 Bind filesystem reads and JSON comparisons for resumption_fields to same_resumption, then pass the selected report to publish_origin through publish_resumption.
 pub fn publish_resumed_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
     let root = Path::new(
         report["destination"]
@@ -557,30 +591,33 @@ pub fn publish_resumed_origin(source: &Path, report: &Value, p: &FullPolicy) -> 
             .ok_or("origin destination missing")?,
     );
     let current = no_symlink_parents(root, &p.origin_path)?;
-    let Some(bytes) =
+    let bytes =
         optional_read(fs::read(current).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)))
-            .map_err(|e| e.to_string())?
-    else {
-        return publish_origin(source, report, p);
-    };
-    let origin: Value = decode(&bytes)?;
-    let path = origin["birth_report"]
-        .as_str()
-        .ok_or("missing existing origin producer")?;
-    artifact_path(path)?;
-    let birth: Value =
-        decode(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)?;
-    if !same_resumption(
-        birth["operation"].as_str(),
-        birth["status"].as_str(),
-        birth["prior_report"]["receipt"] == report["prior_report"]["receipt"],
-        birth["destination"] == report["destination"],
-        birth["source_root"] == report["source_root"],
-        birth["context"] == report["context"],
-    ) {
-        return Err("existing origin belongs to a different start".into());
-    }
-    publish_origin(source, &birth, p)
+            .map_err(|e| e.to_string())?;
+    let birth = bytes
+        .map(|bytes| {
+            let origin: Value = decode(&bytes)?;
+            let path = origin["birth_report"]
+                .as_str()
+                .ok_or("missing existing origin producer")?;
+            artifact_path(path)?;
+            decode::<Value>(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)
+        })
+        .transpose()?;
+    let first = birth.as_ref().map(|doc| {
+        let fields = resumption_fields();
+        let same = same_resumption(
+            doc["operation"].as_str(),
+            doc["status"].as_str(),
+            doc["prior_report"]["receipt"] == report["prior_report"]["receipt"],
+            doc["source_root"] == report["source_root"],
+            |i| doc[fields[i]] == report[fields[i]],
+        );
+        (doc, same)
+    });
+    publish_resumption(report, first, |selected| {
+        publish_origin(source, selected, p)
+    })
 }
 
 /// Publish the final original producer report in the destination, then its exact association.

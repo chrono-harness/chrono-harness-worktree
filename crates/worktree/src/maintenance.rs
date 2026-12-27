@@ -755,7 +755,7 @@ pub(crate) fn explicit_plan(root: &Path, report: &Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5798cd0de619afb2d787310bc1cae449e8734b82e412590bbb51dd79150e55c6 Use maintenance_option, receipt_digest, maintenance_status, stable_inputs and resume_publication for native plan dispatch, policy reads and report effects.
+// verus-boundary 28fa7886f3a9cfab221848639bd4fddee564972d38c5b852c631798dbf7ab903 Use maintenance_option, receipt_digest, maintenance_status, stable_inputs, resumption_fields and resume_publication for native plan dispatch, policy reads and report effects.
 pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if args.len() != 7 {
         return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
@@ -1053,15 +1053,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                         report,
                     )?;
                     identity(r, &root, &path, &branch, &head, None)?;
-                    let fields = [
-                        "base",
-                        "base_tree",
-                        "branch_ref",
-                        "branch_started_at",
-                        "context",
-                        "creation_kind",
-                        "destination",
-                    ];
+                    let fields = crate::check_inputs::resumption_fields();
                     crate::automatic::inventory::inventory_pass(
                         &mut *report,
                         fields.len(),
