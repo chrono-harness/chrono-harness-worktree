@@ -799,6 +799,29 @@ fn cached_check_inputs_keeps_git_overrides_out_of_the_workflow_age_check() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cached_check_inputs_requires_schema_two_before_checking_age() {
+    check_inputs_cli_cases(&["cached-schema"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cached_check_inputs_replaces_a_fresh_observation_for_a_different_endpoint() {
+    check_inputs_cli_cases(&["cached-changed-unit"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cached_check_inputs_reuses_only_two_fresh_observations_and_keeps_age_errors() {
+    check_inputs_cli_cases(&[
+        "cached-match",
+        "cached-stale-unit",
+        "cached-late",
+        "cached-error",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn check_inputs_rejects_a_peeled_tag_before_releasing_the_fetched_ref() {
     check_inputs_cli_cases(&["cached-base"]);
 }
@@ -961,13 +984,25 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         fs::write(root.join(optional), "old").unwrap();
         let mut request = request.clone();
         let mut steps = plan.clone();
+        let mut previous = Value::Null;
+        let mut expected = Value::Null;
         let error = match case {
             "drift" => {
                 steps[resolve]["write"] = json!({"path":root.join(optional),"bytes":"new"});
                 Some("declared input changed during local preparation")
             }
-            "unit" | "collect" | "cached-unit" | "cached-collect" | "cached-base"
-            | "cached-fork" => {
+            "unit"
+            | "collect"
+            | "cached-unit"
+            | "cached-collect"
+            | "cached-base"
+            | "cached-fork"
+            | "cached-schema"
+            | "cached-changed-unit"
+            | "cached-match"
+            | "cached-stale-unit"
+            | "cached-late"
+            | "cached-error" => {
                 request["selection"] = if case.ends_with("unit") {
                     json!({"kind":"unit","unit":"worktree"})
                 } else {
@@ -1001,9 +1036,20 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         "run_kind":"delivery","birth_report":".chrono-harness/state/birth",
                         "birth_sha256":hash(birth.to_string().as_bytes())});
                     fs::write(state.join("origin"), origin.to_string()).unwrap();
-                    let cached =
-                        json!({"schema_version":2,"observed_at":"end","branch_started_at":"start"});
-                    fs::write(state.join("context"), cached.to_string()).unwrap();
+                    expected = json!({"schema_version":2,"base":base,"candidate":head,
+                        "dev_tip":base,"branch_ref":"dev","fork_point":base,"branch_started_at":"start",
+                        "observed_at":"end","operation":"validate.delta","run_kind":"delivery",
+                        "integration_evidence":null});
+                    previous = expected.clone();
+                    match case {
+                        "cached-schema" => previous["schema_version"] = json!(3),
+                        "cached-changed-unit" => previous["candidate"] = json!("e".repeat(64)),
+                        "cached-unit" | "cached-collect" => {
+                            previous = json!({"schema_version":2,"observed_at":"end","branch_started_at":"start"});
+                        }
+                        _ => {}
+                    }
+                    fs::write(state.join("context"), previous.to_string()).unwrap();
                     steps[resolve - 1]["stdout"] =
                         json!(format!("tree {head}\nparent {base}\n\nchild\n"));
                     let fetched = "refs/chrono-harness/check/$REPORT";
@@ -1062,6 +1108,44 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                             steps.last_mut().unwrap()["stdout"] = json!("d".repeat(64));
                             Some("origin fork point is not a commit")
                         }
+                        "cached-schema" => {
+                            steps.pop();
+                            Some("E_LOCAL_CONTEXT: cached context must be a schema2 object")
+                        }
+                        "cached-changed-unit"
+                        | "cached-match"
+                        | "cached-stale-unit"
+                        | "cached-late"
+                        | "cached-error" => {
+                            let mut age = steps.pop().unwrap();
+                            age["exit"] = json!(0);
+                            age["stderr"] = json!("");
+                            let mut current = age.clone();
+                            if case == "cached-stale-unit" {
+                                age["exit"] = json!(1);
+                                age["stderr"] = json!("E_BRANCH_STALE: old\n");
+                            }
+                            steps.push(age);
+                            if case != "cached-changed-unit" {
+                                let mut input = input;
+                                input["context"]["observed_at"] = json!("$NOW");
+                                current["call"]["stdin"] = json!(input.to_string());
+                                if case == "cached-late" {
+                                    current["exit"] = json!(1);
+                                    current["stderr"] = json!("E_BRANCH_STALE: new\n");
+                                } else if case == "cached-error" {
+                                    current["exit"] = json!(2);
+                                    current["stderr"] = json!("current age failed\n");
+                                }
+                                steps.push(current);
+                            }
+                            if case == "cached-error" {
+                                Some("current age failed")
+                            } else {
+                                steps.extend_from_slice(&plan[resolve..]);
+                                None
+                            }
+                        }
                         _ => Some("E_LOCAL_CONTEXT: age diagnostic"),
                     }
                 } else {
@@ -1105,10 +1189,16 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             Some(if error.is_some() { 2 } else { 0 }),
             "{case}: {err}\n{calls}"
         );
+        let mut now = None;
         let calls = if case.starts_with("cached-") {
-            let failed: Value =
-                serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
-            let token = failed["lock_reason"].as_str().unwrap();
+            let report: Value = if error.is_some() {
+                serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap()
+            } else {
+                let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let path = result["evidence"]["report_path"].as_str().unwrap();
+                serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap()
+            };
+            let token = report["lock_reason"].as_str().unwrap();
             assert!(token.starts_with("check-inputs-"));
             calls.replace(token, "$REPORT")
         } else {
@@ -1118,6 +1208,16 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        for (expected, actual) in steps.iter_mut().zip(&seen) {
+            let stdin = expected["call"]["stdin"].as_str().unwrap();
+            if stdin.contains("$NOW") {
+                let input: Value = serde_json::from_str(actual["stdin"].as_str().unwrap()).unwrap();
+                let observed = input["context"]["observed_at"].as_str().unwrap();
+                assert!(observed.ends_with('Z') && observed.contains('T'));
+                expected["call"]["stdin"] = json!(stdin.replace("$NOW", observed));
+                now = Some(observed.to_owned());
+            }
+        }
         assert_eq!(
             seen,
             steps
@@ -1131,14 +1231,48 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
             assert_eq!(failed["status"], "failed");
             assert_eq!(failed["error"], reason);
+            if case.starts_with("cached-") {
+                assert_eq!(
+                    fs::read(root.join(".chrono-harness/state/context")).unwrap(),
+                    previous.to_string().as_bytes()
+                );
+            }
             let raw = fs::read(root.join(failed["report_path"].as_str().unwrap())).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), failed);
         } else {
             assert!(err.is_empty());
             let result: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(result["schema"], "chrono-check-inputs/v1");
-            assert_eq!(result["initial"], true);
             assert_eq!(result["candidate"], head);
+            if case.starts_with("cached-") {
+                assert_eq!(result["initial"], false);
+                assert_eq!(result["base"], expected["base"]);
+                assert_eq!(result["scope"]["kind"], request["selection"]["kind"]);
+                let bound = &result["context"];
+                let raw = fs::read(root.join(bound["path"].as_str().unwrap())).unwrap();
+                assert_eq!(
+                    fs::read(root.join(".chrono-harness/state/context")).unwrap(),
+                    raw
+                );
+                assert_eq!(bound["sha256"], hash(&raw));
+                assert_eq!(bound["raw"], json!(raw));
+                assert_eq!(
+                    result["originals"][1],
+                    json!({"path":bound["path"],"sha256":hash(&raw)})
+                );
+                let actual: Value = serde_json::from_slice(&raw).unwrap();
+                if case != "cached-match" {
+                    let stamp = actual["observed_at"].as_str().unwrap();
+                    assert!(stamp.contains('T') && stamp.ends_with('Z'));
+                    if case != "cached-changed-unit" {
+                        assert_eq!(now.as_deref(), Some(stamp));
+                    }
+                    expected["observed_at"] = json!(stamp);
+                }
+                assert_eq!(actual, expected);
+                continue;
+            }
+            assert_eq!(result["initial"], true);
             assert!(result["base"].is_null() && result["context"].is_null());
             let path = result["evidence"]["report_path"].as_str().unwrap();
             let raw = fs::read(root.join(path)).unwrap();

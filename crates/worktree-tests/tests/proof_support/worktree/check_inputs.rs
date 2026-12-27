@@ -907,6 +907,38 @@ fn birth_keeps_the_original_time_and_exact_fork<'a>(
 }
 
 #[cfg(verus_keep_ghost)]
+fn publication_checks_the_old_value_then_the_matching_new_value(
+    object:bool, version:bool, same:bool, old:bool, new:bool, first:bool, second:bool,
+) {
+    use input_policy::check_inputs::check_freshness;
+    let cached = |v:&u8| -> (r:Result<bool,String>)
+        ensures if *v != 17 || first { r matches Err(e) && e@ == "cached"@ }
+            else { r == Ok::<bool,String>(old) },
+    { if *v != 17 || first { Err("cached".to_string()) } else { Ok(old) } };
+    let compare = |a:&u8,b:&u8| -> (r:bool)
+        ensures r == (*a == 17 && *b == 23 && same),
+    { *a == 17 && *b == 23 && same };
+    let current = |v:&u8| -> (r:Result<bool,String>)
+        ensures if *v != 23 || second { r matches Err(e) && e@ == "current"@ }
+            else { r == Ok::<bool,String>(new) },
+    { if *v != 23 || second { Err("current".to_string()) } else { Ok(new) } };
+    let chosen = check_freshness(17u8,23u8,object,version,cached,compare,current);
+    if !object || !version {
+        assert(chosen matches Err(e) && e@ == "E_LOCAL_CONTEXT: cached context must be a schema2 object"@);
+    } else if first {
+        assert(chosen matches Err(e) && e@ == "cached"@);
+    } else if !same {
+        assert(chosen == Ok::<u8,String>(23));
+    } else if second {
+        assert(chosen matches Err(e) && e@ == "current"@);
+    } else if old && new {
+        assert(chosen == Ok::<u8,String>(17));
+    } else {
+        assert(chosen == Ok::<u8,String>(23));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn the_profile_and_birth_must_authorize_full_context() {
     use super::expect;
     use input_policy::check_inputs::{context_originals, full_check_birth, full_check_origin, scoped_check_profile};

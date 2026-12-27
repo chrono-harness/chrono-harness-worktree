@@ -1,8 +1,8 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
-use super::{all_recovery_rows, facts, start_verification as start};
+use super::{all_recovery_rows, facts, reuse_cached_observation, start_verification as start};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_lifecycle::all_recovery_rows;
+use crate::verified_lifecycle::{all_recovery_rows, reuse_cached_observation};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -234,24 +234,36 @@ fn current_context(object: bool, version_two: bool) -> (valid: bool)
     ensures valid == (object && version_two),
 { object && version_two }
 
-/// A matching context still needs a current age verdict even if the cached one was stale.
-fn check_freshness<E,C,F>(cached: Result<bool,E>, compare: C, current: F)
-    -> (out: Result<(bool,bool,bool),E>)
-    where C: FnOnce() -> bool, F: FnOnce() -> Result<bool,E>,
-    requires compare.requires(()), current.requires(()),
-    ensures match cached {
-        Err(e) => out == Err::<(bool,bool,bool),E>(e),
-        Ok(old) => match out {
-            Err(e) => compare.ensures((),true) && current.ensures((),Err(e)),
-            Ok((first,same,last)) => first == old && compare.ensures((),same)
-                && if same {current.ensures((),Ok(last))} else {!last},
-        },
+/// Even a stale match needs the second age query. Its failure must
+/// stop publication instead of silently falling back to the new value.
+pub(crate) fn check_freshness<T,A,C,F>(
+    previous:T, current:T, object:bool, version_two:bool, cached_age:A, compare:C, current_age:F,
+) -> (out:Result<T,String>)
+    where A:FnOnce(&T)->Result<bool,String>, C:FnOnce(&T,&T)->bool, F:FnOnce(&T)->Result<bool,String>,
+    requires cached_age.requires((&previous,)), compare.requires((&previous,&current)),
+        current_age.requires((&current,)),
+    ensures if !(object && version_two) {
+        out matches Err(e) && e@ == "E_LOCAL_CONTEXT: cached context must be a schema2 object"@
+    } else {
+        (out matches Err(e) && cached_age.ensures((&previous,),Err(e))) ||
+        (exists|fresh:bool| #[trigger] cached_age.ensures((&previous,),Ok(fresh)) && (
+            (compare.ensures((&previous,&current),false) && out == Ok(current)) ||
+            (compare.ensures((&previous,&current),true) && (
+                (out matches Err(e) && current_age.ensures((&current,),Err(e))) ||
+                (exists|now:bool| #[trigger] current_age.ensures((&current,),Ok(now))
+                    && out == Ok(if fresh && now { previous } else { current }))
+            ))
+        ))
     },
 {
-    let old = cached?;
-    let same = compare();
-    let last = same && current()?;
-    Ok((old,same,last))
+    if !current_context(object, version_two) {
+        return Err("E_LOCAL_CONTEXT: cached context must be a schema2 object".to_string());
+    }
+    let fresh = cached_age(&previous)?;
+    assert(cached_age.ensures((&previous,),Ok(fresh)));
+    let same = compare(&previous,&current);
+    let now = same && current_age(&current)?;
+    if reuse_cached_observation(fresh,same,now) { Ok(previous) } else { Ok(current) }
 }
 
 fn input_arguments(args: &[String]) -> (valid: bool)
@@ -743,7 +755,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b996a277222e6efef973715d38207695bfac6719083898f68cab43039252dcac Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness, reuse_cached_observation, verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 624da4d8ef24b8bd8b47448d0eea059662ef26d243ffb721a734a6c270fd4fb1 Bind checkout, blob, parent, Git and workflow observations to committed_inputs, physical_root, release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -990,11 +1002,8 @@ fn produce(
                     .map_err(|e| e.to_string())?
                     {
                         let previous: Value = decode(&raw)?;
-                        if !current_context(previous.is_object(), previous["schema_version"] == 2) {
-                            return Err(
-                                "E_LOCAL_CONTEXT: cached context must be a schema2 object".into()
-                            );
-                        }
+                        let object = previous.is_object();
+                        let version_two = previous["schema_version"] == 2;
                         let fresh = |context: &Value| {
                             observation_age::check(
                                 context,
@@ -1010,22 +1019,19 @@ fn produce(
                                 },
                             )
                         };
-                        let (cached_fresh, matching_context, current_fresh) = check_freshness(
-                            fresh(&previous).map_err(|e| format!("E_LOCAL_CONTEXT: {e}")),
-                            || {
-                                let mut comparison = previous.clone();
-                                comparison["observed_at"] = ctx["observed_at"].clone();
-                                comparison == ctx
+                        ctx = check_freshness(
+                            previous,
+                            ctx,
+                            object,
+                            version_two,
+                            |old| fresh(old).map_err(|e| format!("E_LOCAL_CONTEXT: {e}")),
+                            |old, new| {
+                                let mut comparison = old.clone();
+                                comparison["observed_at"] = new["observed_at"].clone();
+                                &comparison == new
                             },
-                            || fresh(&ctx),
+                            fresh,
                         )?;
-                        if crate::verified_lifecycle::reuse_cached_observation(
-                            cached_fresh,
-                            matching_context,
-                            current_fresh,
-                        ) {
-                            ctx = previous;
-                        }
                     }
                 }
                 // Keep the exact producer context immutable; the configured path is its current projection.

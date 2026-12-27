@@ -75,6 +75,14 @@ fn main() -> ExitCode {
         assert!(token.starts_with("check-inputs-"));
         expanded = serde_json::from_str(&step.to_string().replace("$REPORT", token)).unwrap();
         &expanded
+    } else if step["call"]["argv"] == json!(["check-observation-age"])
+        && step["call"]["stdin"].as_str().unwrap().contains("$NOW")
+    {
+        let age: Value = serde_json::from_str(&stdin).unwrap();
+        let stamp = age["context"]["observed_at"].as_str().unwrap();
+        assert!(stamp.ends_with('Z') && stamp.contains('T'));
+        expanded = serde_json::from_str(&step.to_string().replace("$NOW", stamp)).unwrap();
+        &expanded
     } else {
         step
     };
