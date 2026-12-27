@@ -1751,6 +1751,50 @@ pub(crate) fn managed_use_outcome<E>(command_failed: bool, handoff: Option<E>)
     }
 }
 
+/// Finish the allocation even on command failure. A returned report still
+/// needs a successful status. The adapter supplies the JSON error as printed.
+pub(crate) fn complete_managed_use<E,A,F>(failure: Option<E>, exit: i32, artifact: Option<A>, finish: F)
+    -> (out: ManagedUseOutcome<String>)
+    where F: FnOnce(A, bool) -> Result<(String, String), String>,
+    requires artifact is Some ==> finish.requires((artifact->Some_0, failure.is_some() || exit != 0)),
+    ensures ({
+        let failed = failure.is_some() || exit != 0;
+        match artifact {
+            None => out == if failed { ManagedUseOutcome::CommandFailed } else { ManagedUseOutcome::Succeeded },
+            Some(a) => exists|flag:bool, reply:Result<(String,String),String>|
+                #[trigger] finish.ensures((a,flag),reply) && flag == failed && (if failed {
+                    out == ManagedUseOutcome::CommandFailed
+                } else {
+                    match reply {
+                        Err(e) => out == ManagedUseOutcome::HandoffFailed(e),
+                        Ok((status,error)) => if status@ == "finished"@ {
+                            out == ManagedUseOutcome::Succeeded
+                        } else {
+                            out matches ManagedUseOutcome::HandoffFailed(e)
+                                && e@ == "artifact directory handoff failed: "@ + error@
+                        },
+                    }
+                }),
+        }
+    }),
+{
+    let failed = !matches!(process_outcome(failure,exit), ProcessOutcome::Succeeded);
+    let Some(a) = artifact else { return managed_use_outcome(failed,None); };
+    let reply = finish(a,failed);
+    assert(finish.ensures((a,failed),reply));
+    let error = match reply {
+        Err(e) => Some(e),
+        Ok((status,detail)) => if status.as_str() == "finished" {
+            None
+        } else {
+            let mut message = "artifact directory handoff failed: ".to_string();
+            message.push_str(detail.as_str());
+            Some(message)
+        },
+    };
+    managed_use_outcome(failed,error)
+}
+
 pub(crate) fn may_start_managed_use(status: &str) -> (allowed: bool)
     ensures allowed == (status@ == "active"@),
 {
@@ -8268,7 +8312,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d159188c45d095a5797ec9798c5a5d1901dd011596197ab68cf3373321c2b7ec Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary 32a358f6e775477256055912164818e7f86365d579a8dec63fd4bd808f06d4bd Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Supply complete_managed_use with the process result and native finish reporting. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8712,29 +8756,24 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                             value!({"producer":artifact_producer,"path":artifact.path()});
                     }
                     let process = originals.run(target, command, report)?;
-                    let command_failed = !matches!(
-                        process_outcome(process.failure.as_ref(), process.exit_code),
-                        ProcessOutcome::Succeeded
-                    );
-                    let artifact_error = if let Some(artifact) = &mut artifact {
-                        match artifact.finish(command_failed) {
+                    let outcome = complete_managed_use(
+                        process.failure.as_ref(),
+                        process.exit_code,
+                        artifact.as_mut(),
+                        |artifact, failed| match artifact.finish(failed) {
                             Ok(handoff) => {
                                 report["artifact_directory"]["handoff"] = value!({"status":handoff["status"],"report_path":handoff["report_path"],"error":handoff["error"]});
-                                (handoff["status"] != "finished").then(|| {
-                                    format!(
-                                        "artifact directory handoff failed: {}",
-                                        handoff["error"]
-                                    )
-                                })
+                                Ok((
+                                    handoff["status"].as_str().unwrap_or_default().to_owned(),
+                                    handoff["error"].to_string(),
+                                ))
                             }
                             Err(error) => {
                                 report["artifact_directory"]["error"] = value!(error);
-                                Some(error)
+                                Err(error)
                             }
-                        }
-                    } else {
-                        None
-                    };
+                        },
+                    );
                     inputs.anchor_stable(r)?;
                     let mut manager = Manager::from_inputs(
                         r,
@@ -8775,7 +8814,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                     manager.save()?;
                     report["maintenance_request"] =
                         service::handoff(&manager.inputs, "use-completed");
-                    match managed_use_outcome(command_failed, artifact_error) {
+                    match outcome {
                         ManagedUseOutcome::Succeeded => Ok(()),
                         ManagedUseOutcome::CommandFailed => {
                             report["managed_command_failed"] = value!(true);
