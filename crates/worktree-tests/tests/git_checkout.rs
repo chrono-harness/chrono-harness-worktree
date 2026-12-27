@@ -884,6 +884,12 @@ fn check_inputs_stops_at_the_first_unbound_committed_blob() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_preserves_the_first_target_failure_and_stops_git() {
+    check_inputs_cli_cases(&["cached-ref-error", "cached-fetch-error", "cached-oid-error"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
@@ -1077,6 +1083,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-collect"
             | "cached-base"
             | "cached-fork"
+            | "cached-ref-error"
+            | "cached-fetch-error"
+            | "cached-oid-error"
             | "cached-schema"
             | "cached-changed-unit"
             | "cached-match"
@@ -1180,6 +1189,18 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     // Stop at the failing query, without allowing a later
                     // successful call to hide which identity was checked.
                     match case {
+                        "cached-ref-error" | "cached-fetch-error" | "cached-oid-error" => {
+                            let (offset, reason) = match case {
+                                "cached-ref-error" => (0, "Git check-ref-format exited 19: denied"),
+                                "cached-fetch-error" => (1, "Git fetch exited 19: denied"),
+                                _ => (2, "Git rev-parse exited 19: denied"),
+                            };
+                            steps.truncate(resolve + offset + 1);
+                            let failed = steps.last_mut().unwrap();
+                            failed["exit"] = json!(19);
+                            failed["stderr"] = json!("denied");
+                            Some(reason)
+                        }
                         "cached-all" => {
                             // An unscoped check never asks the age of a cached contribution.
                             steps.pop();
@@ -1317,6 +1338,23 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             assert!(out.stdout.is_empty());
             let failed: Value =
                 serde_json::from_str(err.strip_prefix("E_WORKTREE_INPUTS: ").unwrap()).unwrap();
+            if case == "cached-ref-error" {
+                for field in ["target_ref", "remote", "fetch_ref"] {
+                    assert!(failed.get(field).is_none(), "{field}");
+                }
+            }
+            if matches!(case, "cached-fetch-error" | "cached-oid-error") {
+                assert_eq!(failed["target_ref"], "refs/heads/dev");
+                assert_eq!(failed["remote"], "origin");
+                assert_eq!(
+                    failed["fetch_ref"],
+                    format!(
+                        "refs/chrono-harness/check/{}",
+                        failed["lock_reason"].as_str().unwrap()
+                    )
+                );
+                assert_ne!(failed["fetch_ref_removed"], true);
+            }
             assert_eq!(failed["status"], "failed");
             assert_eq!(failed["error"], reason);
             if case.starts_with("cached-") {
