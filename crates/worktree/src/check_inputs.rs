@@ -574,6 +574,87 @@ pub(crate) fn requested_scope<R>(selection:&Selection, policy:Option<&InputPolic
     }
 }
 
+/// Each path check refers to the actual policy field. The native adapters
+/// project path components, UTF-8 program bytes and the ordered role map.
+#[verifier::prophetic]
+pub open spec fn full_admission<R,A:Fn(&String)->Result<(),String>,
+    P:FnOnce(&Option<String>)->bool, K:FnOnce(&R)->bool>(
+    p:&FullInputs<R>, artifact:A, program:P, roles:K, out:Result<(),String>,
+) -> bool {
+    let distinct = p.origin_path@ != p.context_path@ && p.origin_path@ != p.collection_manifest@
+        && p.context_path@ != p.collection_manifest@;
+    (program.ensures((&p.inputs_program,),false) && (out matches Err(e)
+        && e@ == "full input capture requires a nonempty program"@))
+    || (program.ensures((&p.inputs_program,),true) && (
+        (out.is_err() && artifact.ensures((&p.origin_path,),out))
+        || (artifact.ensures((&p.origin_path,),Ok(())) && (
+            (out.is_err() && artifact.ensures((&p.context_path,),out))
+            || (artifact.ensures((&p.context_path,),Ok(())) && match out {
+                Ok(()) => distinct && roles.ensures((&p.roles,),true),
+                Err(e) => e@ == "invalid local check origin/context/role binding"@
+                    && (!distinct || roles.ensures((&p.roles,),false)),
+            })
+        ))
+    ))
+}
+
+pub(crate) fn admit_policy<R,A,P,K,D>(
+    policy:&InputPolicy<R>, artifact:A, dedicated:D, program:P, roles:K,
+) -> (out:Result<(),String>)
+    where A:Fn(&String)->Result<(),String>, D:FnOnce(&String)->bool,
+        P:FnOnce(&Option<String>)->bool, K:FnOnce(&R)->bool,
+    requires forall|s:&String| artifact.requires((s,)),
+        forall|s:&String| dedicated.requires((s,)),
+        forall|s:&Option<String>| program.requires((s,)),
+        forall|r:&R| roles.requires((r,)),
+    ensures ({
+        let (manifest,input) = match policy {
+            InputPolicy::Full(p) => (p.collection_manifest,p.optional_input_file),
+            InputPolicy::Scoped{collection_manifest,optional_input_file} =>
+                (*collection_manifest,*optional_input_file),
+        };
+        let next = match policy {
+            InputPolicy::Full(p) => full_admission(p,artifact,program,roles,out),
+            InputPolicy::Scoped{..} => out.is_ok(),
+        };
+        (out.is_err() && artifact.ensures((&manifest,),out))
+        || (artifact.ensures((&manifest,),Ok(())) && match input {
+            None => next,
+            Some(path) => (out.is_err() && artifact.ensures((&path,),out)) ||
+                (artifact.ensures((&path,),Ok(())) && (
+                    (dedicated.ensures((&path,),false) && (out matches Err(e)
+                        && e@ == "single-file input must name a file in a dedicated state directory"@))
+                    || (dedicated.ensures((&path,),true) && next)
+                )),
+        })
+    }),
+{
+    let (manifest,input) = match policy {
+        InputPolicy::Full(p) => (&p.collection_manifest,&p.optional_input_file),
+        InputPolicy::Scoped{collection_manifest,optional_input_file} =>
+            (collection_manifest,optional_input_file),
+    };
+    artifact(manifest)?;
+    if let Some(path) = input {
+        artifact(path)?;
+        if !dedicated(path) {
+            return Err("single-file input must name a file in a dedicated state directory".to_string());
+        }
+    }
+    let InputPolicy::Full(p) = policy else { return Ok(()); };
+    if !program(&p.inputs_program) {
+        return Err("full input capture requires a nonempty program".to_string());
+    }
+    artifact(&p.origin_path)?;
+    artifact(&p.context_path)?;
+    if !full_paths_distinct(p.origin_path.as_str(), p.context_path.as_str(), manifest.as_str())
+        || !roles(&p.roles) {
+        return Err("invalid local check origin/context/role binding".to_string());
+    }
+    Ok(())
+}
+
+
 fn identity(value: &(String, u64)) -> (out: (&str, u64))
     ensures out.0@ == value.0@ && out.1 == value.1,
 { (value.0.as_str(), value.1) }
@@ -606,35 +687,22 @@ pub type Policy = InputPolicy<BTreeMap<String, String>>;
 pub type FullPolicy = FullInputs<BTreeMap<String, String>>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9160b1aaa3a666fa8c8294b16ca3ffe9c2fea4f70e8576c5e76a6a19d08be035 Apply dedicated_input_path, capture_program, full_paths_distinct and input_roles to the native path, bytes and ordered map entries.
+// verus-boundary 55809e74311ebef61eaa9fb2803ed5a5227f30d11897601310ece317cfe1d8a6 Supply admit_policy with artifact_path, split components for dedicated_input_path, UTF-8 for capture_program and ordered map entries for input_roles.
 pub(crate) fn validate(policy: &Policy) -> Result<(), String> {
-    artifact_path(policy.collection_manifest())?;
-    if let Some(path) = policy.optional_input_file() {
-        artifact_path(path)?;
-        let components: Vec<_> = path.split('/').collect();
-        if !dedicated_input_path(&components) {
-            return Err("single-file input must name a file in a dedicated state directory".into());
-        }
-    }
-    let Policy::Full(p) = policy else {
-        return Ok(());
-    };
-    if !capture_program(p.inputs_program.as_deref().map(str::as_bytes)) {
-        return Err("full input capture requires a nonempty program".into());
-    }
-    artifact_path(&p.origin_path)?;
-    artifact_path(&p.context_path)?;
-    if !full_paths_distinct(&p.origin_path, &p.context_path, &p.collection_manifest)
-        || !input_roles(
-            &p.roles
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect::<Vec<_>>(),
-        )
-    {
-        return Err("invalid local check origin/context/role binding".into());
-    }
-    Ok(())
+    admit_policy(
+        policy,
+        |path| artifact_path(path),
+        |path| dedicated_input_path(&path.split('/').collect::<Vec<_>>()),
+        |name| capture_program(name.as_deref().map(str::as_bytes)),
+        |roles| {
+            input_roles(
+                &roles
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+        },
+    )
 }
 /// A declared subdirectory in the existing state area may contain only its optional data file.
 #[cfg(not(verus_keep_ghost))]

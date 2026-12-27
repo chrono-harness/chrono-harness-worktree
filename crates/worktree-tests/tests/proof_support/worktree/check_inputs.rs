@@ -1002,6 +1002,84 @@ fn restore_only_a_complete_successful_local_acquisition() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn policy_rejects_the_first_bad_field(step:u8) {
+    use input_policy::check_inputs::{InputPolicy,FullInputs,admit_policy};
+    proof {
+        reveal_strlit("m");
+        reveal_strlit("i");
+        reveal_strlit("a");
+        reveal_strlit("b");
+        assert("m"@ != "i"@ && "i"@ != "a"@ && "m"@ != "a"@
+            && "m"@ != "b"@ && "i"@ != "b"@ && "a"@ != "b"@);
+    }
+    let check = |s:&String| -> (out:Result<(),String>)
+        ensures if s@ == "m"@ && step == 0 { out matches Err(e) && e@ == "manifest"@ }
+            else if s@ == "i"@ && step <= 1 { out matches Err(e) && e@ == "optional"@ }
+            else if s@ == "a"@ && step <= 4 { out matches Err(e) && e@ == "origin"@ }
+            else if s@ == "b"@ && step <= 5 { out matches Err(e) && e@ == "context"@ }
+            else { out.is_ok() },
+    {
+        if s.as_str() == "m" && step == 0 { Err("manifest".to_string()) }
+        else if s.as_str() == "i" && step <= 1 { Err("optional".to_string()) }
+        else if s.as_str() == "a" && step <= 4 { Err("origin".to_string()) }
+        else if s.as_str() == "b" && step <= 5 { Err("context".to_string()) }
+        else { Ok(()) }
+    };
+    let policy = InputPolicy::Full(FullInputs {
+        collection_manifest:"m".to_string(), optional_input_file:Some("i".to_string()),
+        observation_age_program:String::new(), inputs_program:None, roles:step,
+        origin_path:"a".to_string(), context_path:"b".to_string(),
+    });
+    let result = admit_policy(&policy,check,
+        |s:&String| -> (ok:bool) ensures ok == (s@ == "i"@ && step > 2),
+            { s.as_str() == "i" && step > 2 },
+        |prog:&Option<String>| -> (ok:bool) ensures ok == (prog.is_none() && step > 3),
+            { prog.is_none() && step > 3 },
+        |n:&u8| -> (ok:bool) ensures ok == (*n > 6), { *n > 6 });
+    match step {
+        0 => assert(result matches Err(e) && e@ == "manifest"@),
+        1 => assert(result matches Err(e) && e@ == "optional"@),
+        2 => assert(result matches Err(e)
+            && e@ == "single-file input must name a file in a dedicated state directory"@),
+        3 => assert(result matches Err(e) && e@ == "full input capture requires a nonempty program"@),
+        4 => assert(result matches Err(e) && e@ == "origin"@),
+        5 => assert(result matches Err(e) && e@ == "context"@),
+        6 => assert(result matches Err(e) && e@ == "invalid local check origin/context/role binding"@),
+        _ => assert(result.is_ok()),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn policy_scope_and_distinct_paths(origin:String,context:String,manifest:String) {
+    use input_policy::check_inputs::{InputPolicy,FullInputs,admit_policy};
+    let check = |_arg:&String| -> (out:Result<(),String>) ensures out.is_ok(), { Ok(()) };
+    let unused = |_arg:&String| -> (ok:bool) ensures !ok, { false };
+    let scoped:InputPolicy<()> = InputPolicy::Scoped {
+        collection_manifest:manifest.clone(),optional_input_file:None,
+    };
+    let bare = admit_policy(&scoped,check,unused,
+        |_arg:&Option<String>| -> (ok:bool) ensures !ok, { false },
+        |_arg:&()| -> (ok:bool) ensures !ok, { false });
+    assert(bare.is_ok());
+    let full = InputPolicy::Full(FullInputs {
+        collection_manifest:manifest, optional_input_file:None,
+        observation_age_program:String::new(), inputs_program:Some("tool".to_string()), roles:(),
+        origin_path:origin, context_path:context,
+    });
+    let result = admit_policy(&full,check,unused,
+        |p:&Option<String>| -> (ok:bool) ensures ok == p.is_some(), { p.is_some() },
+        |_arg:&()| -> (ok:bool) ensures ok, { true });
+    proof {
+        if origin@ == context@ || manifest@ == origin@ || manifest@ == context@ {
+            assert(result matches Err(e) && e@ == "invalid local check origin/context/role binding"@);
+        } else {
+            assert(result.is_ok());
+        }
+    }
+}
+
+
+#[cfg(verus_keep_ghost)]
 fn local_selection_keeps_unit_names_and_uses_the_registered_manifest(
     name:String, path:String, policy:Option<&input_policy::check_inputs::InputPolicy<()>>,
 ) {
