@@ -13190,9 +13190,6 @@ fn run_lease_test_in_child(name: &str) -> bool {
         .env("CHRONO_LEASE_TEST", name)
         .output()
         .unwrap();
-    if name.starts_with("cleanup_reuses_only_successful_ref_syntax") {
-        std::io::Write::write_all(&mut std::io::stderr(), &out.stderr).unwrap();
-    }
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
         "{}\n{}\n{}",
@@ -19164,14 +19161,8 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
         format("refs/heads/next", 0),
         live(&root, "refs/heads/next", 1),
     ];
-    let mut plan = plan.to_vec();
-    for _ in 0..9 {
-        plan.insert(2, live(&root, "refs/heads/dev", 1));
-    }
     fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
     fs::write(root.join("git-trace"), []).unwrap();
-    chrono_worktree::identity_reads();
-    let start = std::time::Instant::now();
     let report = policy::with_report(
         &root,
         ".chrono-harness/worktree.json",
@@ -19180,9 +19171,7 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
         "inspect",
         "observed",
         |r, _, _| {
-            for _ in 0..10 {
-                policy::parse_policy(r, &root, &dev)?;
-            }
+            policy::parse_policy(r, &root, &dev)?;
             assert_eq!(
                 policy::parse_policy(r, &other, &dev).err().as_deref(),
                 Some("automatic retention requires a direct registered local branch")
@@ -19212,17 +19201,6 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
     for (record, step) in records.iter().zip(&plan[1..]) {
         assert_eq!(record["process"]["exit_code"], step["exit"]);
     }
-    let elapsed = start.elapsed();
-    let reads: Vec<_> = chrono_worktree::identity_reads()
-        .into_iter()
-        .filter(|(p, _)| p == std::path::Path::new(git))
-        .collect();
-    eprintln!(
-        "total={} reads={} bytes={} elapsed={elapsed:?}",
-        plan.len(),
-        reads.len(),
-        reads.iter().map(|r| r.1).sum::<u64>()
-    );
 }
 
 #[test]
