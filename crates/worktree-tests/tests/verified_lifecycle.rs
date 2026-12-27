@@ -263,6 +263,44 @@ fn handoffs_and_birth_fail_closed() {
 
 
 #[cfg(verus_keep_ghost)]
+fn pending_uses_keep_other_owners() {
+    use policy::{authorize_completion, attach_completion};
+    let mut pending: Vec<String> = Vec::new();
+    let empty = authorize_completion(true, true, &pending, "op");
+    assert(empty == Err::<(),&str>("managed use identity disappeared"));
+    pending.push("op2".to_string());
+    pending.push("other".to_string());
+    let missing = authorize_completion(true, true, &pending, "op");
+    assert(missing.is_err());
+    pending.push("op".to_string());
+    assert(pending@[2]@ == "op"@);
+    let found = authorize_completion(true, true, &pending, "op");
+    let stale = authorize_completion(false, true, &pending, "op");
+    let changed = authorize_completion(true, false, &pending, "op");
+    assert(found.is_ok() && stale.is_err() && changed.is_err());
+    pending.push("last".to_string());
+    pending.push("op".to_string());
+    pending.push("other".to_string());
+    let mut history = Vec::new();
+    history.push(8u8);
+    attach_completion(&mut history, 13u8, &mut pending, "op");
+    assert(history@ == seq![8u8,13u8]);
+    proof {
+        broadcast use Seq::lemma_filter_push;
+        assert(pending.len() == 4);
+        assert(pending@[0]@ == "op2"@ && pending@[1]@ == "other"@);
+        assert(pending@[2]@ == "last"@ && pending@[3]@ == "other"@);
+    }
+    let mut solo = Vec::new();
+    solo.push("op".to_string());
+    attach_completion(&mut history, 21u8, &mut solo, "op");
+    proof {
+        broadcast use Seq::lemma_filter_push;
+        assert(solo.len() == 0 && history@ == seq![8u8,13u8,21u8]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn finish_managed_artifacts(detail: &str, exit: i32)
     requires exit != 0,
 {
