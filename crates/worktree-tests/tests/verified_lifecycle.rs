@@ -263,6 +263,50 @@ fn handoffs_and_birth_fail_closed() {
 
 
 #[cfg(verus_keep_ghost)]
+fn finish_managed_artifacts(detail: &str, exit: i32)
+    requires exit != 0,
+{
+    use policy::{complete_managed_use, ManagedUseOutcome};
+    let plain = complete_managed_use(None::<u8>, 0, None::<u8>,
+        |_:u8, _:bool| -> (r:Result<(String,String),String>) requires false { Err(String::new()) });
+    assert(plain == ManagedUseOutcome::<String>::Succeeded);
+    let finished = complete_managed_use(None::<u8>, 0, Some(3u8),
+        |id:u8, failed:bool| -> (r:Result<(String,String),String>)
+            requires id == 3 && !failed,
+            ensures r is Ok && r->Ok_0.0@ == "finished"@,
+        { Ok(("finished".to_string(), detail.to_string())) });
+    assert(finished == ManagedUseOutcome::<String>::Succeeded);
+    let reported = complete_managed_use(None::<u8>, 0, Some(4u8),
+        |id:u8, failed:bool| -> (r:Result<(String,String),String>)
+            requires id == 4 && !failed,
+            ensures r is Ok && r->Ok_0.0@ == "failed"@ && r->Ok_0.1@ == detail@,
+        { Ok(("failed".to_string(),detail.to_string())) });
+    proof {
+        reveal_strlit("finished");
+        reveal_strlit("failed");
+        assert("failed"@.len() != "finished"@.len());
+    }
+    assert(reported matches ManagedUseOutcome::HandoffFailed(e)
+        && e@ == "artifact directory handoff failed: "@ + detail@);
+    let unavailable = complete_managed_use(None::<u8>, 0, Some(5u8),
+        |id:u8, failed:bool| -> (r:Result<(String,String),String>)
+            requires id == 5 && !failed,
+            ensures r is Err && r->Err_0@ == detail@,
+        { Err(detail.to_string()) });
+    assert(unavailable matches ManagedUseOutcome::HandoffFailed(e) && e@ == detail@);
+    let supervised = complete_managed_use(Some(7u8), 0, Some(6u8),
+        |id:u8, failed:bool| -> (r:Result<(String,String),String>)
+            requires id == 6 && failed,
+        { Err(detail.to_string()) });
+    assert(supervised == ManagedUseOutcome::<String>::CommandFailed);
+    let both = complete_managed_use(None::<u8>, exit, Some(7u8),
+        |id:u8, failed:bool| -> (r:Result<(String,String),String>)
+            requires id == 7 && failed,
+        { Ok(("failed".to_string(),detail.to_string())) });
+    assert(both == ManagedUseOutcome::<String>::CommandFailed);
+}
+
+#[cfg(verus_keep_ghost)]
 fn managed_use_and_finish_boundaries(original: &str, handoff: &str, exit: i32)
     requires exit != 0,
 {

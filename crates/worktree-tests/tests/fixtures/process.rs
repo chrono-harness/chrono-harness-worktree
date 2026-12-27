@@ -26,6 +26,10 @@ fn main() {
     match args.next().as_deref() {
         Some("temporary-result") => {
             let code: i32 = args.next().unwrap().parse().unwrap();
+            let replace = args.next().map(|flag| {
+                assert_eq!(flag, "replace");
+                env::current_dir().unwrap()
+            });
             assert!(args.next().is_none());
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
             let path = std::path::PathBuf::from(env::var_os("TMPDIR").unwrap());
@@ -34,7 +38,25 @@ fn main() {
                 Some(path.as_os_str())
             );
             assert!(env::var_os("CHRONO_PROCESS_FDS").is_some());
+            if let Some(root) = &replace {
+                assert!(root.join("replace-run").is_file());
+                let runs = root.join(".chrono-harness/state/objects/runs");
+                assert_eq!(path.parent(), Some(runs.as_path()));
+                assert_eq!(path.canonicalize().unwrap(), path);
+                assert!(
+                    path.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("run-")
+                );
+                assert!(!root.join("original-run").exists());
+            }
             std::fs::write(path.join("result"), code.to_string()).unwrap();
+            if let Some(root) = replace {
+                std::fs::rename(&path, root.join("original-run")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
             std::process::exit(code);
         }
         Some("temporary-owner") => {

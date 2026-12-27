@@ -4392,7 +4392,7 @@ fn scoped_git_case(
         "artifacts":[{"path":objects,"disposition":"evidence-retain"}],
         "main_cache_only":true,
         "retained_producers":[{"id":"runs","directory":format!("{objects}runs/"),"temporary":true,
-            "operations":["test.ok","test.fail"],
+            "operations":["test.ok","test.fail","test.replace","test.both"],
             "generated_outputs":["target/"],"rolling_directory":{"success_keep_seconds":0,
             "failure_keep_seconds":86400,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
     if separate_producers {
@@ -4449,6 +4449,8 @@ fn scoped_git_case(
             json!({"scripts":[],"projects":[{"actions":{
                 "ok":{"operation":"test.ok","tool":"child","argv":["temporary-result","0"]},
                 "fail":{"operation":"test.fail","tool":"child","argv":["temporary-result","7"]},
+                "replace":{"operation":"test.replace","tool":"child","argv":["temporary-result","0","replace"]},
+                "both":{"operation":"test.both","tool":"child","argv":["temporary-result","7","replace"]},
                 "other":{"operation":"test.other","tool":"child","argv":["temporary-result","0"]},
                 "plain":{"operation":"test.plain","tool":"child","argv":["streams"]}
             }}]}),
@@ -5032,6 +5034,65 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
         let object = rolling_record(path);
         assert_eq!(object["rolling"]["terminal"]["failed"], code != 0);
         assert_eq!(object["rolling"]["disposed"], false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_use_preserves_both_failures_when_the_artifact_directory_changes() {
+    let changed = "producer artifact identity changed; preserve object";
+    for (operation, code) in [("test.replace", 0), ("test.both", 7)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("primary");
+        scoped_git_case(&root, "", false, 0, true);
+        fs::write(root.join("replace-run"), []).unwrap();
+        let result = chrono_worktree::run(&[
+            "use".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--operation".into(),
+            operation.into(),
+        ]);
+        let report: serde_json::Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        assert_eq!(report["managed_process"]["exit_code"], code, "{report}");
+        let receipt = read_scoped_receipt(&root, &report["managed_use_receipt"]);
+        assert_eq!(receipt["operation"], operation);
+        assert_eq!(receipt["process"], report["managed_process"]);
+        assert_eq!(
+            receipt["managed_process_original"],
+            report["managed_process_original"]
+        );
+        let artifact = &report["artifact_directory"];
+        let handoff = &artifact["handoff"];
+        assert_eq!(handoff["status"], "failed", "{report}");
+        assert_eq!(handoff["error"], changed);
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(handoff["report_path"].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["status"], "failed");
+        assert_eq!(saved["error"], changed);
+        assert_eq!(
+            fs::read_to_string(root.join("original-run/result")).unwrap(),
+            code.to_string()
+        );
+        let path = std::path::Path::new(artifact["path"].as_str().unwrap());
+        assert!(rolling_record(path)["rolling"]["terminal"].is_null());
+        assert_eq!(result.exit_code, 2, "artifact handoff failure was lost");
+        assert_eq!(report["status"], "failed");
+        if code == 0 {
+            assert!(report.get("managed_command_failed").is_none());
+            assert_eq!(
+                report["error"],
+                format!("artifact directory handoff failed: \"{changed}\"")
+            );
+        } else {
+            assert_eq!(report["managed_command_failed"], true);
+            assert_eq!(
+                report["error"],
+                "registered managed command failed with exit 7: None"
+            );
+        }
     }
 }
 
