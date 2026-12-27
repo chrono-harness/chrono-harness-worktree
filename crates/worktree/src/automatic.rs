@@ -8268,7 +8268,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3145600fc6b972327a017110bb90d4f2a5193c56a9ce77bf832f553faac84b1b Project CLI and ledger observations to managed_request, managed_entry and managed_command. Use the selected scope and builders with the native checkout and registrations. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary d159188c45d095a5797ec9798c5a5d1901dd011596197ab68cf3373321c2b7ec Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8649,15 +8649,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                         |(registrations, _)| registrations,
                     );
                     let mut command = build(r, target_regs)?;
-                    let artifact_producer = manager
-                        .inputs
-                        .policy
-                        .retained_producers
-                        .iter()
-                        .find(|producer| {
-                            producer.operations.iter().any(|name| name == use_operation)
-                        })
-                        .map(|producer| producer.id.clone());
+                    let artifact_producer = producer::operation_producer(
+                        &manager.inputs.policy.retained_producers,
+                        use_operation,
+                    )
+                    .map(str::to_owned);
                     let originals = ManagedProcessOriginals::begin(report)?;
                     if e.ownership.is_some() {
                         _use_guard = Some(

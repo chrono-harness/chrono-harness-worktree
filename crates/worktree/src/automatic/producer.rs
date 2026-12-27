@@ -1276,6 +1276,64 @@ pub struct ProducerPolicy {
     pub(super) operations: Vec<String>,
 }
 
+pub open spec fn declares(names: Seq<String>, operation: Seq<char>) -> bool {
+    exists|i:int| 0 <= i < names.len() && #[trigger] names[i]@ == operation
+}
+
+pub fn declares_operation(names: &[String], operation: &str) -> (found: bool)
+    ensures found == declares(names@, operation@),
+{
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] names@[j]@ != operation@,
+        decreases names.len() - i,
+    {
+        if names[i].as_str() == operation {
+            assert(declares(names@, operation@));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub closed spec fn operation_names(row: ProducerPolicy) -> Seq<String> { row.operations@ }
+
+/// An operation without a registered producer needs no temporary directory.
+/// Validation rejects duplicate owners before dispatch.
+pub(crate) fn operation_producer<'a>(rows: &'a Vec<ProducerPolicy>, operation: &str)
+    -> (owner: Option<&'a str>)
+    ensures match owner {
+        None => forall|i:int| 0 <= i < rows.len() ==>
+            !declares(#[trigger] operation_names(rows@[i]), operation@),
+        Some(id) => exists|i:int| 0 <= i < rows.len() &&
+            id@ == rows.name_at(i) && declares(#[trigger] operation_names(rows@[i]), operation@)
+            && forall|j:int| 0 <= j < i ==> !declares(#[trigger] operation_names(rows@[j]), operation@),
+    },
+{
+    let owns = |i:usize| -> (ok:bool)
+        requires i < rows.len(),
+        ensures ok == declares(operation_names(rows@[i as int]), operation@),
+    { declares_operation(&rows[i].operations, operation) };
+    match loaded_index(rows.len(), owns) {
+        None => {
+            assert forall|i:int| 0 <= i < rows.len() implies
+                !declares(#[trigger] operation_names(rows@[i]), operation@) by {
+                assert(owns.ensures((i as usize,), false));
+            }
+            None
+        }
+        Some(index) => {
+            assert forall|j:int| 0 <= j < index implies
+                !declares(#[trigger] operation_names(rows@[j]), operation@) by {
+                assert(owns.ensures((j as usize,), false));
+            }
+            Some(rows[index].id.as_str())
+        }
+    }
+}
+
 impl ProducerDeclarations for Vec<ProducerPolicy> {
     open spec fn count(&self) -> nat { self@.len() }
     closed spec fn name_at(&self, index: int) -> Seq<char> { self@[index].id@ }
@@ -2863,7 +2921,7 @@ impl ProducerPolicy {
         no_symlink_parents(coordinator_root, self.directory.trim_end_matches('/'))
     }
 
-    // verus-boundary 3a92a6f8c6176ddf5f9b00bb9935740cccf9008a55c88559fd52b69e2bc0f7ef Feed registered policy strings and native path relations to producer_ownership, replay_entries, unique_operation, retained_directory and source_declaration.
+    // verus-boundary b2e25b9a6916e20fc3e7b0262f1e2ec7a3f8bcea43375c05555c0c977e866980 Supply registered names and native path relations to producer_ownership, replay_entries, unique_operation with declares_operation, retained_directory and source_declaration.
     pub(super) fn validate(&self, policy: &Policy) -> Result<(), String> {
         use crate::verified_lifecycle::replay_entries;
         producer_ownership(
@@ -2880,7 +2938,7 @@ impl ProducerPolicy {
                     !operation.trim().is_empty(),
                     operations.insert(operation),
                     policy.retained_producers.len(),
-                    |j| policy.retained_producers[j].operations.contains(operation),
+                    |j| declares_operation(&policy.retained_producers[j].operations, operation),
                 ) {
                     return Err("artifact operation requires one exact producer".to_string());
                 }
