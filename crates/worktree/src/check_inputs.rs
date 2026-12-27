@@ -188,6 +188,40 @@ pub(crate) fn publish_resumption<T,P:FnOnce(T)->Result<(),String>>(
     publish(selected)
 }
 
+/// Select the role for the producer's own creation kind. Resolve missing
+/// fields in order before handing all three values to the native publisher.
+pub(crate) fn publish_fields<'a,L,P>(
+    destination:Option<&'a str>, kind:Option<&'a str>, original:Option<&'a str>,
+    lookup:L, publish:P,
+) -> (out:Result<(),String>)
+    where L:FnOnce(&'a str)->Option<&'a str>,
+        P:FnOnce(&'a str,&'a str,&'a str)->Result<(),String>,
+    requires forall|k:&'a str| lookup.requires((k,)),
+        forall|dst:&'a str,role:&'a str,path:&'a str| publish.requires((dst,role,path)),
+    ensures match (destination,kind) {
+        (None,_) => out matches Err(e) && e@ == "origin destination missing"@,
+        (_,None) => out matches Err(e) && e@ == "origin creation kind missing"@,
+        (Some(dst),Some(k)) =>
+            (lookup.ensures((k,),None) && (out matches Err(e)
+                && e@ == "creation kind lacks explicit run-role mapping"@))
+            || exists|role:&'a str| #[trigger] lookup.ensures((k,),Some(role))
+                && match original {
+                    None => out matches Err(e) && e@ == "origin original report missing"@,
+                    Some(path) => publish.ensures((dst,role,path),out),
+                },
+    },
+{
+    let Some(dst) = destination else { return Err("origin destination missing".to_string()); };
+    let Some(k) = kind else { return Err("origin creation kind missing".to_string()); };
+    let mapped = lookup(k);
+    assert(lookup.ensures((k,),mapped));
+    let Some(role) = mapped else {
+        return Err("creation kind lacks explicit run-role mapping".to_string());
+    };
+    let Some(path) = original else { return Err("origin original report missing".to_string()); };
+    publish(dst,role,path)
+}
+
 fn publish_association<E,W,A>(matches: bool, mismatch: E, write: W, associate: A)
     -> (out: Result<(),E>)
     where W: FnOnce() -> Result<(),E>, A: FnOnce() -> Result<(),E>,
@@ -777,39 +811,33 @@ pub fn publish_resumed_origin(source: &Path, report: &Value, p: &FullPolicy) -> 
 
 /// Publish the final original producer report in the destination, then its exact association.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4bd9594a6fd6aa416ad35b9fa23b11fbc0966300fb83a12c9181537b7d5a2c1b Supply finalized JSON equality and native report and association writes to publish_association.
+// verus-boundary ac1fdcd169f0884ec0fa6892b7b8e9b5648a48f4cb70faa3d513817a2f069d3b Project the three JSON strings and exact role lookup into publish_fields. Read finalized bytes and supply equality and both native writes to publish_association.
 pub fn publish_origin(source: &Path, report: &Value, p: &FullPolicy) -> Result<(), String> {
-    let root = Path::new(
-        report["destination"]
-            .as_str()
-            .ok_or("origin destination missing")?,
-    );
-    let role = p
-        .roles
-        .get(
-            report["creation_kind"]
-                .as_str()
-                .ok_or("origin creation kind missing")?,
-        )
-        .ok_or("creation kind lacks explicit run-role mapping")?;
-    let original = report["report_path"]
-        .as_str()
-        .ok_or("origin original report missing")?;
-    let bytes = fs::read(no_symlink_parents(source, original)?).map_err(|e| e.to_string())?;
-    let matches = decode::<Value>(&bytes)? == *report;
-    let hash = sha256(&bytes);
-    let path = format!(".chrono-harness/state/origins/{hash}.json");
-    publish_association(
-        matches,
-        "origin report differs from actual finalized producer output".into(),
-        || publish(root, &path, &bytes, false),
-        || {
-            let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,"birth_report":path,"birth_sha256":hash,"run_kind":role,"integration_evidence":null,"retained_inputs":null});
-            publish(
-                root,
-                &p.origin_path,
-                &serde_json::to_vec(&origin).map_err(|e| e.to_string())?,
-                false,
+    publish_fields(
+        report["destination"].as_str(),
+        report["creation_kind"].as_str(),
+        report["report_path"].as_str(),
+        |kind| p.roles.get(kind).map(String::as_str),
+        |destination, role, original| {
+            let root = Path::new(destination);
+            let bytes =
+                fs::read(no_symlink_parents(source, original)?).map_err(|e| e.to_string())?;
+            let matches = decode::<Value>(&bytes)? == *report;
+            let hash = sha256(&bytes);
+            let path = format!(".chrono-harness/state/origins/{hash}.json");
+            publish_association(
+                matches,
+                "origin report differs from actual finalized producer output".into(),
+                || publish(root, &path, &bytes, false),
+                || {
+                    let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,"birth_report":path,"birth_sha256":hash,"run_kind":role,"integration_evidence":null,"retained_inputs":null});
+                    publish(
+                        root,
+                        &p.origin_path,
+                        &serde_json::to_vec(&origin).map_err(|e| e.to_string())?,
+                        false,
+                    )
+                },
             )
         },
     )

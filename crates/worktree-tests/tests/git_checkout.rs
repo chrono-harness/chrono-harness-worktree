@@ -637,6 +637,33 @@ fn origin_publication_preserves_first_birth_and_refuses_conflicting_replays() {
     fs::write(source.join(&report), &raw).unwrap();
     let resume = |doc: &Value| policy::publish_resumed_origin(source, doc, &settings);
     let publish = |doc: &Value| policy::publish_origin(source, doc, &settings);
+    // Resolve the first bad field before reading or publishing any report.
+    for (missing, expected) in [
+        (
+            json!({"destination":null,"creation_kind":null,"report_path":null}),
+            "origin destination missing",
+        ),
+        (
+            json!({"creation_kind":false,"report_path":null}),
+            "origin creation kind missing",
+        ),
+        (
+            json!({"creation_kind":"feature","report_path":null}),
+            "creation kind lacks explicit run-role mapping",
+        ),
+        (
+            json!({"report_path":null}),
+            "origin original report missing",
+        ),
+    ] {
+        let mut invalid = first.clone();
+        for (key, value) in missing.as_object().unwrap() {
+            invalid[key] = value.clone();
+        }
+        assert_eq!(publish(&invalid).unwrap_err(), expected);
+        assert_eq!(resume(&invalid).unwrap_err(), expected);
+        assert!(!root.exists());
+    }
     let mut changed = first.clone();
     changed["status"] = json!("failed");
     assert!(publish(&changed).unwrap_err().contains("differs"));
@@ -727,6 +754,12 @@ fn resumed_origin_checks_the_first_producers_outer_birth_fields() {
         policy::publish_origin(source, &first, &settings).unwrap();
         let association = fs::read(root.join(&origin)).unwrap();
         let saved: Value = serde_json::from_slice(&association).unwrap();
+        let expected_role = if field == "creation_kind" {
+            "delivery"
+        } else {
+            "integration"
+        };
+        assert_eq!(saved["run_kind"], expected_role);
         assert_eq!(
             saved["birth_sha256"],
             hex::encode(Sha256::digest(raw.as_bytes()))
