@@ -220,7 +220,7 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 本地单元、汇总使用 `chrono-inputs capture-delta` 采集固定 DELTA 的两端原件。显式单元与该 DELTA 的已选单元合并后再采集。原生完整检查使用其完整输入合同。
 
-升级 Worktree 前，先安装 Registration v0.2.9 和支持 `capture`、`capture-delta`、`pair` 批量交换的 Inputs 版本。回退时先恢复 Worktree。请求和响应分别选择通道，小于 64 MiB 且符合宿主预算时走管道，其余情况通过短回执和私有文件传递，核验操作名、字节数和 SHA-256。Worktree 保留进程结果，检查登记响应上限，逐一比对解码后的 Inputs 结果与发布文件。外层上下文仍传递原件路径。
+升级 Worktree v0.3.3 前，先安装 Registration v0.2.9 和 Inputs v0.2.3，支持 `worktree-inputs-v1`、`capture`、`capture-delta` 和 `pair` 批量交换。旧接收端处理小输入时可继续使用 v0.3.2。回退时先恢复 Worktree。请求和响应分别选择通道，小于 64 MiB 且符合宿主预算时走管道，其余情况通过 80 字节回执和私有文件传递，核验操作名、字节数和 SHA-256。Worktree 保留进程结果，检查登记响应上限，逐一比对解码后的 Inputs 结果与发布文件。外层上下文仍传递原件路径。
 
 为单元或收集操作复用已有上下文时，worktree 调用已安装的 `chrono-judge-workflow check-observation-age`。请在工作树外安装宿主所选的发行版，使可执行文件在 worktree 的 PATH 上可用。宿主有单独安装位置时，可在 worktree 配置的 `check_inputs.observation_age_program` 填写可执行文件路径。
 
