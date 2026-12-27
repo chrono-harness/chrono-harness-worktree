@@ -687,6 +687,67 @@ fn origin_publication_preserves_first_birth_and_refuses_conflicting_replays() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn resumed_origin_checks_the_first_producers_outer_birth_fields() {
+    use serde_json::{Value, json};
+    let mut accepted = Vec::new();
+    for (field, other) in [
+        ("base", json!("b".repeat(40))),
+        ("base_tree", json!("d".repeat(40))),
+        ("branch_ref", json!("integration/other")),
+        ("branch_started_at", json!("2026-01-02T00:00:00Z")),
+        ("creation_kind", json!("feature")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path();
+        let root = source.join("target");
+        let state = ".chrono-harness/state";
+        let origin = format!("{state}/origin");
+        let report = format!("{state}/first");
+        let settings: policy::FullPolicy = serde_json::from_value(json!({
+            "origin_path":origin,"context_path":format!("{state}/context"),
+            "collection_manifest":format!("{state}/collection"),
+            "roles":{"integration":"integration","feature":"delivery"}
+        }))
+        .unwrap();
+        let started = "2026-01-01T00:00:00Z";
+        let branch = "integration/repair";
+        let current = json!({"operation":"resume-start","status":"created",
+            "destination":root,"source_root":source,"report_path":format!("{state}/retry"),
+            "creation_kind":"integration","branch_ref":branch,"branch_started_at":started,
+            "base":COMMIT,"base_tree":"c".repeat(40),
+            "context":{"fork_point":COMMIT,"base":COMMIT,"candidate":COMMIT,
+                       "dev_tip":COMMIT,"branch_ref":branch,"branch_started_at":started},
+            "prior_report":{"receipt":{"path":format!("{state}/start"),"sha256":"a".repeat(64)}}});
+        let mut first = current.clone();
+        first["report_path"] = json!(report);
+        first[field] = other;
+        fs::create_dir_all(source.join(state)).unwrap();
+        let raw = first.to_string();
+        fs::write(source.join(&report), &raw).unwrap();
+        policy::publish_origin(source, &first, &settings).unwrap();
+        let association = fs::read(root.join(&origin)).unwrap();
+        let saved: Value = serde_json::from_slice(&association).unwrap();
+        assert_eq!(
+            saved["birth_sha256"],
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+        let birth = root.join(saved["birth_report"].as_str().unwrap());
+        let retry = |doc: &Value| policy::publish_resumed_origin(source, doc, &settings);
+        match retry(&current) {
+            Ok(()) => accepted.push(field),
+            Err(error) => assert_eq!(error, "existing origin belongs to a different start"),
+        }
+        assert_eq!(fs::read(root.join(&origin)).unwrap(), association);
+        assert_eq!(fs::read_to_string(birth).unwrap(), raw);
+    }
+    assert!(
+        accepted.is_empty(),
+        "conflicting first records accepted: {accepted:?}"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn prepared_handoff_rereads_before_registering_only_the_other_originals() {
     let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("report");

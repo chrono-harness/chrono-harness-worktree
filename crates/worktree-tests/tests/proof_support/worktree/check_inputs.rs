@@ -737,6 +737,47 @@ fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories()
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn replay_binds_the_original_start_fields(i:usize,receipt:bool,source:bool)
+    requires i < 7,
+{
+    use input_policy::check_inputs::{resumption_fields,same_resumption};
+    let fields = resumption_fields();
+    let names = ["base","base_tree","branch_ref","branch_started_at",
+        "context","creation_kind","destination"];
+    assert(fields@ =~= names@);
+    let op = Some("resume-start");
+    let status = Some("created");
+    let equal = |_j:usize| -> (ok:bool) ensures ok { true };
+    let success = same_resumption(op,status,receipt,source,equal);
+    assert(success == (receipt && source));
+    let missing = same_resumption(None,status,true,true,equal);
+    let failed = same_resumption(op,None,true,true,equal);
+    assert(!missing && !failed);
+    let conflict = |j:usize| -> (ok:bool) ensures ok == (j != i) { j != i };
+    let accepted = same_resumption(op,status,true,true,conflict);
+    proof {
+        if accepted { assert(conflict.ensures((i,),true)); }
+    }
+    assert(!accepted);
+}
+
+#[cfg(verus_keep_ghost)]
+fn replay_never_substitutes_a_new_report_on_failure() {
+    use input_policy::check_inputs::publish_resumption;
+    let write = |id:u8| -> (out:Result<(),String>)
+        ensures if id == 1 { out matches Err(e) && e@ == "first"@ } else { out is Ok },
+    {
+        if id == 1 { Err("first".to_string()) } else { Ok(()) }
+    };
+    let fresh = publish_resumption(2u8,None,write);
+    let prior = publish_resumption(2u8,Some((1u8,true)),write);
+    let conflict = publish_resumption(2u8,Some((1u8,false)),write);
+    assert(fresh is Ok);
+    assert(prior matches Err(e) && e@ == "first"@);
+    assert(conflict matches Err(e) && e@ == "existing origin belongs to a different start"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn the_profile_and_birth_must_authorize_full_context() {
     use super::expect;
     use input_policy::check_inputs::{context_originals, full_check_birth, full_check_origin, scoped_check_profile};
