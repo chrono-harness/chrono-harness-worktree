@@ -19305,7 +19305,8 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
     let other = root.join("other");
     fs::create_dir(root.join(".git")).unwrap();
     fs::create_dir(&other).unwrap();
-    let git = env!("CARGO_BIN_EXE_mock-publication-git");
+    let git = root.join("git");
+    fs::copy(env!("CARGO_BIN_EXE_mock-publication-git"), &git).unwrap();
     let settings = json!({"schema":"chrono-worktree-config/v3","host_config":"entry","remote":"origin",
         "git":{"program":git},"environment":{"inherit":[],"values":{"HOME":root}},
         "timeout_seconds":30,"output_limit_bytes":4096,"report_directory":"reports/"});
@@ -19358,6 +19359,15 @@ fn cleanup_reuses_only_successful_ref_syntax_and_always_checks_live_branches() {
                 Some("Git check-ref-format exited 1: bad name")
             );
             policy::parse_policy(r, &root, &next)?;
+
+            // A syntax hit still needs a live branch query under the original Git binding.
+            let replacement = root.join("replacement");
+            fs::copy(env!("CARGO_BIN_EXE_mock-allocation-git"), &replacement).unwrap();
+            fs::rename(replacement, &git).unwrap();
+            assert_eq!(
+                policy::parse_policy(r, &root, &next).err().as_deref(),
+                Some("prelaunch executable digest mismatch")
+            );
             Ok(())
         },
     )
