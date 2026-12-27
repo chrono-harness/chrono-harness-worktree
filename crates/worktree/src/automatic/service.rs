@@ -1,8 +1,8 @@
 //! One executor per physical coordinator. Events never carry business authority.
 #[cfg(verus_keep_ghost)]
-use super::super::{CleanupStage, pending_handoff};
+use super::super::{CleanupStage, ledger_snapshot, pending_handoff};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_lifecycle::{CleanupStage, pending_handoff};
+use crate::verified_lifecycle::{CleanupStage, ledger_snapshot, pending_handoff};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -26,21 +26,77 @@ fn retirement_ready(entries: usize, held: bool, generation: u64, exact: bool, me
     entries == 1 && held && generation > 0 && exact && members
 }
 
+/// A prepared file and a published file both need the exact original.
+/// Reading a missing file must fail before asking for encoded bytes.
+pub fn history_handoff<R,E>(staged:bool, retired:bool, read:R, encode:E) -> (out:Result<(),String>)
+    where R:FnOnce()->Result<Vec<u8>,String>, E:FnOnce()->Result<Vec<u8>,String>,
+    requires staged || retired ==> read.requires(()) && encode.requires(()),
+    ensures if !staged && !retired { out == Ok(()) } else {
+        (out matches Err(e) && read.ensures((),Err(e))) ||
+        exists|actual:Vec<u8>| #[trigger] read.ensures((),Ok(actual)) && (
+            (out matches Err(e) && encode.ensures((),Err(e))) ||
+            exists|expected:Vec<u8>| #[trigger] encode.ensures((),Ok(expected)) && (
+                if actual@ == expected@ { out == Ok(()) }
+                else { out matches Err(e) && e@ == "historical handoff changed"@ }))
+    },
+{
+    if !staged && !retired { return Ok(()); }
+    let actual = read()?;
+    let expected = encode()?;
+    ledger_snapshot(Ok(actual),&expected,"historical handoff changed".to_string())
+}
+
+/// A failure and its intent travel together under the same inventory.
+pub fn history_custody<G>(report:Option<G>, intent:Option<G>, adopted:bool)
+    -> (out:Result<(Option<G>,Option<G>),String>)
+    ensures if report.is_some() == adopted && intent.is_some() == adopted {
+        out == Ok((report,intent))
+    } else { out matches Err(e) && e@ == "historical original custody unavailable"@ },
+{
+    if report.is_some() != adopted || intent.is_some() != adopted {
+        return Err("historical original custody unavailable".to_string());
+    }
+    Ok((report,intent))
+}
+
+/// Before publishing, preserve the earlier failure and do not consult a
+/// later observation when either receipt or namespace has changed.
+pub fn history_recheck<A,R>(receipt:bool, archive:A, read:R, expected:&[u8])
+    -> (out:Result<(),String>)
+    where A:FnOnce()->Result<bool,String>, R:FnOnce()->Result<Vec<u8>,String>,
+    requires receipt ==> archive.requires(()),
+        receipt && archive.ensures((),Ok(true)) ==> read.requires(()),
+    ensures ({
+        let changed = out matches Err(e) && e@ == "historical registration changed before transfer"@;
+        if !receipt { changed } else {
+            (out matches Err(e) && archive.ensures((),Err(e))) ||
+            (archive.ensures((),Ok(false)) && changed) ||
+            (archive.ensures((),Ok(true)) && (
+                (out matches Err(e) && read.ensures((),Err(e))) ||
+                exists|actual:Vec<u8>| #[trigger] read.ensures((),Ok(actual)) &&
+                    (if actual@ == expected@ {out == Ok(())} else {changed})))
+        }
+    }),
+{
+    let changed = "historical registration changed before transfer".to_string();
+    if !receipt || !archive()? { return Err(changed); }
+    ledger_snapshot(read(),expected,changed)
+}
+
 /// Never reconstruct a missing historical receipt on replay or replace a
 /// conflicting one. Only a still-active enrollment can prepare the transfer.
-fn prepare_history<E,W>(archived: bool, existing: Option<bool>, mismatch: E, write: W)
+pub fn prepare_history<E,W>(archived: bool, existing: Option<Vec<u8>>, expected:&[u8],
+    mismatch: E, write: W)
     -> (out:Result<(),E>)
     where W:FnOnce()->Result<(),E>,
-    requires write.requires(()),
+    requires !archived && existing.is_none() ==> write.requires(()),
     ensures match existing {
-        Some(true) => out == Ok::<(),E>(()),
-        Some(false) => out == Err::<(),E>(mismatch),
+        Some(raw) => if raw@ == expected@ { out == Ok(()) } else { out == Err(mismatch) },
         None => if archived {out == Err::<(),E>(mismatch)} else {write.ensures((),out)},
     },
 {
     match existing {
-        Some(true) => Ok(()),
-        Some(false) => Err(mismatch),
+        Some(raw) => ledger_snapshot(Ok(raw),expected,mismatch),
         None => if archived {Err(mismatch)} else {write()},
     }
 }
@@ -1884,7 +1940,7 @@ impl HeldHistory {
         })
     }
 
-    // verus-boundary f86647a439f4e9aff27c821d331e74d8939b6e2a0e2ef7e6448f0528e6ba575f Recheck kernel leases, namespace snapshot, physical absence, Git inventory and original bindings under the same hold_history guard.
+    // verus-boundary f387971ec7c95a3ad54248b958d36118ff381e6bd756a1a094dd94b4dadb2585 Supply leases, namespace, Git and original bindings under hold_history. Project staged and retired observations, checked file reads and serialized receipt bytes for history_handoff.
     fn verify(&self, git: &[BTreeMap<String, String>]) -> Result<Option<Value>, String> {
         use crate::verified_lifecycle::{replay_entries, require_match};
         let m = &self.manager;
@@ -1974,19 +2030,20 @@ impl HeldHistory {
             "directory_id":directory_id(&m.record_directory)?,"admission_id":m.ledger.admission_id,
             "ledger_sha256":self.digest, "owner_sha256":sha256(&fs::read(no_symlink_parents(&m.record_directory,"owner.json")?).map_err(|e|e.to_string())?),
             "failure":failure,"task_completion":"unknown","worktree_removal":"not-claimed"});
-        if staged || retired {
-            let file = no_symlink_parents(&m.record_directory, "handoff.json")?;
-            crate::ownership::identity(&file)?;
-            let data = fs::read(file).map_err(|e| e.to_string())?;
-            require_match(
-                data == serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?,
-                "historical handoff changed",
-            )?;
-        }
+        history_handoff(
+            staged,
+            retired,
+            || {
+                let file = no_symlink_parents(&m.record_directory, "handoff.json")?;
+                crate::ownership::identity(&file)?;
+                fs::read(file).map_err(|e| e.to_string())
+            },
+            || serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string()),
+        )?;
         Ok(Some(receipt))
     }
 
-    // verus-boundary 1d78dd9462ce078471a9aef162560ca3df32c2e92e8b48299611f77f2324475d Publish a no-clobber declaration and bind commit_history to the held directory, metadata and generation leases, fresh Git inventory and exact receipt readback.
+    // verus-boundary cbbdbdfa83bacd87f0348fe81a6c9b88a104d1d3d7971d396b9a60294a47316b Supply report and intent guards to history_custody, file bytes and no-clobber writes to prepare_history, and fresh receipt, namespace and bytes to history_recheck. Bind commit_history to the held directory, leases, Git inventory and publication readback.
     fn transfer(
         &mut self,
         r: &mut Runner,
@@ -2010,11 +2067,7 @@ impl HeldHistory {
             let intent =
                 crate::retention::consumer_read_guard(root, &format!("{path}.intent.json"), &role)?;
             let adopted = crate::retention::Inventory::adopted(root)?.is_some();
-            require_match(
-                report.is_some() == adopted && intent.is_some() == adopted,
-                "historical original custody unavailable",
-            )?;
-            Some((report, intent))
+            Some(history_custody(report, intent, adopted)?)
         } else {
             None
         };
@@ -2026,13 +2079,14 @@ impl HeldHistory {
         let path = no_symlink_parents(&m.record_directory, "handoff.json")?;
         let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
         let existing = match fs::read(&path) {
-            Ok(raw) => Some(raw == bytes),
+            Ok(raw) => Some(raw),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
         prepare_history(
             replay,
             existing,
+            &bytes,
             "missing or conflicting historical handoff".to_string(),
             || write_bytes_staged(&path, &bytes, true, &m.directory),
         )?;
@@ -2050,13 +2104,14 @@ impl HeldHistory {
             crate::verified_lifecycle::recover_entries((), git.len(), |(), i| {
                 scan.admit(root, Path::new(&git[i]["worktree"]))
             })?;
-            require_match(
-                self.verify(&git)?.as_ref() == Some(&receipt)
-                    && historical_directory(&m.directory, &m.scope)? == archive
-                    && fs::read(no_symlink_parents(&m.record_directory, "handoff.json")?)
-                        .map_err(|e| e.to_string())?
-                        == bytes,
-                "historical registration changed before transfer".to_owned(),
+            history_recheck(
+                self.verify(&git)?.as_ref() == Some(&receipt),
+                || Ok(historical_directory(&m.directory, &m.scope)? == archive),
+                || {
+                    fs::read(no_symlink_parents(&m.record_directory, "handoff.json")?)
+                        .map_err(|e| e.to_string())
+                },
+                &bytes,
             )
         };
         commit_history(
