@@ -30,6 +30,79 @@ fn companion_only_changes_pinned_managed_exit(
     expect(!policy::owner_completed(true,joined,maintained,false));
 }
 
+fn handoff_compares_exact_bytes_before_and_after_publication(staged:bool, retired:bool) {
+    let read = || -> (v:Result<Vec<u8>,String>) ensures v matches Ok(x) && x@ == seq![10u8,32u8]
+        { Ok(vec![10u8,32]) };
+    let changed = || -> (v:Result<Vec<u8>,String>) ensures v matches Ok(x) && x@ == seq![32u8,10u8]
+        { Ok(vec![32u8,10]) };
+    let missing = || -> (v:Result<Vec<u8>,String>) ensures v matches Err(e) && e@ == "read"@
+        { Err("read".to_string()) };
+    let bad = || -> (v:Result<Vec<u8>,String>) ensures v matches Err(e) && e@ == "encode"@
+        { Err("encode".to_string()) };
+    let never = || -> Result<Vec<u8>,String> requires false { panic!(); };
+    let new_record = policy::history_handoff(false,false,never,never);
+    let same = policy::history_handoff(staged,retired,read,read);
+    let different = policy::history_handoff(staged,retired,read,changed);
+    let absent = policy::history_handoff(false,true,missing,bad);
+    let invalid = policy::history_handoff(true,false,read,bad);
+    assert(new_record is Ok && same is Ok);
+    assert(seq![10u8,32u8][0] != seq![32u8,10u8][0]);
+    assert(different.is_ok() == (!staged && !retired));
+    assert(different is Err ==> different->Err_0@ == "historical handoff changed"@);
+    assert(absent matches Err(e) && e@ == "read"@);
+    assert(invalid matches Err(e) && e@ == "encode"@);
+}
+
+fn historical_guards_survive_only_as_a_pair(adopted:bool) {
+    let pair = policy::history_custody(Some(5u8),Some(9u8),adopted);
+    let none = policy::history_custody::<u8>(None,None,adopted);
+    let first = policy::history_custody(Some(5u8),None,adopted);
+    let second = policy::history_custody(None,Some(9u8),adopted);
+    assert(pair.is_ok() == adopted && none.is_ok() == !adopted);
+    assert(pair is Ok ==> pair->Ok_0 == (Some(5u8),Some(9u8)));
+    assert(first matches Err(e) && e@ == "historical original custody unavailable"@);
+    assert(second matches Err(e) && e@ == "historical original custody unavailable"@);
+}
+
+fn a_conflict_never_overwrites_an_original(archived:bool) {
+    let expected:&[u8] = &[0,255];
+    let never = || -> Result<(),u8> requires false { panic!(); };
+    let write = || -> (r:Result<(),u8>) ensures r == Err::<(),u8>(9u8) { Err(9) };
+    let same = policy::prepare_history(archived,Some(vec![0u8,255]),expected,1u8,never);
+    let bad = policy::prepare_history(archived,Some(vec![0u8,254]),expected,1u8,never);
+    let lost = policy::prepare_history(true,None,expected,1u8,never);
+    let failed = policy::prepare_history(false,None,expected,1u8,write);
+    assert(same is Ok);
+    assert(bad == Err::<(),u8>(1u8) && lost == Err::<(),u8>(1u8));
+    assert(failed == Err::<(),u8>(9u8));
+}
+
+fn the_first_change_blocks_moving_an_enrollment() {
+    let same = || -> (v:Result<bool,String>) ensures v == Ok::<bool,String>(true) { Ok(true) };
+    let moved = || -> (v:Result<bool,String>) ensures v == Ok::<bool,String>(false) { Ok(false) };
+    let stop = || -> Result<bool,String> requires false { panic!(); };
+    let missing = || -> (v:Result<bool,String>) ensures v matches Err(e) && e@ == "archive"@
+        { Err("archive".to_string()) };
+    let never = || -> Result<Vec<u8>,String> requires false { panic!(); };
+    let failed = || -> (v:Result<Vec<u8>,String>) ensures v matches Err(e) && e@ == "file"@
+        { Err("file".to_string()) };
+    let read = || -> (v:Result<Vec<u8>,String>) ensures v matches Ok(x) && x@ == seq![7u8]
+        { let bytes = vec![7u8]; assert(bytes@ =~= seq![7u8]); Ok(bytes) };
+    let a = policy::history_recheck(false,stop,never,&[]);
+    let b = policy::history_recheck(true,moved,never,&[]);
+    let c = policy::history_recheck(true,missing,never,&[]);
+    let d = policy::history_recheck(true,same,failed,&[]);
+    let e = policy::history_recheck(true,same,read,&[8]);
+    let expected:&[u8] = &[7];
+    assert(expected@ =~= seq![7u8]);
+    let f = policy::history_recheck(true,same,read,expected);
+    assert(a is Err && b is Err);
+    assert(c matches Err(err) && err@ == "archive"@);
+    assert(d matches Err(err) && err@ == "file"@);
+    assert(e matches Err(err) && err@ == "historical registration changed before transfer"@);
+    assert(f is Ok);
+}
+
 fn pinned_history_never_infers_retirement(uses: usize, attempts: usize, attached: bool) {
     expect(policy::history_address(true,true,true,true,true).is_ok());
     expect(policy::history_address(true,false,true,true,true).is_err());

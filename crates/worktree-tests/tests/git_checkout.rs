@@ -6274,6 +6274,26 @@ fn historical_retirement_recovers_on_either_side_of_the_atomic_move() {
             assert!(!archived.exists());
             authorize_retirement(&scope);
         }
+        // The record can be staged or already published. Equal length and
+        // identical decoded JSON do not establish the original bytes.
+        let handoff = proof.join("handoff.json");
+        let mut changed = bytes.clone();
+        let whitespace = changed.iter().position(|&b| b == b'\n').unwrap();
+        changed[whitespace] = b' ';
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&changed).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        );
+        fs::write(&handoff, &changed).unwrap();
+        let conflict = scoped_owner_result(&root, &scope);
+        assert_eq!(conflict["output_retention"]["status"], "preserved");
+        let issue = &conflict["worktree_status"]["namespace_issues"][0];
+        assert_eq!(issue["address"], json!(path));
+        assert_eq!(issue["error"], "historical handoff changed");
+        assert_eq!(active.exists(), !moved);
+        assert_eq!(archived.exists(), moved);
+        assert_eq!(fs::read(&handoff).unwrap(), changed);
+        fs::write(&handoff, &bytes).unwrap();
         let retry = retirement_round(&root, &scope);
         assert!(
             retry["worktree_status"]["worktrees"]
