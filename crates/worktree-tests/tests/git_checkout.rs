@@ -1560,6 +1560,48 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             let result: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(result["schema"], "chrono-check-inputs/v1");
             assert_eq!(result["candidate"], head);
+            // Runner hashes the published request in wire order, not stdin or a
+            // sorted object. A missing initial profile is omitted, not null.
+            use serde::ser::{SerializeMap, Serializer};
+            let mut bytes = Vec::new();
+            let mut writer = serde_json::Serializer::new(&mut bytes);
+            let mut fields = writer.serialize_map(None).unwrap();
+            for key in [
+                "schema",
+                "host_root",
+                "source",
+                "host_config",
+                "host_config_sha256",
+                "effective_config",
+                "effective_config_sha256",
+                "profile",
+                "profile_sha256",
+                "initial_profile",
+                "selection",
+                "native_artifacts",
+                "prepared",
+            ] {
+                if let Some(value) = request.get(key) {
+                    fields.serialize_entry(key, value).unwrap();
+                } else {
+                    assert_eq!(key, "initial_profile");
+                }
+            }
+            fields.end().unwrap();
+            assert_eq!(result["request_sha256"], hash(&bytes), "{case}");
+            assert_eq!(result["source"], "local", "{case}");
+            let path = result["evidence"]["report_path"].as_str().unwrap();
+            let raw = fs::read(root.join(path)).unwrap();
+            let report: Value = serde_json::from_slice(&raw).unwrap();
+            for field in ["profile", "base", "candidate", "initial", "scope"] {
+                assert_eq!(result.get(field), report.get(field), "{case} {field}");
+            }
+            assert_eq!(result.get("context"), report.get("check_context"), "{case}");
+            assert_eq!(
+                result["evidence"].get("report_consumer"),
+                report.get("report_consumer"),
+                "{case}"
+            );
             if case.starts_with("cached-") {
                 assert_eq!(result["initial"], false);
                 assert_eq!(result["base"], expected["base"]);
@@ -1573,9 +1615,6 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 if case != "cached-all" {
                     assert_eq!(result["scope"]["kind"], request["selection"]["kind"]);
                 }
-                let path = result["evidence"]["report_path"].as_str().unwrap();
-                let bytes = fs::read(root.join(path)).unwrap();
-                let report: Value = serde_json::from_slice(&bytes).unwrap();
                 if case == "cached-birth-rebuilt" {
                     let birth_path = ".chrono-harness/state/birth";
                     let evidence = &report["origin"];
@@ -1585,7 +1624,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         hash(&fs::read(root.join(birth_path)).unwrap())
                     );
                 }
-                assert_eq!(result["evidence"]["report_sha256"], hash(&bytes));
+                assert_eq!(result["evidence"]["report_sha256"], hash(&raw));
                 assert_eq!(report.get("scope"), Some(&wanted), "{case}");
                 assert_eq!(result.get("scope"), Some(&wanted), "{case}");
                 if case == "cached-light" {
@@ -1648,9 +1687,6 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             }
             assert_eq!(result["initial"], true);
             assert!(result["base"].is_null() && result["context"].is_null());
-            let path = result["evidence"]["report_path"].as_str().unwrap();
-            let raw = fs::read(root.join(path)).unwrap();
-            let report: Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(report["status"], "prepared");
             assert!(report.get("current_observation").is_none());
             assert!(result["evidence"].get("current_observation").is_none());

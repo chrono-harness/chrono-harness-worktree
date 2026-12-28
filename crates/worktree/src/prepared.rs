@@ -43,9 +43,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-#[cfg(not(verus_keep_ghost))]
-pub(crate) const RESPONSE: &str = "chrono-check-inputs/v1";
-
 verus! {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq))]
 #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case"))]
@@ -78,18 +75,15 @@ pub(crate) struct Context {
     pub(crate) sha256: String,
     pub(crate) semantic_digest: String,
 }
-}
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct Original {
     pub(crate) path: String,
     pub(crate) sha256: String,
 }
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedCheck {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+pub(crate) struct PreparedCheck<E> {
     pub(crate) schema: String,
     pub(crate) request_sha256: String,
     pub(crate) source: String,
@@ -99,9 +93,11 @@ pub(crate) struct PreparedCheck {
     pub(crate) initial: bool,
     pub(crate) context: Option<Context>,
     pub(crate) scope: Option<Scope>,
-    pub(crate) evidence: Value,
+    pub(crate) evidence: E,
     pub(crate) originals: Vec<Original>,
 }
+}
+
 // Field order matches the producer's published request serialization for
 // request_sha256. Local requests require null native_artifacts and prepared.
 #[cfg(not(verus_keep_ghost))]
