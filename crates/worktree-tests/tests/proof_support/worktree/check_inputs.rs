@@ -978,6 +978,45 @@ fn publication_checks_the_old_value_then_the_matching_new_value(
 }
 
 #[cfg(verus_keep_ghost)]
+fn birth_reads_are_bound_to_the_path_bytes_and_digest(path:&str, raw:Vec<u8>, hash:&str, wrong:&str)
+    requires hash@ != wrong@,
+{
+    use input_policy::check_inputs::read_birth;
+    let never = |_bytes:Vec<u8>| -> Result<Vec<u8>,String>
+        requires false, { Err(String::new()) };
+    let invalid = read_birth(path,Err("path".to_string()),None,
+        |_p:&str| -> Result<(Vec<u8>,String),String>
+            requires false, { Err(String::new()) }, never);
+    assert(invalid matches Err(e) && e@ == "path"@);
+    let unreadable = read_birth(path,Ok(()),None,
+        |p:&str| -> (r:Result<(Vec<u8>,String),String>)
+            requires p == path,
+            ensures r matches Err(e) && e@ == "read"@,
+        { Err("read".to_string()) }, never);
+    assert(unreadable matches Err(e) && e@ == "read"@);
+    let read = |p:&str| -> (r:Result<(Vec<u8>,String),String>)
+        requires p == path,
+        ensures r matches Ok((b,h)) && b@ == raw@ && h@ == hash@,
+    { Ok((raw.clone(),hash.to_string())) };
+    let drift = read_birth(path,Ok(()),Some(wrong),read,never);
+    assert(drift matches Err(e) && e@ == "full check origin birth report drift"@);
+    let missing = read_birth(path,Ok(()),None,read,never);
+    assert(missing matches Err(e) && e@ == "full check origin birth report drift"@);
+    let malformed = read_birth(path,Ok(()),Some(hash),read,
+        |bytes:Vec<u8>| -> (r:Result<Vec<u8>,String>)
+            requires bytes@ == raw@,
+            ensures r matches Err(e) && e@ == "decode"@,
+        { Err("decode".to_string()) });
+    assert(malformed matches Err(e) && e@ == "decode"@);
+    let good = read_birth(path,Ok(()),Some(hash),read,
+        |bytes:Vec<u8>| -> (r:Result<Vec<u8>,String>)
+            requires bytes@ == raw@,
+            ensures r == Ok::<Vec<u8>,String>(bytes),
+        { Ok(bytes) });
+    assert(good matches Ok((data,digest)) && data@ == raw@ && digest@ == hash@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn the_profile_and_birth_must_authorize_full_context() {
     use super::expect;
     use input_policy::check_inputs::{context_originals, full_check_birth, full_check_origin, scoped_check_profile};
@@ -1001,17 +1040,24 @@ fn the_profile_and_birth_must_authorize_full_context() {
     expect(!scoped_check_profile(Some("full")));
     expect(!scoped_check_profile(None));
     let origin_schema = Some("chrono-worktree-origin/v1");
-    expect(full_check_origin(origin_schema, true, Some("integration")));
-    expect(full_check_origin(origin_schema, true, Some("delivery")));
-    expect(!full_check_origin(origin_schema, true, Some("feature")));
-    expect(!full_check_origin(origin_schema, false, Some("delivery")));
-    expect(!full_check_origin(None, true, Some("delivery")));
-    expect(full_check_birth(Some("created"), true, true, true));
-    expect(full_check_birth(Some("reconstructed"), true, true, true));
-    expect(!full_check_birth(None, true, true, true));
-    expect(!full_check_birth(Some("created"), false, true, true));
-    expect(!full_check_birth(Some("created"), true, false, true));
-    expect(!full_check_birth(Some("created"), true, true, false));
+    let path = "birth";
+    let integration = full_check_origin(origin_schema,true,Some("integration"),Some(path));
+    let delivery = full_check_origin(origin_schema,true,Some("delivery"),Some(path));
+    assert(integration == Ok::<&str,String>(path) && delivery == integration);
+    let role = full_check_origin(origin_schema,true,Some("feature"),None);
+    assert(role matches Err(e) && e@ == "invalid full check origin identity/role"@);
+    let absent = full_check_origin(origin_schema,true,Some("delivery"),None);
+    assert(absent matches Err(e) && e@ == "origin birth report reference missing"@);
+    expect(full_check_origin(origin_schema,false,Some("delivery"),Some(path)).is_err());
+    expect(full_check_origin(None,true,Some("delivery"),Some(path)).is_err());
+    expect(full_check_birth(Some("created"), true, true, true).is_ok());
+    expect(full_check_birth(Some("reconstructed"), true, true, true).is_ok());
+    expect(full_check_birth(None, true, true, true).is_err());
+    expect(full_check_birth(Some("created"), false, true, true).is_err());
+    expect(full_check_birth(Some("created"), true, false, true).is_err());
+    let incomplete = full_check_birth(Some("created"), true, true, false);
+    assert(incomplete matches Err(e)
+        && e@ == "full check origin does not reference successful creation"@);
     let paths = context_originals(Some("context"), None, Some("birth"));
     let context = paths[0];
     expect(matches!(context, Some(path) if path == "context"));

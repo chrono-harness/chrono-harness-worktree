@@ -484,24 +484,80 @@ pub(crate) fn scoped_check_profile(schema: Option<&str>) -> (scoped: bool)
         || facts::identity_text(schema, "chrono-ci-check/v3")
 }
 
-pub(crate) fn full_check_origin(
-    schema: Option<&str>, destination_matches: bool, role: Option<&str>,
-) -> (valid: bool)
-    ensures valid == (facts::names(schema, "chrono-worktree-origin/v1"@) && destination_matches
-        && (facts::names(role, "integration"@) || facts::names(role, "delivery"@))),
+pub(crate) fn full_check_origin<'a>(
+    schema: Option<&str>, destination_matches: bool, role: Option<&str>, reference: Option<&'a str>,
+) -> (out: Result<&'a str,String>)
+    ensures if facts::names(schema, "chrono-worktree-origin/v1"@) && destination_matches
+        && (facts::names(role, "integration"@) || facts::names(role, "delivery"@)) {
+        match reference {
+            Some(path) => out == Ok::<&str,String>(path),
+            None => out matches Err(e) && e@ == "origin birth report reference missing"@,
+        }
+    } else {
+        out matches Err(e) && e@ == "invalid full check origin identity/role"@
+    },
 {
-    facts::identity_text(schema, "chrono-worktree-origin/v1") && destination_matches
-        && (facts::identity_text(role, "integration") || facts::identity_text(role, "delivery"))
+    if !facts::identity_text(schema, "chrono-worktree-origin/v1") || !destination_matches
+        || !(facts::identity_text(role, "integration") || facts::identity_text(role, "delivery")) {
+        return Err("invalid full check origin identity/role".to_string());
+    }
+    let Some(path) = reference else {
+        return Err("origin birth report reference missing".to_string());
+    };
+    Ok(path)
+}
+
+/// A path error prevents reading. Only the bytes whose digest matched the origin
+/// may reach the decoder. Hand that same digest to the report writer.
+pub(crate) fn read_birth<'a,T,R,D>(
+    path: &'a str, checked: Result<(),String>, expected: Option<&str>, read: R, decode: D,
+) -> (out: Result<(T,String),String>)
+    where R: FnOnce(&'a str) -> Result<(Vec<u8>,String),String>,
+          D: FnOnce(Vec<u8>) -> Result<T,String>,
+    requires checked.is_ok() ==> read.requires((path,)),
+        forall|raw:Vec<u8>, digest:String| checked.is_ok()
+            && #[trigger] read.ensures((path,),Ok((raw,digest))) && facts::names(expected,digest@)
+            ==> decode.requires((raw,)),
+    ensures match checked {
+        Err(e) => out == Err::<(T,String),String>(e),
+        Ok(()) =>
+            (out matches Err(e) && read.ensures((path,),Err(e))) ||
+            exists|raw:Vec<u8>, digest:String| #[trigger] read.ensures((path,),Ok((raw,digest))) &&
+                if !facts::names(expected,digest@) {
+                    out matches Err(e) && e@ == "full check origin birth report drift"@
+                } else { match out {
+                    Err(e) => decode.ensures((raw,),Err(e)),
+                    Ok((value,hash)) => hash == digest && decode.ensures((raw,),Ok(value)),
+                } },
+    },
+{
+    checked?;
+    let (raw,digest) = read(path)?;
+    assert(read.ensures((path,),Ok((raw,digest))));
+    if !facts::identity_text(expected, digest.as_str()) {
+        return Err("full check origin birth report drift".to_string());
+    }
+    let value = decode(raw)?;
+    assert(decode.ensures((raw,),Ok(value)));
+    Ok((value,digest))
 }
 
 pub(crate) fn full_check_birth(
     status: Option<&str>, destination_matches: bool, fork_matches_base: bool, processes_array: bool,
-) -> (valid: bool)
-    ensures valid == ((facts::names(status, "created"@) || facts::names(status, "reconstructed"@))
-        && destination_matches && fork_matches_base && processes_array),
+) -> (out: Result<(),String>)
+    ensures if (facts::names(status, "created"@) || facts::names(status, "reconstructed"@))
+        && destination_matches && fork_matches_base && processes_array {
+        out == Ok::<(),String>(())
+    } else {
+        out matches Err(e) && e@ == "full check origin does not reference successful creation"@
+    },
 {
-    (facts::identity_text(status, "created") || facts::identity_text(status, "reconstructed"))
-        && destination_matches && fork_matches_base && processes_array
+    if (facts::identity_text(status, "created") || facts::identity_text(status, "reconstructed"))
+        && destination_matches && fork_matches_base && processes_array {
+        Ok(())
+    } else {
+        Err("full check origin does not reference successful creation".to_string())
+    }
 }
 
 pub(crate) fn context_originals<'a>(
@@ -1024,7 +1080,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e7485e97d3c755fd291a178b1c5bd80527a12fa327aa19f08c3779d1e6076430 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 2c117aa59defa41e906f3f516e812b81e3553f7c9bf3c63d0c801d3507d4cf5f Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1190,31 +1246,30 @@ fn produce(
                         format!("missing full check origin receipt {}: {e}", p.origin_path)
                     })?;
                 let origin: Value = decode(&origin_bytes)?;
-                if !full_check_origin(
+                let birth_path = full_check_origin(
                     origin["schema"].as_str(),
                     origin["destination"] == json!(root),
                     origin["run_kind"].as_str(),
-                ) {
-                    return Err("invalid full check origin identity/role".into());
-                }
-                let birth_path = origin["birth_report"]
-                    .as_str()
-                    .ok_or("origin birth report reference missing")?;
-                artifact_path(birth_path)?;
-                let birth_bytes =
-                    fs::read(no_symlink_parents(root, birth_path)?).map_err(|e| e.to_string())?;
-                if !facts::identity_text(origin["birth_sha256"].as_str(), &sha256(&birth_bytes)) {
-                    return Err("full check origin birth report drift".into());
-                }
-                let birth: Value = decode(&birth_bytes)?;
-                if !full_check_birth(
+                    origin["birth_report"].as_str(),
+                )?;
+                let (birth, birth_sha256) = read_birth(
+                    birth_path,
+                    artifact_path(birth_path),
+                    origin["birth_sha256"].as_str(),
+                    |path| {
+                        let bytes =
+                            fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
+                        let digest = sha256(&bytes);
+                        Ok((bytes, digest))
+                    },
+                    |bytes| decode::<Value>(&bytes),
+                )?;
+                full_check_birth(
                     birth["status"].as_str(),
                     birth["destination"] == json!(root),
                     birth["context"]["fork_point"] == birth["base"],
                     birth["processes"].is_array(),
-                ) {
-                    return Err("full check origin does not reference successful creation".into());
-                }
+                )?;
                 let (branch, fork, started) = birth_context(
                     birth["branch_ref"].as_str(),
                     r.text(root, &["symbolic-ref", "--short", "HEAD"])
@@ -1299,7 +1354,7 @@ fn produce(
                 let retained_raw =
                     fs::read(no_symlink_parents(root, &retained)?).map_err(|e| e.to_string())?;
                 publish(root, &p.context_path, &retained_raw, true)?;
-                report["origin"] = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),"birth_report":birth_path,"birth_sha256":sha256(&birth_bytes)});
+                report["origin"] = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),"birth_report":birth_path,"birth_sha256":birth_sha256});
                 report["current_observation"] = json!({"context_digest":wire::digest(&ctx)?,"unix_timestamp_nanos":observed.unix_timestamp_nanos().to_string()});
                 Some(Context {
                     path: retained,

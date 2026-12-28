@@ -878,6 +878,21 @@ fn check_inputs_resolves_scope_before_requiring_full_context() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn check_inputs_binds_the_birth_before_branch_queries_and_preserves_first_errors() {
+    check_inputs_cli_cases(&[
+        "cached-birth-role",
+        "cached-birth-missing",
+        "cached-birth-path",
+        "cached-birth-drift",
+        "cached-birth-process",
+        "cached-birth-fork",
+        "cached-birth-failed",
+        "cached-birth-rebuilt",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn check_inputs_rejects_a_peeled_tag_before_publishing_a_fork_point() {
     check_inputs_cli_cases(&["cached-fork"]);
 }
@@ -1097,6 +1112,14 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-ref-error"
             | "cached-fetch-error"
             | "cached-oid-error"
+            | "cached-birth-role"
+            | "cached-birth-missing"
+            | "cached-birth-path"
+            | "cached-birth-drift"
+            | "cached-birth-process"
+            | "cached-birth-fork"
+            | "cached-birth-failed"
+            | "cached-birth-rebuilt"
             | "cached-no-manifest"
             | "cached-no-policy-unit"
             | "cached-wrong-policy"
@@ -1150,13 +1173,31 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     steps[3] = show(config, &full.to_string());
                     fs::write(root.join(profile), profile_bytes).unwrap();
                     let base = "b".repeat(64);
-                    let birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
+                    let mut birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
                         "base":base,"branch_ref":"dev","processes":[],"branch_started_at":"start"});
+                    match case {
+                        "cached-birth-process" => birth["processes"] = Value::Null,
+                        "cached-birth-fork" => birth["base"] = json!("d".repeat(64)),
+                        "cached-birth-failed" => birth["status"] = json!("failed"),
+                        "cached-birth-rebuilt" => birth["status"] = json!("reconstructed"),
+                        _ => {}
+                    }
                     let state = root.join(".chrono-harness/state");
                     fs::write(state.join("birth"), birth.to_string()).unwrap();
-                    let origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,
+                    let mut origin = json!({"schema":"chrono-worktree-origin/v1","destination":root,
                         "run_kind":"delivery","birth_report":".chrono-harness/state/birth",
                         "birth_sha256":hash(birth.to_string().as_bytes())});
+                    match case {
+                        "cached-birth-role" => {
+                            origin["run_kind"] = json!("other");
+                            origin["birth_report"] = Value::Null;
+                        }
+                        "cached-birth-missing" => origin["birth_report"] = Value::Null,
+                        "cached-birth-path" => origin["birth_report"] = json!("outside"),
+                        // Keep the original hash: a digest mismatch must win over malformed JSON.
+                        "cached-birth-drift" => fs::write(state.join("birth"), b"{").unwrap(),
+                        _ => {}
+                    }
                     fs::write(state.join("origin"), origin.to_string()).unwrap();
                     expected = json!({"schema_version":2,"base":base,"candidate":head,
                         "dev_tip":base,"branch_ref":"dev","fork_point":base,"branch_started_at":"start",
@@ -1220,6 +1261,24 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     // Stop at the failing query, without allowing a later
                     // successful call to hide which identity was checked.
                     match case {
+                        "cached-birth-role"
+                        | "cached-birth-missing"
+                        | "cached-birth-path"
+                        | "cached-birth-drift"
+                        | "cached-birth-process"
+                        | "cached-birth-fork"
+                        | "cached-birth-failed" => {
+                            steps.truncate(resolve + 5);
+                            Some(match case {
+                                "cached-birth-role" => "invalid full check origin identity/role",
+                                "cached-birth-missing" => "origin birth report reference missing",
+                                "cached-birth-path" => {
+                                    "check artifact must be in .chrono-harness/state/"
+                                }
+                                "cached-birth-drift" => "full check origin birth report drift",
+                                _ => "full check origin does not reference successful creation",
+                            })
+                        }
                         "cached-no-manifest"
                         | "cached-no-policy-unit"
                         | "cached-wrong-policy"
@@ -1275,6 +1334,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                             Some("E_LOCAL_CONTEXT: cached context must be a schema2 object")
                         }
                         "cached-changed-unit"
+                        | "cached-birth-rebuilt"
                         | "cached-match"
                         | "cached-stale-unit"
                         | "cached-late"
@@ -1408,6 +1468,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 );
                 assert_ne!(failed["fetch_ref_removed"], true);
             }
+            if case.starts_with("cached-birth-") {
+                assert_eq!(failed["fetch_ref_removed"], true);
+            }
             assert_eq!(failed["status"], "failed");
             assert_eq!(failed["error"], reason);
             if case.starts_with("cached-") {
@@ -1439,6 +1502,15 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 let path = result["evidence"]["report_path"].as_str().unwrap();
                 let bytes = fs::read(root.join(path)).unwrap();
                 let report: Value = serde_json::from_slice(&bytes).unwrap();
+                if case == "cached-birth-rebuilt" {
+                    let birth_path = ".chrono-harness/state/birth";
+                    let evidence = &report["origin"];
+                    assert_eq!(evidence["birth_report"], birth_path);
+                    assert_eq!(
+                        evidence["birth_sha256"],
+                        hash(&fs::read(root.join(birth_path)).unwrap())
+                    );
+                }
                 assert_eq!(result["evidence"]["report_sha256"], hash(&bytes));
                 assert_eq!(report.get("scope"), Some(&wanted), "{case}");
                 assert_eq!(result.get("scope"), Some(&wanted), "{case}");
@@ -1465,7 +1537,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     json!({"path":bound["path"],"sha256":hash(&raw)})
                 );
                 let actual: Value = serde_json::from_slice(&raw).unwrap();
-                if case != "cached-match" {
+                if !matches!(case, "cached-match" | "cached-birth-rebuilt") {
                     let stamp = actual["observed_at"].as_str().unwrap();
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
                     if !matches!(case, "cached-changed-unit" | "cached-all") {
