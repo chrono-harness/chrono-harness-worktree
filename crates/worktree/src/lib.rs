@@ -806,7 +806,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5f797d6925c46a8f7c3ac9aca8127c6857bca00cf349f7e0dfcfb77f199dface Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
+// verus-boundary 1642215b796bbfe585ffbfa5d588ee6bbe707db5e0371276f881232d4ff0441f Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,

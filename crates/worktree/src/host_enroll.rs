@@ -725,7 +725,7 @@ fn worker_hash(program: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c97d3219367f7f8d521989df7e5f1759209d97949dd140a3a47d17371bfac296 Extract the manager's program field from native launchctl or systemctl text and pass uniqueness, path and file IO to loaded_worker.
+// verus-boundary c7b7275f7fe7fc61467df653e0172017da8e43b1330578305e529d7708feef01 Extract the manager's program field from native launchctl or systemctl text and pass uniqueness, path and file IO to loaded_worker.
 pub fn verify_program(
     launchd: bool,
     output: &str,
@@ -762,7 +762,7 @@ pub fn verify_program(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ab916b34be459b9f12fcb0a8798513da1b26b217d0ae2db4565dc680dce4638a Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
+// verus-boundary 38c5df94805b8c618530b030378e8edea28979d22854eca8a176a92db96b80f7 Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
 pub fn verify_activation(
     state: &Path,
     launchd: bool,
@@ -1191,7 +1191,7 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9a99acd90bbd06ea622adb9ddee33c0a3fed3655f947402b6556a1566f485e12 Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
+// verus-boundary dc4cf5213383b11d59f3fc45213f991e6661ba1723dcb0a999353f32ec9cbeb4 Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
     let (options, legacy) = legacy_args(args);
