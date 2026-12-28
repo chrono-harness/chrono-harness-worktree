@@ -679,6 +679,20 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/635",
         "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52311902493/attempts/1"
       ]
+    },
+    {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.3.6",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/643#issuecomment-8166873483",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/644",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52404651817/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/645#issuecomment-8167729408",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/646",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52409961263/attempts/1"
+      ]
     }
   ]
 }
