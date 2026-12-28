@@ -262,14 +262,17 @@ mod native {
         files: Vec<PathBuf>,
         scope: Option<String>,
         scope_sha256: Option<String>,
+        worker_pin: Option<String>,
+        loaded_sha256: Option<String>,
+        provider: Option<String>,
     }
 
-    // verus-boundary efc036fd2bf5b69dc66c84697c8550a101ffc94e0971e0432518fb157ef5edb1 Construct native CommandSpec from the manager environment, run it and return its exit and stderr.
-    pub fn manager_call(
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Run the native manager with the user bus environment and bounded output.
+    fn manager_result(
         root: &Path,
         program: &str,
         args: &[&str],
-    ) -> Result<(i32, String), String> {
+    ) -> Result<crate::process::ProcessResult, String> {
         let mut environment = [
             "PATH",
             "HOME",
@@ -287,8 +290,25 @@ mod native {
             output_limit_bytes: 1024 * 1024,
             env: environment,
         };
-        let result = run_process(root, &command, &[])?;
+        run_process(root, &command, &[])
+    }
+
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Project the native manager's status and original stderr for bootout and stop.
+    pub fn manager_call(
+        root: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(i32, String), String> {
+        let result = manager_result(root, program, args)?;
         Ok((result.exit_code, result.stderr))
+    }
+
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply native manager stdout or the original failure to service_process.
+    fn manager_output(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+        let result = manager_result(root, program, args)?;
+        super::service_process(result.exit_code, result.stdout, |code| {
+            format!("{program} exited {code}: {}", result.stderr.trim())
+        })
     }
 
     // verus-boundary beb7a07677dc58131ed6b87c95f86409419fbc5d84110333caedfdd9fae28ac9 Format the original manager diagnostic for service_process.
@@ -479,4 +499,7 @@ mod native {
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 pub use native::{enroll, manager_call, stop};
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{install, uninstall};
+pub(crate) use native::{
+    enroll::{scheduled_root, worker_report},
+    install, uninstall,
+};

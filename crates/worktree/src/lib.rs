@@ -893,6 +893,35 @@ pub fn run(args: &[String]) -> CliOutput {
 
         Entry::Report => (),
     }
+    let diagnostic = if host_service::scheduled_root(args).is_some() {
+        match std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|path| host_service::worker_report(args, &path))
+        {
+            Ok(None) => None,
+            Ok(Some(value)) => Some(value),
+            Err(reason) => Some(serde_json::json!({"status":"unknown","reason":reason})),
+        }
+    } else {
+        None
+    };
+    let mut output = run_report(args);
+    if let Some(value) = diagnostic {
+        if value["status"] != "current" {
+            output
+                .stderr
+                .push_str(&format!("W_WORKTREE_WORKER_PIN: {value}\n"));
+            if let Some(command) = value["refresh_command"].as_str() {
+                output.stderr.push_str(&format!("{command}\n"));
+            }
+        }
+    }
+    output
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind special_entry, report_route and successful_report_status to the native handlers and CLI serialization.
+fn run_report(args: &[String]) -> CliOutput {
     let (special, args) = special_entry(args);
     match special {
         Special::Receipt => return host_cleanup::receipt(args),
