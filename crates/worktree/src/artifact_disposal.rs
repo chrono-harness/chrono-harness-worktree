@@ -793,7 +793,7 @@ pub fn dispose_generations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9d22dc131523a0cd554703b74534cf49ceff706eae4a97663c3fc7b8a50b2f63 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, verified_removal and drain_result to native leases, filesystem observations and measured reports.
+// verus-boundary c86092a517e50cfad35eac0c8531298a1c4d22a3c67acdfbc66ab7a940aea8c1 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound, verified_removal and drain_result to native leases, filesystem observations and measured reports.
 pub fn dispose_recorded(
     target: &Path,
     names: &[String],
@@ -816,6 +816,11 @@ pub fn dispose_recorded(
                 })
             };
             let present = recheck_effect(state(), &mut *before_effect, state)?;
+            let idle_identity = if present && writes.is_some() {
+                Some(identity(path)?)
+            } else {
+                None
+            };
             let observed = if present {
                 "attempted-unverified"
             } else {
@@ -867,37 +872,50 @@ pub fn dispose_recorded(
                     return Ok::<_, String>((retained, report, before_effect));
                 }
             };
+            let mut remove = || {
+                // Internal links are unlinked; their external targets are never traversed.
+                let effect_result = fs::remove_dir_all(path).map_err(|error| {
+                    let effect = report["artifact_disposals"]
+                        .as_array_mut()
+                        .unwrap()
+                        .last_mut()
+                        .unwrap();
+                    effect["status"] = json!("failed-partial-effects-possible");
+                    effect["error"] = json!(error.to_string());
+                    if measured {
+                        match artifact_footprint(path) {
+                            Ok(remaining) => {
+                                effect["bytes_after"] = json!(remaining.logical_bytes);
+                                effect["footprint_after"] = json!(remaining);
+                            }
+                            Err(observation_error) => {
+                                effect["remaining_measure_error"] = json!(observation_error)
+                            }
+                        }
+                    }
+                    format!("artifact disposal {name}: {error}")
+                });
+                verified_removal(
+                    effect_result,
+                    || directory_state(path).map(|state| state.is_some()),
+                    || format!("disposed artifact still exists: {name}"),
+                )
+            };
+            // Measuring a tree and acquiring custody can take time. Keep
+            // the lease while rechecking idle eligibility and the directory.
             let reason = remove_generation(
                 binding,
                 || artifact_generation(path),
-                || {
-                    // Internal links are unlinked; their external targets are never traversed.
-                    let effect_result = fs::remove_dir_all(path).map_err(|error| {
-                        let effect = report["artifact_disposals"]
-                            .as_array_mut()
-                            .unwrap()
-                            .last_mut()
-                            .unwrap();
-                        effect["status"] = json!("failed-partial-effects-possible");
-                        effect["error"] = json!(error.to_string());
-                        if measured {
-                            match artifact_footprint(path) {
-                                Ok(remaining) => {
-                                    effect["bytes_after"] = json!(remaining.logical_bytes);
-                                    effect["footprint_after"] = json!(remaining);
-                                }
-                                Err(observation_error) => {
-                                    effect["remaining_measure_error"] = json!(observation_error)
-                                }
-                            }
-                        }
-                        format!("artifact disposal {name}: {error}")
-                    });
-                    verified_removal(
-                        effect_result,
-                        || directory_state(path).map(|state| state.is_some()),
-                        || format!("disposed artifact still exists: {name}"),
-                    )
+                || match idle_identity {
+                    Some(expected) => remove_bound(
+                        true,
+                        false,
+                        false,
+                        &mut *before_effect,
+                        || Ok(state()? && identity(path)? == expected),
+                        |_| remove(),
+                    ),
+                    None => remove(),
                 },
             )?;
             if let Some(reason) = reason {

@@ -17013,9 +17013,12 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
         })
     };
     let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
-    let mut i = 0;
+    let mut checks = 0;
     dispose_recorded(&root, &names, &paths, &mut report, None, Some(&writes), || {
         if !eligible()? { return Err("checkout became active".into()); }
+        checks += 1;
+        if checks % 2 == 0 { return Ok(()); }
+        let i = checks / 2;
         let rows = if i == 0 {
             fs::create_dir(&parent).unwrap();
             fs::write(&marker, b"owner").unwrap();
@@ -17043,10 +17046,9 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
             [{"operation":"check-removal","observe_writes":true},{"Ok":rows}]
         ]);
         fs::write(root.join("exchanges.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
-        i += 1;
         Ok(())
     }).unwrap();
-    assert_eq!(i, 2);
+    assert_eq!(checks, 4);
     for (i, path) in paths.iter().enumerate() {
         assert_eq!(report["artifact_disposals"][i]["status"], "verified-absent");
         assert!(!path.exists());
@@ -17064,6 +17066,154 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
     assert!(eligible().is_err());
     fs::remove_file(&marker).unwrap();
     assert!(eligible().is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_disposal_preserves_writes_during_open_and_replaced_directories() {
+    use policy::{GuardWrites, activity_after_writes, dispose_recorded};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    let Some(root) =
+        retention_child("idle_disposal_preserves_writes_during_open_and_replaced_directories")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let output = root.join("cache");
+    fs::create_dir(&output).unwrap();
+    let writes = GuardWrites::default();
+    let plan = json!([
+        [{"operation":"open-removal","paths":["cache"]},
+            {"response":{"Ok":true},"write_during_open":"cache/fresh"}],
+        [{"operation":"scoped-descriptors","offset":0},
+            {"response":{"Ok":1},"marker":1,"rights":["cache/fresh"]}],
+        [{"operation":"check-removal","observe_writes":true},{"Ok":[]}]
+    ]);
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let last = policy::activity(&output, &BTreeSet::new()).unwrap();
+    let result = dispose_recorded(
+        &root,
+        &["cache/".into()],
+        std::slice::from_ref(&output),
+        &mut report,
+        None,
+        Some(&writes),
+        || {
+            if activity_after_writes(&output, &BTreeSet::new(), Some(&writes))? > last {
+                return Err("checkout became active".into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err("checkout became active".into()));
+    assert_eq!(fs::read(output.join("fresh")).unwrap(), b"fresh");
+    // A successful idle check cannot authorize a replacement directory.
+    fs::remove_file(root.join("exchanges-complete")).unwrap();
+    let mut checks = 0;
+    let result = dispose_recorded(
+        &root,
+        &["cache/".into()],
+        std::slice::from_ref(&output),
+        &mut report,
+        None,
+        Some(&writes),
+        || {
+            checks += 1;
+            if checks == 2 {
+                fs::rename(&output, root.join("previous")).unwrap();
+                fs::create_dir(&output).unwrap();
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result,
+        Err("artifact identity changed before effect".into())
+    );
+    assert!(output.is_dir());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_disposal_renews_only_the_stamp_of_a_shared_parent() {
+    use policy::{GuardWrites, dispose_recorded};
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+    let Some(root) = retention_child("idle_disposal_renews_only_the_stamp_of_a_shared_parent")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let parent = root.join("leases");
+    let marker = parent.join("stamp");
+    let writes = GuardWrites::default();
+    fs::create_dir(&parent).unwrap();
+    fs::write(&marker, b"original").unwrap();
+    let done = root.join("exchanges-complete");
+    for name in ["first", "sibling", "edited", "replaced"] {
+        let output = root.join(name);
+        fs::create_dir(&output).unwrap();
+        if name != "first" {
+            assert_eq!(fs::read(&done).unwrap(), b"joined");
+            fs::remove_file(&done).unwrap();
+        }
+        match name {
+            "sibling" => fs::write(parent.join("child"), b"new").unwrap(),
+            "edited" => fs::write(&marker, b"altered file").unwrap(),
+            "replaced" => {
+                fs::rename(&parent, root.join("previous")).unwrap();
+                fs::create_dir(&parent).unwrap();
+                fs::write(&marker, b"original").unwrap();
+            }
+            _ => (),
+        }
+        let rows = [&parent, &marker].map(|path| {
+            let m = fs::symlink_metadata(path).unwrap();
+            let kind = if m.is_dir() { "directory" } else { "file" };
+            json!({"path":path.strip_prefix(&root).unwrap(),
+                "identity":format!("{}:{}:{kind}",m.dev(),m.ino()),
+                "stamp":format!("{}:{}:{}:{}:{}",m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())})
+        });
+        let plan = json!([
+            [{"operation":"open-removal","paths":[name]},{"Ok":true}],
+            [{"operation":"scoped-descriptors","offset":0},
+                {"response":{"Ok":1},"marker":1,"rights":["leases/stamp"]}],
+            [{"operation":"check-removal","observe_writes":true},{"Ok":rows}]
+        ]);
+        fs::write(
+            root.join("exchanges.json"),
+            serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
+        let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+        let result = dispose_recorded(
+            &root,
+            &[format!("{name}/")],
+            std::slice::from_ref(&output),
+            &mut report,
+            None,
+            Some(&writes),
+            || Ok(()),
+        );
+        if matches!(name, "first" | "sibling") {
+            assert_eq!(result, Ok(()));
+            assert!(!output.exists());
+        } else {
+            assert_eq!(
+                result,
+                Err("removal metadata changed; preserve checkout".into())
+            );
+            assert!(output.is_dir());
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
