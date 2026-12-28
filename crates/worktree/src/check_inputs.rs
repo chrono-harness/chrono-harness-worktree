@@ -1,6 +1,6 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
-use super::prepared::{Scope, Selection};
+use super::prepared::{Context, Scope, Selection};
 #[cfg(verus_keep_ghost)]
 use super::{
     all_recovery_rows, facts, remote_target, reuse_cached_observation, start_verification as start,
@@ -658,6 +658,43 @@ pub(crate) fn bind_pair<'a,G,T,F>(
     Ok(guard)
 }
 
+/// Publish exactly the retained bytes and keep their file identity separate
+/// from the canonical digest of the selected (possibly cached) document.
+pub(crate) fn project_context<'a,T,R,P,D,H>(
+    retained:String, target:&'a str, selected:&'a T, read:R, publish:P, digest:D, hash:H,
+) -> (out:Result<Context,String>)
+    where R:FnOnce(&String)->Result<Vec<u8>,String>,
+        P:FnOnce(&'a str,&Vec<u8>)->Result<(),String>,
+        D:FnOnce(&'a T)->Result<String,String>, H:FnOnce(&Vec<u8>)->String,
+    requires read.requires((&retained,)),
+        forall|raw:Vec<u8>| #[trigger] read.ensures((&retained,),Ok(raw))
+            ==> publish.requires((target,&raw)),
+        forall|raw:Vec<u8>| read.ensures((&retained,),Ok(raw))
+            && #[trigger] publish.ensures((target,&raw),Ok(())) ==> digest.requires((selected,)),
+        forall|raw:Vec<u8>,id:String| read.ensures((&retained,),Ok(raw))
+            && #[trigger] publish.ensures((target,&raw),Ok(()))
+            && #[trigger] digest.ensures((selected,),Ok(id)) ==> hash.requires((&raw,)),
+    ensures
+        (out matches Err(e) && read.ensures((&retained,),Err(e))) ||
+        exists|raw:Vec<u8>| #[trigger] read.ensures((&retained,),Ok(raw)) && (
+            (out matches Err(e) && publish.ensures((target,&raw),Err(e))) ||
+            (publish.ensures((target,&raw),Ok(())) && match out {
+                Err(e) => digest.ensures((selected,),Err(e)),
+                Ok(c) => c.path == retained && c.raw == raw
+                    && digest.ensures((selected,),Ok(c.semantic_digest))
+                    && hash.ensures((&raw,),c.sha256),
+            })
+        ),
+{
+    let raw = read(&retained)?;
+    assert(read.ensures((&retained,),Ok(raw)));
+    publish(target,&raw)?;
+    let semantic_digest = digest(selected)?;
+    assert(digest.ensures((selected,),Ok(semantic_digest)));
+    let sha256 = hash(&raw);
+    Ok(Context { path:retained, raw, sha256, semantic_digest })
+}
+
 pub(crate) fn context_originals<'a>(
     context: Option<&'a str>, origin: Option<&'a str>, birth: Option<&'a str>,
 ) -> (paths: [Option<&'a str>; 3])
@@ -1178,7 +1215,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary db4f848ccf063e95ff0deabdedcf98d32db5e2b188ef89cd6d0eaccbcd4e9d0b Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 67119ecc816bf20513d0b7261a97c7a854c6e4d1bb2b2b88ba2a95fb780379a1 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), project_context (path validation, read, projection write and origin receipt, JCS and SHA-256), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report. Serialize the returned context and use its semantic digest for the observation carried from report to response.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1456,17 +1493,21 @@ fn produce(
                     ctx["retained_inputs"].as_str(),
                     |owner, context, pair| owner.dependencies_paths(context, &[pair.to_owned()]),
                 )?);
-                let retained_raw =
-                    fs::read(no_symlink_parents(root, &retained)?).map_err(|e| e.to_string())?;
-                publish(root, &p.context_path, &retained_raw, true)?;
-                report["origin"] = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),"birth_report":birth_path,"birth_sha256":birth_sha256});
-                report["current_observation"] = json!({"context_digest":wire::digest(&ctx)?,"unix_timestamp_nanos":observed.unix_timestamp_nanos().to_string()});
-                Some(Context {
-                    path: retained,
-                    sha256: sha256(&retained_raw),
-                    semantic_digest: wire::digest(&ctx)?,
-                    raw: retained_raw,
-                })
+                let context = project_context(
+                    retained,
+                    &p.context_path,
+                    &ctx,
+                    |path| fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string()),
+                    |path, raw| {
+                        publish(root, path, raw, true)?;
+                        report["origin"] = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),"birth_report":birth_path,"birth_sha256":birth_sha256});
+                        Ok(())
+                    },
+                    wire::digest,
+                    |raw| sha256(raw),
+                )?;
+                report["current_observation"] = json!({"context_digest":context.semantic_digest,"unix_timestamp_nanos":observed.unix_timestamp_nanos().to_string()});
+                Some(context)
             } else {
                 None
             };

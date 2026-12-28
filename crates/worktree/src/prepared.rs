@@ -69,14 +69,15 @@ pub(crate) struct Profile {
     pub(crate) path: String,
     pub(crate) sha256: String,
 }
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub(crate) struct Context {
     pub(crate) path: String,
     pub(crate) raw: Vec<u8>,
     pub(crate) sha256: String,
     pub(crate) semantic_digest: String,
+}
 }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]

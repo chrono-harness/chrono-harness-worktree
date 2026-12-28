@@ -946,6 +946,48 @@ fn birth_keeps_the_original_time_and_exact_fork<'a>(
 }
 
 #[cfg(verus_keep_ghost)]
+fn context_stops_at_the_first_failed_io(retained:String,target:&str,raw:Vec<u8>,missing:bool) {
+    use input_policy::check_inputs::project_context;
+    let result = project_context(retained,target,&37u8,
+        |p:&String| -> (r:Result<Vec<u8>,String>)
+            requires *p == retained,
+            ensures if missing { r matches Err(e) && e@ == "read"@ } else { r == Ok::<Vec<u8>,String>(raw) },
+        { if missing { Err("read".to_string()) } else { Ok(raw) } },
+        |p:&str,bytes:&Vec<u8>| -> (r:Result<(),String>)
+            requires !missing, p == target, *bytes == raw,
+            ensures r matches Err(e) && e@ == "publish"@,
+        { Err("publish".to_string()) },
+        |_v:&u8| -> Result<String,String> requires false, { Ok(String::new()) },
+        |_b:&Vec<u8>| -> String requires false, { String::new() });
+    assert(result matches Err(e) && e@ == if missing { "read"@ } else { "publish"@ });
+}
+
+#[cfg(verus_keep_ghost)]
+fn context_keeps_file_and_document_digests_separate(
+    retained:String,target:&str,raw:Vec<u8>,valid:bool,
+) {
+    use input_policy::check_inputs::project_context;
+    let result = project_context(retained,target,&37u8,
+        |p:&String| -> (r:Result<Vec<u8>,String>)
+            requires *p == retained, ensures r == Ok::<Vec<u8>,String>(raw),
+        { Ok(raw) },
+        |p:&str,bytes:&Vec<u8>| -> (r:Result<(),String>)
+            requires p == target, *bytes == raw, ensures r == Ok::<(),String>(()),
+        { Ok(()) },
+        |v:&u8| -> (r:Result<String,String>)
+            requires *v == 37,
+            ensures if valid { r matches Ok(id) && id@ == "canonical"@ }
+                else { r matches Err(e) && e@ == "digest"@ },
+        { if valid { Ok("canonical".to_string()) } else { Err("digest".to_string()) } },
+        |bytes:&Vec<u8>| -> (h:String)
+            requires valid, *bytes == raw, ensures h@ == "file"@,
+        { "file".to_string() });
+    assert(if valid { result matches Ok(c) && c.path == retained && c.raw == raw
+        && c.sha256@ == "file"@ && c.semantic_digest@ == "canonical"@ }
+        else { result matches Err(e) && e@ == "digest"@ });
+}
+
+#[cfg(verus_keep_ghost)]
 fn scoped_projection_keeps_the_first_failure(missing:bool,error:String) {
     use input_policy::check_inputs::cached_context;
     let no_read = |_p:u8| -> Result<Vec<u8>,(bool,String)> requires false, { Ok(Vec::new()) };
