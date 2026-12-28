@@ -13,7 +13,7 @@ pub(crate) fn require_descriptors(count: usize) -> (result: Result<(), &'static 
 }
 
 /// A custody observation must match the actual generation exactly. Only
-/// another reported write to the same directory can advance its timestamp.
+/// another reported write or a verified child removal can renew a directory stamp.
 pub(crate) fn written_entry(physical: bool, renewed_parent: bool, identity: &str, stamp: &str,
     recorded_identity: &str, recorded_stamp: &str) -> (out: Result<(),String>)
     ensures out.is_ok() == (physical && identity@ == recorded_identity@ &&
@@ -48,25 +48,39 @@ pub(crate) struct WrittenEntry {
 
 #[cfg(not(verus_keep_ghost))]
 impl WrittenEntry {
-    // verus-boundary 0646d246e57f05cc9c902d3a06085eaf8f2c23b40124cbf466f8ff104fbb7e08 Serialize the same lstat fields as the custodian's sealed member and supply them to written_entry.
+    // verus-boundary c5e3bbd60184ca81ef51ef6083751daa2570722d98c60ae8e1ce9cb8eae39535 Require an exact native identity and stamp with checked_stamp.
     pub(crate) fn verify(&self, m: &fs::Metadata) -> Result<(), String> {
+        self.checked_stamp(m, false).map(drop)
+    }
+
+    // verus-boundary 1a4ce05f26979ae8ede0db7dc885eabab362e6509d59d060b58201bbe3fbab51 Bind a verified child removal to a fresh lstat of its recorded parent, keeping the original identity.
+    pub(crate) fn removed_child(&mut self, parent: &Path) -> Result<(), String> {
+        let metadata = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+        self.stamp = self.checked_stamp(&metadata, true)?;
+        Ok(())
+    }
+
+    // verus-boundary 8e887e41ec51b12225e6acb3ec770bbfafa0a6dafacc1600aec19f7d18905d2e Serialize the same lstat fields as the custodian and return the stamp accepted by written_entry.
+    fn checked_stamp(&self, m: &fs::Metadata, parent: bool) -> Result<String, String> {
         use std::os::unix::fs::MetadataExt;
         let kind = crate::artifact_disposal::physical_kind(m.is_dir(), m.is_file(), m.is_symlink());
+        let stamp = format!(
+            "{}:{}:{}:{}:{}",
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        );
         written_entry(
-            m.is_dir() || m.is_file(),
-            false,
+            m.is_dir() || (!parent && m.is_file()),
+            parent,
             &format!("{}:{}:{kind}", m.dev(), m.ino()),
-            &format!(
-                "{}:{}:{}:{}:{}",
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec()
-            ),
+            &stamp,
             &self.identity,
             &self.stamp,
-        )
+        )?;
+        Ok(stamp)
     }
 }
 
