@@ -159,6 +159,46 @@ pub(crate) fn optional_read<T,E>(read: Result<T,(bool,E)>) -> (out: Result<Optio
     }
 }
 
+/// Consult the local projection only for scoped checks. A missing file is
+/// the only read error that may fall back to the newly captured context.
+pub(crate) fn cached_context<S,T,P,L,R,D,C>(
+    scope:Option<S>, current:T, locate:L, read:R, decode:D, select_context:C,
+) -> (out:Result<T,String>)
+    where L:FnOnce()->Result<P,String>, R:FnOnce(P)->Result<Vec<u8>,(bool,String)>,
+        D:FnOnce(Vec<u8>)->Result<T,String>, C:FnOnce(T,T)->Result<T,String>,
+    requires scope is Some ==> locate.requires(()),
+        forall|p:P| scope is Some && #[trigger] locate.ensures((),Ok(p)) ==> read.requires((p,)),
+        forall|p:P,raw:Vec<u8>| scope is Some && locate.ensures((),Ok(p))
+            && #[trigger] read.ensures((p,),Ok(raw)) ==> decode.requires((raw,)),
+        forall|p:P,raw:Vec<u8>,old:T| scope is Some && locate.ensures((),Ok(p))
+            && #[trigger] read.ensures((p,),Ok(raw)) && #[trigger] decode.ensures((raw,),Ok(old))
+            ==> select_context.requires((old,current)),
+    ensures if scope is None { out == Ok::<T,String>(current) } else {
+        (out matches Err(e) && locate.ensures((),Err(e))) ||
+        exists|p:P| #[trigger] locate.ensures((),Ok(p)) && (
+            (exists|missing:bool,e:String| #[trigger] read.ensures((p,),Err((missing,e)))
+                && out == if missing { Ok(current) } else { Err(e) }) ||
+            (exists|raw:Vec<u8>| #[trigger] read.ensures((p,),Ok(raw)) && (
+                (out matches Err(e) && decode.ensures((raw,),Err(e))) ||
+                (exists|old:T| #[trigger] decode.ensures((raw,),Ok(old))
+                    && select_context.ensures((old,current),out))
+            ))
+        )
+    },
+{
+    if scope.is_none() { return Ok(current); }
+    let path = locate()?;
+    let loaded = read(path);
+    assert(read.ensures((path,),loaded));
+    let Some(bytes) = optional_read(loaded)? else { return Ok(current); };
+    let cached = decode(bytes);
+    assert(decode.ensures((bytes,),cached));
+    let old = cached?;
+    let decision = select_context(old,current);
+    assert(select_context.ensures((old,current),decision));
+    decision
+}
+
 fn capture_program(program: Option<&[u8]>) -> (valid: bool)
     ensures valid == match program {
         None => true,
@@ -1138,7 +1178,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 19a83634bd8cc6dcd8f933eefd67a109407deee9519b0626a6a88d3f363fef58 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary db4f848ccf063e95ff0deabdedcf98d32db5e2b188ef89cd6d0eaccbcd4e9d0b Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1365,15 +1405,16 @@ fn produce(
                 });
                 // Independent contributions and collection bind the same exact context.
                 // Reuse only a matching current projection; endpoints/origin still come from this producer.
-                if scope.is_some() {
-                    let current = no_symlink_parents(root, &p.context_path)?;
-                    if let Some(raw) = optional_read(
-                        fs::read(current)
-                            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
-                    )
-                    .map_err(|e| e.to_string())?
-                    {
-                        let previous: Value = decode(&raw)?;
+                ctx = cached_context(
+                    scope.as_ref(),
+                    ctx,
+                    || no_symlink_parents(root, &p.context_path),
+                    |path| {
+                        fs::read(path)
+                            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
+                    },
+                    |bytes| decode::<Value>(&bytes),
+                    |previous, current| {
                         let object = previous.is_object();
                         let version_two = previous["schema_version"] == 2;
                         let fresh = |context: &Value| {
@@ -1391,9 +1432,9 @@ fn produce(
                                 },
                             )
                         };
-                        ctx = check_freshness(
+                        check_freshness(
                             previous,
-                            ctx,
+                            current,
                             object,
                             version_two,
                             |old| fresh(old).map_err(|e| format!("E_LOCAL_CONTEXT: {e}")),
@@ -1403,9 +1444,9 @@ fn produce(
                                 &comparison == new
                             },
                             fresh,
-                        )?;
-                    }
-                }
+                        )
+                    },
+                )?;
                 // Keep the exact producer context immutable; the configured path is its current projection.
                 let retained = prepared::retain(root, "local-context", &ctx)?;
                 drop(bind_pair(
