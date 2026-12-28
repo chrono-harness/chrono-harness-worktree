@@ -560,6 +560,64 @@ pub(crate) fn full_check_birth(
     }
 }
 
+/// A configured collector owns the pair. Only an unconfigured check may
+/// reuse an origin path, after both path and file checks in that order.
+pub(crate) fn context_pair<'a,G,C,V,I>(
+    program:Option<&'a str>, origin:Option<&'a str>, capture:C, validate:V, identify:I,
+) -> (out:Result<Option<(String,Option<G>)>,String>)
+    where C:FnOnce(&'a str)->Result<(String,Option<G>),String>,
+          V:FnOnce(&'a str)->Result<(),String>, I:FnOnce(&'a str)->Result<(),String>,
+    requires forall|p:&'a str| program == Some(p) ==> #[trigger] capture.requires((p,)),
+        forall|p:&'a str| program.is_none() && origin == Some(p) ==> #[trigger] validate.requires((p,)),
+        forall|p:&'a str| program.is_none() && origin == Some(p) && validate.ensures((p,),Ok(()))
+            ==> #[trigger] identify.requires((p,)),
+    ensures match program {
+        Some(p) => match out {
+            Err(e) => capture.ensures((p,),Err(e)),
+            Ok(Some(pair)) => capture.ensures((p,),Ok(pair)),
+            _ => false,
+        },
+        None => match origin {
+            None => out == Ok::<Option<(String,Option<G>)>,String>(None),
+            Some(p) => (out matches Err(e) && validate.ensures((p,),Err(e))) ||
+                (validate.ensures((p,),Ok(())) &&
+                    ((out matches Err(e) && identify.ensures((p,),Err(e))) ||
+                     (identify.ensures((p,),Ok(())) && (out matches Ok(Some((path,None))) && path@ == p@)))),
+        },
+    },
+{
+    if let Some(p) = program {
+        let pair = capture(p)?;
+        return Ok(Some(pair));
+    }
+    let Some(path) = origin else { return Ok(None); };
+    validate(path)?;
+    identify(path)?;
+    Ok(Some((path.to_string(),None)))
+}
+
+/// Keep the pair lease with the caller through inventory registration.
+/// The context passed here is the retained one, after any cache reuse.
+pub(crate) fn bind_pair<'a,G,T,F>(
+    guard:G, owner:Option<T>, context:&'a str, pair:Option<&'a str>, register:F,
+) -> (out:Result<G,String>)
+    where F:FnOnce(T,&'a str,&'a str)->Result<(),String>,
+    requires forall|o:T,p:&'a str| owner == Some(o) && pair == Some(p)
+        ==> #[trigger] register.requires((o,context,p)),
+    ensures match (owner,pair) {
+        (Some(o),Some(p)) => match out {
+            Err(e) => register.ensures((o,context,p),Err(e)),
+            Ok(g) => g == guard && register.ensures((o,context,p),Ok(())),
+        },
+        _ => out == Ok::<G,String>(guard),
+    },
+{
+    if let (Some(o),Some(p)) = (owner,pair) {
+        register(o,context,p)?;
+    }
+    Ok(guard)
+}
+
 pub(crate) fn context_originals<'a>(
     context: Option<&'a str>, origin: Option<&'a str>, birth: Option<&'a str>,
 ) -> (paths: [Option<&'a str>; 3])
@@ -1080,7 +1138,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2c117aa59defa41e906f3f516e812b81e3553f7c9bf3c63d0c801d3507d4cf5f Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
+// verus-boundary 19a83634bd8cc6dcd8f933eefd67a109407deee9519b0626a6a88d3f363fef58 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1280,28 +1338,31 @@ fn produce(
                 )?;
                 let observed = OffsetDateTime::now_utc();
                 let mut ctx = json!({"schema_version":2,"base":base,"candidate":candidate,"dev_tip":base,"branch_ref":branch,"fork_point":fork,"branch_started_at":started,"observed_at":observed.format(&Rfc3339).map_err(|e|e.to_string())?,"operation":"validate.delta","run_kind":origin["run_kind"],"integration_evidence":origin["integration_evidence"]});
-                let mut pair_guard = None;
-                if let Some(program) = &p.inputs_program {
-                    let (pair, guard) = local_pair::capture(
-                        r,
-                        root,
-                        &req.profile,
-                        &p.context_path,
-                        &base,
-                        &candidate,
-                        registrations.config(),
-                        scope.as_ref(),
-                        program,
-                        token,
-                        report,
-                    )?;
-                    ctx["retained_inputs"] = json!(pair);
-                    pair_guard = guard;
-                } else if let Some(retained) = origin["retained_inputs"].as_str() {
-                    artifact_path(retained)?;
-                    file_identity(&no_symlink_parents(root, retained)?)?;
-                    ctx["retained_inputs"] = json!(retained);
-                }
+                let pair = context_pair(
+                    p.inputs_program.as_deref(),
+                    origin["retained_inputs"].as_str(),
+                    |program| {
+                        local_pair::capture(
+                            r,
+                            root,
+                            &req.profile,
+                            &p.context_path,
+                            &base,
+                            &candidate,
+                            registrations.config(),
+                            scope.as_ref(),
+                            program,
+                            token,
+                            report,
+                        )
+                    },
+                    artifact_path,
+                    |path| file_identity(&no_symlink_parents(root, path)?).map(|_| ()),
+                )?;
+                let pair_guard = pair.and_then(|(path, guard)| {
+                    ctx["retained_inputs"] = Value::String(path);
+                    guard
+                });
                 // Independent contributions and collection bind the same exact context.
                 // Reuse only a matching current projection; endpoints/origin still come from this producer.
                 if scope.is_some() {
@@ -1347,10 +1408,13 @@ fn produce(
                 }
                 // Keep the exact producer context immutable; the configured path is its current projection.
                 let retained = prepared::retain(root, "local-context", &ctx)?;
-                if let (Some(owner), Some(pair)) = (&retention, ctx["retained_inputs"].as_str()) {
-                    owner.dependencies_paths(&retained, &[pair.to_owned()])?;
-                }
-                drop(pair_guard);
+                drop(bind_pair(
+                    pair_guard,
+                    retention.as_ref(),
+                    &retained,
+                    ctx["retained_inputs"].as_str(),
+                    |owner, context, pair| owner.dependencies_paths(context, &[pair.to_owned()]),
+                )?);
                 let retained_raw =
                     fs::read(no_symlink_parents(root, &retained)?).map_err(|e| e.to_string())?;
                 publish(root, &p.context_path, &retained_raw, true)?;

@@ -893,6 +893,12 @@ fn check_inputs_binds_the_birth_before_branch_queries_and_preserves_first_errors
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn check_inputs_validates_retained_pairs_before_consulting_cached_age() {
+    check_inputs_cli_cases(&["cached-pair-path", "cached-pair-directory", "cached-pair-match"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn check_inputs_rejects_a_peeled_tag_before_publishing_a_fork_point() {
     check_inputs_cli_cases(&["cached-fork"]);
 }
@@ -1069,6 +1075,10 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         let mut steps = plan.clone();
         let mut previous = Value::Null;
         let mut expected = Value::Null;
+        let directory_error = format!(
+            "not a regular input file: {}",
+            root.join(".chrono-harness/state/input").display()
+        );
         let error = match case {
             "policy-bytes" | "policy-read" | "profile-bytes" | "profile-read" | "initial-read" => {
                 request["initial_profile"] = json!({"path":initial,"sha256":hash(b"[]")});
@@ -1120,6 +1130,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-birth-fork"
             | "cached-birth-failed"
             | "cached-birth-rebuilt"
+            | "cached-pair-path"
+            | "cached-pair-directory"
+            | "cached-pair-match"
             | "cached-no-manifest"
             | "cached-no-policy-unit"
             | "cached-wrong-policy"
@@ -1196,6 +1209,15 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         "cached-birth-path" => origin["birth_report"] = json!("outside"),
                         // Keep the original hash: a digest mismatch must win over malformed JSON.
                         "cached-birth-drift" => fs::write(state.join("birth"), b"{").unwrap(),
+                        // A readable file outside the state directory is still inadmissible.
+                        "cached-pair-path" => origin["retained_inputs"] = json!(profile),
+                        "cached-pair-directory" => {
+                            origin["retained_inputs"] = json!(".chrono-harness/state/input");
+                        }
+                        "cached-pair-match" => {
+                            fs::write(state.join("pair"), b"paired").unwrap();
+                            origin["retained_inputs"] = json!(".chrono-harness/state/pair");
+                        }
                         _ => {}
                     }
                     fs::write(state.join("origin"), origin.to_string()).unwrap();
@@ -1203,6 +1225,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         "dev_tip":base,"branch_ref":"dev","fork_point":base,"branch_started_at":"start",
                         "observed_at":"end","operation":"validate.delta","run_kind":"delivery",
                         "integration_evidence":null});
+                    if case == "cached-pair-match" {
+                        expected["retained_inputs"] = json!(".chrono-harness/state/pair");
+                    }
                     previous = expected.clone();
                     match case {
                         "cached-schema" => previous["schema_version"] = json!(3),
@@ -1329,12 +1354,21 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                             steps.last_mut().unwrap()["stdout"] = json!("d".repeat(64));
                             Some("origin fork point is not a commit")
                         }
+                        "cached-pair-path" | "cached-pair-directory" => {
+                            steps.pop();
+                            Some(if case == "cached-pair-path" {
+                                "check artifact must be in .chrono-harness/state/"
+                            } else {
+                                directory_error.as_str()
+                            })
+                        }
                         "cached-schema" => {
                             steps.pop();
                             Some("E_LOCAL_CONTEXT: cached context must be a schema2 object")
                         }
                         "cached-changed-unit"
                         | "cached-birth-rebuilt"
+                        | "cached-pair-match"
                         | "cached-match"
                         | "cached-stale-unit"
                         | "cached-late"
@@ -1537,7 +1571,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     json!({"path":bound["path"],"sha256":hash(&raw)})
                 );
                 let actual: Value = serde_json::from_slice(&raw).unwrap();
-                if !matches!(case, "cached-match" | "cached-birth-rebuilt") {
+                if !matches!(case, "cached-match" | "cached-birth-rebuilt" | "cached-pair-match") {
                     let stamp = actual["observed_at"].as_str().unwrap();
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
                     if !matches!(case, "cached-changed-unit" | "cached-all") {
