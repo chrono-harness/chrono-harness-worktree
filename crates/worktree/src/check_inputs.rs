@@ -1,6 +1,6 @@
 //! Automatic local endpoint/context production; start/reconstruct own branch birth.
 #[cfg(verus_keep_ghost)]
-use super::prepared::{Context, Scope, Selection};
+use super::prepared::{Context, Original, PreparedCheck, Scope, Selection};
 #[cfg(verus_keep_ghost)]
 use super::{
     all_recovery_rows, facts, remote_target, reuse_cached_observation, start_verification as start,
@@ -515,6 +515,59 @@ pub fn bind_report<'a,T,F>(rows:&'a [T], expected:&str, reread:Result<String,Str
     Ok(hash)
 }
 
+/// Hash the encoded request before using report fields. A missing field or
+/// failed context decode must stop the response before decoding the scope.
+pub(crate) fn prepared_response<E,H,C,S>(
+    request:Result<Vec<u8>,String>, hash:H, source:&str,
+    profile:Option<&str>, base:Option<&str>, candidate:Option<&str>, initial:Option<bool>,
+    context:C, scope:S, originals:Vec<Original>, evidence:E,
+) -> (out:Result<PreparedCheck<E>,String>)
+    where H:FnOnce(&Vec<u8>)->String, C:FnOnce()->Result<Option<Context>,String>,
+        S:FnOnce()->Result<Option<Scope>,String>,
+    requires
+        forall|raw:Vec<u8>| request == Ok::<_,String>(raw) ==> #[trigger] hash.requires((&raw,)),
+        request is Ok && profile is Some && candidate is Some && initial is Some ==> context.requires(()),
+        forall|c:Option<Context>| request is Ok && profile is Some && candidate is Some
+            && initial is Some && #[trigger] context.ensures((),Ok(c)) ==> scope.requires(()),
+    ensures match request {
+        Err(e) => out matches Err(err) && err == e,
+        Ok(raw) => if profile is None { out matches Err(e) && e@ == "profile missing"@ }
+            else if candidate is None { out matches Err(e) && e@ == "candidate missing"@ }
+            else if initial is None { out matches Err(e) && e@ == "initial missing"@ }
+            else { match out {
+                Err(e) => context.ensures((),Err(e)) || exists|c:Option<Context>|
+                    #[trigger] context.ensures((),Ok(c)) && scope.ensures((),Err(e)),
+                Ok(p) => p.schema@ == "chrono-check-inputs/v1"@
+                    && hash.ensures((&raw,),p.request_sha256) && p.source@ == source@
+                    && p.profile@ == profile.unwrap()@ && p.candidate@ == candidate.unwrap()@
+                    && p.initial == initial.unwrap()
+                    && (match base {
+                        None => p.base is None,
+                        Some(b) => p.base matches Some(s) && s@ == b@,
+                    })
+                    && context.ensures((),Ok(p.context)) && scope.ensures((),Ok(p.scope))
+                    && p.originals == originals && p.evidence == evidence,
+            } },
+    },
+{
+    let raw = request?;
+    let request_sha256 = hash(&raw);
+    let Some(profile) = profile else { return Err("profile missing".to_string()); };
+    let Some(candidate) = candidate else { return Err("candidate missing".to_string()); };
+    let Some(initial) = initial else { return Err("initial missing".to_string()); };
+    let context_result = context();
+    assert(context.ensures((),context_result));
+    let decoded = context_result?;
+    let selection = scope()?;
+    Ok(PreparedCheck {
+        schema:"chrono-check-inputs/v1".to_string(),
+        request_sha256, source:source.to_string(), profile:profile.to_string(),
+        base:match base { Some(b) => Some(b.to_string()), None => None },
+        candidate:candidate.to_string(), initial, context:decoded, scope:selection,
+        originals, evidence,
+    })
+}
+
 pub(crate) fn scoped_check_profile(schema: Option<&str>) -> (scoped: bool)
     ensures scoped == (facts::names(schema, "chrono-ci-check/v1"@)
         || facts::names(schema, "chrono-ci-check/v2"@) || facts::names(schema, "chrono-ci-check/v3"@)),
@@ -792,7 +845,9 @@ use crate::facts;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     document::{decode, file_identity, no_symlink_parents},
-    prepared::{self, Context, InputRequest, PreparedCheck, Scope, Selection, artifact_path},
+    prepared::{
+        self, Context, InputRequest, Original, PreparedCheck, Scope, Selection, artifact_path,
+    },
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -1215,13 +1270,13 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 67119ecc816bf20513d0b7261a97c7a854c6e4d1bb2b2b88ba2a95fb780379a1 Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), project_context (path validation, read, projection write and origin receipt, JCS and SHA-256), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report. Serialize the returned context and use its semantic digest for the observation carried from report to response.
+// verus-boundary 72dda276a2cd7601f21965481f2b4b082b38f74e8512946ce9ad6f126ac595af Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), project_context (path validation, read, projection write and origin receipt, JCS and SHA-256), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report. Serialize the returned context and use its semantic digest for the observation carried from report to response.
 fn produce(
     req: &InputRequest,
     path: &str,
     config: Config,
     bytes: &[u8],
-) -> Result<PreparedCheck, String> {
+) -> Result<PreparedCheck<Value>, String> {
     req.validate(&config)?;
     if !facts::identity_text(Some(&config.host_config), &req.host_config) {
         return Err("local input source/host binding mismatch".into());
@@ -1544,23 +1599,19 @@ fn produce(
     if let Some(consumer) = report.get("report_consumer") {
         evidence["report_consumer"] = consumer.clone();
     }
-    Ok(PreparedCheck {
-        schema: prepared::RESPONSE.into(),
-        request_sha256: sha256(&serde_json::to_vec(req).map_err(|e| e.to_string())?),
-        source: req.source.clone(),
-        profile: report["profile"].as_str().ok_or("profile missing")?.into(),
-        base: report["base"].as_str().map(str::to_owned),
-        candidate: report["candidate"]
-            .as_str()
-            .ok_or("candidate missing")?
-            .into(),
-        initial: report["initial"].as_bool().ok_or("initial missing")?,
-        context: serde_json::from_value(report["check_context"].clone())
-            .map_err(|e| e.to_string())?,
-        scope: serde_json::from_value(report["scope"].clone()).map_err(|e| e.to_string())?,
+    prepared_response(
+        serde_json::to_vec(req).map_err(|e| e.to_string()),
+        |raw| sha256(raw),
+        &req.source,
+        report["profile"].as_str(),
+        report["base"].as_str(),
+        report["candidate"].as_str(),
+        report["initial"].as_bool(),
+        || serde_json::from_value(report["check_context"].clone()).map_err(|e| e.to_string()),
+        || serde_json::from_value(report["scope"].clone()).map_err(|e| e.to_string()),
         originals,
         evidence,
-    })
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 30d1fac7842b3f3d9ef2dc49abbba8e91de7f69f42513a3e8b18f347ced6a97e Use request_bytes with a limited stdin reader before native request decoding and response serialization.

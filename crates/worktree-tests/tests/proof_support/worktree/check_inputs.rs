@@ -1554,4 +1554,65 @@ fn local_target_keeps_the_selected_ref_and_stops_on_error(branch:&str, token:&st
             && path@ == "refs/chrono-harness/check/"@ + token@ && oid@ == "base"@),
     }
 }
+
+#[cfg(verus_keep_ghost)]
+fn response_keeps_request_and_report(
+    bytes:Vec<u8>, source:&str, profile:&str, base:&str, head:&str, digest:String,
+    ctx:Option<input_policy::prepared::Context>, scope:Option<input_policy::prepared::Scope>,
+    rows:Vec<input_policy::prepared::Original>, evidence:u64, initial:bool,
+) {
+    use input_policy::check_inputs::prepared_response;
+    let out = prepared_response(Ok(bytes),
+        |v:&Vec<u8>| -> (r:String) requires *v == bytes, ensures r == digest, { digest },
+        source,Some(profile),if initial { None } else { Some(base) },Some(head),Some(initial),
+        || -> (r:Result<Option<input_policy::prepared::Context>,String>) ensures r == Ok::<_,String>(ctx), { Ok(ctx) },
+        || -> (r:Result<Option<input_policy::prepared::Scope>,String>) ensures r == Ok::<_,String>(scope), { Ok(scope) },
+        rows,evidence);
+    assert(out matches Ok(p) && p.schema@ == "chrono-check-inputs/v1"@
+        && p.request_sha256 == digest && p.source@ == source@ && p.profile@ == profile@
+        && p.initial == initial && p.candidate@ == head@
+        && (if initial { p.base is None } else { p.base matches Some(b) && b@ == base@ })
+        && p.context == ctx && p.scope == scope && p.evidence == evidence && p.originals == rows);
+}
+
+#[cfg(verus_keep_ghost)]
+fn response_encoding_precedes_missing_fields(error:String) {
+    use input_policy::check_inputs::prepared_response;
+    use input_policy::prepared::{Context,Scope};
+    let no_context = || -> Result<Option<Context>,String> requires false, { Ok(None) };
+    let no_scope = || -> Result<Option<Scope>,String> requires false, { Ok(None) };
+    let out = prepared_response(Err(error),
+        |_:&Vec<u8>| -> String requires false, { String::new() },
+        "",None,None,None,None,no_context,no_scope,Vec::new(),());
+    assert(out matches Err(e) && e == error);
+    let hash = |_:&Vec<u8>| -> String { String::new() };
+    let profile = prepared_response(Ok(Vec::new()),hash,
+        "",None,None,None,None,no_context,no_scope,Vec::new(),());
+    assert(profile matches Err(e) && e@ == "profile missing"@);
+    let candidate = prepared_response(Ok(Vec::new()),hash,
+        "",Some("p"),None,None,None,no_context,no_scope,Vec::new(),());
+    assert(candidate matches Err(e) && e@ == "candidate missing"@);
+    let initial = prepared_response(Ok(Vec::new()),hash,
+        "",Some("p"),None,Some("h"),None,no_context,no_scope,Vec::new(),());
+    assert(initial matches Err(e) && e@ == "initial missing"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn response_stops_on_first_decode(error:String,scope_error:String) {
+    use input_policy::check_inputs::prepared_response;
+    use input_policy::prepared::{Context,Scope};
+    let hash = |_:&Vec<u8>| -> String { String::new() };
+    let first = prepared_response(Ok(Vec::new()),hash,
+        "",Some("p"),None,Some("h"),Some(true),
+        || -> (r:Result<Option<Context>,String>) ensures r matches Err(e) && e == error, { Err(error) },
+        || -> Result<Option<Scope>,String> requires false, { Ok(None) },
+        Vec::new(),());
+    assert(first matches Err(e) && e == error);
+    let second = prepared_response(Ok(Vec::new()),hash,
+        "",Some("p"),None,Some("h"),Some(true),
+        || -> (r:Result<Option<Context>,String>) ensures r is Ok, { Ok(None) },
+        || -> (r:Result<Option<Scope>,String>) ensures r matches Err(e) && e == scope_error, { Err(scope_error) },
+        Vec::new(),());
+    assert(second matches Err(e) && e == scope_error);
+}
 }
