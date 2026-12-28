@@ -1347,6 +1347,54 @@ pub fn visit_retained<V,F,G>(format: &str, read: F, expand: G)
     if format == "receipt" { expand(bytes) } else { Ok(()) }
 }
 
+/// A successful protection supplies exactly the original owned by this caller.
+/// The host owns the opaque identity and the JSON encoder owns its wire bytes.
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize))]
+pub(crate) struct ReportConsumer<'a,V> {
+    pub schema: &'static str,
+    pub consumer: &'a str,
+    pub purpose: &'static str,
+    pub originals: [V; 1],
+}
+
+pub(crate) fn report_consumer<'a,V>(caller:&'a str, original:V)
+    -> (claim:ReportConsumer<'a,V>)
+    ensures claim.schema@ == "chrono-retention-consumer/v1"@,
+        claim.consumer == caller,
+        claim.purpose@ == "Lifecycle caller consumes producer original and declared receipt closure"@,
+        claim.originals@ == seq![original],
+{
+    ReportConsumer {
+        schema: "chrono-retention-consumer/v1",
+        consumer: caller,
+        purpose: "Lifecycle caller consumes producer original and declared receipt closure",
+        originals: [original],
+    }
+}
+
+/// The caller supplies Unicode whitespace classification. Use the original
+/// UTF-8 byte length and pass the unmodified value to all lifecycle routes.
+pub(crate) fn report_caller<'a,F>(caller:Option<&'a str>, blank:F)
+    -> (out:Result<Option<&'a str>,&'static str>)
+    where F:FnOnce(&'a str) -> bool,
+    requires caller is Some ==> blank.requires((caller.unwrap(),)),
+    ensures match caller {
+        None => out == Ok::<_,&str>(None),
+        Some(s) => exists|empty:bool| #[trigger] blank.ensures((s,),empty) &&
+            out == if empty || s.len() > 247 {
+                Err::<Option<&str>,_>("invalid bounded report consumer identity")
+            } else { Ok::<_,&str>(Some(s)) },
+    },
+{
+    let Some(s) = caller else { return Ok(None); };
+    let empty = blank(s);
+    assert(blank.ensures((s,),empty));
+    if empty || s.len() > 247 {
+        return Err("invalid bounded report consumer identity");
+    }
+    Ok(Some(s))
+}
+
 /// A caller receives its publication root only after retention has accepted it.
 pub fn protect_consumer<'a,T,V,F>(consumer: Option<&'a str>, publication: Option<T>, protect: F)
     -> (out: Result<Option<(&'a str,V)>,String>)

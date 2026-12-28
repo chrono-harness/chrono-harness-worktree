@@ -933,6 +933,56 @@ fn check_inputs_preserves_the_first_target_failure_and_stops_git() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_retained_cli_checks_caller_bytes_before_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let limit = format!("{}!", "é".repeat(123));
+    let long = "é".repeat(124);
+    for operation in ["status", "maintain"] {
+        let invoke = |name: Option<&str>| {
+            let mut args = vec![
+                operation.to_owned(),
+                "--host-root".into(),
+                root.to_str().unwrap().to_owned(),
+            ];
+            if let Some(value) = name {
+                args.extend(["--report-consumer".into(), value.to_owned()]);
+            }
+            let reply = chrono_worktree::run(&args);
+            assert_eq!(reply.exit_code, 2);
+            assert!(reply.stdout.is_empty());
+            reply.stderr
+        };
+        let bad = "E_WORKTREE: invalid bounded report consumer identity\n";
+        let config = invoke(None);
+        assert_ne!(config, bad);
+        assert_eq!(invoke(Some(&limit)), config);
+        for invalid in ["\u{2003} \t", &long] {
+            assert_eq!(invoke(Some(invalid)), bad);
+        }
+        assert_eq!(
+            invoke(Some("")),
+            "E_WORKTREE: unknown, repeated or missing lifecycle argument\n"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_retained_report_names_only_the_registered_consumer() {
+    check_inputs_cli_cases(&["registered"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_retained_report_requires_a_publication_and_protection() {
+    for case in ["no-owner", "denied"] {
+        check_inputs_cli_cases(&[case]);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
@@ -1460,6 +1510,12 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         if error.is_none() {
             steps.push(runner(&request));
         }
+        let custody = matches!(case, "registered" | "no-owner" | "denied");
+        if custody {
+            fs::write(root.join(".chrono-harness/retention.json"), "{}").unwrap();
+            fs::write(root.join("custody-case"), case).unwrap();
+        }
+
         fs::write(root.join("request"), request.to_string()).unwrap();
         fs::write(root.join("git-plan"), serde_json::to_vec(&steps).unwrap()).unwrap();
         fs::write(root.join("git-trace"), []).unwrap();
@@ -1473,6 +1529,88 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             .unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
         let calls = fs::read_to_string(root.join("git-trace")).unwrap();
+        let mut protected = None;
+        if custody {
+            let requests = fs::read_to_string(root.join("custody-requests")).unwrap();
+            let calls: Vec<Value> = requests
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let actions: Vec<_> = calls
+                .iter()
+                .filter(|r| r["operation"] == "publication")
+                .map(|r| &r["action"])
+                .collect();
+            let kinds: Vec<_> = actions
+                .iter()
+                .map(|a| a["kind"].as_str().unwrap())
+                .collect();
+            let reader = actions.iter().find(|a| a["kind"] == "protect-consumer");
+            let path = actions
+                .iter()
+                .find(|a| a["kind"] == "create-at")
+                .unwrap_or_else(|| panic!("{err} {requests}"))["path"]
+                .as_str()
+                .unwrap();
+            if case != "registered" {
+                assert_eq!(out.status.code(), Some(2), "{case}: {err} {requests}");
+                assert!(out.stdout.is_empty());
+                let reason = if case == "no-owner" {
+                    assert!(reader.is_none());
+                    "report consumer requires adopted lifecycle retention"
+                } else {
+                    assert_eq!(reader.unwrap()["path"], path);
+                    assert!(kinds.contains(&"close"));
+                    "report protection refused"
+                };
+                assert!(!kinds.contains(&"complete"));
+                assert!(!kinds.contains(&"check-length"));
+                assert_eq!(fs::metadata(root.join(path)).unwrap().len(), 0);
+                assert_eq!(err.trim_end(), format!("E_WORKTREE_INPUTS: {reason}"));
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(0), "{case}: {err} {requests}");
+            assert_eq!(
+                kinds,
+                [
+                    "scope",
+                    "create-at",
+                    "scope",
+                    "protect-consumer",
+                    "check-length",
+                    "complete",
+                    "end-scope",
+                    "end-scope"
+                ]
+            );
+            assert_eq!(actions[2]["inputs"], true);
+            assert_eq!(actions[6]["token"], 17);
+            assert_eq!(
+                actions[0],
+                &json!({"kind":"scope","path":null,"inputs":true})
+            );
+            assert_eq!(actions[7]["token"], 12);
+            for action in &actions[1..=5] {
+                assert_eq!(action["path"], path);
+            }
+            assert_eq!(
+                actions[4]["length"],
+                fs::metadata(root.join(path)).unwrap().len()
+            );
+            assert_eq!(
+                actions[5]["outcome"],
+                json!({"operation":"check-inputs","status":"prepared"})
+            );
+            let caller = reader.unwrap()["consumer"].as_str().unwrap();
+            assert!(caller.starts_with("local-inputs-") && caller.len() <= 247);
+            protected = Some(json!({
+                "schema":"chrono-retention-consumer/v1",
+                "consumer":caller,
+                "purpose":"Lifecycle caller consumes producer original and declared receipt closure",
+                "originals":[{"id":"output-42","path":path,"identity":"inode-37"}]
+            }));
+        }
+
         assert_eq!(
             out.status.code(),
             Some(if error.is_some() { 2 } else { 0 }),
@@ -1597,6 +1735,20 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 assert_eq!(result.get(field), report.get(field), "{case} {field}");
             }
             assert_eq!(result.get("context"), report.get("check_context"), "{case}");
+            if let Some(claim) = protected.as_ref() {
+                assert_eq!(claim["originals"][0]["path"], path);
+            }
+            assert_eq!(
+                report.get("report_consumer"),
+                protected.as_ref(),
+                "protected report {case}"
+            );
+            assert_eq!(
+                result["evidence"].get("report_consumer"),
+                protected.as_ref(),
+                "protected response {case}"
+            );
+
             assert_eq!(
                 result["evidence"].get("report_consumer"),
                 report.get("report_consumer"),

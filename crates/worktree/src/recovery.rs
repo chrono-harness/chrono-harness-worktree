@@ -658,7 +658,7 @@ fn observe_result_kind(
 
 /// Hand the actual caller its exact root before relinquishing publication.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 09474cc280615d9f479ccd5ba38d05e499942b06a8585a6c264c032c6bcf3cba Supply the actual publication capability to protect_consumer and serialize its caller reference.
+// verus-boundary cf985437747f3f00186253939bb8e86018c081ce341523ef3756689892ac0f52 Supply the actual publication capability to protect_consumer and serialize the exact report_consumer receipt.
 pub(crate) fn protect_report_consumer(
     report: &mut Value,
     publication: Option<&crate::retention::Publication>,
@@ -667,9 +667,7 @@ pub(crate) fn protect_report_consumer(
     use crate::verified_lifecycle as policy;
     let protected = policy::protect_consumer(consumer, publication, |p, c| p.protect_consumer(c))?;
     policy::with_pending(protected, (), |(consumer, original)| {
-        report["report_consumer"] = value!({"schema":"chrono-retention-consumer/v1",
-            "consumer":consumer,"purpose":"Lifecycle caller consumes producer original and declared receipt closure",
-            "originals":[original]});
+        report["report_consumer"] = value!(policy::report_consumer(consumer, original));
         Ok(())
     })
 }

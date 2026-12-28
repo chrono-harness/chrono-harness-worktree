@@ -8597,7 +8597,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 857e641de0bfacf4888604cedbc85c34b686c9e516a28b1837eaba7c41ff4aef Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Supply complete_managed_use with the process result and native finish reporting. Bind result_fields to the original JSON, supply ledger identities and uses to authorize_completion and attach_completion, and persist before maintenance through record_recovery. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary b5d4620cc8b1557be1c77c214836ac5af3bfa511a4eb53c54dc3c58ff6cbdc1c Supply Unicode blank status to report_caller and its accepted caller to lifecycle routes. Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass operation_producer the same scope before native allocation. Supply complete_managed_use with the process result and native finish reporting. Bind result_fields to the original JSON, supply ledger identities and uses to authorize_completion and attach_completion, and persist before maintenance through record_recovery. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
@@ -8681,12 +8681,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     }
     let invoking = fs::canonicalize(values.get("--host-root").copied().unwrap_or("."))
         .map_err(|e| e.to_string())?;
-    if values
-        .get("--report-consumer")
-        .is_some_and(|name| name.trim().is_empty() || name.len() > 247)
-    {
-        return Err("invalid bounded report consumer identity".into());
-    }
+    let consumer = crate::verified_lifecycle::report_caller(
+        values.get("--report-consumer").copied(),
+        |s| s.trim().is_empty(),
+    )?;
     let config_path = values
         .get("--config")
         .copied()
@@ -8722,14 +8720,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
                 config_path,
                 Path::new(path),
                 values.get("--scope-sha256").copied(),
-                values.get("--report-consumer").copied(),
+                consumer,
             );
         }
         return service::maintain(
             &invoking,
             config_path,
             "explicit",
-            values.get("--report-consumer").copied(),
+            consumer,
         );
     }
     let mut _use_guard = None;
@@ -8740,7 +8738,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
         &bytes,
         operation,
         success,
-        values.get("--report-consumer").copied(),
+        consumer,
         |r, report| {
             report["invoking_root"] = value!(invoking);
             let inputs = PolicyInputs::load(r, &invoking, config_path, &bytes)?
