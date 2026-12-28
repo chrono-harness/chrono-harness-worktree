@@ -4,6 +4,84 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Compare manager output to the staged path before opening any file. A successful
+/// manager exit alone does not establish which bytes the next tick will run.
+pub fn loaded_worker<F>(program:Option<&str>, ambiguous:bool, staged:&str,
+    expected:&str, hash:F) -> (out:Result<(),String>)
+    where F:FnOnce() -> Result<String,String>,
+    requires hash.requires(()),
+    ensures if ambiguous || program.is_none() || program.unwrap()@ != staged@ {
+        out.is_err() && out->Err_0@ == "loaded program is missing, ambiguous or differs from staged worker"@
+    } else {
+        (out.is_err() && hash.ensures((),Err(out->Err_0))) ||
+        (exists|actual:String| #[trigger] hash.ensures((),Ok(actual)) &&
+            if actual@ == expected@ { out == Ok(()) }
+            else { out.is_err() && out->Err_0@ == "loaded program digest differs from staged worker"@ })
+    },
+{
+    if ambiguous || !matches!(program,Some(p) if p == staged) {
+        return Err("loaded program is missing, ambiguous or differs from staged worker".to_string());
+    }
+    let actual = hash()?;
+    assert(hash.ensures((),Ok(actual)));
+    if actual.as_str() != expected {
+        return Err("loaded program digest differs from staged worker".to_string());
+    }
+    Ok(())
+}
+
+pub fn worker_platform(mac:bool, linux:bool) -> (out:Result<&'static str,String>)
+    ensures if mac { out == Ok("macos-arm64") } else if linux { out == Ok("linux-x64") }
+        else { out.is_err() && out->Err_0@ == "no release for this worker platform"@ },
+{
+    if mac { Ok("macos-arm64") } else if linux { Ok("linux-x64") }
+    else { Err("no release for this worker platform".to_string()) }
+}
+
+pub fn worker_status<F>(expected:Option<&str>, valid:bool, observed:&str, command:F)
+    -> (out:Result<(&'static str,Option<String>),String>)
+    where F:FnOnce() -> String,
+    requires command.requires(()),
+    ensures if !valid || expected.is_none() {
+        out.is_err() && out->Err_0@ == "missing or invalid committed worker platform checksum"@
+    } else if expected.unwrap()@ == observed@ {
+        out == Ok(("current",None))
+    } else {
+        out.is_ok() && out->Ok_0.0@ == "mismatch"@ && out->Ok_0.1.is_some() &&
+            command.ensures((),out->Ok_0.1.unwrap())
+    },
+{
+    let expected = match expected {
+        Some(d) if valid => d,
+        _ => return Err("missing or invalid committed worker platform checksum".to_string()),
+    };
+    if expected == observed { Ok(("current",None)) }
+    else { Ok(("mismatch",Some(command()))) }
+}
+
+pub fn scheduled_root(args:&[String]) -> (root:Option<&str>)
+    ensures if args.len() >= 3 && args@[1]@ == "--host-root"@ &&
+        (args@[0]@ == "maintain"@ || args@[0]@ == "host-maintenance"@) {
+            root.is_some() && root.unwrap()@ == args@[2]@
+        } else { root.is_none() },
+{
+    if args.len() >= 3 && args[1].as_str() == "--host-root" &&
+        (args[0].as_str() == "maintain" || args[0].as_str() == "host-maintenance") {
+        Some(args[2].as_str())
+    } else { None }
+}
+/// Only the registered invocation may report on this service, including its
+/// exact scope and policy. The staged name identifies a path, not its contents.
+pub fn registered_worker(binding:bool, state:bool, invocation:bool,
+    registered:Option<&str>, name:&str) -> (out:Result<(),String>)
+    ensures if binding && state && invocation && registered.is_some() && registered.unwrap()@ == name@ {
+        out == Ok(())
+    } else { out.is_err() && out->Err_0@ == "running worker differs from registered service"@ },
+{
+    if binding && state && invocation && matches!(registered,Some(d) if d == name) { Ok(()) }
+    else { Err("running worker differs from registered service".to_string()) }
+}
+
 /// A retained service registration permits refreshing its configuration. An initial
 /// install also accepts matching files left by a previously interrupted install.
 pub fn service_update_allowed(registered: bool, occupied_by_other: bool) -> (accepted: bool)
@@ -290,19 +368,20 @@ pub open spec fn operation_succeeded<F:FnOnce() -> Result<(),String>>(f:F) -> bo
 }
 
 /// Only failures after all writes may have a live service.
-pub fn update_units<A,L,P>(written:Result<(),String>, activate:A, stable:L, publish:P)
+pub fn update_units<A,V,L,P>(written:Result<(),String>, activate:A, verify:V, stable:L, publish:P)
     -> (out:Result<(),(String,bool)>)
-    where A:FnOnce() -> Result<(),String>, L:FnOnce() -> Result<(),String>,
-        P:FnOnce() -> Result<(),String>,
-    requires activate.requires(()), stable.requires(()), publish.requires(()),
+    where A:FnOnce() -> Result<(),String>, V:FnOnce() -> Result<(),String>,
+        L:FnOnce() -> Result<(),String>, P:FnOnce() -> Result<(),String>,
+    requires activate.requires(()), verify.requires(()), stable.requires(()), publish.requires(()),
     ensures match written {
         Err(e) => out == Err((e,false)),
         Ok(()) => match out {
-            Ok(()) => operation_succeeded(activate) && operation_succeeded(stable) &&
-                operation_succeeded(publish),
+            Ok(()) => operation_succeeded(activate) && operation_succeeded(verify) &&
+                operation_succeeded(stable) && operation_succeeded(publish),
             Err((e,attempted)) => attempted && (activate.ensures((),Err(e)) ||
-                (operation_succeeded(activate) && (stable.ensures((),Err(e)) ||
-                    (operation_succeeded(stable) && publish.ensures((),Err(e)))))),
+                (operation_succeeded(activate) && (verify.ensures((),Err(e)) ||
+                    (operation_succeeded(verify) && (stable.ensures((),Err(e)) ||
+                        (operation_succeeded(stable) && publish.ensures((),Err(e)))))))),
         },
     },
 {
@@ -310,6 +389,9 @@ pub fn update_units<A,L,P>(written:Result<(),String>, activate:A, stable:L, publ
     let started = activate();
     if let Err(e) = started { return Err((e,true)); }
     assert(operation_succeeded(activate));
+    let checked = verify();
+    if let Err(e) = checked { return Err((e,true)); }
+    assert(operation_succeeded(verify));
     let held = stable();
     if let Err(e) = held { return Err((e,true)); }
     assert(operation_succeeded(stable));
@@ -627,6 +709,206 @@ fn path_text(path: &Path) -> Result<&str, String> {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2f2b2048cec34a088005b4c54a84324a91a34d3c23571a3c4c687ce9783321d5 Bind the no-follow executable metadata and handle to observed_file_identity for streaming SHA-256.
+fn worker_hash(program: &Path) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let metadata =
+        fs::symlink_metadata(program).map_err(|e| format!("{}: {e}", program.display()))?;
+    crate::document::observed_file_identity(program, &metadata, || {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(program)
+    })
+    .map(|(digest, _)| digest)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary c7b7275f7fe7fc61467df653e0172017da8e43b1330578305e529d7708feef01 Extract the manager's program field from native launchctl or systemctl text and pass uniqueness, path and file IO to loaded_worker.
+pub fn verify_program(
+    launchd: bool,
+    output: &str,
+    staged: &Path,
+    digest: &str,
+) -> Result<(), String> {
+    let expected = path_text(staged)?;
+    let (path, ambiguous) = if launchd {
+        let mut fields = output.lines().filter_map(|line| {
+            line.strip_prefix("\tprogram = ")
+                .or_else(|| line.strip_prefix("program = "))
+        });
+        (fields.next(), fields.next().is_some())
+    } else {
+        // systemctl show prints one ExecStart per line. The path itself and
+        // later arguments can contain text resembling a field separator.
+        let mut lines = output.lines();
+        let path = lines
+            .next()
+            .and_then(|line| line.strip_prefix("{ path="))
+            .and_then(|start| start.split_at_checked(expected.len()))
+            .and_then(|(path, rest)| {
+                rest.strip_prefix(" ; argv[]=")?
+                    .strip_prefix(expected)?
+                    .starts_with(' ')
+                    .then_some(path)
+            });
+        (
+            path,
+            lines.next().is_some() || !output.trim_end().ends_with(" }"),
+        )
+    };
+    loaded_worker(path, ambiguous, expected, digest, || worker_hash(staged))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 38c5df94805b8c618530b030378e8edea28979d22854eca8a176a92db96b80f7 Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
+pub fn verify_activation(
+    state: &Path,
+    launchd: bool,
+    target: &str,
+    staged: &Path,
+    digest: &str,
+) -> Result<(), String> {
+    let text = if launchd {
+        manager_output(state, "launchctl", &["print", target])?
+    } else {
+        manager_output(
+            state,
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                "--property=ExecStart",
+                "--value",
+                &format!("{target}.service"),
+            ],
+        )?
+    };
+    verify_program(launchd, &text, staged, digest)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e8b9035d5cd30aac95d96250d1d6cec540347c0c5435273d7ff1267ba4ab2bf2 Read the validated relative path directly from the primary Git commit without replacement objects.
+fn committed_pin(primary: &Path, pin: &str) -> Result<Vec<u8>, String> {
+    crate::document::relative_path(pin)?;
+    crate::publication::bootstrap_git(
+        primary,
+        &[
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            &format!("HEAD:{pin}"),
+        ],
+    )
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 3eb0ec0444ebbb303b95e5bfe76a7afa45c5a8e460db273a3e58e5ed2672730c Project this build's target and the committed TOML checksum into worker_platform and worker_status. Supply the registered POSIX command only on drift.
+pub fn worker_report(args: &[String], program: &Path) -> Result<Option<serde_json::Value>, String> {
+    use crate::verified_attention::agent_pending::shell_word;
+    let Some(root) = scheduled_root(args) else {
+        return Ok(None);
+    };
+    let Some(runtime) = program.parent().filter(|p| p.ends_with("runtime")) else {
+        return Ok(None);
+    };
+    let Some(name) = program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("chrono-worktree-"))
+        .filter(|s| crate::document::valid_digest(s))
+    else {
+        return Ok(None);
+    };
+    let state = runtime.parent().ok_or("missing service directory")?;
+    let lock = Lease::acquire(
+        &no_symlink_parents(state, "service-control.lock")?,
+        None,
+        false,
+        false,
+        None,
+    )?
+    .ok_or("service installation in progress; check again next round")?;
+    let record: ServiceRecord = crate::document::decode(
+        &fs::read(no_symlink_parents(state, "service.json")?).map_err(|e| e.to_string())?,
+    )?;
+    let Some(pin) = record.worker_pin.as_deref() else {
+        return Ok(None);
+    };
+    let prefix = record
+        .target
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.rsplit_once('.'))
+        .ok_or("missing registered label")?
+        .0;
+    let layout = layout(&[
+        "--host-root".into(),
+        root.into(),
+        "--label-prefix".into(),
+        prefix.into(),
+    ])?;
+    let primary = crate::host_cleanup::primary_checkout(Path::new(root))?;
+    let scope = record.scope.as_deref().zip(record.scope_sha256.as_deref());
+    let legacy = record.provider.as_deref() == Some("legacy");
+    let argv = worker_args(
+        path_text(program)?,
+        worker_operation(layout.enrolled),
+        &primary,
+        legacy,
+        scope,
+    );
+    registered_worker(
+        super::service_record_matches(
+            record.manager == layout.manager,
+            record.target == layout.target,
+            record.files == layout.files,
+        ),
+        layout.state == state,
+        argv[1..] == *args,
+        record.loaded_sha256.as_deref(),
+        name,
+    )?;
+    let platform = worker_platform(
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+    )?;
+    let bytes = committed_pin(Path::new(&primary), pin)?;
+    let config: toml::Table =
+        toml::from_str(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let expected = config
+        .get("tools")
+        .and_then(|tools| tools.get("http:chrono-worktree"))
+        .and_then(|t| t.get("platforms"))
+        .and_then(|p| p.get(platform))
+        .and_then(|row| row.get("checksum"))
+        .and_then(toml::Value::as_str)
+        .and_then(|s| s.strip_prefix("sha256:"));
+    let observed = worker_hash(program)?;
+    let (status, command) = worker_status(
+        expected,
+        expected.is_some_and(crate::document::valid_digest),
+        &observed,
+        || {
+            let suffix = unit_suffix(legacy, scope, |path, _| {
+                format!(" --scope {}", shell_word(path))
+            });
+            format!(
+                "{} host-maintenance-install --host-root {} --label-prefix {} --worker-pin {}{suffix}",
+                shell_word(argv[0]),
+                shell_word(&primary),
+                prefix,
+                shell_word(pin)
+            )
+        },
+    )?;
+    lock.stable()?;
+    Ok(Some(
+        json!({"status":status,"target":layout.target,"worker_pin":pin,"platform":platform,"expected_sha256":expected,"observed_sha256":observed,"refresh_command":command}),
+    ))
+}
+
 // The service reads the primary checkout's committed profile, including when installed from a linked checkout.
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 69afca8c3bb607b13225a105c09d85f7a8f9fd20119cf463e690acbd61a57fd4 Install the committed snapshot with chrono-distribution and supply receipt fields and digest validation to release_fields.
@@ -727,24 +1009,15 @@ fn build_source_worker(config: &[u8], output: &Path) -> Result<PathBuf, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a481b9035082f1a479e9a827022c30625a05264c1b2188f482e2912c172c05c Bind the committed pin, no-follow file metadata and streamed copy to worker_input and checked_worker before permission and persistence IO.
+// verus-boundary 5ea95c0ed98e57803ef543a40cd8d7028c4cd5c282c4e84745d981560d96a368 Bind the committed pin, no-follow file metadata and streamed copy to worker_input and checked_worker before permission and persistence IO.
 fn stage_worker(
     primary: &Path,
     state: &Path,
     pin: &str,
     from_source: bool,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    crate::document::relative_path(pin)?;
-    let config = crate::publication::bootstrap_git(
-        primary,
-        &[
-            "--no-replace-objects",
-            "cat-file",
-            "blob",
-            &format!("HEAD:{pin}"),
-        ],
-    )?;
+    let config = committed_pin(primary, pin)?;
     let runtime = no_symlink_parents(state, "runtime")?;
     fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
     let snapshot = tempfile::tempdir_in(&runtime).map_err(|e| e.to_string())?;
@@ -774,7 +1047,7 @@ fn stage_worker(
         .map_err(|e| e.to_string())?;
     let destination = no_symlink_parents(&runtime, &format!("chrono-worktree-{observed}"))?;
     temporary.persist(&destination).map_err(|e| e.to_string())?;
-    Ok(destination)
+    Ok((destination, observed))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -805,7 +1078,7 @@ fn unit_arg(value: &str) -> String {
 const INTERVAL_SECONDS: u64 = 7200;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75113cdff62c3622291b0c65d90b1aaefa0d6addf3ca3406cdf80ad855341248 Render service_config, worker_args, service_search, unit_suffix and queue_trigger using native plist conversion or systemd text.
+// verus-boundary 507edf8aaf4b5419284d4d051e497a2cdb80476e5d21c2d026717a60a031c96c Render service_config, worker_args, service_search, unit_suffix and queue_trigger using native plist conversion or systemd text.
 fn config_bytes(
     layout: &ServiceLayout,
     primary: &Path,
@@ -842,7 +1115,11 @@ fn config_bytes(
             .map_err(|e| e.to_string())?;
             checked_process(
                 &layout.state,
-                "/usr/bin/plutil",
+                if cfg!(feature = "producer-birth-test") {
+                    "plutil"
+                } else {
+                    "/usr/bin/plutil"
+                },
                 &["-convert", "xml1", path_text(tmp.path())?],
                 &[],
                 180,
@@ -914,7 +1191,7 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary db676c6967feaffc52dee982125dab0aa18f72c686a3b8b91fc496f26a14360d Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
+// verus-boundary dc4cf5213383b11d59f3fc45213f991e6661ba1723dcb0a999353f32ec9cbeb4 Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
     let (options, legacy) = legacy_args(args);
@@ -969,7 +1246,7 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
             .create(&requests)
             .map_err(|e| e.to_string())?;
     }
-    let worker = stage_worker(&primary, &layout.state, pin, from_source)?;
+    let (worker, digest) = stage_worker(&primary, &layout.state, pin, from_source)?;
     let configs = config_bytes(
         &layout,
         &primary,
@@ -1001,12 +1278,26 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
         service["scope_sha256"] = json!(digest);
     }
     service["operation"] = json!(worker_operation(layout.enrolled));
+    service["loaded_program"] = json!(worker);
+    service["loaded_sha256"] = json!(digest);
+    if !from_source {
+        service["worker_pin"] = json!(pin);
+    }
     let written = write_units(layout.files.len(), |i| {
         publish(&layout.files[i], &configs[i])
     });
     let update = update_units(
         written,
         || activate(&layout),
+        || {
+            verify_activation(
+                &layout.state,
+                layout.manager == "launchd",
+                &layout.target,
+                &worker,
+                &digest,
+            )
+        },
         || lock.stable(),
         || {
             publish(

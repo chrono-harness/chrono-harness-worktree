@@ -492,6 +492,7 @@
     {
       "id": "worktree/host-service-installation",
       "title": "登记宿主自动维护服务",
+      "details": "登记的发行版维护程序每次运行时自行比较本身文件与主检出提交的本平台校验值。出现差异时给出沿用服务标签和作用域的刷新命令。安装器在登记前核对服务管理器选中的程序路径和文件摘要，激活或回读失败时尝试恢复原服务。",
       "behavior": "安装或刷新克隆的固定维护程序。按主检出提交的配置在用户服务中每两小时执行一次维护。已登记 automatic_cleanup 的宿主使用 maintain，分配型宿主保留 host-maintenance 队列。",
       "acceptance": [
         "程序字节通过发行摘要校验后复制到共享运行目录。",
@@ -506,7 +507,8 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/208",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/389",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/397"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/397",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632"
       ]
     }
   ],
@@ -654,6 +656,16 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/618#issuecomment-8124153631",
         "https://github.com/chrono-harness/chrono-harness-worktree/pull/620",
         "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52135017976/attempts/1"
+      ]
+    },
+    {
+      "requirement": "worktree/host-service-installation",
+      "tag": "v0.3.5",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632#issuecomment-8151111937",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/634#issuecomment-8151471302"
       ]
     }
   ]

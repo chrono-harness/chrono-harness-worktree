@@ -800,7 +800,7 @@ fn update_record<S,C:FnOnce(S)->S,A:FnOnce(S)->S>(
 #[doc(hidden)]
 pub use native::{read_at, stamp};
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{record_allocation, run};
+pub(crate) use native::{record_allocation, run, shell_word};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -1312,8 +1312,8 @@ mod native {
         })
     }
 
-    // verus-boundary 7f5b6c1b30ce0e391cdc75c72ee1796041b691aff20c97854847a9a5fc037143 Let quote_word select plain text or wrap the result of the native POSIX single-quote replacement.
-    fn shell_word(value: &str) -> String {
+    // verus-boundary 1ea7e081234042be625576a39b188d58e74aee75700eac9e8c762ae16a0d07db Let quote_word select plain text or wrap the result of the native POSIX single-quote replacement.
+    pub(crate) fn shell_word(value: &str) -> String {
         super::quote_word(value, || value.replace('\'', "'\"'\"'"))
     }
 

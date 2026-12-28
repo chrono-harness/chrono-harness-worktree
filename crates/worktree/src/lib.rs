@@ -806,7 +806,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9719280d7d8cb9e30b11525414fcac29bdc238b91bc7811da689db85609985f9 Use machine_lease, command_entry, special_entry and report_route for ordered dispatch, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
+// verus-boundary 1642215b796bbfe585ffbfa5d588ee6bbe707db5e0371276f881232d4ff0441f Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,
@@ -893,6 +893,33 @@ pub fn run(args: &[String]) -> CliOutput {
 
         Entry::Report => (),
     }
+    let diagnostic = if host_service::scheduled_root(args).is_some() {
+        match std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|path| host_service::worker_report(args, &path))
+        {
+            Ok(None) => None,
+            Ok(Some(value)) => Some(value),
+            Err(reason) => Some(serde_json::json!({"status":"unknown","reason":reason})),
+        }
+    } else {
+        None
+    };
+    let mut output = run_report(args);
+    if let Some(value) = diagnostic.filter(|v| v["status"] != "current") {
+        output
+            .stderr
+            .push_str(&format!("W_WORKTREE_WORKER_PIN: {value}\n"));
+        if let Some(command) = value["refresh_command"].as_str() {
+            output.stderr.push_str(&format!("{command}\n"));
+        }
+    }
+    output
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 494830d9fb4b1a72547ee9b79e3a42c8f7e438dfe7659382305d105a2954a54b Bind special_entry, report_route and successful_report_status to the native handlers and CLI serialization.
+fn run_report(args: &[String]) -> CliOutput {
     let (special, args) = special_entry(args);
     match special {
         Special::Receipt => return host_cleanup::receipt(args),
