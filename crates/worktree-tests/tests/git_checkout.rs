@@ -17034,6 +17034,9 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
             fs::remove_file(&done).unwrap();
             Vec::new()
         };
+        // A successful plain check carries no observations and does not
+        // refresh or clear a previous guard's evidence.
+        let rows = (!rows.is_empty()).then_some(rows);
         let plan = json!([
             [{"operation":"open-removal","paths":[names[i].trim_end_matches('/')]},{"Ok":true}],
             [{"operation":"scoped-descriptors","offset":0},{"response":{"Ok":1},"marker":1,"rights":["observed/leases/stamp"]}],

@@ -83,16 +83,21 @@ pub struct Guard {
 
 #[cfg(not(verus_keep_ghost))]
 impl Guard {
-    // verus-boundary f033f9e264c33819ddb4c2e037e5e7bd525bfa1047763c4e4706e52b10052b30 Bind the current check-removal response to checked relative paths, native lstat and recover_entries before admitting the effect.
+    // verus-boundary f64c56a43ee1f42096b0b01f567f7ae57a057e1522ba76d7f03157fe24df9a21 Bind the current check-removal response to checked relative paths, native lstat and recover_entries before admitting the effect.
     pub(crate) fn stable_with_writes(
         &self,
         root: &Path,
         writes: &GuardWrites,
     ) -> Result<(), String> {
-        let entries: Vec<WrittenEntry> = self
+        // A successful null check grants no write observations. In that
+        // case the scanner keeps measuring every custody entry as before.
+        let entries = self
             .session
             .borrow_mut()
-            .call(json!({"operation":"check-removal","observe_writes":true}))?;
+            .call::<Option<Vec<WrittenEntry>>>(
+                json!({"operation":"check-removal","observe_writes":true}),
+            )?
+            .unwrap_or_default();
         let count = entries.len();
         policy::recover_entries(
             (entries.into_iter(), writes.0.borrow_mut()),

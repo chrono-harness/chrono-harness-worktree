@@ -196,7 +196,7 @@ chrono-worktree checkout-detached --host-root . --commit "$commit_oid" --path ..
 
 **按连续闲置时间回收。** 在 `chrono-worktree-automatic-cleanup/v2` 中将整个 `age_policy` 设为 `{"idle_after_seconds":21600,"preserved_branch_prefix":"retained/"}`。正整数秒数同时约束复用和删除，不能混用创建年龄字段。已有登记沿用政策迁移入口。只在所有使用方都接入使用租约的受管检出启用。未登记的外部读者不会留下可靠的文件写入时间。
 
-启用原件保管的宿主先安装 [Runner 删除保护修复](https://github.com/chrono-harness/chrono-harness-runner/issues/612)，回滚时先回滚 Worktree。空闲处置在 `check-removal` 请求中启用 `observe_writes`。除已处置目录的直接父级时间外，后续复查仅排除与本次保管动作精确匹配的新建条目和直接父级时间，仍扫描所有子项。发现条目变动、丢失或应答不符合约定时停止处置。本次尝试结束后观测失效。
+使用 Worktree 0.3.5 的空闲处置修复前先安装 [Runner 0.4.1](https://github.com/chrono-harness/chrono-harness-runner/issues/612)，回滚时先回滚 Worktree。空闲处置在 `check-removal` 请求中启用 `observe_writes`。除已处置目录的直接父级时间外，后续复查仅排除与本次保管动作精确匹配的新建条目和直接父级时间，仍扫描所有子项。发现条目变动、丢失或应答不符合约定时停止处置。本次尝试结束后观测失效。Runner 0.4.0 在成功时返回 null，保管写入仍计入闲置时间。
 
 首次取得排他租约并核实附件后开始观察。受管使用、忙碌或无法核实的租约重置观察。工作树文件、目录、索引、HEAD 和 HEAD 日志的修改或状态变更也推迟回收。维护轮次在窗口满六小时后才可处置，未声明的忽略文件和未完成的 Git 操作留在原处。
 
