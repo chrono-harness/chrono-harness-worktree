@@ -657,6 +657,16 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/pull/620",
         "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52135017976/attempts/1"
       ]
+    },
+    {
+      "requirement": "worktree/host-service-installation",
+      "tag": "v0.3.5",
+      "change": "fixed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632#issuecomment-8151111937",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/634#issuecomment-8151471302"
+      ]
     }
   ]
 }
