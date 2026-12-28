@@ -91,7 +91,7 @@ Run `chrono-worktree host-maintenance --host-root MAIN` for age cleanup under th
 
 Install once with a Worktree installer and release worker that support self-checks. An older registration lacks the pin path and an older worker cannot run this check. On each scheduled invocation the worker compares its executable bytes with the platform checksum in the primary checkout’s committed `--worker-pin` file. Matching bytes require no download or restart. Source builds have no release checksum.
 
-Look for `W_WORKTREE_WORKER_PIN` in the service’s `worker.log` on macOS or user journal on Linux. For `mismatch`, run the next line in a shell with mise and chrono-distribution on PATH. The command uses the original label prefix and scope. For `unknown`, resolve the reported pin, registration or lock problem first. The diagnostic leaves the maintenance result and active leases intact.
+Look for `W_WORKTREE_WORKER_PIN` in the service’s `worker.log` on macOS or user journal on Linux. For `mismatch`, run the next line in the host’s usual installation shell with mise, chrono-distribution and any configured diagnostics on PATH. The command uses the original label prefix and scope. For `unknown`, resolve the reported pin, registration or lock problem first. The diagnostic leaves the maintenance result and active leases intact.
 
 The installer reads the program selected by launchd or systemd and hashes the file before publishing `loaded_program` and `loaded_sha256`. A download or checksum error leaves the old service alone. After an activation or readback failure the installer attempts to restore the previous files and service. Inspect any recovery errors before retrying the same command.
 

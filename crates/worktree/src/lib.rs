@@ -806,7 +806,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5f797d6925c46a8f7c3ac9aca8127c6857bca00cf349f7e0dfcfb77f199dface Use machine_lease, command_entry, special_entry and report_route for ordered dispatch, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
+// verus-boundary 5f797d6925c46a8f7c3ac9aca8127c6857bca00cf349f7e0dfcfb77f199dface Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,
@@ -906,14 +906,12 @@ pub fn run(args: &[String]) -> CliOutput {
         None
     };
     let mut output = run_report(args);
-    if let Some(value) = diagnostic {
-        if value["status"] != "current" {
-            output
-                .stderr
-                .push_str(&format!("W_WORKTREE_WORKER_PIN: {value}\n"));
-            if let Some(command) = value["refresh_command"].as_str() {
-                output.stderr.push_str(&format!("{command}\n"));
-            }
+    if let Some(value) = diagnostic.filter(|v| v["status"] != "current") {
+        output
+            .stderr
+            .push_str(&format!("W_WORKTREE_WORKER_PIN: {value}\n"));
+        if let Some(command) = value["refresh_command"].as_str() {
+            output.stderr.push_str(&format!("{command}\n"));
         }
     }
     output

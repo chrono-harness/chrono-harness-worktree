@@ -3062,8 +3062,9 @@ fn worker_identity_and_source_lock_precede_publication() {
 #[test]
 fn manager_program_readback_requires_unique_path_and_measured_bytes() {
     use policy::enroll::*;
+    use std::io::Write as _;
     let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("worker path");
+    let file = tmp.path().join("worker path ; argv[]= { path=sample");
     let name = file.to_str().unwrap();
     let bytes = vec![0xa1; 8 * 1024 * 1024];
     let digest = hex::encode(Sha256::digest(&bytes));
@@ -3083,10 +3084,12 @@ fn manager_program_readback_requires_unique_path_and_measured_bytes() {
         verify_program(launch, &text, &file, &digest).unwrap();
         let reads = chrono_worktree::identity_reads();
         assert_eq!(reads, [(file.clone(), 8388608)]);
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "worker digest launchd={launch} 8388608 bytes, one read, {:?}",
             start.elapsed()
-        );
+        )
+        .unwrap();
         assert!(verify_program(launch, "", &file, &digest).is_err());
         assert!(verify_program(launch, &format!("{text}\n{text}"), &file, &digest).is_err());
         assert!(verify_program(launch, &text.replace(name, "/other"), &file, &digest).is_err());
@@ -3222,7 +3225,7 @@ fn unit_install_stops_on_first_failure_and_reports_activation_attempts() {
     );
     assert_eq!(occupied_units(&[Some(vec![2])], &[vec![1]]), Ok(true));
     assert!(service_refresh(false, true, true, true, || panic!()).is_err());
-    for fail in 0..=6 {
+    for fail in 0..=7 {
         let calls = std::cell::RefCell::new(Vec::new());
         let step = |i| {
             calls.borrow_mut().push(i);
@@ -3233,14 +3236,14 @@ fn unit_install_stops_on_first_failure_and_reports_activation_attempts() {
             }
         };
         let written = write_units(3, step);
-        let outcome = update_units(written, || step(3), || step(4), || step(5));
-        let expected = if fail == 6 {
+        let outcome = update_units(written, || step(3), || step(4), || step(5), || step(6));
+        let expected = if fail == 7 {
             Ok(())
         } else {
             Err((format!("step {fail}"), fail >= 3))
         };
         assert_eq!(outcome, expected);
-        assert_eq!(*calls.borrow(), (0..=fail.min(5)).collect::<Vec<_>>());
+        assert_eq!(*calls.borrow(), (0..=fail.min(6)).collect::<Vec<_>>());
     }
 }
 
@@ -25426,7 +25429,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             String::from_utf8_lossy(&child.stderr)
         );
         assert!(root.join("coordinator/.git/host/status.json").is_file());
-        eprint!("{}", String::from_utf8_lossy(&child.stderr));
+        std::io::Write::write_all(&mut std::io::stderr(), &child.stderr).unwrap();
         return;
     };
     let root = Path::new(&root);
@@ -26445,6 +26448,20 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         assert_eq!(installed["loaded_sha256"], digest);
         assert_eq!(installed["loaded_program"], stable.to_str().unwrap());
         assert_eq!(installed["worker_pin"], "pins/worker.toml");
+        // Exercise both native readback commands against the same fixture
+        // regardless of the build host's manager.
+        for (is_launchd, target) in [(true, format!("gui/501/{label}")), (false, label.clone())] {
+            policy::enroll::verify_activation(&queue, is_launchd, &target, &stable, &digest)
+                .unwrap();
+            fs::write(root.join("refuse-readback"), []).unwrap();
+            let error =
+                policy::enroll::verify_activation(&queue, is_launchd, &target, &stable, &digest)
+                    .unwrap_err();
+            assert!(
+                error.contains("exited 19: fixture readback failed"),
+                "{error}"
+            );
+        }
         let service = fs::read_to_string(&files[0]).unwrap();
         assert!(service.contains(&digest));
         assert_eq!(service.contains("--legacy"), legacy);
@@ -26729,6 +26746,11 @@ locked = "true"
     ]
     .map(str::to_owned);
     let scoped_worker = Path::new(scoped_record["loaded_program"].as_str().unwrap());
+    let original = Command::new(scoped_worker)
+        .args(&scoped_args)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&original.stderr).contains("W_WORKTREE_WORKER_PIN"));
     commit_pin(b"fourth fixture worker");
     let mismatch = policy::enroll::worker_report(&scoped_args, scoped_worker)
         .unwrap()
@@ -26746,6 +26768,9 @@ locked = "true"
         .output()
         .unwrap();
     let diagnostic = String::from_utf8(invoked.stderr).unwrap();
+    assert_eq!(invoked.stdout, original.stdout);
+    assert_eq!(invoked.status, original.status);
+    assert!(diagnostic.starts_with(std::str::from_utf8(&original.stderr).unwrap()));
     assert_eq!(invoked.status.code(), Some(2), "{diagnostic}");
     assert!(
         diagnostic.contains("automatic cleanup is not opted in"),

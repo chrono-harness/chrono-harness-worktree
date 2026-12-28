@@ -76,7 +76,7 @@
 
 首次使用时，用支持自查的安装器和发行版 worker 安装一次。旧登记没有记录 pin 路径，旧程序也无法执行新逻辑。此后每轮由程序自行比较当前可执行文件与主检出已提交的 `--worker-pin` 文件中本平台的 SHA-256。摘要相同就继续维护，无需下载或重启。源码构建没有发行件校验值。
 
-在 macOS 服务的 `worker.log` 或 Linux 用户日志中查找 `W_WORKTREE_WORKER_PIN`。出现 `mismatch` 时，在 PATH 包含 mise 和 chrono-distribution 的终端运行下一行命令。命令沿用原标签前缀和作用域。出现 `unknown` 时先排查提示中的 pin、登记或锁问题。诊断保留维护结果和活动租约。
+在 macOS 服务的 `worker.log` 或 Linux 用户日志中查找 `W_WORKTREE_WORKER_PIN`。出现 `mismatch` 时，在宿主平时的安装环境中运行下一行命令，确保 PATH 包含 mise、chrono-distribution 及已配置的诊断工具。命令沿用原标签前缀和作用域。出现 `unknown` 时先排查提示中的 pin、登记或锁问题。诊断保留维护结果和活动租约。
 
 安装器从 launchd 或 systemd 回读所选程序并计算文件摘要，通过后才发布 `loaded_program` 和 `loaded_sha256`。下载或校验失败保留原服务。激活或回读失败时尝试恢复原配置和服务，如有恢复错误，先排查再重试原命令。
 

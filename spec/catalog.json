@@ -492,6 +492,7 @@
     {
       "id": "worktree/host-service-installation",
       "title": "Register automatic host maintenance",
+      "details": "Each registered release worker compares its own file with the committed platform checksum on each invocation. A mismatch reports a command preserving the service label and scope. Installation checks the manager’s selected program path and file digest before publication and attempts restoration if activation or readback fails.",
       "behavior": "Install or refresh the clone's pinned worker. The user service runs every two hours against committed main checkout configuration. Hosts registering automatic_cleanup use maintain. Allocation hosts keep the host-maintenance queue.",
       "acceptance": [
         "Verify worker bytes against the release digest before copying to the shared runtime directory.",
@@ -506,7 +507,8 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/208",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/389",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/397"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/397",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632"
       ]
     }
   ],

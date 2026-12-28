@@ -368,19 +368,20 @@ pub open spec fn operation_succeeded<F:FnOnce() -> Result<(),String>>(f:F) -> bo
 }
 
 /// Only failures after all writes may have a live service.
-pub fn update_units<A,L,P>(written:Result<(),String>, activate:A, stable:L, publish:P)
+pub fn update_units<A,V,L,P>(written:Result<(),String>, activate:A, verify:V, stable:L, publish:P)
     -> (out:Result<(),(String,bool)>)
-    where A:FnOnce() -> Result<(),String>, L:FnOnce() -> Result<(),String>,
-        P:FnOnce() -> Result<(),String>,
-    requires activate.requires(()), stable.requires(()), publish.requires(()),
+    where A:FnOnce() -> Result<(),String>, V:FnOnce() -> Result<(),String>,
+        L:FnOnce() -> Result<(),String>, P:FnOnce() -> Result<(),String>,
+    requires activate.requires(()), verify.requires(()), stable.requires(()), publish.requires(()),
     ensures match written {
         Err(e) => out == Err((e,false)),
         Ok(()) => match out {
-            Ok(()) => operation_succeeded(activate) && operation_succeeded(stable) &&
-                operation_succeeded(publish),
+            Ok(()) => operation_succeeded(activate) && operation_succeeded(verify) &&
+                operation_succeeded(stable) && operation_succeeded(publish),
             Err((e,attempted)) => attempted && (activate.ensures((),Err(e)) ||
-                (operation_succeeded(activate) && (stable.ensures((),Err(e)) ||
-                    (operation_succeeded(stable) && publish.ensures((),Err(e)))))),
+                (operation_succeeded(activate) && (verify.ensures((),Err(e)) ||
+                    (operation_succeeded(verify) && (stable.ensures((),Err(e)) ||
+                        (operation_succeeded(stable) && publish.ensures((),Err(e)))))))),
         },
     },
 {
@@ -388,6 +389,9 @@ pub fn update_units<A,L,P>(written:Result<(),String>, activate:A, stable:L, publ
     let started = activate();
     if let Err(e) = started { return Err((e,true)); }
     assert(operation_succeeded(activate));
+    let checked = verify();
+    if let Err(e) = checked { return Err((e,true)); }
+    assert(operation_succeeded(verify));
     let held = stable();
     if let Err(e) = held { return Err((e,true)); }
     assert(operation_succeeded(stable));
@@ -728,39 +732,56 @@ pub fn verify_program(
     staged: &Path,
     digest: &str,
 ) -> Result<(), String> {
-    let mut paths = output.lines().filter_map(|line| {
-        if launchd {
-            line.trim_start().strip_prefix("program = ")
-        } else {
-            line.trim_start()
-                .strip_prefix("{ path=")?
-                .split_once(" ; argv[]=")
-                .map(|(p, _)| p)
-        }
-    });
-    let path = paths.next();
-    let ambiguous = paths.next().is_some() || (!launchd && output.matches("{ path=").count() != 1);
-    loaded_worker(path, ambiguous, path_text(staged)?, digest, || {
-        worker_hash(staged)
-    })
+    let expected = path_text(staged)?;
+    let (path, ambiguous) = if launchd {
+        let mut fields = output.lines().filter_map(|line| {
+            line.strip_prefix("\tprogram = ")
+                .or_else(|| line.strip_prefix("program = "))
+        });
+        (fields.next(), fields.next().is_some())
+    } else {
+        // systemctl show prints one ExecStart per line. The path itself and
+        // later arguments can contain text resembling a field separator.
+        let mut lines = output.lines();
+        let path = lines
+            .next()
+            .and_then(|line| line.strip_prefix("{ path="))
+            .and_then(|start| start.split_at_checked(expected.len()))
+            .and_then(|(path, rest)| {
+                rest.strip_prefix(" ; argv[]=")?
+                    .strip_prefix(expected)?
+                    .starts_with(' ')
+                    .then_some(path)
+            });
+        (
+            path,
+            lines.next().is_some() || !output.trim_end().ends_with(" }"),
+        )
+    };
+    loaded_worker(path, ambiguous, expected, digest, || worker_hash(staged))
 }
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary ab916b34be459b9f12fcb0a8798513da1b26b217d0ae2db4565dc680dce4638a Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
-fn verify_activation(layout: &ServiceLayout, staged: &Path, digest: &str) -> Result<(), String> {
-    let launchd = layout.manager == "launchd";
+pub fn verify_activation(
+    state: &Path,
+    launchd: bool,
+    target: &str,
+    staged: &Path,
+    digest: &str,
+) -> Result<(), String> {
     let text = if launchd {
-        manager_output(&layout.state, "launchctl", &["print", &layout.target])?
+        manager_output(state, "launchctl", &["print", target])?
     } else {
         manager_output(
-            &layout.state,
+            state,
             "systemctl",
             &[
                 "--user",
                 "show",
                 "--property=ExecStart",
                 "--value",
-                &format!("{}.service", layout.label),
+                &format!("{target}.service"),
             ],
         )?
     };
@@ -1267,9 +1288,15 @@ fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     });
     let update = update_units(
         written,
+        || activate(&layout),
         || {
-            activate(&layout)?;
-            verify_activation(&layout, &worker, &digest)
+            verify_activation(
+                &layout.state,
+                layout.manager == "launchd",
+                &layout.target,
+                &worker,
+                &digest,
+            )
         },
         || lock.stable(),
         || {
