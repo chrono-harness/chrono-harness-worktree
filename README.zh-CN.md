@@ -72,6 +72,14 @@
 
 从同一宿主的任一检出运行 `chrono-worktree host-maintenance-uninstall --host-root . --label-prefix PREFIX` 可卸载登记的用户服务。前缀取自宿主原安装约定。它先核对该克隆的服务名和单元文件，再调用原服务管理器停用。队列中的请求和此前的维护结果继续可读。具名删除及到龄清理可加 `--summary` 输出逐项收据。
 
+### 定时维护程序与固定版本不一致
+
+首次使用时，用支持自查的安装器和发行版 worker 安装一次。旧登记没有记录 pin 路径，旧程序也无法执行新逻辑。此后每轮由程序自行比较当前可执行文件与主检出已提交的 `--worker-pin` 文件中本平台的 SHA-256。摘要相同就继续维护，无需下载或重启。源码构建没有发行件校验值。
+
+在 macOS 服务的 `worker.log` 或 Linux 用户日志中查找 `W_WORKTREE_WORKER_PIN`。出现 `mismatch` 时，在 PATH 包含 mise 和 chrono-distribution 的终端运行下一行命令。命令沿用原标签前缀和作用域。出现 `unknown` 时先排查提示中的 pin、登记或锁问题。诊断保留维护结果和活动租约。
+
+安装器从 launchd 或 systemd 回读所选程序并计算文件摘要，通过后才发布 `loaded_program` 和 `loaded_sha256`。下载或校验失败保留原服务。激活或回读失败时尝试恢复原配置和服务，如有恢复错误，先排查再重试原命令。
+
 ### 移除后恢复文件
 
 宿主可用 `allocation.removal_timeout_seconds` 单独指定原生 Git 删除的时限。其余 Git 调用沿用 `timeout_seconds`。若原生删除在指针移除后中断，具名重试核对操作前记录的目录与登记身份，将所有剩余文件和登记元数据保存到收据的 `recovery_directory` 后再注销登记。没有匹配记录的异常检出保留现场，自动维护也会保留它们。失败收据包含已经保全的本地引用。

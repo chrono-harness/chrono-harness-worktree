@@ -3060,6 +3060,54 @@ fn worker_identity_and_source_lock_precede_publication() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn manager_program_readback_requires_unique_path_and_measured_bytes() {
+    use policy::enroll::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("worker path");
+    let name = file.to_str().unwrap();
+    let bytes = vec![0xa1; 8 * 1024 * 1024];
+    let digest = hex::encode(Sha256::digest(&bytes));
+    fs::write(&file, bytes).unwrap();
+    for (launch, text) in [
+        (
+            true,
+            format!("gui/501/worker = {{\n\tpath = /some.plist\n\tprogram = {name}\n}}"),
+        ),
+        (
+            false,
+            format!("{{ path={name} ; argv[]={name} maintain ; ignore_errors=no ; }}"),
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        chrono_worktree::identity_reads();
+        verify_program(launch, &text, &file, &digest).unwrap();
+        let reads = chrono_worktree::identity_reads();
+        assert_eq!(reads, [(file.clone(), 8388608)]);
+        eprintln!(
+            "worker digest launchd={launch} 8388608 bytes, one read, {:?}",
+            start.elapsed()
+        );
+        assert!(verify_program(launch, "", &file, &digest).is_err());
+        assert!(verify_program(launch, &format!("{text}\n{text}"), &file, &digest).is_err());
+        assert!(verify_program(launch, &text.replace(name, "/other"), &file, &digest).is_err());
+        assert!(verify_program(launch, &text, &file, &"0".repeat(64)).is_err());
+    }
+    fs::remove_file(&file).unwrap();
+    symlink("missing", &file).unwrap();
+    assert!(verify_program(true, &format!("program = {name}"), &file, &digest).is_err());
+    assert_eq!(worker_platform(true, false), Ok("macos-arm64"));
+    assert_eq!(worker_platform(false, true), Ok("linux-x64"));
+    assert!(worker_platform(false, false).is_err());
+    assert!(worker_status(None, false, &digest, || panic!()).is_err());
+    assert!(worker_status(Some("short"), false, &digest, || panic!()).is_err());
+    assert_eq!(
+        worker_status(Some(&digest), true, &digest, || panic!()),
+        Ok(("current", None))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn service_manager_keeps_the_actual_exit_and_original_diagnostic() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -25378,6 +25426,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             String::from_utf8_lossy(&child.stderr)
         );
         assert!(root.join("coordinator/.git/host/status.json").is_file());
+        eprint!("{}", String::from_utf8_lossy(&child.stderr));
         return;
     };
     let root = Path::new(&root);
@@ -26311,6 +26360,18 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     assert!(requests.join("unrelated").exists() && queue.join("status.json").exists());
     let removal_log = fs::read_to_string(root.join("service-manager.log")).unwrap();
     let worker = root.join("fixture-worker");
+    let committed_release = root.join("committed-release");
+    let commit_pin = |bytes: &[u8]| {
+        let digest = hex::encode(Sha256::digest(bytes));
+        let platform = if cfg!(target_os = "macos") {
+            "macos-arm64"
+        } else {
+            "linux-x64"
+        };
+        fs::write(&committed_release, format!("[tools.\"http:chrono-worktree\".platforms]\n{platform} = {{ checksum = \"sha256:{digest}\" }}\n")).unwrap();
+        digest
+    };
+    commit_pin(b"first fixture worker");
     fs::write(&worker, b"first fixture worker").unwrap();
     let install = |legacy: bool| {
         let mut args = vec![
@@ -26363,6 +26424,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
     .enumerate()
     {
         fs::write(&worker, bytes).unwrap();
+        commit_pin(bytes);
         let result = install(legacy);
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         let installed: Value = serde_json::from_str(&result.stdout).unwrap();
@@ -26380,6 +26442,9 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             .join("runtime")
             .join(format!("chrono-worktree-{digest}"));
         assert_eq!(fs::read(&stable).unwrap(), bytes);
+        assert_eq!(installed["loaded_sha256"], digest);
+        assert_eq!(installed["loaded_program"], stable.to_str().unwrap());
+        assert_eq!(installed["worker_pin"], "pins/worker.toml");
         let service = fs::read_to_string(&files[0]).unwrap();
         assert!(service.contains(&digest));
         assert_eq!(service.contains("--legacy"), legacy);
@@ -26407,6 +26472,7 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             }
             assert_eq!(request_count(), initial + 1);
             fs::write(&worker, b"replacement").unwrap();
+            commit_pin(b"replacement");
             fs::write(root.join("stale-once"), b"").unwrap();
             let stale = install(false);
             assert_eq!(
@@ -26417,6 +26483,31 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             assert!(stale.stderr.contains("loaded program"), "{}", stale.stderr);
             assert_eq!(fs::read(&service_file).unwrap(), prior);
             assert_eq!(request_count(), initial + 1);
+            for (fault, message) in [
+                ("unavailable", "fixture release unavailable"),
+                ("wrong-worker-hash", "differs from its release"),
+                ("corrupt-once", "loaded program digest differs"),
+                ("refuse-readback", "fixture readback failed"),
+            ] {
+                fs::write(root.join(fault), []).unwrap();
+                let failed = install(false);
+                assert_eq!(failed.exit_code, 1, "{fault}: {}", failed.stdout);
+                assert!(
+                    failed.stderr.contains(message),
+                    "{fault}: {}",
+                    failed.stderr
+                );
+                assert_eq!(fs::read(&service_file).unwrap(), prior);
+                assert_eq!(
+                    fs::read_to_string(root.join("loaded-program")).unwrap(),
+                    stable.to_str().unwrap()
+                );
+                assert_eq!(fs::read(&stable).unwrap(), bytes);
+                assert_eq!(request_count(), initial + 1);
+                if root.join(fault).exists() {
+                    fs::remove_file(root.join(fault)).unwrap();
+                }
+            }
         }
     }
     assert_eq!(remove().exit_code, 0);
@@ -26524,6 +26615,59 @@ locked = "true"
     let timer: Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(timer["interval_seconds"], 7200);
     assert_eq!(timer["operation"], "maintain");
+    let running = Path::new(timer["loaded_program"].as_str().unwrap());
+    let tick = ["maintain", "--host-root", main.to_str().unwrap()].map(str::to_owned);
+    let check = || policy::enroll::worker_report(&tick, running);
+    fs::create_dir_all(main.join("pins")).unwrap();
+    fs::write(main.join("pins/worker.toml"), "dirty pin").unwrap();
+    fs::remove_file(root.join("distribution-ran")).unwrap();
+    let previous_log = fs::read(root.join("service-manager.log")).unwrap();
+    let start = std::time::Instant::now();
+    chrono_worktree::identity_reads();
+    let current = check().unwrap().unwrap();
+    let reads = chrono_worktree::identity_reads();
+    eprintln!(
+        "worker pin self-check {:?}, {} bytes",
+        start.elapsed(),
+        fs::metadata(running).unwrap().len()
+    );
+    assert_eq!(reads.iter().filter(|(p, _)| p == running).count(), 1);
+    assert_eq!(current["status"], "current");
+    assert_eq!(current["observed_sha256"], timer["loaded_sha256"]);
+    assert!(current["refresh_command"].is_null());
+    let next = commit_pin(b"third fixture worker");
+    let drift = check().unwrap().unwrap();
+    assert_eq!(drift["status"], "mismatch");
+    assert_eq!(drift["expected_sha256"], next);
+    assert_eq!(drift["observed_sha256"], timer["loaded_sha256"]);
+    assert_eq!(
+        drift["refresh_command"],
+        format!(
+            "{} host-maintenance-install --host-root {} --label-prefix org.fixture.worktree --worker-pin pins/worker.toml",
+            running.display(),
+            main.display()
+        )
+    );
+    fs::write(&committed_release, b"[tools]").unwrap();
+    assert!(check().unwrap_err().contains("checksum"));
+    let control =
+        fs::File::open(common.join("chrono-worktree-timer/service-control.lock")).unwrap();
+    control.try_lock().unwrap();
+    assert!(check().unwrap_err().contains("in progress"));
+    drop(control);
+    assert!(!root.join("distribution-ran").exists());
+    assert_eq!(
+        fs::read(root.join("service-manager.log")).unwrap(),
+        previous_log
+    );
+    commit_pin(b"third fixture worker");
+    fs::write(&worker, b"third fixture worker").unwrap();
+    let refresh = install(false);
+    assert_eq!(refresh.exit_code, 0, "{}", refresh.stderr);
+    let fresh: Value = serde_json::from_str(&refresh.stdout).unwrap();
+    assert_eq!(fresh["target"], timer["target"]);
+    assert_eq!(fresh["loaded_sha256"], next);
+    assert!(check().unwrap_err().contains("differs from registered"));
     assert!(timer.get("notification").is_none());
     let paths: Vec<std::path::PathBuf> = serde_json::from_value(timer["files"].clone()).unwrap();
     let unit = fs::read_to_string(&paths[0]).unwrap();
@@ -26551,7 +26695,9 @@ locked = "true"
     assert!(paths.iter().all(|path| !path.exists()));
 
     // The same pinned worker must receive exactly one explicit scope on every tick.
-    let scope = root.join("test scope.json");
+    let scope = root.join("worker's test scope.json");
+    fs::copy(env!("CARGO_BIN_EXE_worktree-cli-under-test"), &worker).unwrap();
+    commit_pin(&fs::read(&worker).unwrap());
     fs::write(
         &scope,
         json!({"schema":"chrono-worktree-scope/v1",
@@ -26571,6 +26717,45 @@ locked = "true"
         scope.display().to_string(),
     ]);
     assert_eq!(scoped.exit_code, 0, "{}", scoped.stderr);
+    let scoped_record: Value = serde_json::from_str(&scoped.stdout).unwrap();
+    let scoped_args = [
+        "maintain",
+        "--host-root",
+        main.to_str().unwrap(),
+        "--scope",
+        scope.to_str().unwrap(),
+        "--scope-sha256",
+        scoped_record["scope_sha256"].as_str().unwrap(),
+    ]
+    .map(str::to_owned);
+    let scoped_worker = Path::new(scoped_record["loaded_program"].as_str().unwrap());
+    commit_pin(b"fourth fixture worker");
+    let mismatch = policy::enroll::worker_report(&scoped_args, scoped_worker)
+        .unwrap()
+        .unwrap();
+    let refresh_command = mismatch["refresh_command"].as_str().unwrap();
+    assert!(refresh_command.ends_with(&format!(
+        " --scope '{}/worker'\"'\"'s test scope.json'",
+        root.display()
+    )));
+    assert!(policy::enroll::worker_report(&tick, scoped_worker).is_err());
+    // The worktree copy of the policy still selects allocation. Preserve the
+    // independent maintenance error, even when the registered program sees drift.
+    let invoked = Command::new(scoped_worker)
+        .args(&scoped_args)
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8(invoked.stderr).unwrap();
+    assert_eq!(invoked.status.code(), Some(2), "{diagnostic}");
+    assert!(
+        diagnostic.contains("automatic cleanup is not opted in"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("W_WORKTREE_WORKER_PIN:")
+            && diagnostic.lines().any(|line| line == refresh_command),
+        "{diagnostic}"
+    );
     let unit = fs::read_to_string(&paths[0]).unwrap();
     assert!(
         unit.contains("--scope")

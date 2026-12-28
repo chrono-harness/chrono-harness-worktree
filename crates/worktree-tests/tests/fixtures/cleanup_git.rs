@@ -107,7 +107,15 @@ fn main() -> ExitCode {
             current.parent().unwrap()
         );
         let snapshot = current.join("mise.toml");
-        assert_eq!(fs::read(&snapshot).unwrap(), b"committed fixture release");
+        assert_eq!(
+            fs::read(&snapshot).unwrap(),
+            fs::read(case.join("committed-release")).unwrap()
+        );
+        fs::write(case.join("distribution-ran"), []).unwrap();
+        if case.join("unavailable").exists() {
+            eprintln!("fixture release unavailable");
+            return ExitCode::from(23);
+        }
         let source = case.join("fixture-worker");
         let bytes = fs::read(&source).unwrap();
         let digest = if case.join("wrong-worker-hash").exists() {
@@ -266,7 +274,9 @@ fn main() -> ExitCode {
                 .unwrap();
         }
         ["cat-file", "blob", "HEAD:pins/worker.toml"] if cwd == main => {
-            print!("committed fixture release")
+            io::stdout()
+                .write_all(&fs::read(case.join("committed-release")).unwrap())
+                .unwrap();
         }
         ["cat-file", "blob", "HEAD:.chrono-harness/worktree.json"]
             if cwd == main || cwd == common =>
