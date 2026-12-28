@@ -793,7 +793,7 @@ pub fn dispose_generations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0af9e1f3f529a5440e153dbc75d4fe16d82171f8239d65e466987ff3542e1e4b Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound and drain_result to leases and reports. Check the recorded parent before removal, then filter with contains_source and renew only that parent after verified_removal.
+// verus-boundary 3f672a704c412b5013fe830634956a059e980fbc83424ac5a48ad520af480059 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound and drain_result to leases and reports. Check the recorded parent before removal, then filter with contains_source and renew only that parent after verified_removal.
 pub fn dispose_recorded(
     target: &Path,
     names: &[String],
@@ -874,10 +874,10 @@ pub fn dispose_recorded(
             };
             let mut remove = || {
                 // Git and source checks may have run since the last activity scan.
-                if let (Some(observed), Some(parent)) = (writes, path.parent())
-                    && let Some(entry) = observed.0.borrow().get(parent)
-                {
-                    entry.verify(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?)?;
+                if let (Some(observed), Some(parent)) = (writes, path.parent()) {
+                    if let Some(entry) = observed.0.borrow().get(parent) {
+                        entry.verify(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?)?;
+                    }
                 }
                 // Internal links are unlinked; their external targets are never traversed.
                 let effect_result = fs::remove_dir_all(path).map_err(|error| {
@@ -949,10 +949,10 @@ pub fn dispose_recorded(
                 .unwrap();
             effect["status"] = json!("verified-absent");
             // Keep the observed parent's identity and every surviving child's own checks.
-            if let (Some(observed), Some(parent)) = (writes, path.parent())
-                && let Some(entry) = observed.0.borrow_mut().get_mut(parent)
-            {
-                entry.removed_child(parent)?;
+            if let (Some(observed), Some(parent)) = (writes, path.parent()) {
+                if let Some(entry) = observed.0.borrow_mut().get_mut(parent) {
+                    entry.removed_child(parent)?;
+                }
             }
             if measured {
                 effect["bytes_after"] = json!(0);
