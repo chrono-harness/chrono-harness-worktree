@@ -18,8 +18,67 @@ use std::{
     process::ExitCode,
 };
 
+// The local input command generates both names after launch. Record the request
+// independently of the report so two identical bad projections cannot agree.
+#[cfg(not(verus_keep_ghost))]
+fn report_custody() -> ExitCode {
+    use std::io::BufRead;
+    assert_eq!(
+        env::args().skip(1).collect::<Vec<_>>(),
+        ["retained-artifacts-v1"]
+    );
+    let mode = fs::read_to_string("custody-case").unwrap();
+    let mut requests = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("custody-requests")
+        .unwrap();
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        writeln!(requests, "{request}").unwrap();
+        let action = &request["action"];
+        let reply = match request["operation"].as_str().unwrap() {
+            "explicit-read-scopes" | "dependencies" => json!({"Ok":null}),
+            "scoped-descriptors" => {
+                assert_eq!(request["offset"], 0);
+                json!({"Ok":0})
+            }
+            "inventory" if request["fact"]["action"] == "references" => json!({"Ok":null}),
+            "publication" => match action["kind"].as_str().unwrap() {
+                "create-at" => {
+                    let path = action["path"].as_str().unwrap();
+                    assert!(path.starts_with(".chrono-harness/state/worktrees/check-inputs-"));
+                    assert_eq!(action["producer"], "lifecycle-original");
+                    assert_eq!(action["directory"], false);
+                    fs::File::create_new(path).unwrap();
+                    json!({"Ok":mode != "no-owner"})
+                }
+                "scope" => json!({"Ok": if action["path"].is_null() {12} else {17}}),
+                "protect-consumer" => {
+                    let path = action["path"].as_str().unwrap();
+                    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+                    if mode == "denied" {
+                        json!({"Err":"report protection refused"})
+                    } else {
+                        json!({"Ok":{"id":"output-42","identity":"inode-37","path":path}})
+                    }
+                }
+                "check-length" | "complete" | "end-scope" | "close" => json!({"Ok":null}),
+                _ => panic!("unexpected publication action {action}"),
+            },
+            _ => panic!("unexpected custody request {request}"),
+        };
+        println!("{reply}");
+        io::stdout().flush().unwrap();
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("retained-artifacts-v1") {
+        return report_custody();
+    }
     let home = if env::args().nth(1).as_deref() == Some("worktree-inputs-v1")
         || env::var_os("HOME").is_none()
     {

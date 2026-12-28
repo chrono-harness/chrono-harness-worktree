@@ -812,6 +812,48 @@ fn local_capture_keeps_diagnostics_and_rejects_replaced_or_unowned_directories()
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn report_claim_uses_the_protected_original(caller:&str, original:u64) {
+    let result = input_policy::protect_consumer(Some(caller),Some(original),
+        |handle:u64, reader:&str| -> (r:Result<u64,String>)
+            requires reader == caller, handle == original,
+            ensures r == Ok::<u64,String>(handle),
+        { Ok(handle) });
+    let Ok(Some((reader, binding))) = result else { assert(false); return; };
+    let claim = input_policy::report_consumer(reader,binding);
+    assert(claim.consumer == caller);
+    assert(claim.originals.len() == 1 && claim.originals[0] == original);
+    assert(claim.schema@ == "chrono-retention-consumer/v1"@);
+    assert(claim.purpose@ == "Lifecycle caller consumes producer original and declared receipt closure"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn absent_or_denied_report_claim(caller:&str, failure:String) {
+    let absent = input_policy::protect_consumer(None,Some(7u64),
+        |_:u64, _:&str| -> Result<u64,String> requires false, { Ok(1) });
+    assert(absent == Ok::<_,String>(None));
+    let missing = input_policy::protect_consumer(Some(caller),None,
+        |_:u64, _:&str| -> Result<u64,String> requires false, { Ok(1) });
+    assert(missing matches Err(e) && e@ == "report consumer requires adopted lifecycle retention"@);
+    let denied = input_policy::protect_consumer(Some(caller),Some(7u64),
+        |_:u64, _:&str| -> (r:Result<u64,String>) ensures r == Err::<u64,_>(failure), { Err(failure) });
+    assert(denied == Err::<_,_>(failure));
+}
+
+#[cfg(verus_keep_ghost)]
+fn report_caller_keeps_the_exact_limit(name:&str, blank:bool) {
+    let absent = input_policy::report_caller(None,
+        |_:&str| -> bool requires false, { true });
+    assert(absent == Ok::<_,&str>(None));
+    let result = input_policy::report_caller(Some(name),
+        |text:&str| -> (b:bool) requires text == name, ensures b == blank, { blank });
+    if !blank && name.len() <= 247 {
+        assert(result == Ok::<_,&str>(Some(name)));
+    } else {
+        assert(result matches Err(reason) && reason@ == "invalid bounded report consumer identity"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn replay_binds_the_original_start_fields(i:usize,receipt:bool,source:bool)
     requires i < 7,
 {
