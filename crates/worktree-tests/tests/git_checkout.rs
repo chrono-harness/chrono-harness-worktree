@@ -894,7 +894,11 @@ fn check_inputs_binds_the_birth_before_branch_queries_and_preserves_first_errors
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn check_inputs_validates_retained_pairs_before_consulting_cached_age() {
-    check_inputs_cli_cases(&["cached-pair-path", "cached-pair-directory", "cached-pair-match"]);
+    check_inputs_cli_cases(&[
+        "cached-pair-path",
+        "cached-pair-directory",
+        "cached-pair-match",
+    ]);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1571,7 +1575,10 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     json!({"path":bound["path"],"sha256":hash(&raw)})
                 );
                 let actual: Value = serde_json::from_slice(&raw).unwrap();
-                if !matches!(case, "cached-match" | "cached-birth-rebuilt" | "cached-pair-match") {
+                if !matches!(
+                    case,
+                    "cached-match" | "cached-birth-rebuilt" | "cached-pair-match"
+                ) {
                     let stamp = actual["observed_at"].as_str().unwrap();
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
                     if !matches!(case, "cached-changed-unit" | "cached-all") {
