@@ -17216,6 +17216,133 @@ fn maintenance_unlock_brackets_the_effect_and_refuses_overlapping_inventory() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_disposal_retires_only_the_removed_generations_observations() {
+    use policy::{GuardWrites, activity_after_writes, dispose_recorded};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let Some(root) =
+        retention_child("idle_disposal_retires_only_the_removed_generations_observations")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let observed = root.join("observed");
+    let names = ["observed/a/", "observed/absent/", "observed/b/"].map(String::from);
+    let paths = names
+        .each_ref()
+        .map(|name| root.join(name.trim_end_matches('/')));
+    let nested = paths[0].join("leases");
+    let marker = nested.join("stamp");
+    let sibling = observed.join("a-extra");
+    let outside = sibling.join("stamp");
+    for path in [&paths[0], &paths[2], &sibling] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let parents = BTreeSet::from([observed.clone()]);
+    let writes = GuardWrites::default();
+    let scan = || activity_after_writes(&observed, &parents, Some(&writes));
+    let saved = scan().unwrap();
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let done = root.join("exchanges-complete");
+    let mut checks = 0;
+    let observation = |path: &std::path::PathBuf| {
+        let m = fs::symlink_metadata(path).unwrap();
+        let kind = if m.is_dir() { "directory" } else { "file" };
+        json!({
+            "path": path.strip_prefix(&root).unwrap(),
+            "identity": format!("{}:{}:{kind}", m.dev(), m.ino()),
+            "stamp": format!("{}:{}:{}:{}:{}", m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+        })
+    };
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let result = dispose_recorded(
+        &root,
+        &names,
+        &paths,
+        &mut report,
+        None,
+        Some(&writes),
+        || {
+            if scan()? > saved {
+                return Err("unexpected activity".into());
+            }
+            checks += 1;
+            if checks % 2 == 0 {
+                return Ok(());
+            }
+            let i = checks - 1;
+            if i == 0 {
+                fs::write(&outside, b"external").unwrap();
+                fs::File::open(&outside)
+                    .unwrap()
+                    .set_modified(future)
+                    .unwrap();
+            } else {
+                assert!(!paths[0].exists());
+                assert_eq!(fs::read(&done).unwrap(), b"joined");
+                fs::remove_file(&done).unwrap();
+                // A replacement is visible until the next guard reports its own exact writes.
+                fs::create_dir(&paths[0]).unwrap();
+                fs::File::open(&paths[0])
+                    .unwrap()
+                    .set_modified(future)
+                    .unwrap();
+                assert!(scan().unwrap() > saved);
+            }
+            fs::create_dir(&nested).unwrap();
+            fs::write(&marker, format!("generation {i}")).unwrap();
+            let mut created = vec![&paths[0], &nested, &marker];
+            if i == 0 {
+                created.extend([&sibling, &outside]);
+            }
+            let rows = created.into_iter().map(observation).collect::<Vec<_>>();
+            let plan = json!([
+                [{"operation":"open-removal","paths":[names[i].trim_end_matches('/')]},{"Ok":true}],
+                [{"operation":"scoped-descriptors","offset":0},
+                    {"response":{"Ok":1},"marker":1,"rights":["observed/a/leases/stamp"]}],
+                [{"operation":"check-removal","observe_writes":true},{"Ok":rows}]
+            ]);
+            fs::write(
+                root.join("exchanges.json"),
+                serde_json::to_vec(&plan).unwrap(),
+            )
+            .unwrap();
+            Ok(())
+        },
+    );
+    assert_eq!(report["artifact_disposals"][0]["status"], "verified-absent");
+    assert_eq!(report["artifact_disposals"][1]["status"], "already-absent");
+    assert_eq!(result, Ok(()));
+    assert_eq!(checks, 4);
+    assert_eq!(report["artifact_disposals"][2]["status"], "verified-absent");
+    assert!(!paths[2].exists());
+    assert_eq!(fs::read(&marker).unwrap(), b"generation 2");
+    assert!(scan().unwrap() <= saved);
+    fs::write(&marker, b"changed externally").unwrap();
+    assert!(scan().is_err());
+    // A later absence does not establish that this caller removed the replacement.
+    fs::rename(&paths[0], root.join("moved")).unwrap();
+    dispose_recorded(
+        &root,
+        &names[..1],
+        &paths[..1],
+        &mut report,
+        None,
+        Some(&writes),
+        || panic!("absent output must not invoke a guard"),
+    )
+    .unwrap();
+    assert_eq!(
+        scan().unwrap_err(),
+        "removal metadata disappeared; preserve checkout"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
     use policy::{GuardWrites, activity_after_writes, dispose_recorded};
     use serde_json::json;

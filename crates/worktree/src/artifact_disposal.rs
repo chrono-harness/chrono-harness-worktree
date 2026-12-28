@@ -793,7 +793,7 @@ pub fn dispose_generations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c86092a517e50cfad35eac0c8531298a1c4d22a3c67acdfbc66ab7a940aea8c1 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound, verified_removal and drain_result to native leases, filesystem observations and measured reports.
+// verus-boundary 3b249f7937e91ff4a74383dcb9a3bb80db62d09fbf33cf178a86edba1b125a9b Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound and drain_result to native leases, observations and reports. Filter the guard map with contains_source only after verified_removal succeeds.
 pub fn dispose_recorded(
     target: &Path,
     names: &[String],
@@ -899,7 +899,15 @@ pub fn dispose_recorded(
                     effect_result,
                     || directory_state(path).map(|state| state.is_some()),
                     || format!("disposed artifact still exists: {name}"),
-                )
+                )?;
+                if let Some(observed) = writes {
+                    // Only this generation was removed. A replacement needs fresh observations.
+                    let directory = path.as_os_str().as_encoded_bytes();
+                    observed.0.borrow_mut().retain(|entry, _| {
+                        !contains_source(directory, entry.as_os_str().as_encoded_bytes())
+                    });
+                }
+                Ok(())
             };
             // Measuring a tree and acquiring custody can take time. Keep
             // the lease while rechecking idle eligibility and the directory.
