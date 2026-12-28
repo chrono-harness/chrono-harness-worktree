@@ -130,6 +130,13 @@ fn main() {
                     serde_json::from_str::<serde_json::Value>(&line).unwrap(),
                     expected
                 );
+                if let Some(path) = reply["write_during_open"].as_str() {
+                    assert_eq!(expected["operation"], "open-removal");
+                    let file = std::fs::File::create(path).unwrap();
+                    (&file).write_all(b"fresh").unwrap();
+                    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+                        .unwrap();
+                }
                 if reply == "end-responses" {
                     use std::os::{
                         fd::AsFd,

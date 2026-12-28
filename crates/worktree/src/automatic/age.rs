@@ -155,6 +155,22 @@ pub fn update_activity<F: FnOnce() -> Result<u64, String>>(last: u64, directory:
     Ok(if m > newer { m } else { newer })
 }
 
+/// An observed write covers this entry alone, only after an exact recheck.
+fn current_activity<F: FnOnce() -> Result<u64,String>>(last: u64,
+    observation: Option<Result<(),String>>, measure: F) -> (out: Result<u64,String>)
+    requires observation.is_none() ==> measure.requires(()),
+    ensures match observation {
+        None => measure.ensures((),out),
+        Some(Ok(())) => out == Ok(last),
+        Some(Err(e)) => out == Err(e),
+    },
+{
+    match observation {
+        Some(check) => { check?; Ok(last) },
+        None => measure(),
+    }
+}
+
 pub fn idle_policy(kernel: bool, seconds: u64, prefix: &[u8]) -> (valid: bool)
     ensures valid == (kernel && seconds > 0 && prefix@.len() > 0 &&
         prefix@.last() == BRANCH_SEPARATOR),
@@ -619,39 +635,70 @@ pub fn last_write(root: &Path) -> Result<u64, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 214f93ef143939028065b372cd664a331d702a07a74844df7917fd9059cd6507 Drive scan_tree and walk_directory from lstat and ReadDir, using checkout_change_nanos and update_activity for each entry.
+// verus-boundary a237c0f10fdd9b67f82275b314a4b06357198d3fd3aba306b57fef26a266517b Enter activity_after_writes without any guard observations.
 pub fn activity(root: &Path, disposal_parents: &BTreeSet<PathBuf>) -> Result<u64, String> {
+    activity_after_writes(root, disposal_parents, None)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 3c244f1d3d07cfa0a3d5f01b7c88c1fa35fb85d801d6e22a38942d0c298744ec Supply lstat and read_dir observations to current_activity and update_activity in scan_tree, requiring a match for each write before returning.
+pub fn activity_after_writes(
+    root: &Path,
+    disposal_parents: &BTreeSet<PathBuf>,
+    writes: Option<&crate::removal::GuardWrites>,
+) -> Result<u64, String> {
     use super::producer::rolling::scan_tree;
     use super::retirement::{Entries, walk_directory};
     use crate::artifact_disposal::Batches;
     use std::os::unix::fs::MetadataExt;
-    scan_tree(Batches(vec![vec![root.to_owned()]]), 0u64, |last, path| {
-        let m = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let changed = checkout_change_nanos(m.ctime(), m.ctime_nsec())?;
-        let last = update_activity(
-            last,
-            m.is_dir(),
-            m.is_dir() && disposal_parents.contains(&path),
-            changed,
-            || nanos(m.modified().map_err(|e| e.to_string())?),
-        )?;
-        // Excluding a removed output's parent timestamp must not hide its remaining children.
-        let children = if m.is_dir() {
-            let entries = fs::read_dir(&path).map_err(|e| e.to_string())?;
-            Some(walk_directory(
-                Entries(entries),
-                Vec::new(),
-                |mut paths, entry| {
-                    paths.push(entry.map_err(|e| e.to_string())?.path());
-                    Ok(paths)
+    let writes = writes.map(|w| w.0.borrow());
+    let (last, matched) = scan_tree(
+        Batches(vec![vec![root.to_owned()]]),
+        (0u64, BTreeSet::new()),
+        |(last, mut matched), path| {
+            let m =
+                fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let changed = checkout_change_nanos(m.ctime(), m.ctime_nsec())?;
+            let recorded = writes.as_ref().and_then(|entries| entries.get(&path));
+            let last = current_activity(
+                last,
+                recorded.map(|entry| {
+                    matched.insert(path.clone());
+                    entry.verify(&m)
+                }),
+                || {
+                    update_activity(
+                        last,
+                        m.is_dir(),
+                        m.is_dir() && disposal_parents.contains(&path),
+                        changed,
+                        || nanos(m.modified().map_err(|e| e.to_string())?),
+                    )
                 },
-            )?)
-        } else {
-            None
-        };
-        Ok::<_, String>(Some((last, children)))
-    })?
-    .ok_or_else(|| "activity scan interrupted".into())
+            )?;
+            // Excluding a removed output's parent timestamp must not hide its remaining children.
+            let children = if m.is_dir() {
+                let entries = fs::read_dir(&path).map_err(|e| e.to_string())?;
+                Some(walk_directory(
+                    Entries(entries),
+                    Vec::new(),
+                    |mut paths, entry| {
+                        paths.push(entry.map_err(|e| e.to_string())?.path());
+                        Ok(paths)
+                    },
+                )?)
+            } else {
+                None
+            };
+            Ok::<_, String>(Some(((last, matched), children)))
+        },
+    )?
+    .ok_or_else(|| "activity scan interrupted".to_string())?;
+    crate::verified_lifecycle::require_match(
+        matched.len() == writes.as_ref().map_or(0, |entries| entries.len()),
+        "removal metadata disappeared; preserve checkout".to_string(),
+    )?;
+    Ok(last)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1454,17 +1501,18 @@ impl Manager {
         Ok((held, Some(row)))
     }
 
-    // verus-boundary 3198322611d93952f46a6c218ef5340327152fdcf439356201eae060d01f405b Invoke age_after_disposals before any output has been removed.
+    // verus-boundary 6730daa03bc58c012f6136ff8e87bff0cd44d3f524bf9ee28ada5083ed2b8463 Invoke age_after_disposals before any output has been removed.
     pub fn age_eligible(&self, e: &Entry, deleting: bool) -> Result<bool, String> {
-        self.age_after_disposals(e, deleting, &[])
+        self.age_after_disposals(e, deleting, &[], None)
     }
 
-    // verus-boundary 53f7505dba51f0f14d491037a374c2e61888a9568c4c1566e985404c0f797bc3 Supply checked markers, idle activity and native creation time to age_decision, clear_marker, recheck_idle and git_activity.
+    // verus-boundary 77a6b85386663dd06bd31b79f639a9b66afd5f90bd3d87642eb9ae056c3c5261 Supply checked markers, idle activity and native creation time to age_decision, clear_marker, recheck_idle and git_activity.
     pub fn age_after_disposals(
         &self,
         e: &Entry,
         deleting: bool,
         initial: &[PathBuf],
+        writes: Option<&crate::removal::GuardWrites>,
     ) -> Result<bool, String> {
         use crate::verified_lifecycle::replay_entries;
         let markers = [
@@ -1507,7 +1555,7 @@ impl Manager {
                             }
                             Ok::<_, String>(parents)
                         })?;
-                    let last = activity(&e.path, &parents)?;
+                    let last = activity_after_writes(&e.path, &parents, writes)?;
                     let names = ["HEAD", "index", "logs/HEAD"];
                     replay_entries(last, names.len(), |last, i| {
                         let name = names[i];
@@ -1868,7 +1916,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary 9c7fd4c353fdea7555478902874d394b859de362a122b87f9bd309d723db48fe Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary 89c6393f9be5ca4d69e36daf5119278d39afbda84969c8f44a7d4eccf4eb596c Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,
@@ -1957,6 +2005,7 @@ impl Manager {
         } else {
             Vec::new()
         };
+        let writes = (!initial.is_empty()).then(crate::removal::GuardWrites::default);
         Cleanup {
             path: e.path.clone(),
             branch: e.current_branch().into(),
@@ -1976,6 +2025,7 @@ impl Manager {
             token,
             report,
             e.enrollment["kind"].as_str().unwrap_or(""),
+            writes.as_ref(),
             |r| {
                 self.stable(r)?;
                 self.git_locks(&e, None)?;
@@ -1995,7 +2045,7 @@ impl Manager {
                 retirement_check(
                     r,
                     e.path.try_exists().map_err(|err| err.to_string()),
-                    || self.age_after_disposals(&e, true, &initial),
+                    || self.age_after_disposals(&e, true, &initial, writes.as_ref()),
                     |r| {
                         let rows = r.inventory(&self.inputs.policy.coordinator_root)?;
                         let lock = super::producer::loaded_index(rows.len(), |j| {
