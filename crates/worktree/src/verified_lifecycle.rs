@@ -240,7 +240,10 @@ pub use crate::start::{
 pub use crate::start::{detached_checkout_matches, select_report_input_scope};
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
-pub use crate::{removal::Guard as RemovalGuard, retention_session::Session as RetentionSession};
+pub use crate::{
+    removal::{Guard as RemovalGuard, GuardWrites},
+    retention_session::Session as RetentionSession,
+};
 #[cfg(verus_keep_ghost)]
 pub use start_verification::{detached_checkout_matches, select_report_input_scope};
 
@@ -317,13 +320,13 @@ pub use automatic_verification::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::age::{
-    AgeAction, AgePolicy, AgeRows, SourceCommit, activity, activity_timestamp, age_action,
-    age_decision, age_lock_matches, blob_output, branch_lookup, cache_generation, cache_targets,
-    checkout_change_nanos, clear_observation, confirm_settled, created_commit, direct_commit,
-    git_activity, held_cache_roots, idle_cache_plan, idle_policy, no_age_effect,
-    preserve_or_settle, recheck_idle, require_reuse_age, retained_history, retained_identity,
-    retirement_check, retirement_identity, same_open_file, source_commit, store_snapshot,
-    verify_snapshot,
+    AgeAction, AgePolicy, AgeRows, SourceCommit, activity, activity_after_writes,
+    activity_timestamp, age_action, age_decision, age_lock_matches, blob_output, branch_lookup,
+    cache_generation, cache_targets, checkout_change_nanos, clear_observation, confirm_settled,
+    created_commit, direct_commit, git_activity, held_cache_roots, idle_cache_plan, idle_policy,
+    no_age_effect, preserve_or_settle, recheck_idle, require_reuse_age, retained_history,
+    retained_identity, retirement_check, retirement_identity, same_open_file, source_commit,
+    store_snapshot, verify_snapshot,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::automatic::age::{
@@ -437,7 +440,7 @@ pub(crate) use automatic_verification::service::{maintenance_complete, standalon
 #[doc(hidden)]
 pub use crate::artifact_disposal::{
     DisposalAdmission, ObservedFile, Usage, add_measure, admit_disposal, allocation_bytes, dispose,
-    dispose_entry, identity as disposal_identity, measure_leaf, measure_node,
+    dispose_entry, dispose_recorded, identity as disposal_identity, measure_leaf, measure_node,
     observed_artifact_footprint, observed_metadata, paths as disposal_paths, protect_source,
     publish_entry, recheck_effect, registered as registered_artifacts, remove_generation,
     source_safe, verified_removal,

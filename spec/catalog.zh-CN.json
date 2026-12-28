@@ -140,7 +140,7 @@
         "独占后，仅两端已登记且具备对应释放条件的 dispose 或 finish-dispose 产物可回收；每次恢复有独立原件及处置回执。",
         "新空闲处置开始前，若保管方确认目录中仍有登记原件，推迟该目录。全部剩余目录受保护时报告保留，不新建缓存意图或代次。独立合格工作继续，保留待办、既有失败和中断恢复条件。证据不足不授予删除权，实际处置被拒仍失败。"
       ],
-      "details": "finish-dispose 的资格来自明确 finish 释放、实际检出处置，或严格超过宿主登记的删除阈值并完成源码保全。只保留 bin 或证据的检出仍可释放其他合格缓存。使用空闲政策时，finish --artifacts-only 绑定可释放产物的物理代次。首次合格维护即在独占租约下回收未变的产物，无须等满空闲窗口。缺少绑定、已被替换或仍有使用义务的产物保留。整树回收仍要求空闲到期并完成源码保全。",
+      "details": "finish-dispose 的资格来自明确 finish 释放、实际检出处置，或严格超过宿主登记的删除阈值并完成源码保全。只保留 bin 或证据的检出仍可释放其他合格缓存。使用空闲政策时，finish --artifacts-only 绑定可释放产物的物理代次。首次合格维护即在独占租约下回收未变的产物，无须等满空闲窗口。缺少绑定、已被替换或仍有使用义务的产物保留。整树回收仍要求空闲到期并完成源码保全。 同次空闲处置仅排除与保管方删除保护回报的物理身份和时间完全一致的建档写入。仍扫描所有子项，普通核对不给出此类证据。",
       "requires": []
     },
     {
@@ -662,10 +662,22 @@
       "requirement": "worktree/host-service-installation",
       "tag": "v0.3.5",
       "change": "fixed",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/632#issuecomment-8151111937",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/634#issuecomment-8151471302"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/634#issuecomment-8151471302",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/638",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52313080827/attempts/1"
+      ]
+    },
+    {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.3.5",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/635",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52311902493/attempts/1"
       ]
     }
   ]

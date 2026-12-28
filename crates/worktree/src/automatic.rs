@@ -6304,7 +6304,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary 65b33690cc4090b2d3d9aad5e0fb24f0651324fb9fa0202f80158beaafaae261 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
+    // verus-boundary 8c849c22c5491156586a16cfbe2db8212c0a39f089c629e723467c49c90ebf95 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
     fn execute_cache(
         &mut self,
         r: &mut Runner,
@@ -6438,16 +6438,25 @@ impl Manager {
         }
         report["artifact_disposals"] = value!([]);
         self.outside_enrollment_readonly(r, |manager, r| {
-            artifact_disposal::dispose(&e.path, &names, &paths, report, || {
-                manager.check_entry(r, &e, &head, None)?;
-                expiry_check(
-                    expired_source_preserved,
-                    || manager.age_after_disposals(&e, true, &initial),
-                    "checkout no longer qualifies for expired cache disposal",
-                )?;
-                artifact_disposal::paths(r, &e.path, &head, &names)?;
-                Ok(())
-            })?;
+            let writes = (!initial.is_empty()).then(crate::removal::GuardWrites::default);
+            artifact_disposal::dispose_recorded(
+                &e.path,
+                &names,
+                &paths,
+                report,
+                None,
+                writes.as_ref(),
+                || {
+                    manager.check_entry(r, &e, &head, None)?;
+                    expiry_check(
+                        expired_source_preserved,
+                        || manager.age_after_disposals(&e, true, &initial, writes.as_ref()),
+                        "checkout no longer qualifies for expired cache disposal",
+                    )?;
+                    artifact_disposal::paths(r, &e.path, &head, &names)?;
+                    Ok(())
+                },
+            )?;
             manager.check_entry(r, &e, &head, None)
         })
     }
