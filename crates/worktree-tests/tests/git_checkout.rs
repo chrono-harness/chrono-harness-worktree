@@ -17216,6 +17216,123 @@ fn maintenance_unlock_brackets_the_effect_and_refuses_overlapping_inventory() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_disposal_rechecks_the_observed_direct_parent_after_removal() {
+    use policy::{GuardWrites, activity_after_writes, dispose_recorded};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let Some(root) =
+        retention_child("idle_disposal_rechecks_the_observed_direct_parent_after_removal")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let done = root.join("exchanges-complete");
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let changed = "removal metadata changed; preserve checkout";
+    for case in ["child", "nested", "parent", "replacement", "late"] {
+        if case != "child" {
+            assert_eq!(fs::read(&done).unwrap(), b"joined");
+            fs::remove_file(&done).unwrap();
+        }
+        let parent = root.join(case);
+        let output = parent.join("bin");
+        let state = parent.join("state");
+        let marker = state.join("marker");
+        let user = parent.join("user");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(&user, b"before").unwrap();
+        let writes = GuardWrites::default();
+        let parents = BTreeSet::from([parent.clone()]);
+        let scan = || activity_after_writes(&parent, &parents, Some(&writes));
+        let saved = scan().unwrap();
+        let mut checks = 0;
+        let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+        let result = dispose_recorded(
+            &root,
+            &[format!("{case}/bin/")],
+            std::slice::from_ref(&output),
+            &mut report,
+            None,
+            Some(&writes),
+            || {
+                assert!(scan()? <= saved);
+                checks += 1;
+                if checks == 2 {
+                    if case == "late" {
+                        // A write after scanning, before the removal effect.
+                        fs::File::open(&parent)
+                            .unwrap()
+                            .set_modified(future + Duration::from_secs(1))
+                            .unwrap();
+                    }
+                    return Ok(());
+                }
+                fs::create_dir(&state).unwrap();
+                fs::write(&marker, b"guard").unwrap();
+                // Ensure even a coarse clock distinguishes the subsequent removal.
+                fs::File::open(&parent)
+                    .unwrap()
+                    .set_modified(future)
+                    .unwrap();
+                let rows = [&parent, &state, &marker].map(|path| {
+                    let m = fs::symlink_metadata(path).unwrap();
+                    let kind = if m.is_dir() { "directory" } else { "file" };
+                    json!({"path":path.strip_prefix(&root).unwrap(),
+                        "identity":format!("{}:{}:{kind}",m.dev(),m.ino()),
+                        "stamp":format!("{}:{}:{}:{}:{}",m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())})
+                });
+                let plan = json!([
+                    [{"operation":"open-removal","paths":[format!("{case}/bin")]},{"Ok":true}],
+                    [{"operation":"scoped-descriptors","offset":0},
+                        {"response":{"Ok":1},"marker":1,"rights":[format!("{case}/state/marker")]}],
+                    [{"operation":"check-removal","observe_writes":true},{"Ok":rows}]
+                ]);
+                fs::write(
+                    root.join("exchanges.json"),
+                    serde_json::to_vec(&plan).unwrap(),
+                )
+                .unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(checks, 2);
+        if case == "late" {
+            assert_eq!(result.unwrap_err(), changed);
+            assert!(output.is_dir());
+            assert_eq!(scan().unwrap_err(), changed);
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(report["artifact_disposals"][0]["status"], "verified-absent");
+        assert!(!output.exists());
+        let latest = scan();
+        assert!(matches!(latest, Ok(t) if t <= saved), "{latest:?}");
+        match case {
+            "child" => {
+                fs::File::open(user).unwrap().set_modified(future).unwrap();
+                assert!(scan().unwrap() > saved);
+                continue;
+            }
+            "nested" => fs::write(&marker, b"external write").unwrap(),
+            "parent" => fs::File::open(&parent)
+                .unwrap()
+                .set_modified(future)
+                .unwrap(),
+            "replacement" => {
+                fs::rename(&parent, root.join("old")).unwrap();
+                fs::create_dir(&parent).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(scan().unwrap_err(), changed);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn idle_disposal_retires_only_the_removed_generations_observations() {
     use policy::{GuardWrites, activity_after_writes, dispose_recorded};
     use serde_json::json;

@@ -793,7 +793,7 @@ pub fn dispose_generations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3b249f7937e91ff4a74383dcb9a3bb80db62d09fbf33cf178a86edba1b125a9b Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound and drain_result to native leases, observations and reports. Filter the guard map with contains_source only after verified_removal succeeds.
+// verus-boundary 3f672a704c412b5013fe830634956a059e980fbc83424ac5a48ad520af480059 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, remove_bound and drain_result to leases and reports. Check the recorded parent before removal, then filter with contains_source and renew only that parent after verified_removal.
 pub fn dispose_recorded(
     target: &Path,
     names: &[String],
@@ -873,6 +873,12 @@ pub fn dispose_recorded(
                 }
             };
             let mut remove = || {
+                // Git and source checks may have run since the last activity scan.
+                if let (Some(observed), Some(parent)) = (writes, path.parent()) {
+                    if let Some(entry) = observed.0.borrow().get(parent) {
+                        entry.verify(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?)?;
+                    }
+                }
                 // Internal links are unlinked; their external targets are never traversed.
                 let effect_result = fs::remove_dir_all(path).map_err(|error| {
                     let effect = report["artifact_disposals"]
@@ -942,6 +948,12 @@ pub fn dispose_recorded(
                 .last_mut()
                 .unwrap();
             effect["status"] = json!("verified-absent");
+            // Keep the observed parent's identity and every surviving child's own checks.
+            if let (Some(observed), Some(parent)) = (writes, path.parent()) {
+                if let Some(entry) = observed.0.borrow_mut().get_mut(parent) {
+                    entry.removed_child(parent)?;
+                }
+            }
             if measured {
                 effect["bytes_after"] = json!(0);
                 effect["footprint_after"] = json!(artifact_footprint(path)?);
