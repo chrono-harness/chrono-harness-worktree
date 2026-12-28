@@ -780,13 +780,27 @@ pub fn dispose(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c844bc4de4f2b7c7e7ba6b1fbc12e4bc30931456f1dcfe789923d4821012672b Supply the same inventory lookup to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, verified_removal and drain_result to native leases, filesystem observations and measured reports.
+// verus-boundary 0b7be18ea399bd2da2fea03a9190df4aeef08d0c048aa78803473f92a01aebeb Invoke dispose_recorded without collecting idle-window observations.
 pub fn dispose_generations(
     target: &Path,
     names: &[String],
     paths: &[PathBuf],
     report: &mut Value,
     handed: Option<&std::collections::BTreeMap<String, String>>,
+    before_effect: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    dispose_recorded(target, names, paths, report, handed, None, before_effect)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9d22dc131523a0cd554703b74534cf49ceff706eae4a97663c3fc7b8a50b2f63 Supply the inventory binding to admit_disposal and remove_generation. Bind replay_entries, recheck_effect, verified_removal and drain_result to native leases, filesystem observations and measured reports.
+pub fn dispose_recorded(
+    target: &Path,
+    names: &[String],
+    paths: &[PathBuf],
+    report: &mut Value,
+    handed: Option<&std::collections::BTreeMap<String, String>>,
+    writes: Option<&crate::removal::GuardWrites>,
     mut before_effect: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let (retained, _, _) = replay_entries(
@@ -828,7 +842,10 @@ pub fn dispose_generations(
                 present,
                 binding,
                 || crate::removal::Guard::one(target, relative),
-                crate::removal::Guard::stable,
+                |guard| match writes {
+                    Some(observed) => guard.stable_with_writes(target, observed),
+                    None => guard.stable(),
+                },
                 || no_symlink_parents(target, relative).map(drop),
             )? {
                 DisposalAdmission::Absent => {

@@ -16977,6 +16977,94 @@ fn maintenance_unlock_brackets_the_effect_and_refuses_overlapping_inventory() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
+    use policy::{GuardWrites, activity_after_writes, dispose_recorded};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let Some(root) =
+        retention_child("idle_disposal_accounts_only_for_the_same_guards_exact_writes")
+    else {
+        return;
+    };
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let observed = root.join("observed");
+    fs::create_dir(&observed).unwrap();
+    let names = ["observed/a/", "observed/b/"].map(String::from);
+    let paths = names
+        .each_ref()
+        .map(|name| root.join(name.trim_end_matches('/')));
+    for path in &paths {
+        fs::create_dir(path).unwrap();
+    }
+    let saved = policy::activity(&observed, &BTreeSet::new()).unwrap();
+    let now = saved + 1_000_000_000;
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let writes = GuardWrites::default();
+    let parent = observed.join("leases");
+    let marker = parent.join("stamp");
+    let done = root.join("exchanges-complete");
+    let parents = BTreeSet::from([observed.clone()]);
+    let eligible = || {
+        policy::recheck_idle(now, Some(0), 1, || {
+            activity_after_writes(&observed, &parents, Some(&writes))
+        })
+    };
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    let mut i = 0;
+    dispose_recorded(&root, &names, &paths, &mut report, None, Some(&writes), || {
+        if !eligible()? { return Err("checkout became active".into()); }
+        let rows = if i == 0 {
+            fs::create_dir(&parent).unwrap();
+            fs::write(&marker, b"owner").unwrap();
+            fs::File::open(&marker).unwrap().set_modified(future).unwrap();
+            [&parent, &marker].map(|path| {
+                let m = fs::symlink_metadata(path).unwrap();
+                let kind = if m.is_dir() { "directory" } else { "file" };
+                json!({"path":path.strip_prefix(&root).unwrap(),
+                    "identity":format!("{}:{}:{kind}",m.dev(),m.ino()),
+                    "stamp":format!("{}:{}:{}:{}:{}",m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())})
+            }).to_vec()
+        } else {
+            assert!(!paths[0].exists());
+            assert!(paths[1].is_dir());
+            assert_eq!(fs::read(&done).unwrap(), b"joined");
+            fs::remove_file(&done).unwrap();
+            Vec::new()
+        };
+        let plan = json!([
+            [{"operation":"open-removal","paths":[names[i].trim_end_matches('/')]},{"Ok":true}],
+            [{"operation":"scoped-descriptors","offset":0},{"response":{"Ok":1},"marker":1,"rights":["observed/leases/stamp"]}],
+            [{"operation":"check-removal","observe_writes":true},{"Ok":rows}]
+        ]);
+        fs::write(root.join("exchanges.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        i += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(i, 2);
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(report["artifact_disposals"][i]["status"], "verified-absent");
+        assert!(!path.exists());
+    }
+    assert_eq!(eligible(), Ok(true));
+    assert!(policy::activity(&observed, &parents).unwrap() > saved);
+    let sibling = observed.join("user");
+    fs::File::create(&sibling)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    assert_eq!(eligible(), Ok(false));
+    fs::remove_file(sibling).unwrap();
+    fs::write(&marker, b"other writer").unwrap();
+    assert!(eligible().is_err());
+    fs::remove_file(&marker).unwrap();
+    assert!(eligible().is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn age_activity_excludes_only_the_removed_parent_and_still_measures_children() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let tmp = tempfile::tempdir().unwrap();

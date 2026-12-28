@@ -1681,7 +1681,7 @@ impl Cleanup {
         }
         Ok(())
     }
-    // verus-boundary 5c1ef3dfd47f633640b3dd3644485dccf55a7f78172a26fcd3f33fc0c3b131b5 Select the native cleanliness callback for execute_with_source and forward the original guard.
+    // verus-boundary 81a2de2917b55bbf971f436aa7910725b6765cef8a1a5744c7e4290f2d603322 Select the native cleanliness callback for execute_with_source and forward the original guard.
     pub fn execute_checked(
         self,
         r: &mut Runner,
@@ -1699,11 +1699,12 @@ impl Cleanup {
             token,
             report,
             enrollment_kind,
+            None,
             guard,
             start::cleanliness,
         )
     }
-    // verus-boundary 1072b98c610218b67a980bd62f50cafa02bbf5c5b5e7d084fb0d5515b2fe5f09 Drive cleanup_reference, cleanup_preflight and cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
+    // verus-boundary b57c20f07646638ce5cfad4b3ec864415704f80f604a2d9221b6e629c827bd5c Drive cleanup_reference, cleanup_preflight and cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
     pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
@@ -1712,6 +1713,7 @@ impl Cleanup {
         token: &str,
         report: &mut Value,
         enrollment_kind: &str,
+        writes: Option<&crate::removal::GuardWrites>,
         mut guard: impl FnMut(&mut Runner) -> Result<(), String>,
         verify_source: impl Fn(&mut Runner, &Path, &Value) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -1811,11 +1813,13 @@ impl Cleanup {
                         CleanupStep::Source => verify_source(r, &target, &disposal)?,
                         CleanupStep::Dispose => {
                             let artifacts = self.disposal_paths(r, &target)?;
-                            crate::artifact_disposal::dispose(
+                            crate::artifact_disposal::dispose_recorded(
                                 &target,
                                 &self.discard_artifacts,
                                 &artifacts,
                                 report,
+                                None,
+                                writes,
                                 || guard(r),
                             )?;
                         }
