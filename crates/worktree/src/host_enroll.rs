@@ -842,7 +842,11 @@ fn config_bytes(
             .map_err(|e| e.to_string())?;
             checked_process(
                 &layout.state,
-                "/usr/bin/plutil",
+                if cfg!(feature = "producer-birth-test") {
+                    "plutil"
+                } else {
+                    "/usr/bin/plutil"
+                },
                 &["-convert", "xml1", path_text(tmp.path())?],
                 &[],
                 180,

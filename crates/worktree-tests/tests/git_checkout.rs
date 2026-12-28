@@ -25347,7 +25347,13 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&home).unwrap();
         symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join("git")).unwrap();
-        for manager in ["launchctl", "systemctl", "chrono-distribution", "cargo"] {
+        for manager in [
+            "launchctl",
+            "systemctl",
+            "chrono-distribution",
+            "cargo",
+            "plutil",
+        ] {
             symlink(env!("CARGO_BIN_EXE_mock-cleanup-git"), bin.join(manager)).unwrap();
         }
         // The committed policy lookup uses PATH before it can read git.program.
@@ -26399,6 +26405,17 @@ fn host_cleanup_protects_leases_and_recovers_declared_ignored_bytes() {
             for (path, bytes) in files.iter().zip(old) {
                 assert_eq!(fs::read(path).unwrap(), bytes);
             }
+            assert_eq!(request_count(), initial + 1);
+            fs::write(&worker, b"replacement").unwrap();
+            fs::write(root.join("stale-once"), b"").unwrap();
+            let stale = install(false);
+            assert_eq!(
+                stale.exit_code, 1,
+                "accepted stale program: {}",
+                stale.stdout
+            );
+            assert!(stale.stderr.contains("loaded program"), "{}", stale.stderr);
+            assert_eq!(fs::read(&service_file).unwrap(), prior);
             assert_eq!(request_count(), initial + 1);
         }
     }

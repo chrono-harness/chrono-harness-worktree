@@ -43,6 +43,31 @@ fn main() -> ExitCode {
     let case = Path::new(&bin).parent().unwrap();
     let program = env::args_os().next().unwrap();
     let invocation = Path::new(&program).file_name().unwrap().to_str().unwrap();
+    if invocation == "plutil" {
+        let args: Vec<_> = env::args().skip(1).collect();
+        assert_eq!(&args[..2], ["-convert", "xml1"]);
+        assert_eq!(args.len(), 3);
+        let plist: serde_json::Value =
+            serde_json::from_slice(&fs::read(&args[2]).unwrap()).unwrap();
+        assert_eq!(plist["RunAtLoad"], true);
+        let mut xml = format!(
+            "<key>StartInterval</key><integer>{}</integer>\n<key>ProgramArguments</key>\n",
+            plist["StartInterval"]
+        );
+        for arg in plist["ProgramArguments"].as_array().unwrap() {
+            xml.push_str(&format!("<string>{}</string>\n", arg.as_str().unwrap()));
+        }
+        if let Some(search) = plist["EnvironmentVariables"]["PATH"].as_str() {
+            xml.push_str(&format!(
+                "<key>EnvironmentVariables</key><key>PATH</key><string>{search}</string>"
+            ));
+        }
+        if let Some(watch) = plist.get("WatchPaths") {
+            xml.push_str(&format!("<key>WatchPaths</key>{watch}"));
+        }
+        fs::write(&args[2], xml).unwrap();
+        return ExitCode::SUCCESS;
+    }
     if invocation == "cargo" {
         let arguments: Vec<String> = env::args().skip(1).collect();
         let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -97,7 +122,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(invocation, "launchctl" | "systemctl") {
-        let arguments = env::args().skip(1).collect::<Vec<_>>().join(" ");
+        let argv = env::args().skip(1).collect::<Vec<_>>();
+        let arguments = argv.join(" ");
+        let mut stdin = vec![];
+        io::stdin().read_to_end(&mut stdin).unwrap();
+        assert!(stdin.is_empty());
         let log = case.join("service-manager.log");
         use std::io::Write as _;
         writeln!(
@@ -126,6 +155,63 @@ fn main() -> ExitCode {
         if case.join("reject-service-control").exists() {
             eprintln!("fixture manager refused");
             return ExitCode::from(1);
+        }
+        let loaded = case.join("loaded-program");
+        let once = |name: &str| fs::remove_file(case.join(name)).is_ok();
+        if arguments.starts_with("bootstrap ") || arguments.starts_with("--user enable ") {
+            let program = if invocation == "launchctl" {
+                let plist = fs::read_to_string(&argv[2]).unwrap();
+                plist
+                    .lines()
+                    .find_map(|s| s.strip_prefix("<string>")?.strip_suffix("</string>"))
+                    .unwrap()
+                    .to_owned()
+            } else {
+                let label = argv.last().unwrap().strip_suffix(".timer").unwrap();
+                let unit = case
+                    .join("home/.config/systemd/user")
+                    .join(format!("{label}.service"));
+                let content = fs::read_to_string(unit).unwrap();
+                content
+                    .lines()
+                    .find_map(|s| {
+                        s.strip_prefix("ExecStart=\"")?
+                            .split_once("\" ")
+                            .map(|(p, _)| p)
+                    })
+                    .unwrap()
+                    .to_owned()
+            };
+            if !once("stale-once") {
+                fs::write(&loaded, &program).unwrap();
+            }
+            if once("corrupt-once") {
+                fs::write(&program, "different bytes").unwrap();
+            }
+        } else if arguments.starts_with("print ") || arguments.starts_with("--user show ") {
+            if once("refuse-readback") {
+                eprintln!("fixture readback failed");
+                return ExitCode::from(19);
+            }
+            let program = fs::read_to_string(loaded).unwrap();
+            if invocation == "launchctl" {
+                assert_eq!(argv.len(), 2);
+                assert!(argv[1].contains("/org.fixture.worktree."));
+                println!(
+                    "{} = {{\n\tpath = /unrelated.plist\n\tprogram = {program}\n}}",
+                    argv[1]
+                );
+            } else {
+                assert_eq!(
+                    &argv[..4],
+                    ["--user", "show", "--property=ExecStart", "--value"]
+                );
+                assert_eq!(argv.len(), 5);
+                assert!(
+                    argv[4].starts_with("org.fixture.worktree.") && argv[4].ends_with(".service")
+                );
+                println!("{{ path={program} ; argv[]={program} maintain ; ignore_errors=no ; }}");
+            }
         }
         return ExitCode::SUCCESS;
     }
