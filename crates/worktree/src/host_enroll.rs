@@ -706,7 +706,7 @@ fn path_text(path: &Path) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind the no-follow executable metadata and handle to observed_file_identity for streaming SHA-256.
+// verus-boundary 2f2b2048cec34a088005b4c54a84324a91a34d3c23571a3c4c687ce9783321d5 Bind the no-follow executable metadata and handle to observed_file_identity for streaming SHA-256.
 fn worker_hash(program: &Path) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let metadata =
@@ -721,7 +721,7 @@ fn worker_hash(program: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Extract the manager's program field from native launchctl or systemctl text and pass uniqueness, path and file IO to loaded_worker.
+// verus-boundary c97d3219367f7f8d521989df7e5f1759209d97949dd140a3a47d17371bfac296 Extract the manager's program field from native launchctl or systemctl text and pass uniqueness, path and file IO to loaded_worker.
 pub fn verify_program(
     launchd: bool,
     output: &str,
@@ -746,7 +746,7 @@ pub fn verify_program(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
+// verus-boundary ab916b34be459b9f12fcb0a8798513da1b26b217d0ae2db4565dc680dce4638a Supply the registered launchd target or systemd service to manager_output and pass the actual stdout to verify_program.
 fn verify_activation(layout: &ServiceLayout, staged: &Path, digest: &str) -> Result<(), String> {
     let launchd = layout.manager == "launchd";
     let text = if launchd {
@@ -768,7 +768,7 @@ fn verify_activation(layout: &ServiceLayout, staged: &Path, digest: &str) -> Res
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Read the validated relative path directly from the primary Git commit without replacement objects.
+// verus-boundary e8b9035d5cd30aac95d96250d1d6cec540347c0c5435273d7ff1267ba4ab2bf2 Read the validated relative path directly from the primary Git commit without replacement objects.
 fn committed_pin(primary: &Path, pin: &str) -> Result<Vec<u8>, String> {
     crate::document::relative_path(pin)?;
     crate::publication::bootstrap_git(
@@ -782,7 +782,7 @@ fn committed_pin(primary: &Path, pin: &str) -> Result<Vec<u8>, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Project this build's target and the committed TOML checksum into worker_platform and worker_status. Supply the registered POSIX command only on drift.
+// verus-boundary 3eb0ec0444ebbb303b95e5bfe76a7afa45c5a8e460db273a3e58e5ed2672730c Project this build's target and the committed TOML checksum into worker_platform and worker_status. Supply the registered POSIX command only on drift.
 pub fn worker_report(args: &[String], program: &Path) -> Result<Option<serde_json::Value>, String> {
     use crate::verified_attention::agent_pending::shell_word;
     let Some(root) = scheduled_root(args) else {
@@ -988,7 +988,7 @@ fn build_source_worker(config: &[u8], output: &Path) -> Result<PathBuf, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a481b9035082f1a479e9a827022c30625a05264c1b2188f482e2912c172c05c Bind the committed pin, no-follow file metadata and streamed copy to worker_input and checked_worker before permission and persistence IO.
+// verus-boundary 5ea95c0ed98e57803ef543a40cd8d7028c4cd5c282c4e84745d981560d96a368 Bind the committed pin, no-follow file metadata and streamed copy to worker_input and checked_worker before permission and persistence IO.
 fn stage_worker(
     primary: &Path,
     state: &Path,
@@ -1057,7 +1057,7 @@ fn unit_arg(value: &str) -> String {
 const INTERVAL_SECONDS: u64 = 7200;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75113cdff62c3622291b0c65d90b1aaefa0d6addf3ca3406cdf80ad855341248 Render service_config, worker_args, service_search, unit_suffix and queue_trigger using native plist conversion or systemd text.
+// verus-boundary 507edf8aaf4b5419284d4d051e497a2cdb80476e5d21c2d026717a60a031c96c Render service_config, worker_args, service_search, unit_suffix and queue_trigger using native plist conversion or systemd text.
 fn config_bytes(
     layout: &ServiceLayout,
     primary: &Path,
@@ -1170,7 +1170,7 @@ fn activate(layout: &ServiceLayout) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary db676c6967feaffc52dee982125dab0aa18f72c686a3b8b91fc496f26a14360d Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
+// verus-boundary 9a99acd90bbd06ea622adb9ddee33c0a3fed3655f947402b6556a1566f485e12 Bind native CLI, registration, lease, file and service-manager effects to install_scope, prior_binding, read_units, occupied_units, service_refresh, write_units, update_units, completed_install and ordered rollback.
 fn install_service(args: &[String]) -> Result<serde_json::Value, String> {
     use std::os::unix::fs::DirBuilderExt;
     let (options, legacy) = legacy_args(args);

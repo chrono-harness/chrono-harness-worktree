@@ -267,7 +267,7 @@ mod native {
         provider: Option<String>,
     }
 
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Run the native manager with the user bus environment and bounded output.
+    // verus-boundary e6a0e777db202a5dc45ca0e81a4b266227c6a24c1ff926dcd5d3bed09a6ce0c9 Run the native manager with the user bus environment and bounded output.
     fn manager_result(
         root: &Path,
         program: &str,
@@ -293,7 +293,7 @@ mod native {
         run_process(root, &command, &[])
     }
 
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Project the native manager's status and original stderr for bootout and stop.
+    // verus-boundary d5749758d493e6a5591923baf88e47f222632a5ee99a89730b81040655974760 Project the native manager's status and original stderr for bootout and stop.
     pub fn manager_call(
         root: &Path,
         program: &str,
@@ -303,7 +303,7 @@ mod native {
         Ok((result.exit_code, result.stderr))
     }
 
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply native manager stdout or the original failure to service_process.
+    // verus-boundary 5b4e640ebbe7b674ffbc2ed0ae379c77777c9497ac800f94a495dfb0b466c18e Supply native manager stdout or the original failure to service_process.
     fn manager_output(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
         let result = manager_result(root, program, args)?;
         super::service_process(result.exit_code, result.stdout, |code| {

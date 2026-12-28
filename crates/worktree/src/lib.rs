@@ -806,7 +806,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9719280d7d8cb9e30b11525414fcac29bdc238b91bc7811da689db85609985f9 Use machine_lease, command_entry, special_entry and report_route for ordered dispatch, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
+// verus-boundary 5f797d6925c46a8f7c3ac9aca8127c6857bca00cf349f7e0dfcfb77f199dface Use machine_lease, command_entry, special_entry and report_route for ordered dispatch, and successful_report_status on native JSON receipts. Native adapters retain command specific IO and diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,
@@ -920,7 +920,7 @@ pub fn run(args: &[String]) -> CliOutput {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind special_entry, report_route and successful_report_status to the native handlers and CLI serialization.
+// verus-boundary 494830d9fb4b1a72547ee9b79e3a42c8f7e438dfe7659382305d105a2954a54b Bind special_entry, report_route and successful_report_status to the native handlers and CLI serialization.
 fn run_report(args: &[String]) -> CliOutput {
     let (special, args) = special_entry(args);
     match special {
