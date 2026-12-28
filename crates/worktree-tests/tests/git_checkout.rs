@@ -12562,7 +12562,7 @@ fn observe_fixed_registration(
     fs::write(root.join(".git/HEAD"), b"head").unwrap();
     assert_eq!(age(&sample), Ok(false));
     assert_eq!(
-        reopened.age_after_disposals(&entry(&sample), true, &[target.join("gone")]),
+        reopened.age_after_disposals(&entry(&sample), true, &[target.join("gone")], None),
         Ok(false)
     );
     symlink("HEAD", root.join(".git/index")).unwrap();
