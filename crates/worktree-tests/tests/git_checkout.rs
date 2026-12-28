@@ -1557,10 +1557,39 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 assert!(out.stdout.is_empty());
                 let reason = if case == "no-owner" {
                     assert!(reader.is_none());
+                    assert_eq!(
+                        kinds,
+                        ["scope", "create-at", "scope", "end-scope", "end-scope"]
+                    );
+                    assert_eq!(
+                        actions[0],
+                        &json!({"kind":"scope","path":null,"inputs":true})
+                    );
+                    assert_eq!(actions[2], actions[0]);
+                    assert_eq!(actions[3]["token"], 13);
+                    assert_eq!(actions[4]["token"], 12);
                     "report consumer requires adopted lifecycle retention"
                 } else {
                     assert_eq!(reader.unwrap()["path"], path);
-                    assert!(kinds.contains(&"close"));
+                    assert_eq!(
+                        kinds,
+                        [
+                            "scope",
+                            "create-at",
+                            "scope",
+                            "protect-consumer",
+                            "end-scope",
+                            "close",
+                            "end-scope"
+                        ]
+                    );
+                    assert_eq!(
+                        actions[2],
+                        &json!({"kind":"scope","path":path,"inputs":true})
+                    );
+                    assert_eq!(actions[4]["token"], 17);
+                    assert_eq!(actions[5]["path"], path);
+                    assert_eq!(actions[6]["token"], 12);
                     "report protection refused"
                 };
                 assert!(!kinds.contains(&"complete"));
@@ -5232,6 +5261,180 @@ fn producer_policy_and_roots_require_one_owner_and_exact_identity() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn seal_caller_input(root: &std::path::Path) {
+    let store = root.join(".chrono-harness/state/objects/runs");
+    let dir = store.join("job");
+    fs::create_dir_all(dir.join("target")).unwrap();
+    let output = chrono_worktree::RetainedArtifact::begin(
+        &store,
+        "runs",
+        &dir,
+        &["target/".into()],
+        "reader",
+        "result",
+    )
+    .unwrap();
+    for name in ["stdout.bin", "stderr.bin", "binding.json"] {
+        fs::write(dir.join(name), b"held").unwrap();
+    }
+    output.seal().unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn explicit_report_case(route: &str, denied: bool) {
+    use serde_json::{Value, json};
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("primary");
+    let scope = scoped_producer(&root, "");
+    // A scoped owner can only report a complete inventory for a registered producer.
+    if route == "scope" {
+        seal_caller_input(&root);
+    }
+    let operation = if route == "status" {
+        "status"
+    } else {
+        "maintain"
+    };
+    let caller = " \téquipe\u{2003} ";
+    fs::copy(
+        env!("CARGO_BIN_EXE_mock-publication-git"),
+        root.join("chrono-harness"),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), "{}").unwrap();
+    fs::write(
+        root.join("custody-case"),
+        if denied {
+            "refuse-explicit"
+        } else {
+            "explicit"
+        },
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"));
+    command
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", &root)
+        .args([operation, "--host-root"])
+        .arg(&root)
+        .args(["--report-consumer", caller]);
+    if route == "scope" {
+        command.arg("--scope").arg(&scope);
+    }
+    let out = command.output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    let trace = fs::read_to_string(root.join("custody-requests")).expect(&err);
+    let actions: Vec<Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| call["operation"] == "publication")
+        .map(|mut call| call["action"].take())
+        .collect();
+    let protects: Vec<_> = actions
+        .iter()
+        .filter(|act| act["kind"] == "protect-consumer")
+        .collect();
+    assert_eq!(protects.len(), 1, "{route} {err} {trace}");
+    let request = protects[0];
+    assert_eq!(request["consumer"], caller);
+    let path = request["path"].as_str().unwrap();
+    assert!(
+        path.starts_with(&format!(".chrono-harness/state/reports/{operation}-"))
+            && path.ends_with(".json")
+    );
+    let own: Vec<_> = actions.iter().filter(|act| act["path"] == path).collect();
+    let kinds: Vec<_> = own
+        .iter()
+        .map(|act| act["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(own[0]["outcome"]["operation"], operation);
+    assert_eq!(own[1]["inputs"], operation == "status");
+    let raw = fs::read(root.join(path)).unwrap();
+    if denied {
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty() && raw.is_empty());
+        assert_eq!(err, "E_WORKTREE: report protection refused\n");
+        assert_eq!(kinds, ["create-at", "scope", "protect-consumer", "close"]);
+        let end = &actions[actions.len() - 3..];
+        assert_eq!(&end[0], request);
+        assert_eq!(end[1], json!({"kind":"end-scope","token":17}));
+        assert_eq!(end[2], json!({"kind":"close","path":path}));
+        return;
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{route} {err} {} {trace}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&raw).unwrap();
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let expected = json!({"schema":"chrono-retention-consumer/v1","consumer":caller,
+        "purpose":"Lifecycle caller consumes producer original and declared receipt closure",
+        "originals":[{"id":"output-42","path":path,"identity":"inode-37"}]});
+    let status = if operation == "status" {
+        "observed"
+    } else {
+        "maintained"
+    };
+    for delivered in [&report, &response] {
+        assert_eq!(delivered["report_path"], path);
+        assert_eq!(delivered["operation"], operation);
+        assert_eq!(delivered["status"], status);
+        assert_eq!(delivered["report_consumer"], expected);
+    }
+    if route == "scope" {
+        assert_eq!(report["maintenance_scope"]["managed_success"], true);
+        let child =
+            read_scoped_receipt(&root, &report["maintenance_scope"]["owners"][0]["receipt"]);
+        assert_ne!(child["report_path"], path);
+        assert!(child.get("report_consumer").is_none());
+    }
+    assert_eq!(
+        kinds,
+        [
+            "create-at",
+            "scope",
+            "protect-consumer",
+            "check-length",
+            "complete"
+        ]
+    );
+    assert_eq!(own[3]["length"], raw.len());
+    assert_eq!(
+        own[4]["outcome"],
+        json!({"operation":operation,"status":status})
+    );
+    assert_eq!(
+        actions.last().unwrap(),
+        &json!({"kind":"end-scope","token":17})
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn explicit_report_preserves_status_caller() {
+    explicit_report_case("status", false);
+    explicit_report_case("status", true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn explicit_report_preserves_maintenance_caller() {
+    explicit_report_case("maintain", false);
+    explicit_report_case("maintain", true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn explicit_report_protects_scope_parent_only() {
+    explicit_report_case("scope", false);
+    explicit_report_case("scope", true);
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
     scoped_git_case(root, attachments, false, 0, false)
 }
@@ -5542,22 +5745,7 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
                 "admission_id":lease.id(),"coordinator_root":root,"common":root.join(".git"),"entries":[]}).to_string()).unwrap();
         }
         if case != "producer" {
-            let store = root.join(".chrono-harness/state/objects/runs");
-            let dir = store.join("job");
-            fs::create_dir_all(dir.join("target")).unwrap();
-            let output = chrono_worktree::RetainedArtifact::begin(
-                &store,
-                "runs",
-                &dir,
-                &["target/".into()],
-                "reader",
-                "result",
-            )
-            .unwrap();
-            for name in ["stdout.bin", "stderr.bin", "binding.json"] {
-                fs::write(dir.join(name), b"held").unwrap();
-            }
-            output.seal().unwrap();
+            seal_caller_input(&root);
         }
         let plan = root.join("git-plan");
         let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();

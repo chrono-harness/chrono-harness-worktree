@@ -18,8 +18,7 @@ use std::{
     process::ExitCode,
 };
 
-// The local input command generates both names after launch. Record the request
-// independently of the report so two identical bad projections cannot agree.
+// Observe the actual protection request separately from both returned and persisted data.
 #[cfg(not(verus_keep_ghost))]
 fn report_custody() -> ExitCode {
     use std::io::BufRead;
@@ -28,11 +27,13 @@ fn report_custody() -> ExitCode {
         ["retained-artifacts-v1"]
     );
     let mode = fs::read_to_string("custody-case").unwrap();
+    let explicit = matches!(mode.as_str(), "explicit" | "refuse-explicit");
     let mut requests = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open("custody-requests")
         .unwrap();
+    let mut input_token = 11;
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         writeln!(requests, "{request}").unwrap();
@@ -44,20 +45,44 @@ fn report_custody() -> ExitCode {
                 json!({"Ok":0})
             }
             "inventory" if request["fact"]["action"] == "references" => json!({"Ok":null}),
+            "observe-maintenance" if explicit => {
+                assert_eq!(request, json!({"operation":"observe-maintenance"}));
+                json!({"Ok":{"samples":[]}})
+            }
             "publication" => match action["kind"].as_str().unwrap() {
+                "read" if explicit => json!({"Ok":29}),
+                "release-read" if explicit => {
+                    assert_eq!(action["token"], 29);
+                    json!({"Ok":null})
+                }
                 "create-at" => {
                     let path = action["path"].as_str().unwrap();
-                    assert!(path.starts_with(".chrono-harness/state/worktrees/check-inputs-"));
+                    if explicit {
+                        let name = path.strip_prefix(".chrono-harness/state/reports/").unwrap();
+                        assert!(!name.contains('/'));
+                        assert!(
+                            name.starts_with("status-")
+                                || name.starts_with("maintain-")
+                                || name.starts_with("producer-cleanup-")
+                        );
+                        assert!(name.ends_with(".json") || name.ends_with(".json.inventory.jsonl"));
+                    } else {
+                        assert!(path.starts_with(".chrono-harness/state/worktrees/check-inputs-"));
+                    }
                     assert_eq!(action["producer"], "lifecycle-original");
                     assert_eq!(action["directory"], false);
                     fs::File::create_new(path).unwrap();
                     json!({"Ok":mode != "no-owner"})
                 }
-                "scope" => json!({"Ok": if action["path"].is_null() {12} else {17}}),
+                "scope" if action["path"].is_null() => {
+                    input_token += 1;
+                    json!({"Ok":input_token})
+                }
+                "scope" => json!({"Ok":17}),
                 "protect-consumer" => {
                     let path = action["path"].as_str().unwrap();
                     assert_eq!(fs::metadata(path).unwrap().len(), 0);
-                    if mode == "denied" {
+                    if mode == "denied" || mode == "refuse-explicit" {
                         json!({"Err":"report protection refused"})
                     } else {
                         json!({"Ok":{"id":"output-42","identity":"inode-37","path":path}})
