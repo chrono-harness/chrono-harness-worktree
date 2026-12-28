@@ -844,6 +844,13 @@ fn cached_check_inputs_requires_schema_two_before_checking_age() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn check_inputs_only_treats_an_absent_context_as_a_cache_miss() {
+    check_inputs_cli_cases(&["cached-absent-unit", "cached-invalid"]);
+    check_inputs_cli_cases(&["cached-read"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn cached_check_inputs_replaces_a_fresh_observation_for_a_different_endpoint() {
     check_inputs_cli_cases(&["cached-changed-unit"]);
 }
@@ -1079,6 +1086,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         let mut steps = plan.clone();
         let mut previous = Value::Null;
         let mut expected = Value::Null;
+        let cache_read_error;
         let directory_error = format!(
             "not a regular input file: {}",
             root.join(".chrono-harness/state/input").display()
@@ -1142,6 +1150,9 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-wrong-policy"
             | "cached-light"
             | "cached-schema"
+            | "cached-absent-unit"
+            | "cached-invalid"
+            | "cached-read"
             | "cached-changed-unit"
             | "cached-match"
             | "cached-stale-unit"
@@ -1241,7 +1252,15 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         }
                         _ => {}
                     }
-                    fs::write(state.join("context"), previous.to_string()).unwrap();
+                    let context = state.join("context");
+                    match case {
+                        "cached-absent-unit" => assert!(!context.exists()),
+                        "cached-invalid" => fs::write(context, b"{").unwrap(),
+                        "cached-read" => {
+                            fs::create_dir(context).unwrap();
+                        }
+                        _ => fs::write(context, previous.to_string()).unwrap(),
+                    }
                     steps[resolve - 1]["stdout"] =
                         json!(format!("tree {head}\nparent {base}\n\nchild\n"));
                     let fetched = "refs/chrono-harness/check/$REPORT";
@@ -1342,7 +1361,17 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                             failed["stderr"] = json!("denied");
                             Some(reason)
                         }
-                        "cached-all" => {
+                        "cached-invalid" | "cached-read" => {
+                            steps.pop();
+                            Some(if case == "cached-invalid" {
+                                "EOF while parsing an object at line 1 column 1"
+                            } else {
+                                cache_read_error =
+                                    fs::read(state.join("context")).unwrap_err().to_string();
+                                cache_read_error.as_str()
+                            })
+                        }
+                        "cached-absent-unit" | "cached-all" => {
                             // An unscoped check never asks the age of a cached contribution.
                             steps.pop();
                             steps.extend_from_slice(&plan[resolve..]);
@@ -1511,7 +1540,14 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             }
             assert_eq!(failed["status"], "failed");
             assert_eq!(failed["error"], reason);
-            if case.starts_with("cached-") {
+            if case == "cached-invalid" {
+                assert_eq!(
+                    fs::read(root.join(".chrono-harness/state/context")).unwrap(),
+                    b"{"
+                );
+            } else if case == "cached-read" {
+                assert!(root.join(".chrono-harness/state/context").is_dir());
+            } else if case.starts_with("cached-") {
                 assert_eq!(
                     fs::read(root.join(".chrono-harness/state/context")).unwrap(),
                     previous.to_string().as_bytes()
@@ -1529,7 +1565,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 assert_eq!(result["base"], expected["base"]);
                 let wanted = match case {
                     "cached-all" => Value::Null,
-                    "cached-changed-unit" | "cached-stale-unit" => {
+                    "cached-changed-unit" | "cached-stale-unit" | "cached-absent-unit" => {
                         json!({"kind":"unit","unit":"worktree"})
                     }
                     _ => json!({"kind":"collect","manifest":".chrono-harness/state/collection"}),
@@ -1581,7 +1617,10 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 ) {
                     let stamp = actual["observed_at"].as_str().unwrap();
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
-                    if !matches!(case, "cached-changed-unit" | "cached-all") {
+                    if !matches!(
+                        case,
+                        "cached-changed-unit" | "cached-all" | "cached-absent-unit"
+                    ) {
                         assert_eq!(now.as_deref(), Some(stamp));
                     }
                     expected["observed_at"] = json!(stamp);

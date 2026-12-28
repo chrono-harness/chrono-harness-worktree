@@ -946,6 +946,46 @@ fn birth_keeps_the_original_time_and_exact_fork<'a>(
 }
 
 #[cfg(verus_keep_ghost)]
+fn scoped_projection_keeps_the_first_failure(missing:bool,error:String) {
+    use input_policy::check_inputs::cached_context;
+    let no_read = |_p:u8| -> Result<Vec<u8>,(bool,String)> requires false, { Ok(Vec::new()) };
+    let no_decode = |_raw:Vec<u8>| -> Result<u8,String> requires false, { Ok(0) };
+    let no_choice = |_a:u8,_b:u8| -> Result<u8,String> requires false, { Ok(0) };
+    let bare = cached_context(None::<u8>,23u8,
+        || -> Result<u8,String> requires false, { Ok(3) }, no_read,no_decode,no_choice);
+    assert(bare == Ok::<u8,String>(23));
+    let bad_path = cached_context(Some(1u8),23u8,
+        || -> (r:Result<u8,String>) ensures r matches Err(e) && e@ == "path"@,
+        { Err("path".to_string()) }, no_read,no_decode,no_choice);
+    assert(bad_path matches Err(e) && e@ == "path"@);
+    let failed_read = cached_context(Some(1u8),23u8,
+        || -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(3), { Ok(3) },
+        |p:u8| -> (r:Result<Vec<u8>,(bool,String)>)
+            requires p == 3,
+            ensures r == Err::<Vec<u8>,(bool,String)>((missing,error)),
+        { Err((missing,error)) }, no_decode,no_choice);
+    assert(failed_read == if missing { Ok::<u8,String>(23) } else { Err(error) });
+}
+
+#[cfg(verus_keep_ghost)]
+fn scoped_projection_uses_the_exact_bytes_and_both_contexts(raw:Vec<u8>, valid:bool, reply:Result<u8,String>) {
+    use input_policy::check_inputs::cached_context;
+    let result = cached_context(Some(1u8),23u8,
+        || -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(3), { Ok(3) },
+        |p:u8| -> (r:Result<Vec<u8>,(bool,String)>)
+            requires p == 3, ensures r == Ok::<Vec<u8>,(bool,String)>(raw),
+        { Ok(raw) },
+        |bytes:Vec<u8>| -> (r:Result<u8,String>)
+            requires bytes == raw,
+            ensures if valid { r == Ok::<u8,String>(17) } else { r matches Err(e) && e@ == "decode"@ },
+        { if valid { Ok(17) } else { Err("decode".to_string()) } },
+        |old:u8,new:u8| -> (r:Result<u8,String>)
+            requires valid, old == 17, new == 23, ensures r == reply,
+        { reply });
+    assert(if valid { result == reply } else { result matches Err(e) && e@ == "decode"@ });
+}
+
+#[cfg(verus_keep_ghost)]
 fn publication_checks_the_old_value_then_the_matching_new_value(
     object:bool, version:bool, same:bool, old:bool, new:bool, first:bool, second:bool,
 ) {
