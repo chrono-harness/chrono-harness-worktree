@@ -1591,6 +1591,8 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 if case == "cached-light" {
                     assert_eq!(result["context"], Value::Null);
                     assert_eq!(report["check_context"], Value::Null);
+                    assert!(report.get("current_observation").is_none());
+                    assert!(result["evidence"].get("current_observation").is_none());
                     assert_eq!(result["originals"].as_array().unwrap().len(), 1);
                     assert_eq!(
                         fs::read(root.join(".chrono-harness/state/context")).unwrap(),
@@ -1611,6 +1613,22 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     json!({"path":bound["path"],"sha256":hash(&raw)})
                 );
                 let actual: Value = serde_json::from_slice(&raw).unwrap();
+                let semantic = policy::digest(&actual).unwrap();
+                assert_eq!(bound["semantic_digest"], semantic, "{case}");
+                assert_eq!(report["check_context"], *bound, "{case}");
+                let observation = &report["current_observation"];
+                assert_eq!(observation["context_digest"], semantic, "{case}");
+                assert!(
+                    observation["unix_timestamp_nanos"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<i128>()
+                        .is_ok()
+                );
+                assert_eq!(
+                    result["evidence"]["current_observation"], *observation,
+                    "{case}"
+                );
                 if !matches!(
                     case,
                     "cached-match" | "cached-birth-rebuilt" | "cached-pair-match"
@@ -1634,6 +1652,8 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             let raw = fs::read(root.join(path)).unwrap();
             let report: Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(report["status"], "prepared");
+            assert!(report.get("current_observation").is_none());
+            assert!(result["evidence"].get("current_observation").is_none());
             let selected = if case == "initial" { initial } else { profile };
             assert_eq!(result["profile"], selected);
             assert_eq!(report["profile"], selected);
