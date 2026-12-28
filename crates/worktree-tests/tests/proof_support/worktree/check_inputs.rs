@@ -1017,6 +1017,60 @@ fn birth_reads_are_bound_to_the_path_bytes_and_digest(path:&str, raw:Vec<u8>, ha
 }
 
 #[cfg(verus_keep_ghost)]
+fn collection_wins_over_the_origin(program:&str, pair:&str, lease:Option<u32>, failed:bool) {
+    use input_policy::check_inputs::context_pair;
+    let never = |_p:&str| -> Result<(),String> requires false, { Ok(()) };
+    let chosen = context_pair(Some(program),Some("outside"),
+        |p:&str| -> (r:Result<(String,Option<u32>),String>)
+            requires p == program,
+            ensures if failed { r matches Err(e) && e@ == "capture"@ }
+                else { r matches Ok((s,g)) && s@ == pair@ && g == lease },
+        { if failed { Err("capture".to_string()) } else { Ok((pair.to_string(),lease)) } },
+        never,never);
+    if failed { assert(chosen matches Err(e) && e@ == "capture"@); }
+    else { assert(chosen matches Ok(Some((s,g))) && s@ == pair@ && g == lease); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn the_origin_is_optional_and_the_path_error_precedes_the_file(path:&str, valid:bool, regular:bool) {
+    use input_policy::check_inputs::context_pair;
+    let never = |_p:&str| -> Result<(String,Option<u8>),String>
+        requires false, { Err(String::new()) };
+    let skip = |_p:&str| -> Result<(),String> requires false, { Ok(()) };
+    let absent = context_pair(None,None,never,skip,skip);
+    assert(absent matches Ok(None));
+    let reused = context_pair(None,Some(path),never,
+        |p:&str| -> (r:Result<(),String>)
+            requires p == path,
+            ensures if valid { r.is_ok() } else { r matches Err(e) && e@ == "path"@ },
+        { if valid { Ok(()) } else { Err("path".to_string()) } },
+        |p:&str| -> (r:Result<(),String>)
+            requires valid && p == path,
+            ensures if regular { r.is_ok() } else { r matches Err(e) && e@ == "file"@ },
+        { if regular { Ok(()) } else { Err("file".to_string()) } });
+    if !valid { assert(reused matches Err(e) && e@ == "path"@); }
+    else if !regular { assert(reused matches Err(e) && e@ == "file"@); }
+    else { assert(reused matches Ok(Some((p,None))) && p@ == path@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn registration_needs_both_inputs_and_returns_the_same_lease(
+    lease:u32, owner:Option<u8>, context:&str, pair:Option<&str>, failed:bool,
+) {
+    use input_policy::check_inputs::bind_pair;
+    let result = bind_pair(lease,owner,context,pair,
+        |o:u8,c:&str,p:&str| -> (r:Result<(),String>)
+            requires owner == Some(o) && c == context && pair == Some(p),
+            ensures if failed { r matches Err(e) && e@ == "register"@ } else { r.is_ok() },
+        { if failed { Err("register".to_string()) } else { Ok(()) } });
+    if owner.is_some() && pair.is_some() && failed {
+        assert(result matches Err(e) && e@ == "register"@);
+    } else {
+        assert(result == Ok::<u32,String>(lease));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn the_profile_and_birth_must_authorize_full_context() {
     use super::expect;
     use input_policy::check_inputs::{context_originals, full_check_birth, full_check_origin, scoped_check_profile};
