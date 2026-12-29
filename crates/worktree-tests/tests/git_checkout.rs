@@ -13218,16 +13218,6 @@ fn remote_cleanup_stops_at_each_failed_check_and_retains_attempt_status() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn remote_selection_requires_the_registered_distinct_target_and_usable_url() {
-    for kind in ["explicit", "birth", "import"] {
-        assert_eq!(policy::cleanup_branch_removal(kind, false, true), Ok(false));
-        assert_eq!(policy::cleanup_branch_removal(kind, true, false), Ok(true));
-        let result = policy::cleanup_branch_removal(kind, true, true);
-        if kind == "explicit" {
-            assert_eq!(result, Err("cleanup cannot delete a long-lived branch"));
-        } else {
-            assert_eq!(result, Ok(false));
-        }
-    }
     assert_eq!(
         policy::remote_target(None).unwrap_err(),
         "missing workflow target"
@@ -13236,22 +13226,7 @@ fn remote_selection_requires_the_registered_distinct_target_and_usable_url() {
     assert_eq!(target, "refs/heads/dev");
     for (branch, retained, feature, integration, url, allowed) in [
         ("topic", "refs/heads/dev", true, false, "repo", true),
-        (
-            "refs/heads/team/ui",
-            "refs/heads/dev",
-            false,
-            true,
-            "repo",
-            false,
-        ),
-        (
-            "refs/heads/team/ui",
-            "refs/heads/dev",
-            true,
-            true,
-            "repo",
-            false,
-        ),
+        ("topic", "refs/heads/dev", false, true, "repo", true),
         ("topic", "refs/heads/dev", false, false, "repo", false),
         (
             "refs/heads/dev",

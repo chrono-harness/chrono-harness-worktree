@@ -14,7 +14,7 @@ The version probe records its actual output. Git commands must supply the capabi
 
 ## Choose a checkout
 
-By default, `start` and `reconstruct` fetch the workflow target. For a feature due on a long-lived integration branch, pass its short name when the host registers a full check origin and a feature role.
+By default, `start` and `reconstruct` fetch the workflow target. For a feature due on an integration branch, pass its short name when the host registers a full check origin and a feature role.
 
 ```sh
 chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kind feature --name card --path ../card --base integration/team/one
@@ -22,7 +22,7 @@ chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kin
 
 The source and fetched workflows must both recognize the integration branch. The creation receipt records `target_ref`. Resume preserves it. Full and lightweight local checks on registered features validate the origin and fetch the same branch again. A missing receipt, conflicting role or unavailable target stops the check. The workflow judge receives both the original observation and the current time when branch identity is complete.
 
-Upgrade the workflow judge and Worktree before using this option. An older Worktree uses the default target for checks. Keep the original feature checkout and its receipts until validation against the selected branch finishes. Cleanup can retire an eligible checkout under its normal lease and preservation rules. It retains default and integration branch references.
+Upgrade the workflow judge and Worktree before using this option. An older Worktree uses the default target for checks. Keep the original feature checkout and its receipts until validation against the selected branch finishes.
 
 Before assigning work, run `chrono-worktree require-common-dir --anchor CHECKOUT --path TARGET` with the checkout holding the entry point as anchor. If you know the physical common directory use `--common-dir DIR`. This only reads Git and filesystem state, even before enrollment. Compare `common_dir` and `expected_common_dir` in stdout JSON. Exit 0 means the same clone, 1 a different clone. Unverifiable arguments or paths exit 2 with `reason` and `detail` in stderr JSON.
 

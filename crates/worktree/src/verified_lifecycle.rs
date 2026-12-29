@@ -3349,15 +3349,15 @@ pub fn remote_admission(branch: &str, retained: &str, target: &str,
     feature: bool, integration: bool, endpoint: &str, option: bool, controls: bool)
     -> (out: Result<(),String>)
     ensures
-        if retained@ != target@ || branch@ == target@ || !feature || integration {
+        if retained@ != target@ || branch@ == target@ || !(feature || integration) {
             out.is_err() && (out->Err_0)@ ==
-                "remote cleanup requires a feature branch and the distinct configured target"@
+                "remote cleanup requires a registered work branch and the distinct configured target"@
         } else if endpoint@ == ""@ || option || controls {
             out.is_err() && (out->Err_0)@ == "invalid expected remote push URL"@
         } else { out == Ok(()) },
 {
-    if retained != target || branch == target || !feature || integration {
-        return Err("remote cleanup requires a feature branch and the distinct configured target".to_string());
+    if retained != target || branch == target || (!feature && !integration) {
+        return Err("remote cleanup requires a registered work branch and the distinct configured target".to_string());
     }
     if endpoint == "" || option || controls {
         return Err("invalid expected remote push URL".to_string());
@@ -6158,18 +6158,6 @@ pub fn accepts_cleanup_branch(kind: &str, registered: bool) -> (accepted: bool)
     ensures accepted <==> (kind@ == "import"@ || registered),
 {
     kind == "import" || registered
-}
-
-pub fn cleanup_branch_removal(kind: &str, requested: bool, protected: bool)
-    -> (out: Result<bool, &'static str>)
-    ensures if requested && protected && kind@ == "explicit"@ {
-        out matches Err(reason) && reason@ == "cleanup cannot delete a long-lived branch"@
-    } else { out == Ok::<bool,&str>(requested && !protected) },
-{
-    if requested && protected && kind == "explicit" {
-        return Err("cleanup cannot delete a long-lived branch");
-    }
-    Ok(requested && !protected)
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]

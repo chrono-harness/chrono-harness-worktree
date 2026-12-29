@@ -110,11 +110,10 @@
     {
       "id": "worktree/checkout-reuse",
       "title": "Reuse compatible worktrees and hand off collaboration scope",
-      "behavior": "Select by actual repository, branch or pinned commit, inputs and tool bindings, preservation of existing work and read/write scope. Reuse compatible checkouts in an authorized isolated area. For isolation, create a feature or integration branch from the latest registered target by default. A feature with a registered full origin can explicitly select a long-lived integration base.",
+      "behavior": "Select by actual repository, branch or pinned commit, inputs and tool bindings, preservation of existing work and read/write scope. Reuse compatible checkouts in an authorized isolated area. For isolation, create a feature or integration branch from the latest registered target by default. A feature with a registered full origin can explicitly select an integration base.",
       "acceptance": [
         "For start and reconstruct, allow --base only for a feature targeting a distinct, unambiguous integration branch registered at both endpoints. Reject an invalid Git name, an empty suffix and first-repository bootstrap.",
         "Resume preserves target_ref. Local feature checks with a full origin policy verify the original branch, role and target and fetch that target once. A conflicting or unavailable binding fails. Forward complete branch identity and current time alongside the original observation to the workflow age judge.",
-        "Local and remote cleanup preserve default and integration branch references. Checkout expiration still requires the existing lease and preservation checks.",
         "Read fixed commits directly from Git objects. Protect operations that write, including builds, for their actual use.",
         "Participants declare semantic read and write scope. Hand off known source, task, check, landing and cleanup results separately."
       ],
