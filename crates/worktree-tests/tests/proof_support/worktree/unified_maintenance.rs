@@ -300,6 +300,19 @@ fn maintenance_keeps_complete_root_text_and_repeated_values() {
     expect(same[1].as_str() == "");
 }
 
+fn retention_terminal_shape_and_original(error: String, original: u64, summary: u64) {
+    let failed = policy::retention_receipt::<u64,u64,_>(Err(error), |_v: &u64| None);
+    assert(failed == Err::<(u64,u64),String>(error));
+    let missing = policy::retention_receipt(Ok(original),
+        |_v: &u64| -> (out: Option<u64>) ensures out == None::<u64> { None });
+    assert(missing.is_err());
+    assert((missing->Err_0)@ == "maintenance retention response is not an object"@);
+    let present = policy::retention_receipt(Ok(original),
+        |v: &u64| -> (out: Option<u64>) ensures out == Some(if *v == original { summary } else { 0u64 })
+        { Some(if *v == original { summary } else { 0u64 }) });
+    assert(present == Ok::<(u64,u64),String>((original,summary)));
+}
+
 fn retention_phase_case(complete: bool, unprotected: usize, succeeds: bool,
     payload: Option<u64>, message: &str, expected_stage: u8, expected_code: u64)
     requires if complete && unprotected == 0 {

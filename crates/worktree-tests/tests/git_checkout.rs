@@ -5281,9 +5281,43 @@ fn seal_caller_input(root: &std::path::Path) {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn report_command(
+    root: &std::path::Path,
+    operation: &str,
+    caller: &str,
+    mode: &str,
+) -> std::process::Command {
+    fs::copy(
+        env!("CARGO_BIN_EXE_mock-publication-git"),
+        root.join("chrono-harness"),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), "{}").unwrap();
+    fs::write(root.join("custody-case"), mode).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"));
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", root)
+        .args([operation, "--host-root"])
+        .arg(root)
+        .args(["--report-consumer", caller]);
+    command
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn publication_actions(trace: &str) -> Vec<serde_json::Value> {
+    trace
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|call| call["operation"] == "publication")
+        .map(|mut call| call["action"].take())
+        .collect()
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn explicit_report_case(route: &str, denied: bool) {
     use serde_json::{Value, json};
-    use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("primary");
     let scope = scoped_producer(&root, "");
@@ -5297,41 +5331,19 @@ fn explicit_report_case(route: &str, denied: bool) {
         "maintain"
     };
     let caller = " \téquipe\u{2003} ";
-    fs::copy(
-        env!("CARGO_BIN_EXE_mock-publication-git"),
-        root.join("chrono-harness"),
-    )
-    .unwrap();
-    fs::write(root.join(".chrono-harness/retention.json"), "{}").unwrap();
-    fs::write(
-        root.join("custody-case"),
-        if denied {
-            "refuse-explicit"
-        } else {
-            "explicit"
-        },
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_worktree-cli-under-test"));
-    command
-        .current_dir(&root)
-        .env_clear()
-        .env("PATH", &root)
-        .args([operation, "--host-root"])
-        .arg(&root)
-        .args(["--report-consumer", caller]);
+    let mode = if denied {
+        "refuse-explicit"
+    } else {
+        "explicit"
+    };
+    let mut command = report_command(&root, operation, caller, mode);
     if route == "scope" {
         command.arg("--scope").arg(&scope);
     }
     let out = command.output().unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
     let trace = fs::read_to_string(root.join("custody-requests")).expect(&err);
-    let actions: Vec<Value> = trace
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|call| call["operation"] == "publication")
-        .map(|mut call| call["action"].take())
-        .collect();
+    let actions = publication_actions(&trace);
     let protects: Vec<_> = actions
         .iter()
         .filter(|act| act["kind"] == "protect-consumer")
@@ -5432,6 +5444,92 @@ fn explicit_report_preserves_maintenance_caller() {
 fn explicit_report_protects_scope_parent_only() {
     explicit_report_case("scope", false);
     explicit_report_case("scope", true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_retention_frames_survive_report_handoff() {
+    use serde_json::{Value, json};
+    let shape_error = "maintenance retention response is not an object";
+    let summary = json!({"bytes":17, "samples":[{"id":9}]});
+    for (terminal, failure) in [
+        (json!({"Ok":null}), Some(shape_error)),
+        (json!({"Ok":[]}), Some(shape_error)),
+        (json!({"Err":"owner failed λ"}), Some("owner failed λ")),
+        (json!({"Ok":summary}), None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("primary");
+        scoped_producer(&root, "");
+        let out = report_command(&root, "maintain", "caller", &format!("observe:{terminal}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if failure.is_some() { 2 } else { 0 }),
+            "{terminal} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{terminal} {e} {}", String::from_utf8_lossy(&out.stderr)));
+        let actions =
+            publication_actions(&fs::read_to_string(root.join("custody-requests")).unwrap());
+        let diagnostics: Vec<_> = actions
+            .iter()
+            .filter(|a| a["kind"] == "retain-diagnostic")
+            .collect();
+        assert_eq!(diagnostics.len(), usize::from(failure.is_some()));
+        if let Some(request) = diagnostics.first() {
+            assert_eq!(request["path"], report["report_path"]);
+        }
+        let saved = fs::read(root.join(report["report_path"].as_str().unwrap())).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), report);
+        assert_eq!(report["owned_work_joined"], true);
+        assert_eq!(report["git_compaction"]["status"], "git-exited-zero");
+        let inventory = &report["complete_inventory"];
+        assert_eq!(inventory["publication_complete"], true);
+        let bytes = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            inventory["receipt"]["sha256"],
+            hex::encode(Sha256::digest(&bytes))
+        );
+        let rows: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let observed: Vec<_> = rows
+            .iter()
+            .filter(|r| r["kind"] == "retention" && r["source_root"] == json!(root))
+            .map(|r| &r["observation"])
+            .collect();
+        let first = json!({"kind":"round","address":"earlier"});
+        if let Some(error) = failure {
+            assert_eq!(report["status"], "failed");
+            assert_eq!(
+                report["output_retention"],
+                json!({"status":"failed","error":error})
+            );
+            assert_eq!(report["cleanup_failures"][0], error);
+            assert_eq!(inventory["status"], "incomplete");
+            assert_eq!(inventory["member_enumeration_complete"], false);
+            assert_eq!(inventory["measurements_complete"], false);
+            assert_eq!(observed, [&first]);
+            assert!(rows.iter().any(|r| r["kind"] == "enumeration-error"
+                && r["scope"] == "retention"
+                && r["error"] == error));
+        } else {
+            assert_eq!(report["status"], "maintained");
+            assert_eq!(report["output_retention"], summary);
+            assert_eq!(
+                observed,
+                [
+                    &first,
+                    &json!({"kind":"source-result","original":{"bytes":17}})
+                ]
+            );
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
