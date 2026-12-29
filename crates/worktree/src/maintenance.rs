@@ -1704,7 +1704,7 @@ impl Cleanup {
             start::cleanliness,
         )
     }
-    // verus-boundary b57c20f07646638ce5cfad4b3ec864415704f80f604a2d9221b6e629c827bd5c Drive cleanup_reference, cleanup_preflight and cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
+    // verus-boundary b57c20f07646638ce5cfad4b3ec864415704f80f604a2d9221b6e629c827bd5c Drive cleanup_reference, cleanup_branch_removal, cleanup_preflight and cleanup_steps from the actual lease, Git and filesystem operations, then use delete_matching_ref for a requested branch removal.
     pub(crate) fn execute_with_source(
         mut self,
         r: &mut Runner,
@@ -1742,16 +1742,27 @@ impl Cleanup {
             &branch_ref,
         )?;
         let workflow = registrations.workflow();
+        let integration = workflow["integration_prefix"]
+            .as_str()
+            .is_some_and(|prefix| self.branch.starts_with(prefix));
         if !crate::verified_lifecycle::accepts_cleanup_branch(
             enrollment_kind,
-            ["feature_prefix", "integration_prefix"].iter().any(|k| {
-                workflow[k]
+            integration
+                || workflow["feature_prefix"]
                     .as_str()
-                    .is_some_and(|prefix| self.branch.starts_with(prefix))
-            }),
+                    .is_some_and(|prefix| self.branch.starts_with(prefix)),
         ) {
             return Err("cleanup branch does not match a registered work prefix".into());
         }
+        let remove = crate::verified_lifecycle::cleanup_branch_removal(
+            enrollment_kind,
+            self.remove_branch,
+            integration || workflow["target_branch"] == self.branch,
+        )?;
+        if self.remove_branch && !remove {
+            report["branch_removal"] = value!("retained-long-lived");
+        }
+        self.remove_branch = remove;
         // Parent resolution supports an explicitly allowed absent final component without following it.
         let parent = fs::canonicalize(self.path.parent().ok_or("cleanup path has no parent")?)
             .map_err(|e| e.to_string())?;

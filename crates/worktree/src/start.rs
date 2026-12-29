@@ -1661,7 +1661,37 @@ pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7c89fbfe948629722cc6c1c100c63e505b097ad25def5d63cd313efeffdba9eb Feed checkout blobs, Git parents and advertised HEAD to committed_config, initial_source and source_ref. Gate fetch and add on after_intent, then check identity and cleanliness before finish_creation.
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind the workflow's registered prefixes and actual UTF-8 suffixes to creation_target.
+pub(crate) fn selected_target<'a>(
+    workflow: &'a Value,
+    requested: Option<&'a str>,
+    kind: &str,
+    has_origin: bool,
+    initial: bool,
+) -> Result<&'a str, &'static str> {
+    let default = workflow["target_branch"]
+        .as_str()
+        .ok_or("missing registered target branch")?;
+    let name = requested.unwrap_or_default();
+    let feature = workflow["feature_prefix"]
+        .as_str()
+        .is_none_or(|p| name.starts_with(p));
+    let integration = workflow["integration_prefix"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty() && name.len() > p.len() && name.starts_with(p));
+    crate::verified_lifecycle::creation_target(
+        default,
+        requested,
+        kind,
+        has_origin,
+        initial,
+        feature,
+        integration,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 7c89fbfe948629722cc6c1c100c63e505b097ad25def5d63cd313efeffdba9eb Feed checkout blobs, Git parents and advertised HEAD to committed_config, initial_source, selected_target and source_ref. Gate fetch and add on after_intent, then check identity and cleanliness before finish_creation.
 pub(crate) fn execute(
     r: &mut Runner,
     o: &Start,
@@ -1685,10 +1715,7 @@ pub(crate) fn execute(
     let source_config_path = r.config.host_config.clone();
     let (source_registrations, source_digest) =
         registrations(r, source, &source_head, &source_config_path)?;
-    let target_branch = source_registrations.workflow()["target_branch"]
-        .as_str()
-        .ok_or("missing registered target branch")?
-        .to_string();
+    let source_workflow = source_registrations.workflow();
     let remote = r.config.remote.clone();
     // Inspect the commit object itself. A shallow clone can hide a real parent from rev-list.
     let initial = initial_source(r.config.initial_remote_default, || {
@@ -1697,6 +1724,15 @@ pub(crate) fn execute(
                 .is_empty(),
         )
     })?;
+    let has_origin = matches!(&r.config.check_inputs,
+        Some(crate::check_inputs::Policy::Full(p)) if p.roles.contains_key(&o.kind));
+    let target_branch = selected_target(
+        source_workflow,
+        o.base.as_deref(),
+        &o.kind,
+        has_origin,
+        initial,
+    )?;
     let target_ref = if initial {
         let (reference, advertised) = crate::default_branch::advertised_head(r, source, &remote)?
             .ok_or("initial worktree requires a symbolic remote HEAD")?;
@@ -1778,7 +1814,10 @@ pub(crate) fn execute(
     let config_path = r.config.host_config.clone();
     let (registrations, registry_digest) = registrations(r, source, &base, &config_path)?;
     let workflow = registrations.workflow();
-    if workflow["target_branch"] != target_branch {
+    if workflow["target_branch"] != source_workflow["target_branch"]
+        || selected_target(workflow, o.base.as_deref(), &o.kind, has_origin, initial)?
+            != target_branch
+    {
         return Err("fetched target changed target branch; adopt its configuration".into());
     }
     registered_policy(&registrations, &o.config_path, &r.config.report_directory)?;
@@ -1787,6 +1826,19 @@ pub(crate) fn execute(
         .as_str()
         .ok_or("missing registered branch prefix")?;
     let branch = format!("{prefix}{}", o.name);
+    let other = if o.kind == "feature" {
+        "integration_prefix"
+    } else {
+        "feature_prefix"
+    };
+    if prefix.is_empty()
+        || workflow["target_branch"] == branch
+        || workflow[other]
+            .as_str()
+            .is_some_and(|p| branch.starts_with(p))
+    {
+        return Err("created branch must have one distinct registered role".into());
+    }
     let branch_ref = format!("refs/heads/{branch}");
     r.git(source, &["check-ref-format", &branch_ref])?;
     let old = r.command(source, &["show-ref", "--verify", "--quiet", &branch_ref])?;

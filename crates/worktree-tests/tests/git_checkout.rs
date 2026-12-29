@@ -721,6 +721,7 @@ fn resumed_origin_checks_the_first_producers_outer_birth_fields() {
         ("base", json!("b".repeat(40))),
         ("base_tree", json!("d".repeat(40))),
         ("branch_ref", json!("integration/other")),
+        ("target_ref", json!("refs/heads/integration/other")),
         ("branch_started_at", json!("2026-01-02T00:00:00Z")),
         ("creation_kind", json!("feature")),
     ] {
@@ -741,6 +742,7 @@ fn resumed_origin_checks_the_first_producers_outer_birth_fields() {
         let current = json!({"operation":"resume-start","status":"created",
             "destination":root,"source_root":source,"report_path":format!("{state}/retry"),
             "creation_kind":"integration","branch_ref":branch,"branch_started_at":started,
+            "target_ref":"refs/heads/dev",
             "base":COMMIT,"base_tree":"c".repeat(40),
             "context":{"fork_point":COMMIT,"base":COMMIT,"candidate":COMMIT,
                        "dev_tip":COMMIT,"branch_ref":branch,"branch_started_at":started},
@@ -828,6 +830,45 @@ fn check_inputs_cli_binds_the_initial_report_and_rejects_a_changed_input_before_
 #[test]
 fn cached_check_inputs_leaves_an_unscoped_request_without_a_manifest() {
     check_inputs_cli_cases(&["cached-all"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_inputs_binds_a_feature_to_its_registered_integration_target() {
+    check_inputs_cli_cases(&[
+        "cached-team",
+        "cached-team-light",
+        "cached-team-invalid",
+        "cached-team-role",
+        "cached-team-branch",
+        "cached-team-missing",
+        "cached-team-fetch",
+    ]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_a_feature_with_an_origin_can_choose_a_distinct_integration_branch() {
+    let chosen = "team/ui/filters";
+    for (kind, origin, initial, feature, integration) in [
+        ("feature", true, false, false, true),
+        ("feature", true, false, true, true),
+        ("feature", true, false, false, false),
+        ("integration", true, false, false, true),
+        ("feature", false, false, false, true),
+        ("feature", true, true, false, true),
+    ] {
+        let select = |base| {
+            policy::creation_target("trunk", base, kind, origin, initial, feature, integration)
+        };
+        assert_eq!(select(None), Ok("trunk"));
+        assert!(select(Some("trunk")).is_err());
+        if kind == "feature" && origin && !initial && !feature && integration {
+            assert_eq!(select(Some(chosen)), Ok(chosen));
+        } else {
+            assert!(select(Some(chosen)).is_err());
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -986,6 +1027,18 @@ fn check_inputs_retained_report_requires_a_publication_and_protection() {
 fn check_inputs_cli_cases(cases: &[&str]) {
     use serde_json::{Value, json};
     use std::process::Command;
+    let team = cases.iter().all(|s| s.starts_with("cached-team"));
+    let branch = if team { "topic/card" } else { "dev" };
+    let target = if team {
+        "refs/heads/team/ui/filters"
+    } else {
+        "refs/heads/dev"
+    };
+    let mut workflow = json!({"target_branch":"dev"});
+    if team {
+        workflow["feature_prefix"] = json!("topic/");
+        workflow["integration_prefix"] = json!("team/");
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let config = ".chrono-harness/worktree.json";
@@ -1065,7 +1118,10 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 "--symbolic-full-name",
                 "HEAD",
             ],
-            &format!("{}\n.git\n.git\n{head}\nrefs/heads/dev\n", root.display()),
+            &format!(
+                "{}\n.git\n.git\n{head}\nrefs/heads/{branch}\n",
+                root.display()
+            ),
         ),
         show(config, &settings.to_string()),
         show(profile, "{}"),
@@ -1077,7 +1133,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
         ("judges", json!({})),
         ("projects", json!({"projects":[]})),
         ("files", json!({"files":[{"path":config}]})),
-        ("workflow", json!({"target_branch":"dev"})),
+        ("workflow", workflow),
     ] {
         let bytes = doc.to_string();
         let oid = hash(format!("blob {}\0{bytes}", bytes.len()).as_bytes());
@@ -1177,6 +1233,13 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             "unit"
             | "collect"
             | "cached-all"
+            | "cached-team"
+            | "cached-team-light"
+            | "cached-team-invalid"
+            | "cached-team-role"
+            | "cached-team-branch"
+            | "cached-team-missing"
+            | "cached-team-fetch"
             | "cached-unit"
             | "cached-collect"
             | "cached-base"
@@ -1208,7 +1271,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             | "cached-stale-unit"
             | "cached-late"
             | "cached-error" => {
-                request["selection"] = if case == "cached-all" {
+                request["selection"] = if case == "cached-all" || team {
                     json!({"kind":"all"})
                 } else if case.ends_with("unit") {
                     json!({"kind":"unit","unit":"worktree"})
@@ -1233,7 +1296,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         }
                         _ => {}
                     }
-                    let profile_bytes = if case == "cached-light" {
+                    let profile_bytes = if matches!(case, "cached-light" | "cached-team-light") {
                         r#"{"schema":"chrono-ci-check/v3"}"#
                     } else {
                         "{}"
@@ -1252,8 +1315,15 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     fs::write(root.join(profile), profile_bytes).unwrap();
                     let base = "b".repeat(64);
                     let mut birth = json!({"status":"created","destination":root,"context":{"fork_point":base},
-                        "base":base,"branch_ref":"dev","processes":[],"branch_started_at":"start"});
+                        "base":base,"branch_ref":branch,"processes":[],"branch_started_at":"start"});
+                    if team {
+                        birth["target_ref"] = json!(target);
+                        birth["creation_kind"] = json!("feature");
+                    }
                     match case {
+                        "cached-team-invalid" => birth["target_ref"] = json!("refs/heads/topic/x"),
+                        "cached-team-missing" => birth["target_ref"] = Value::Null,
+                        "cached-team-branch" => birth["branch_ref"] = json!("topic/other"),
                         "cached-birth-process" => birth["processes"] = Value::Null,
                         "cached-birth-fork" => birth["base"] = json!("d".repeat(64)),
                         "cached-birth-failed" => birth["status"] = json!("failed"),
@@ -1266,6 +1336,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         "run_kind":"delivery","birth_report":".chrono-harness/state/birth",
                         "birth_sha256":hash(birth.to_string().as_bytes())});
                     match case {
+                        "cached-team-role" => origin["run_kind"] = json!("integration"),
                         "cached-birth-role" => {
                             origin["run_kind"] = json!("other");
                             origin["birth_report"] = Value::Null;
@@ -1287,7 +1358,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     }
                     fs::write(state.join("origin"), origin.to_string()).unwrap();
                     expected = json!({"schema_version":2,"base":base,"candidate":head,
-                        "dev_tip":base,"branch_ref":"dev","fork_point":base,"branch_started_at":"start",
+                        "dev_tip":base,"branch_ref":branch,"fork_point":base,"branch_started_at":"start",
                         "observed_at":"end","operation":"validate.delta","run_kind":"delivery",
                         "integration_evidence":null});
                     if case == "cached-pair-match" {
@@ -1316,7 +1387,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     let fetched = "refs/chrono-harness/check/$REPORT";
                     let oid =
                         |rev: &str| git(&["rev-parse", "--verify", "--end-of-options", rev], &base);
-                    steps.push(git(&["check-ref-format", "refs/heads/dev"], ""));
+                    steps.push(git(&["check-ref-format", target], ""));
                     for mut call in [
                         git(
                             &[
@@ -1326,7 +1397,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                                 "--refmap=",
                                 "--",
                                 "origin",
-                                &format!("refs/heads/dev:{fetched}"),
+                                &format!("{target}:{fetched}"),
                             ],
                             "",
                         ),
@@ -1337,7 +1408,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                         call["check_reports"] = json!(root.join(&reports));
                         steps.push(call);
                     }
-                    steps.push(git(&["symbolic-ref", "--short", "HEAD"], "dev"));
+                    steps.push(git(&["symbolic-ref", "--short", "HEAD"], branch));
                     steps.push(oid(&format!("{base}^{{commit}}")));
                     let input = json!({"context":{"observed_at":"end","branch_started_at":"start"},
                         "workflow":{"staleness":{"max_age_hours":null}}});
@@ -1359,6 +1430,22 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     // Stop at the failing query, without allowing a later
                     // successful call to hide which identity was checked.
                     match case {
+                        "cached-team-invalid"
+                        | "cached-team-role"
+                        | "cached-team-branch"
+                        | "cached-team-missing" => {
+                            steps.truncate(resolve);
+                            Some(if case == "cached-team-invalid" {
+                                "--base requires a distinct registered integration branch and a feature origin"
+                            } else {
+                                "feature origin does not bind the current branch, role and target"
+                            })
+                        }
+                        "cached-team-light" => {
+                            steps.truncate(resolve + 6);
+                            steps.extend_from_slice(&plan[resolve..]);
+                            None
+                        }
                         "cached-birth-role"
                         | "cached-birth-missing"
                         | "cached-birth-path"
@@ -1399,10 +1486,13 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                                 }
                             }
                         }
-                        "cached-ref-error" | "cached-fetch-error" | "cached-oid-error" => {
+                        "cached-ref-error" | "cached-fetch-error" | "cached-team-fetch"
+                        | "cached-oid-error" => {
                             let (offset, reason) = match case {
                                 "cached-ref-error" => (0, "Git check-ref-format exited 19: denied"),
-                                "cached-fetch-error" => (1, "Git fetch exited 19: denied"),
+                                "cached-fetch-error" | "cached-team-fetch" => {
+                                    (1, "Git fetch exited 19: denied")
+                                }
                                 _ => (2, "Git rev-parse exited 19: denied"),
                             };
                             steps.truncate(resolve + offset + 1);
@@ -1421,7 +1511,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                                 cache_read_error.as_str()
                             })
                         }
-                        "cached-absent-unit" | "cached-all" => {
+                        "cached-absent-unit" | "cached-all" | "cached-team" => {
                             // An unscoped check never asks the age of a cached contribution.
                             steps.pop();
                             steps.extend_from_slice(&plan[resolve..]);
@@ -1690,8 +1780,11 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     assert!(failed.get(field).is_none(), "{field}");
                 }
             }
-            if matches!(case, "cached-fetch-error" | "cached-oid-error") {
-                assert_eq!(failed["target_ref"], "refs/heads/dev");
+            if matches!(
+                case,
+                "cached-fetch-error" | "cached-oid-error" | "cached-team-fetch"
+            ) {
+                assert_eq!(failed["target_ref"], target);
                 assert_eq!(failed["remote"], "origin");
                 assert_eq!(
                     failed["fetch_ref"],
@@ -1786,17 +1879,18 @@ fn check_inputs_cli_cases(cases: &[&str]) {
             if case.starts_with("cached-") {
                 assert_eq!(result["initial"], false);
                 assert_eq!(result["base"], expected["base"]);
+                assert_eq!(result["evidence"]["target_ref"], target);
                 let wanted = match case {
-                    "cached-all" => Value::Null,
+                    "cached-all" | "cached-team" | "cached-team-light" => Value::Null,
                     "cached-changed-unit" | "cached-stale-unit" | "cached-absent-unit" => {
                         json!({"kind":"unit","unit":"worktree"})
                     }
                     _ => json!({"kind":"collect","manifest":".chrono-harness/state/collection"}),
                 };
-                if case != "cached-all" {
+                if case != "cached-all" && !team {
                     assert_eq!(result["scope"]["kind"], request["selection"]["kind"]);
                 }
-                if case == "cached-birth-rebuilt" {
+                if case == "cached-birth-rebuilt" || team {
                     let birth_path = ".chrono-harness/state/birth";
                     let evidence = &report["origin"];
                     assert_eq!(evidence["birth_report"], birth_path);
@@ -1808,12 +1902,15 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                 assert_eq!(result["evidence"]["report_sha256"], hash(&raw));
                 assert_eq!(report.get("scope"), Some(&wanted), "{case}");
                 assert_eq!(result.get("scope"), Some(&wanted), "{case}");
-                if case == "cached-light" {
+                if matches!(case, "cached-light" | "cached-team-light") {
                     assert_eq!(result["context"], Value::Null);
                     assert_eq!(report["check_context"], Value::Null);
                     assert!(report.get("current_observation").is_none());
                     assert!(result["evidence"].get("current_observation").is_none());
-                    assert_eq!(result["originals"].as_array().unwrap().len(), 1);
+                    assert_eq!(
+                        result["originals"].as_array().unwrap().len(),
+                        if team { 3 } else { 1 }
+                    );
                     assert_eq!(
                         fs::read(root.join(".chrono-harness/state/context")).unwrap(),
                         previous.to_string().as_bytes()
@@ -1857,7 +1954,7 @@ fn check_inputs_cli_cases(cases: &[&str]) {
                     assert!(stamp.contains('T') && stamp.ends_with('Z'));
                     if !matches!(
                         case,
-                        "cached-changed-unit" | "cached-all" | "cached-absent-unit"
+                        "cached-changed-unit" | "cached-all" | "cached-absent-unit" | "cached-team"
                     ) {
                         assert_eq!(now.as_deref(), Some(stamp));
                     }
@@ -13121,6 +13218,16 @@ fn remote_cleanup_stops_at_each_failed_check_and_retains_attempt_status() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn remote_selection_requires_the_registered_distinct_target_and_usable_url() {
+    for kind in ["explicit", "birth", "import"] {
+        assert_eq!(policy::cleanup_branch_removal(kind, false, true), Ok(false));
+        assert_eq!(policy::cleanup_branch_removal(kind, true, false), Ok(true));
+        let result = policy::cleanup_branch_removal(kind, true, true);
+        if kind == "explicit" {
+            assert_eq!(result, Err("cleanup cannot delete a long-lived branch"));
+        } else {
+            assert_eq!(result, Ok(false));
+        }
+    }
     assert_eq!(
         policy::remote_target(None).unwrap_err(),
         "missing workflow target"
@@ -13129,7 +13236,22 @@ fn remote_selection_requires_the_registered_distinct_target_and_usable_url() {
     assert_eq!(target, "refs/heads/dev");
     for (branch, retained, feature, integration, url, allowed) in [
         ("topic", "refs/heads/dev", true, false, "repo", true),
-        ("topic", "refs/heads/dev", false, true, "repo", true),
+        (
+            "refs/heads/team/ui",
+            "refs/heads/dev",
+            false,
+            true,
+            "repo",
+            false,
+        ),
+        (
+            "refs/heads/team/ui",
+            "refs/heads/dev",
+            true,
+            true,
+            "repo",
+            false,
+        ),
         ("topic", "refs/heads/dev", false, false, "repo", false),
         (
             "refs/heads/dev",

@@ -9,6 +9,11 @@ use vstd::prelude::*;
 
 verus! {
 
+fn complete_identity(branch: bool, role: bool, target: bool, feature: bool, integration: bool)
+    -> (complete: bool)
+    ensures complete == (branch && role && target && feature && integration),
+{ branch && role && target && feature && integration }
+
 fn workflow_verdict<F>(exit: i32, stdout: &[u8], message: &str, stale_prefix: bool, invalid: F)
     -> (out: Result<bool,String>)
     where F: FnOnce() -> String,
@@ -66,7 +71,7 @@ pub(crate) fn age_result<F>(reply: ObservationAgeReply, message: &str, invalid: 
 
 /// Query the configured workflow command and distinguish stale observations from failed checks.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 405bad91f36187f337d4c82a239093531057fb5271ee37bcad44188c8061fd56 Serialize the observed workflow and context, invoke the configured command and supply decoded stderr, has_prefix, exit and stdout to workflow_verdict.
+// verus-boundary 405bad91f36187f337d4c82a239093531057fb5271ee37bcad44188c8061fd56 Bind workflow and context through complete_identity, read the current clock, invoke the configured command and supply decoded stderr, has_prefix, exit and stdout to workflow_verdict.
 pub fn check(
     context: &Value,
     workflow: &Value,
@@ -76,13 +81,28 @@ pub fn check(
     environment: &BTreeMap<String, String>,
     run: impl FnOnce(&CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String>,
 ) -> Result<bool, String> {
-    let input = json!({
+    let mut input = json!({
         "context": {
             "observed_at": &context["observed_at"],
             "branch_started_at": &context["branch_started_at"],
         },
         "workflow": {"staleness": {"max_age_hours": &workflow["staleness"]["max_age_hours"]}},
     });
+    if complete_identity(
+        context["branch_ref"].is_string(),
+        context["run_kind"].is_string(),
+        workflow["target_branch"].is_string(),
+        workflow["feature_prefix"].is_string(),
+        workflow["integration_prefix"].is_string(),
+    ) {
+        input["context"]["branch_ref"] = context["branch_ref"].clone();
+        input["context"]["run_kind"] = context["run_kind"].clone();
+        input["workflow"]["target_branch"] = workflow["target_branch"].clone();
+        input["workflow"]["feature_prefix"] = workflow["feature_prefix"].clone();
+        input["workflow"]["integration_prefix"] = workflow["integration_prefix"].clone();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+        input["current_observation"] = json!({"unix_timestamp_nanos":now.to_string()});
+    }
     let command = CommandSpec {
         program: program.into(),
         args: vec!["check-observation-age".into()],

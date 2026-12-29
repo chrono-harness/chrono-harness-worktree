@@ -241,21 +241,21 @@ fn input_roles(roles: &[(&str,&str)]) -> (valid: bool)
     i != 0
 }
 
-pub(crate) fn resumption_fields() -> (keys:[&'static str;7])
+pub(crate) fn resumption_fields() -> (keys:[&'static str;8])
     ensures keys@ == seq!["base","base_tree","branch_ref","branch_started_at",
-        "context","creation_kind","destination"],
+        "context","creation_kind","destination","target_ref"],
 {
-    ["base","base_tree","branch_ref","branch_started_at","context","creation_kind","destination"]
+    ["base","base_tree","branch_ref","branch_started_at","context","creation_kind","destination","target_ref"]
 }
 
 pub(crate) fn same_resumption<F:Fn(usize)->bool>(
     operation:Option<&str>, status:Option<&str>, receipt:bool, source:bool, matches:F,
 ) -> (same:bool)
-    requires forall|i:usize| i < 7 ==> matches.requires((i,)),
+    requires forall|i:usize| i < 8 ==> matches.requires((i,)),
     ensures if facts::names(operation,"resume-start"@) && facts::names(status,"created"@)
         && receipt && source {
-        if same { forall|i:usize| i < 7 ==> matches.ensures((i,),true) }
-        else { exists|i:usize| i < 7 && matches.ensures((i,),false)
+        if same { forall|i:usize| i < 8 ==> matches.ensures((i,),true) }
+        else { exists|i:usize| i < 8 && matches.ensures((i,),false)
             && forall|j:usize| j < i ==> matches.ensures((j,),true) }
     } else { !same },
 {
@@ -1270,7 +1270,7 @@ pub fn prepared_originals(root: &Path, report: &Value) -> Result<Vec<prepared::O
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 72dda276a2cd7601f21965481f2b4b082b38f74e8512946ce9ad6f126ac595af Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), project_context (path validation, read, projection write and origin receipt, JCS and SHA-256), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Read origin and birth only with its full binding and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report. Serialize the returned context and use its semantic digest for the observation carried from report to response.
+// verus-boundary 72dda276a2cd7601f21965481f2b4b082b38f74e8512946ce9ad6f126ac595af Supply captured HEAD, policy bytes and profile paths, hashes and Git reads to committed_inputs. Bind parent, Git and workflow observations to physical_root, local_fetch (Git check, fetch and revision commands plus native report fields), release_fetch, full_check_origin, read_birth (path validation, original bytes, SHA-256 and JSON decoding), full_check_birth, birth_context, context_pair (registered collector, origin path, file identity and JSON insertion), bind_pair (retained context, pair, inventory RPC and lease drop), project_context (path validation, read, projection write and origin receipt, JCS and SHA-256), cached_context (scope, checked path, native read and NotFound status, JSON decode), check_freshness (schema fields, workflow replies and JSON equality after replacing observed_at), verify_input_identity and finish_preparation. Supply the profile schema, selection and policy to profile_scope. Bind feature_origin and selected_target to branch, role and target observations before the single local_fetch. Read origin and birth once under the full policy and serialize its scope. Pass the first original, reread digest and optional inventory call to bind_report. Serialize the returned context and use its semantic digest for the observation carried from report to response.
 fn produce(
     req: &InputRequest,
     path: &str,
@@ -1348,6 +1348,14 @@ fn produce(
             report["parents"] = json!(parents);
             report["initial"] = json!(initial);
             report["profile"] = json!(selected_profile);
+            let workflow = registrations.workflow();
+            let branch = observed
+                .branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or_default();
+            let feature = workflow["feature_prefix"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty() && branch.starts_with(p));
             let finish = |r: &mut start::Runner| {
                 finish_preparation(
                     facts::identity_text(Some(&r.oid(root, "HEAD")?), &candidate),
@@ -1376,9 +1384,73 @@ fn produce(
                 report["scope"] = Value::Null;
                 return Ok(());
             }
+            let read_origin = |p: &FullPolicy| -> Result<_, String> {
+                let origin_bytes =
+                    fs::read(no_symlink_parents(root, &p.origin_path)?).map_err(|e| {
+                        format!("missing full check origin receipt {}: {e}", p.origin_path)
+                    })?;
+                let origin: Value = decode(&origin_bytes)?;
+                let birth_path = full_check_origin(
+                    origin["schema"].as_str(),
+                    origin["destination"] == json!(root),
+                    origin["run_kind"].as_str(),
+                    origin["birth_report"].as_str(),
+                )?;
+                let (birth, birth_sha256) = read_birth(
+                    birth_path,
+                    artifact_path(birth_path),
+                    origin["birth_sha256"].as_str(),
+                    |path| {
+                        let bytes =
+                            fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
+                        let digest = sha256(&bytes);
+                        Ok((bytes, digest))
+                    },
+                    |bytes| decode::<Value>(&bytes),
+                )?;
+                full_check_birth(
+                    birth["status"].as_str(),
+                    birth["destination"] == json!(root),
+                    birth["context"]["fork_point"] == birth["base"],
+                    birth["processes"].is_array(),
+                )?;
+                let evidence = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),
+                    "birth_report":birth_path,"birth_sha256":birth_sha256});
+                Ok((origin, birth, evidence))
+            };
+            let association = match r.config.check_inputs.as_ref() {
+                Some(Policy::Full(p)) if feature => Some(read_origin(p)?),
+                _ => None,
+            };
+            let target = if let Some((origin, birth, _)) = &association {
+                let role = match r.config.check_inputs.as_ref() {
+                    Some(Policy::Full(p)) => p.roles.get("feature").map(String::as_str),
+                    _ => None,
+                };
+                let name = crate::verified_lifecycle::feature_origin(
+                    branch,
+                    birth["branch_ref"].as_str(),
+                    birth["creation_kind"].as_str(),
+                    origin["run_kind"].as_str(),
+                    role,
+                    birth["target_ref"]
+                        .as_str()
+                        .and_then(|r| r.strip_prefix("refs/heads/")),
+                    workflow["integration_prefix"]
+                        .as_str()
+                        .is_some_and(|p| branch.starts_with(p))
+                        || workflow["target_branch"] == branch,
+                )?;
+                let alternate = (workflow["target_branch"] != name).then_some(name);
+                Some(start::selected_target(
+                    workflow, alternate, "feature", true, false,
+                )?)
+            } else {
+                workflow["target_branch"].as_str()
+            };
             let (r, fetched, base) = local_fetch(
                 r,
-                registrations.workflow()["target_branch"].as_str(),
+                target,
                 token,
                 |r, reference| {
                     r.git(root, &["check-ref-format", reference])?;
@@ -1431,35 +1503,10 @@ fn produce(
             )?;
             let context = if let Some(p) = full {
                 let p = p.clone();
-                let origin_bytes =
-                    fs::read(no_symlink_parents(root, &p.origin_path)?).map_err(|e| {
-                        format!("missing full check origin receipt {}: {e}", p.origin_path)
-                    })?;
-                let origin: Value = decode(&origin_bytes)?;
-                let birth_path = full_check_origin(
-                    origin["schema"].as_str(),
-                    origin["destination"] == json!(root),
-                    origin["run_kind"].as_str(),
-                    origin["birth_report"].as_str(),
-                )?;
-                let (birth, birth_sha256) = read_birth(
-                    birth_path,
-                    artifact_path(birth_path),
-                    origin["birth_sha256"].as_str(),
-                    |path| {
-                        let bytes =
-                            fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-                        let digest = sha256(&bytes);
-                        Ok((bytes, digest))
-                    },
-                    |bytes| decode::<Value>(&bytes),
-                )?;
-                full_check_birth(
-                    birth["status"].as_str(),
-                    birth["destination"] == json!(root),
-                    birth["context"]["fork_point"] == birth["base"],
-                    birth["processes"].is_array(),
-                )?;
+                let (origin, birth, evidence) = match association {
+                    Some(loaded) => loaded,
+                    None => read_origin(&p)?,
+                };
                 let (branch, fork, started) = birth_context(
                     birth["branch_ref"].as_str(),
                     r.text(root, &["symbolic-ref", "--short", "HEAD"])
@@ -1555,7 +1602,7 @@ fn produce(
                     |path| fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string()),
                     |path, raw| {
                         publish(root, path, raw, true)?;
-                        report["origin"] = json!({"path":p.origin_path,"sha256":sha256(&origin_bytes),"birth_report":birth_path,"birth_sha256":birth_sha256});
+                        report["origin"] = evidence;
                         Ok(())
                     },
                     wire::digest,
@@ -1564,6 +1611,13 @@ fn produce(
                 report["current_observation"] = json!({"context_digest":context.semantic_digest,"unix_timestamp_nanos":observed.unix_timestamp_nanos().to_string()});
                 Some(context)
             } else {
+                if let Some((_, _, evidence)) = association {
+                    let latest = r.text(root, &["symbolic-ref", "--short", "HEAD"])?;
+                    if !facts::identity_text(Some(latest.trim()), branch) {
+                        return Err("feature branch changed during local preparation".into());
+                    }
+                    report["origin"] = evidence;
+                }
                 None
             };
             finish(r)?;

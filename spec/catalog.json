@@ -42,7 +42,7 @@
       "behavior": "With initial_remote_default enabled in worktree.json, start reads HEAD and the full commit from the registered remote for a parentless source, fetches that branch, rechecks HEAD and creates a worktree at the same commit.",
       "acceptance": [
         "The local source, remote declaration and actual fetch must identify the same parentless commit. A remote rename, advanced commit or missing symbolic HEAD fails.",
-        "If disabled or the local source has parents, use the workflow's registered fixed target branch. Both endpoints must still register identical worktree configuration and workflow targets."
+        "If disabled or the local source has parents, default to the workflow target and allow an explicit feature base under worktree/checkout-reuse. Both endpoints must still register identical worktree configuration and workflow targets."
       ],
       "requires": [],
       "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/253"]
@@ -110,12 +110,16 @@
     {
       "id": "worktree/checkout-reuse",
       "title": "Reuse compatible worktrees and hand off collaboration scope",
-      "behavior": "Select by actual repository, branch or pinned commit, inputs and tool bindings, preservation of existing work and read/write scope. Reuse compatible checkouts in an authorized isolated area. When isolation is needed, create a feature or integration branch from the latest dev at that time.",
+      "behavior": "Select by actual repository, branch or pinned commit, inputs and tool bindings, preservation of existing work and read/write scope. Reuse compatible checkouts in an authorized isolated area. For isolation, create a feature or integration branch from the latest registered target by default. A feature with a registered full origin can explicitly select a long-lived integration base.",
       "acceptance": [
+        "For start and reconstruct, allow --base only for a feature targeting a distinct, unambiguous integration branch registered at both endpoints. Reject an invalid Git name, an empty suffix and first-repository bootstrap.",
+        "Resume preserves target_ref. Local feature checks with a full origin policy verify the original branch, role and target and fetch that target once. A conflicting or unavailable binding fails. Forward complete branch identity and current time alongside the original observation to the workflow age judge.",
+        "Local and remote cleanup preserve default and integration branch references. Checkout expiration still requires the existing lease and preservation checks.",
         "Read fixed commits directly from Git objects. Protect operations that write, including builds, for their actual use.",
         "Participants declare semantic read and write scope. Hand off known source, task, check, landing and cleanup results separately."
       ],
       "details": "Exclude conflicts only during index writes, ref updates and whole-tree switches. Each participant and descendant still using a resource maintains its own protection.",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-worktree/issues/656"],
       "requires": []
     },
     {

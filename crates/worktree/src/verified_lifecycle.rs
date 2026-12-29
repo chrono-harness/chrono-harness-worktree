@@ -3349,15 +3349,15 @@ pub fn remote_admission(branch: &str, retained: &str, target: &str,
     feature: bool, integration: bool, endpoint: &str, option: bool, controls: bool)
     -> (out: Result<(),String>)
     ensures
-        if retained@ != target@ || branch@ == target@ || !(feature || integration) {
+        if retained@ != target@ || branch@ == target@ || !feature || integration {
             out.is_err() && (out->Err_0)@ ==
-                "remote cleanup requires a registered work branch and the distinct configured target"@
+                "remote cleanup requires a feature branch and the distinct configured target"@
         } else if endpoint@ == ""@ || option || controls {
             out.is_err() && (out->Err_0)@ == "invalid expected remote push URL"@
         } else { out == Ok(()) },
 {
-    if retained != target || branch == target || (!feature && !integration) {
-        return Err("remote cleanup requires a registered work branch and the distinct configured target".to_string());
+    if retained != target || branch == target || !feature || integration {
+        return Err("remote cleanup requires a feature branch and the distinct configured target".to_string());
     }
     if endpoint == "" || option || controls {
         return Err("invalid expected remote push URL".to_string());
@@ -3549,6 +3549,39 @@ pub fn deletion_args(branch: &str, head: &str) -> (args: (String,String))
     let mut deletion = ":".to_string();
     deletion.push_str(branch);
     (lease,deletion)
+}
+
+pub fn creation_target<'a>(default: &'a str, requested: Option<&'a str>, kind: &str,
+    has_origin: bool, initial: bool, feature: bool, integration: bool)
+    -> (out: Result<&'a str,&'static str>)
+    ensures match requested {
+        None => out == Ok::<&str,&str>(default),
+        Some(name) => if kind@ == "feature"@ && has_origin && !initial && name@ != default@
+            && !feature && integration { out == Ok::<&str,&str>(name) }
+            else { out matches Err(e) && e@ == "--base requires a distinct registered integration branch and a feature origin"@ },
+    },
+{
+    let Some(name) = requested else { return Ok(default); };
+    if kind != "feature" || !has_origin || initial || name == default || feature || !integration {
+        return Err("--base requires a distinct registered integration branch and a feature origin");
+    }
+    Ok(name)
+}
+
+pub fn feature_origin<'a>(current: &str, branch: Option<&str>, kind: Option<&str>,
+    role: Option<&str>, configured: Option<&str>, target: Option<&'a str>, ambiguous: bool)
+    -> (out: Result<&'a str,&'static str>)
+    ensures if facts::names(branch,current@) && facts::names(kind,"feature"@) && !ambiguous
+        && (configured matches Some(r) && facts::names(role,r@)) && target.is_some() {
+        out == Ok::<&str,&str>(target.unwrap())
+    } else { out matches Err(e) && e@ == "feature origin does not bind the current branch, role and target"@ },
+{
+    if !ambiguous && facts::identity_text(branch,current) && facts::identity_text(kind,"feature") {
+        if let (Some(expected),Some(name)) = (configured,target) {
+            if facts::identity_text(role,expected) { return Ok(name); }
+        }
+    }
+    Err("feature origin does not bind the current branch, role and target")
 }
 
 pub fn remote_target(target: Option<&str>) -> (out: Result<String,String>)
@@ -6125,6 +6158,18 @@ pub fn accepts_cleanup_branch(kind: &str, registered: bool) -> (accepted: bool)
     ensures accepted <==> (kind@ == "import"@ || registered),
 {
     kind == "import" || registered
+}
+
+pub fn cleanup_branch_removal(kind: &str, requested: bool, protected: bool)
+    -> (out: Result<bool, &'static str>)
+    ensures if requested && protected && kind@ == "explicit"@ {
+        out matches Err(reason) && reason@ == "cleanup cannot delete a long-lived branch"@
+    } else { out == Ok::<bool,&str>(requested && !protected) },
+{
+    if requested && protected && kind == "explicit" {
+        return Err("cleanup cannot delete a long-lived branch");
+    }
+    Ok(requested && !protected)
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]

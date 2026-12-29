@@ -14,6 +14,16 @@
 
 ## 选择检出
 
+`start` 和 `reconstruct` 默认抓取工作流登记的目标分支。宿主已登记完整检查的创建回执和功能角色时，可以指定功能要交付到的长期集成分支短名。
+
+```sh
+chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kind feature --name card --path ../card --base integration/team/one
+```
+
+源提交和抓取提交的工作流都要认可该集成分支。创建回执用 `target_ref` 记录目标，恢复时沿用原值。已登记功能分支的完整检查和轻量检查都会核对原件，再抓取同一目标。缺少回执、角色冲突或目标不可用都会停止检查。分支身份齐全时，工作流判官会收到原观察时间和本次核对时间。
+
+使用新选项前先升级工作流判官和 Worktree。旧版 Worktree 总按默认目标检查，回退时须保留原功能检出和回执，直到用支持所选目标的版本验收。清理仍按租约和保全规则回收符合条件的检出，并保留默认分支和集成分支引用。
+
 分派工作前可以调用 `chrono-worktree require-common-dir --anchor CHECKOUT --path TARGET`，以持有调用入口的检出为锚点。已知物理公共目录时使用 `--common-dir DIR`。检查只读 Git 和文件系统，适用于尚未登记的工作树。退出码 0 表示同一克隆，1 表示不同克隆，两者均在标准输出的 JSON 中给出 `common_dir` 和 `expected_common_dir`。参数或路径无法核实时退出 2，标准错误 JSON 给出 `reason` 和 `detail`。[公共目录协议](spec/catalog.zh-CN.json)
 
 
