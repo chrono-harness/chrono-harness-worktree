@@ -12176,7 +12176,9 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
             "inspect","observed", |runner, _, _| {
                 if reply.is_none() {
                     assert_eq!(policy::registrations(runner,&root,&historical,entry).err().unwrap(),
-                        format!("{entry}: expected direct host schema_version 5 (3/4 only as historical data), got 4"));
+                        format!("{entry}: expected direct host schema_version 5 (3/4 only as historical data), got 4. \
+                            Use the chrono-worktree version pinned by this checkout or migrate to schema 5 following \
+                            https://github.com/chrono-harness/chrono-harness-worktree/blob/v0.3.6/README.md#migrate-git-configuration-for-020"));
                     assert_eq!(policy::registrations(runner,&root,&missing,entry).err().unwrap(),
                         "Git show exited 128: missing policy");
                 }

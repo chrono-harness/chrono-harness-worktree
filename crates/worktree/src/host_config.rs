@@ -186,13 +186,16 @@ pub(crate) fn policy_target<T,F>(entry: &str, target: Option<String>, read: F)
 
 pub(crate) fn direct_policy<F>(selector: bool, version: Option<u64>, historical: bool, diagnostic: F)
     -> (out: Result<(),String>)
-    where F: FnOnce() -> String,
-    requires diagnostic.requires(()),
+    where F: FnOnce(bool) -> String,
+    requires forall|legacy: bool| diagnostic.requires((legacy,)),
     ensures out.is_ok() == (!selector && (version == Some(5) ||
             (historical && (version == Some(3) || version == Some(4))))),
-        out.is_err() ==> diagnostic.ensures((),out->Err_0),
+        out.is_err() ==> diagnostic.ensures((!selector && !historical &&
+            (version == Some(3) || version == Some(4)),),out->Err_0),
 {
-    if direct_target(selector,version,historical) { Ok(()) } else { Err(diagnostic()) }
+    if direct_target(selector,version,historical) { return Ok(()); }
+    // Only a rejected document that is valid as historical data has a migration path.
+    Err(diagnostic(direct_target(selector,version,true)))
 }
 
 }
@@ -274,7 +277,7 @@ fn select(entry: &str, policy: &Value) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 570512facf33475746138f53c091f97e7cfa51b0becd9c34767cabbf897fd9d6 Bind policy_target and with_pending to the fixed document read and insertion, then supply the selected schema to direct_policy.
+// verus-boundary 687dbd8ebd75c06b86237b4eedba9333ca002e1760bc9e91b5316f1c0b0db160 Bind fixed document reads to policy_target and with_pending. Format the selected path, version and migration advice decided by direct_policy.
 pub fn read_policy(
     entry: &str,
     historical: bool,
@@ -295,9 +298,15 @@ pub fn read_policy(
         policy.get("schema").is_some(),
         policy["schema_version"].as_u64(),
         historical,
-        || {
+        |legacy| {
+            let hint = if legacy {
+                ". Use the chrono-worktree version pinned by this checkout or migrate to schema 5 following \
+                 https://github.com/chrono-harness/chrono-harness-worktree/blob/v0.3.6/README.md#migrate-git-configuration-for-020"
+            } else {
+                ""
+            };
             format!(
-                "{selected}: expected direct host schema_version 5 (3/4 only as historical data), got {}",
+                "{selected}: expected direct host schema_version 5 (3/4 only as historical data), got {}{hint}",
                 policy["schema_version"]
             )
         },

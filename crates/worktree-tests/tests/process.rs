@@ -101,6 +101,13 @@ fn git_selection_reads_platform_data_only() {
                 Ok(json!({"schema_version":schema}).to_string().into_bytes())
             });
             assert_eq!(result.is_ok(), expected, "{schema} {historical}");
+            if let Err(error) = result {
+                assert_eq!(
+                    error.contains("#migrate-git-configuration-for-020"),
+                    matches!(schema, 3 | 4),
+                    "{error}"
+                );
+            }
         }
     }
     selector["platforms"]["other"] = json!("../escape");
@@ -111,6 +118,93 @@ fn git_selection_reads_platform_data_only() {
         ))
         .unwrap_err()
         .contains("duplicate")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn start_reports_the_selected_legacy_policy_before_creating_a_worktree() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let destination = root.join("topic");
+    let config = ".chrono-harness/worktree.json";
+    let entry = ".chrono-harness/config.json";
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let selected = format!(".chrono-harness/config-{platform}.json");
+    let selector = json!({"schema":"chrono-git-configs/v1","platforms":{(platform):selected}});
+    let settings = json!({"schema":"chrono-worktree-config/v3","host_config":entry,
+        "git":{"program":env!("CARGO_BIN_EXE_mock-publication-git")},"remote":"origin",
+        "environment":{"inherit":[],"values":{"HOME":root}},"timeout_seconds":30,
+        "output_limit_bytes":1048576,"report_directory":".chrono-harness/state/worktrees/"});
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::write(root.join(config), settings.to_string()).unwrap();
+    let head = "a".repeat(40);
+    let step = |argv: &[&str], stdout: &str| json!({"call":{"cwd":root,"argv":argv,"stdin":""},"stdout":stdout,"stderr":"","exit":0});
+    let show = |path: &str, data: Value| {
+        step(
+            &["--no-replace-objects", "show", &format!("{head}:{path}")],
+            &data.to_string(),
+        )
+    };
+    let plan = [
+        step(&["--version"], "git version 2.49.0\n"),
+        step(
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &format!("{}\n.git\n.git\n{head}\nHEAD\n", root.display()),
+        ),
+        show(config, settings),
+        show(entry, selector),
+        show(&selected, json!({"schema_version":4})),
+    ];
+    fs::write(root.join("git-plan"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(root.join("git-trace"), []).unwrap();
+    let args = [
+        "start",
+        "--host-root",
+        root.to_str().unwrap(),
+        "--config",
+        config,
+        "--kind",
+        "feature",
+        "--name",
+        "topic",
+        "--path",
+        destination.to_str().unwrap(),
+    ];
+    let result = chrono_worktree::run(&args.map(str::to_owned));
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let report: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["status"], "failed");
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(&format!(
+            "{selected}: expected direct host schema_version 5"
+        )),
+        "{error}"
+    );
+    assert!(error.contains("got 4"), "{error}");
+    assert!(
+        error.contains("#migrate-git-configuration-for-020"),
+        "{error}"
+    );
+    assert!(!destination.try_exists().unwrap());
+    assert_eq!(
+        fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        plan.len()
     );
 }
 
