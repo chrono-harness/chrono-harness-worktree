@@ -27,8 +27,10 @@ fn report_custody() -> ExitCode {
         ["retained-artifacts-v1"]
     );
     let mode = fs::read_to_string("custody-case").unwrap();
-    let terminal = mode.strip_prefix("observe:");
-    let explicit = terminal.is_some() || matches!(mode.as_str(), "explicit" | "refuse-explicit");
+    let observation = mode
+        .strip_prefix("observe:")
+        .map(|raw| serde_json::from_str::<Value>(raw).unwrap());
+    let explicit = observation.is_some() || matches!(mode.as_str(), "explicit" | "refuse-explicit");
     let mut requests = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -47,19 +49,17 @@ fn report_custody() -> ExitCode {
             }
             "inventory" if request["fact"]["action"] == "references" => json!({"Ok":null}),
             "observe-maintenance" if explicit => {
-                assert_eq!(request, json!({"operation":"observe-maintenance"}));
-                if let Some(reply) = terminal {
-                    println!(
-                        "{}",
-                        json!({"observation":{"kind":"round","address":"earlier"}})
-                    );
-                    serde_json::from_str(reply).unwrap()
+                if let Some(case) = &observation {
+                    assert_eq!(request, case["request"]);
+                    println!("{}", json!({"observation":case["row"]}));
+                    case["reply"].clone()
                 } else {
+                    assert_eq!(request, json!({"operation":"observe-maintenance"}));
                     json!({"Ok":{"samples":[]}})
                 }
             }
             "publication" => match action["kind"].as_str().unwrap() {
-                "retain-diagnostic" if terminal.is_some() => json!({"Ok":null}),
+                "retain-diagnostic" if observation.is_some() => json!({"Ok":null}),
                 "read" if explicit => json!({"Ok":29}),
                 "release-read" if explicit => {
                     assert_eq!(action["token"], 29);
