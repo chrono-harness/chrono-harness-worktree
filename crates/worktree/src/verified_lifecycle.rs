@@ -3568,7 +3568,7 @@ pub fn creation_target<'a>(default: &'a str, requested: Option<&'a str>, kind: &
     Ok(name)
 }
 
-pub fn feature_origin<'a>(current: &str, branch: Option<&str>, kind: Option<&str>,
+pub(crate) fn feature_origin<'a>(current: &str, branch: Option<&str>, kind: Option<&str>,
     role: Option<&str>, configured: Option<&str>, target: Option<&'a str>, ambiguous: bool)
     -> (out: Result<&'a str,&'static str>)
     ensures if facts::names(branch,current@) && facts::names(kind,"feature"@) && !ambiguous
