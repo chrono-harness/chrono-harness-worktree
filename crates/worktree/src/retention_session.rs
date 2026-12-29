@@ -190,15 +190,16 @@ impl Session {
         })
     }
 
-    // verus-boundary 81e04a63494a978c1a92a64f8f54066b2147eb5dd3fcc889f5d850d0ab0ed6e4 Supply the open socket, JSON writer result and socket write to finish_request.
-    fn send(&mut self, request: Value) -> Result<(), String> {
+    // verus-boundary 114645fa25466348934444d786f4717a5b8cc20c562b242033e4a9b749ba1206 Supply the open socket, JSON writer result and socket write to finish_request, then return the same session.
+    fn send(&mut self, request: Value) -> Result<&mut Self, String> {
         let (socket, _) = self.channel.as_mut().ok_or("retention session closed")?;
         let encoded = serde_json::to_writer(&mut *socket, &request)
             .map(|()| socket)
             .map_err(|e| e.to_string());
         finish_request(encoded, |socket, newline| {
             socket.write_all(&[newline]).map_err(|e| e.to_string())
-        })
+        })?;
+        Ok(self)
     }
 
     // verus-boundary 2159a9bf3972e09f7c6a44419fcfeb75878c057018eda367e2e0ad8df8e4b167 Supply native stdout read and EOF close-and-wait status to session_line.
@@ -214,14 +215,11 @@ impl Session {
         })
     }
 
-    // verus-boundary 6ce4a68968ccbb806fedb85c6110e9778d20953f756fcfe2ceb084f46f0a2e39 Supply JSON length acknowledgement, socket write and decoded final reply to session_request, stream_ready and stream_original.
+    // verus-boundary bc672aca6f7081d777a638d931fdced3138868cf69b8c99286611d56ba2df64b Supply JSON length acknowledgement, socket write and decoded final reply to session_request, stream_ready and stream_original.
     pub(crate) fn publish_bytes(&mut self, request: Value, bytes: &[u8]) -> Result<bool, String> {
         policy::session_request(
             self,
-            |s| {
-                s.send(request)?;
-                Ok(s)
-            },
+            |s| s.send(request),
             |s| {
                 let ready: Value =
                     serde_json::from_str(&s.receive()?).map_err(|e| e.to_string())?;
@@ -248,14 +246,11 @@ impl Session {
         )
     }
 
-    // verus-boundary 88e1f5d40844c201321d157ac61517b3e5fd0c24590584de21bd197dd8a91b6b Supply native request encoding and typed reply decoding to session_request.
+    // verus-boundary 2ba7f8b8399685d4137ffe1ab22550d85e760111b68d29d08debadec5c4a63c1 Supply native request encoding and typed reply decoding to session_request.
     pub(crate) fn call<T: DeserializeOwned>(&mut self, request: Value) -> Result<T, String> {
         policy::session_request(
             self,
-            |s| {
-                s.send(request)?;
-                Ok(s)
-            },
+            |s| s.send(request),
             |s| {
                 serde_json::from_str::<Result<T, String>>(&s.receive()?)
                     .map_err(|e| e.to_string())?
@@ -264,7 +259,7 @@ impl Session {
     }
 
     /// The owner emits observations as they occur. The inventory writer consumes each row immediately.
-    // verus-boundary 99591f7621304a07de8ee88dec0b6786b9dc43e4465d06d88e1e1a15fb628899 Supply the native request writer and frame and inventory adapters to session_request and observe_rows.
+    // verus-boundary a6be1a567dd951ab86c248794e9db9b0d3c78fb50d4c2aff161a142467a88f38 Supply the native request writer and frame and inventory adapters to session_request and observe_rows.
     pub fn observe_maintenance(
         &mut self,
         request: Value,
@@ -272,10 +267,7 @@ impl Session {
     ) -> Result<Value, String> {
         policy::session_request(
             self,
-            |s| {
-                s.send(request)?;
-                Ok(s)
-            },
+            |s| s.send(request),
             |session| policy::observe_rows(&mut MaintenanceFeed { session, observe }),
         )
     }

@@ -838,6 +838,28 @@ pub fn retry_attachment<T,A,R,V,F>(unlocked: Result<(),String>, terminal: Option
     retry(a)
 }
 
+/// Keep the first transport error and the original receipt for slot checks.
+/// Only an object can supply the inventory summary.
+pub(crate) fn retention_receipt<T,S,F:FnOnce(&T) -> Option<S>>(
+    reply: Result<T,String>, project: F,
+) -> (out: Result<(T,S),String>)
+    requires forall|t:&T| project.requires((t,)),
+    ensures match reply {
+        Err(e) => out == Err::<(T,S),String>(e),
+        Ok(t) => match out {
+            Err(e) => project.ensures((&t,),None::<S>)
+                && e@ == "maintenance retention response is not an object"@,
+            Ok((original,summary)) => original == t && project.ensures((&t,),Some(summary)),
+        },
+    },
+{
+    let original = reply?;
+    match project(&original) {
+        Some(summary) => Ok((original,summary)),
+        None => Err("maintenance retention response is not an object".to_string()),
+    }
+}
+
 pub fn physical_retention(root: Result<bool,(bool,String)>) -> (out: Result<bool,String>)
     ensures match root {
         Ok(true) => out == Ok(true),
@@ -1591,7 +1613,7 @@ fn maintain_logs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b3ee54199a8e56b5a604f15bb396c4bad9ec1b034c398f681c43dd05e383322 Bind physical_retention and removal_policy to lstat and the streaming retention session.
+// verus-boundary e7c8d13ab481726e9aec24210246aec09e2e713ab0e5b4840b7a01f9ecb27149 Bind physical_retention and removal_policy to lstat and supply the stream and JSON projection to retention_receipt.
 fn maintain_retention_inventory(
     root: &Path,
     inventory: &mut inventory::Report,
@@ -1622,12 +1644,14 @@ fn maintain_retention_inventory(
     let request = selection
         .map(scope::Retention::request)
         .unwrap_or_else(|| value!({"operation":"observe-maintenance"}));
-    let result = crate::retention_session::Session::open(&root)?
-        .observe_maintenance(request, |row| inventory.retention(&root, row))?;
-    // Individual observations are already complete above. Keep source accounting
-    // and quota errors without duplicating the compact samples in the parent.
-    let mut summary = result.clone();
-    summary.as_object_mut().unwrap().remove("samples");
+    let reply = crate::retention_session::Session::open(&root)?
+        .observe_maintenance(request, |row| inventory.retention(&root, row));
+    let (result, summary) = retention_receipt(reply, |receipt| {
+        // Rows have already been recorded. Keep quotas here and the full reply for validation.
+        let mut summary = receipt.as_object()?.clone();
+        summary.remove("samples");
+        Some(summary)
+    })?;
     inventory.retention(&root, value!({"kind":"source-result","original":summary}));
     Ok(Some(result))
 }

@@ -434,7 +434,9 @@ pub use automatic_verification::service::{
     maintenance_retention_phase, next_enrollment, prepare_history, validate_activation_sequence,
 };
 #[cfg(verus_keep_ghost)]
-pub(crate) use automatic_verification::service::{maintenance_complete, standalone_expiry_ready};
+pub(crate) use automatic_verification::service::{
+    maintenance_complete, retention_receipt, standalone_expiry_ready,
+};
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
