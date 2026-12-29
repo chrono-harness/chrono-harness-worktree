@@ -66,15 +66,12 @@ fn read_configuration<'a,P,T,H,S,R,D>(path:&'a str, relative:Result<(),String>,
     decode(bytes)
 }
 
-fn configured_inputs<E,F: FnOnce() -> Result<bool,E>>(schema: &str, decoded: bool, field: F)
-    -> (out: Result<bool,E>)
-    requires field.requires(()),
-    ensures if schema@ == "chrono-worktree-config/v1"@ {
-        match out { Ok(allowed) => field.ensures((),Ok(!allowed)), Err(e) => field.ensures((),Err(e)) }
-    } else { out == Ok::<bool,E>(schema@ != "chrono-worktree-config/v2"@ || decoded) },
+fn configured_inputs(schema: &str, present: bool, decoded: bool) -> (allowed: bool)
+    ensures if schema@ == "chrono-worktree-config/v1"@ { allowed == !present }
+        else { allowed == (schema@ != "chrono-worktree-config/v2"@ || decoded) },
 {
-    if schema == "chrono-worktree-config/v1" { return Ok(!field()?); }
-    Ok(schema != "chrono-worktree-config/v2" || decoded)
+    if schema == "chrono-worktree-config/v1" { !present }
+    else { schema != "chrono-worktree-config/v2" || decoded }
 }
 
 fn policy_fields(schema: &str, remote: &str, option: bool, control: bool,
@@ -562,7 +559,7 @@ pub fn diagnostic_line(
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_owner_publication;
 #[cfg(not(verus_keep_ghost))]
-use crate::document::{decode, no_symlink_parents, relative_path};
+use crate::document::{no_symlink_parents, relative_path};
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct CliOutput {
@@ -972,15 +969,18 @@ fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), St
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ad02165eb2dd1e19d3b15c4cb5b1e953e7ace003bfe4be5de7550ce64a142ff4 Use configured_inputs on raw and decoded presence, policy_fields on schema and native path observations, cleanup_input and immutable_limit before resolving registered paths.
+// verus-boundary 44af403592a97d56754cd92d5887f2dc5140cd8f8e1e5c512ade107a0c7e05cd Bind consume_value to one strict JSON document and native Config decoding. Supply key presence and decoded policy presence to configured_inputs after validation, then check policy_fields, cleanup_input and immutable_limit before resolving registered paths.
 fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
-    let config: Config = decode(&bytes)?;
+    let (config, present) = document::consume_value(document::json(&bytes), |value| {
+        // An explicit null is present for v1 but decodes to None for v2.
+        let present = value.get("check_inputs").is_some();
+        let config: Config = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        Ok((config, present))
+    })?;
     if let Some(p) = &config.check_inputs {
         check_inputs::validate(p)?;
     }
-    if !configured_inputs(&config.schema, config.check_inputs.is_some(), || {
-        crate::document::json(&bytes).map(|value| value.get("check_inputs").is_some())
-    })? {
+    if !configured_inputs(&config.schema, present, config.check_inputs.is_some()) {
         return Err("worktree v2 requires check_inputs; v1 does not accept it".into());
     }
     if !policy_fields(

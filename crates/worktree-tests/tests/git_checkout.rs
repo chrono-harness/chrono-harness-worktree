@@ -2549,6 +2549,12 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     let mut duplicate = args.clone();
     duplicate[11] = "--name".into();
     reject(&duplicate, "E_WORKTREE_ARGUMENT");
+    fs::write(
+        root.join(policy),
+        br#"{"check_inputs":null,"check_inputs":null}"#,
+    )
+    .unwrap();
+    reject(&args, "duplicate JSON member check_inputs at line 1");
     let mut config = json!({"schema":"chrono-worktree-config/v1","host_config":".chrono-harness/config.json",
         "remote":"origin","git":{"program":"git","expected_version":null,"sha256":null},
         "environment":{"inherit":[],"values":{}},"timeout_seconds":10,"output_limit_bytes":1024,
@@ -2560,6 +2566,14 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     let save = |value: &serde_json::Value| fs::write(root.join(policy), value.to_string()).unwrap();
     save(&config);
     reject(&args, "v1 does not accept");
+    let mut explicit = config.clone();
+    explicit["schema"] = json!("chrono-worktree-config/v2");
+    save(&explicit);
+    reject(&args, "v2 requires");
+    // Invalid input policy takes precedence over the v1 field prohibition.
+    config["check_inputs"] = json!({"collection_manifest":"other/manifest"});
+    save(&config);
+    reject(&args, "check artifact must be in .chrono-harness/state/");
     config.as_object_mut().unwrap().remove("check_inputs");
     config["schema"] = json!("chrono-worktree-config/v2");
     save(&config);
@@ -2585,6 +2599,16 @@ fn reconstruction_rejects_bad_inputs_before_creation() {
     outside[12] = ".chrono-harness/stateful/plan.json".into();
     reject(&outside, "plan must be under");
     let manifest = ".chrono-harness/state/collection.json";
+    explicit["check_inputs"] = json!({"collection_manifest":manifest});
+    save(&explicit);
+    reject(&outside, "plan must be under");
+    explicit["schema"] = json!("chrono-worktree-config/v1");
+    save(&explicit);
+    reject(&outside, "v1 does not accept");
+    explicit["schema"] = json!("chrono-worktree-config/v3");
+    explicit["check_inputs"] = json!(null);
+    save(&explicit);
+    reject(&outside, "plan must be under");
     let input = ".chrono-harness/state/inputs/one.json";
     for full in [false, true] {
         let mut check = json!({"collection_manifest":manifest});
