@@ -12,14 +12,14 @@ fn sync_default_branch_by_default() -> (enabled:bool)
 
 fn start_mode(command: Option<&str>, count: usize) -> (mode: Option<bool>)
     ensures mode == match command {
-        Some(c) => if c@ == "start"@ && count == 11 { Some(false) }
-            else if c@ == "reconstruct"@ && count == 13 { Some(true) } else { None },
+        Some(c) => if c@ == "start"@ && (count == 11 || count == 13) { Some(false) }
+            else if c@ == "reconstruct"@ && (count == 13 || count == 15) { Some(true) } else { None },
         None => None,
     },
 {
     match command {
-        Some(c) if c == "start" && count == 11 => Some(false),
-        Some(c) if c == "reconstruct" && count == 13 => Some(true),
+        Some(c) if c == "start" && (count == 11 || count == 13) => Some(false),
+        Some(c) if c == "reconstruct" && (count == 13 || count == 15) => Some(true),
         _ => None,
     }
 }
@@ -27,10 +27,19 @@ fn start_mode(command: Option<&str>, count: usize) -> (mode: Option<bool>)
 fn start_option(plan: bool, key: &str, value: &str, duplicate: bool) -> (valid: bool)
     ensures valid == (!duplicate && value@ != ""@ && (key@ == "--host-root"@
         || key@ == "--config"@ || key@ == "--kind"@ || key@ == "--name"@
-        || key@ == "--path"@ || (plan && key@ == "--plan"@))),
+        || key@ == "--path"@ || key@ == "--base"@ || (plan && key@ == "--plan"@))),
 {
     !duplicate && value != "" && (key == "--host-root" || key == "--config" ||
-        key == "--kind" || key == "--name" || key == "--path" || (plan && key == "--plan"))
+        key == "--kind" || key == "--name" || key == "--path" || key == "--base"
+        || (plan && key == "--plan"))
+}
+
+fn start_arguments(reconstruction: bool, count: usize, base: bool, feature: bool) -> (valid: bool)
+    ensures valid == ((!base || feature) &&
+        count == (if reconstruction { 13int } else { 11int }) + (if base { 2int } else { 0int })),
+{
+    (!base || feature) && count == (if reconstruction { 13usize } else { 11usize })
+        + (if base { 2usize } else { 0usize })
 }
 
 fn valid_branch(kind: &str, name: &str) -> (ok: bool)
@@ -763,15 +772,16 @@ pub struct Start {
     pub root: PathBuf,
     pub config_path: String,
     pub kind: String,
+    pub base: Option<String>,
     pub name: String,
     pub destination: PathBuf,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1338109af98526aeca57fa6a71f3c815eb74d29ebfc53b2905a992cc24db3275 Bind start_mode and start_option to decoded arguments and map the checked pairs to canonical native paths.
+// verus-boundary e83b192f9adadd9efc47e434c48c1134adcdab9b09900a9b5491f1e3dd4882b0 Bind start_mode, start_arguments and start_option to decoded arguments and map the checked pairs to canonical native paths.
 fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     let Some(reconstruction) = start_mode(args.first().map(String::as_str), args.len()) else {
-        return Err("usage: chrono-worktree start|reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--plan STATE_PATH (required for reconstruct)]".into());
+        return Err("usage: chrono-worktree start|reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--base INTEGRATION_BRANCH] [--plan STATE_PATH (required for reconstruct)]".into());
     };
     let pairs = args[1..].chunks_exact(2);
     let values =
@@ -790,6 +800,14 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
             }
             Ok(values)
         })?;
+    if !start_arguments(
+        reconstruction,
+        args.len(),
+        values.contains_key("--base"),
+        values.get("--kind") == Some(&"feature"),
+    ) {
+        return Err("E_WORKTREE_ARGUMENT: missing required argument or non-feature --base".into());
+    }
     let root = fs::canonicalize(values["--host-root"]).map_err(|e| e.to_string())?;
     Ok((
         Start {
@@ -797,13 +815,14 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
             root,
             config_path: values["--config"].into(),
             kind: values["--kind"].into(),
+            base: values.get("--base").map(|v| (*v).to_string()),
             name: values["--name"].into(),
         },
         values.get("--plan").map(|v| (*v).to_string()),
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1642215b796bbfe585ffbfa5d588ee6bbe707db5e0371276f881232d4ff0441f Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
+// verus-boundary 6af4833175f70df84d1058a56ba2dea7b57a718c582c4805beb908ad325eab93 Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,
@@ -850,7 +869,7 @@ pub fn run(args: &[String]) -> CliOutput {
             } else {
                 include_str!("help.txt")
             };
-            let commands = "chrono-worktree sync-default --host-root ROOT\nchrono-worktree acquire-maintenance-lease --host-root ROOT\nchrono-worktree require-common-dir (--anchor CHECKOUT | --common-dir DIR) --path TARGET\nchrono-worktree agent-pending --host-root ROOT --stale-key KEY --identity-env ENV[=NAMESPACE]... [--hint TEXT] [--tree-hint TEMPLATE] [--incomplete-hint TEXT]\nchrono-worktree host-maintenance-notify --host-root ROOT\nchrono-worktree host-maintenance-status --host-root ROOT\nchrono-worktree host-maintenance-install --host-root ROOT --label-prefix PREFIX (--worker-pin PATH | --worker-source-pin PATH) [--legacy | --scope ABSOLUTE_JSON]\nchrono-worktree host-maintenance-uninstall --host-root ROOT --label-prefix PREFIX\nchrono-worktree host-maintenance --host-root ROOT [--summary|--legacy]\nchrono-worktree remove-exact --host-root ROOT --path ABSOLUTE_PATH --expected-head OID\nchrono-worktree remove-named --host-root ROOT --names NAMES\nchrono-worktree remove-named --legacy --host-root ROOT --names NAMES [--force] --summary\nchrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\nchrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\nchrono-worktree clean-manifest --manifest FILE [--host-root REPO | --source REPO] [--root DIR] [--min-age-min N] [--base REV] [--delete]\nchrono-worktree preview-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV\nchrono-worktree sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree checkpoint --host-root ROOT --message-file FILE [--wait-for-maintenance] [--summary]\nchrono-worktree publish --host-root ROOT --branch BRANCH --commit REV [--summary]\nchrono-worktree finalize --host-root ROOT --branch BRANCH --writers-joined 0|1 [--summary]\nchrono-worktree mark-stale --host-root ROOT --path WORKTREE\nchrono-worktree resume-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree create-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree resume-registered --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any|first-registered --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --resume-check PROGRAM [ARG...]\nchrono-worktree with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]\nchrono-worktree check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 [--reuse-any 0|1] --path PATH [--path PATH]...\nchrono-worktree allocation-admission --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 --minimum-available-percent N --low-disk-remedy TEXT\nchrono-worktree allocate-contributor --host-root ROOT --routes FILE --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1\nchrono-worktree allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]...\nchrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain [--host-root PRIMARY] [--scope ABSOLUTE_JSON [--scope-sha256 HEX]]\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nchrono-worktree resume-start --host-root ROOT --config PATH --plan STATE_PATH\n";
+            let commands = "chrono-worktree sync-default --host-root ROOT\nchrono-worktree acquire-maintenance-lease --host-root ROOT\nchrono-worktree require-common-dir (--anchor CHECKOUT | --common-dir DIR) --path TARGET\nchrono-worktree agent-pending --host-root ROOT --stale-key KEY --identity-env ENV[=NAMESPACE]... [--hint TEXT] [--tree-hint TEMPLATE] [--incomplete-hint TEXT]\nchrono-worktree host-maintenance-notify --host-root ROOT\nchrono-worktree host-maintenance-status --host-root ROOT\nchrono-worktree host-maintenance-install --host-root ROOT --label-prefix PREFIX (--worker-pin PATH | --worker-source-pin PATH) [--legacy | --scope ABSOLUTE_JSON]\nchrono-worktree host-maintenance-uninstall --host-root ROOT --label-prefix PREFIX\nchrono-worktree host-maintenance --host-root ROOT [--summary|--legacy]\nchrono-worktree remove-exact --host-root ROOT --path ABSOLUTE_PATH --expected-head OID\nchrono-worktree remove-named --host-root ROOT --names NAMES\nchrono-worktree remove-named --legacy --host-root ROOT --names NAMES [--force] --summary\nchrono-worktree clean-lanes --host-root ROOT --base REV [--report-base LABEL] [--force]\nchrono-worktree clean-lanes --legacy --host-root ROOT --base REV [--report-base LABEL] --force\nchrono-worktree clean-manifest --manifest FILE [--host-root REPO | --source REPO] [--root DIR] [--min-age-min N] [--base REV] [--delete]\nchrono-worktree preview-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV\nchrono-worktree sweep-expired --legacy --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree sweep-expired --host-root ROOT --base REV [--report-base LABEL] --summary\nchrono-worktree checkpoint --host-root ROOT --message-file FILE [--wait-for-maintenance] [--summary]\nchrono-worktree publish --host-root ROOT --branch BRANCH --commit REV [--summary]\nchrono-worktree finalize --host-root ROOT --branch BRANCH --writers-joined 0|1 [--summary]\nchrono-worktree mark-stale --host-root ROOT --path WORKTREE\nchrono-worktree resume-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree create-prepared --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --preparation PROGRAM [ARG...]\nchrono-worktree resume-registered --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any|first-registered --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]... --resume-check PROGRAM [ARG...]\nchrono-worktree with-initialization-lease --host-root ROOT --path PATH [--refusal-file FILE] -- PROGRAM [ARG...]\nchrono-worktree check-disk --minimum-available-percent N --low-disk-remedy TEXT --allow-low-disk 0|1 [--reuse-any 0|1] --path PATH [--path PATH]...\nchrono-worktree allocation-admission --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 --minimum-available-percent N --low-disk-remedy TEXT\nchrono-worktree allocate-contributor --host-root ROOT --routes FILE --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1\nchrono-worktree allocate --host-root ROOT --kind KIND --name NAME --path PATH --base REV --selection exact|any --allow-low-disk 0|1 [--identity-env ENV[=NAMESPACE]]...\nchrono-worktree checkout-detached --host-root ROOT --commit OID --path DESTINATION\nchrono-worktree start --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--base INTEGRATION_BRANCH]\nchrono-worktree reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--base INTEGRATION_BRANCH] --plan STATE_PATH\nchrono-worktree inspect-rebind|rebind|resume-rebind|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote|retire-evidence --host-root ROOT --config PATH --plan STATE_PATH\nchrono-worktree finish [--path WORKTREE] [--dispose-evidence] [--artifacts-only] [--retained-commit OID]\nchrono-worktree maintain [--host-root PRIMARY] [--scope ABSOLUTE_JSON [--scope-sha256 HEX]]\nchrono-worktree maintenance-service [--host-root COORDINATOR]\nchrono-worktree status [--path WORKTREE]\nchrono-worktree import --path WORKTREE\nchrono-worktree migrate --path WORKTREE [--adopt-cleanup-policy] [--adopt-cache STATE_PATH] [--adopt-fixtures STATE_PATH] [--partition-producer ID]\nchrono-worktree use [--path WORKTREE] --operation REGISTERED_OPERATION\nchrono-worktree resume-start --host-root ROOT --config PATH --plan STATE_PATH\n";
             return CliOutput {
                 exit_code: 0,
                 stdout: format!("{commands}{guidance}"),

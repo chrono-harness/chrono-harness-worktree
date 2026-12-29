@@ -49,6 +49,57 @@ use std::collections::BTreeMap;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn passes_only_complete_branch_identity_to_the_age_judge() {
+    let context = json!({"observed_at":"end", "branch_started_at":"start",
+        "branch_ref":"team/ui/filters", "run_kind":"integration"});
+    let mut workflow = json!({"target_branch":"trunk", "integration_prefix":"team/",
+        "feature_prefix":"topic/", "staleness":{"max_age_hours":24}});
+    for complete in [true, false] {
+        if !complete {
+            workflow.as_object_mut().unwrap().remove("feature_prefix");
+        }
+        assert!(
+            check_observation_age(
+                &context,
+                &workflow,
+                "workflow",
+                9,
+                2048,
+                &BTreeMap::new(),
+                |_, raw| {
+                    let mut sent = serde_json::from_slice::<Value>(raw).unwrap();
+                    if complete {
+                        let now = sent
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("current_observation")
+                            .unwrap();
+                        assert!(
+                            now["unix_timestamp_nanos"]
+                                .as_str()
+                                .unwrap()
+                                .parse::<i128>()
+                                .unwrap()
+                                > 0
+                        );
+                        assert_eq!(sent, json!({"context":context,"workflow":workflow}));
+                    } else {
+                        assert_eq!(
+                            sent,
+                            json!({"context":{"observed_at":"end","branch_started_at":"start"},
+                        "workflow":{"staleness":{"max_age_hours":24}}})
+                        );
+                    }
+                    Ok((0, vec![], vec![]))
+                },
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn calls_the_selected_workflow_and_distinguishes_staleness_from_failure() {
     let environment = BTreeMap::from([("PATH".into(), "/opt/tools".into())]);
     let context = json!({"branch_started_at":"start", "observed_at":"end", "extra":42});

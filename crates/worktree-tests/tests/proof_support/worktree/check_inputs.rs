@@ -855,12 +855,12 @@ fn report_caller_keeps_the_exact_limit(name:&str, blank:bool) {
 
 #[cfg(verus_keep_ghost)]
 fn replay_binds_the_original_start_fields(i:usize,receipt:bool,source:bool)
-    requires i < 7,
+    requires i < 8,
 {
     use input_policy::check_inputs::{resumption_fields,same_resumption};
     let fields = resumption_fields();
     let names = ["base","base_tree","branch_ref","branch_started_at",
-        "context","creation_kind","destination"];
+        "context","creation_kind","destination","target_ref"];
     assert(fields@ =~= names@);
     let op = Some("resume-start");
     let status = Some("created");

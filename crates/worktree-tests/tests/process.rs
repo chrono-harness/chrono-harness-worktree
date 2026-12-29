@@ -346,6 +346,21 @@ fn creation_checks_argument_pairs_and_immutable_inputs_in_order() {
         check(&invalid, "E_WORKTREE_ARGUMENT");
     }
     check(&args, "invalid worktree branch kind/name");
+    let mut chosen = args.clone();
+    chosen[8] = "feature".into();
+    chosen.extend(["--base".into(), "integration/team/one".into()]);
+    for (at, bad) in [(9, "--base"), (8, "integration"), (12, "")] {
+        let mut invalid = chosen.clone();
+        invalid[at] = bad.into();
+        check(&invalid, "E_WORKTREE_ARGUMENT");
+    }
+    let mut missing = chosen.clone();
+    missing.drain(5..7);
+    check(&missing, "E_WORKTREE_ARGUMENT");
+    let mut reconstruct = chosen.clone();
+    reconstruct[0] = "reconstruct".into();
+    check(&reconstruct, "E_WORKTREE_ARGUMENT");
+    reconstruct.extend(["--plan".into(), "missing".into()]);
     args[0] = "reconstruct".into();
     args.extend(["--plan".into(), "missing".into()]);
     check(&args, "invalid worktree branch kind/name");
@@ -380,6 +395,8 @@ fn creation_checks_argument_pairs_and_immutable_inputs_in_order() {
         )
         .unwrap();
         check(&args, error);
+        check(&chosen, error);
+        check(&reconstruct, error);
     }
 }
 
