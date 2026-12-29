@@ -781,7 +781,7 @@ pub struct Start {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1338109af98526aeca57fa6a71f3c815eb74d29ebfc53b2905a992cc24db3275 Bind start_mode, start_arguments and start_option to decoded arguments and map the checked pairs to canonical native paths.
+// verus-boundary e83b192f9adadd9efc47e434c48c1134adcdab9b09900a9b5491f1e3dd4882b0 Bind start_mode, start_arguments and start_option to decoded arguments and map the checked pairs to canonical native paths.
 fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     let Some(reconstruction) = start_mode(args.first().map(String::as_str), args.len()) else {
         return Err("usage: chrono-worktree start|reconstruct --host-root ROOT --config PATH --kind feature|integration --name TASK --path DESTINATION [--base INTEGRATION_BRANCH] [--plan STATE_PATH (required for reconstruct)]".into());
@@ -825,7 +825,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1642215b796bbfe585ffbfa5d588ee6bbe707db5e0371276f881232d4ff0441f Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
+// verus-boundary 6af4833175f70df84d1058a56ba2dea7b57a718c582c4805beb908ad325eab93 Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,

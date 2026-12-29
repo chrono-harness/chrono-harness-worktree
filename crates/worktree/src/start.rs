@@ -1661,7 +1661,7 @@ pub(crate) fn untracked(r: &mut Runner, target: &Path, config: &Value) -> Result
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind the workflow's registered prefixes and actual UTF-8 suffixes to creation_target.
+// verus-boundary 56ed043a41f15817f91a001544389acc1826f60076ccf4619eaa180f0fbfe97f Bind the workflow's registered prefixes and actual UTF-8 suffixes to creation_target.
 pub(crate) fn selected_target<'a>(
     workflow: &'a Value,
     requested: Option<&'a str>,
@@ -1691,7 +1691,7 @@ pub(crate) fn selected_target<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7c89fbfe948629722cc6c1c100c63e505b097ad25def5d63cd313efeffdba9eb Feed checkout blobs, Git parents and advertised HEAD to committed_config, initial_source, selected_target and source_ref. Gate fetch and add on after_intent, then check identity and cleanliness before finish_creation.
+// verus-boundary 2b1f7f7cf0bb0758d8de20b99c53664577ce029341d527d6af83d53eef91da69 Feed checkout blobs, Git parents and advertised HEAD to committed_config, initial_source, selected_target and source_ref. Gate fetch and add on after_intent, then check identity and cleanliness before finish_creation.
 pub(crate) fn execute(
     r: &mut Runner,
     o: &Start,

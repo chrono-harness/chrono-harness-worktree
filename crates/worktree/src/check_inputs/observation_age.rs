@@ -71,7 +71,7 @@ pub(crate) fn age_result<F>(reply: ObservationAgeReply, message: &str, invalid: 
 
 /// Query the configured workflow command and distinguish stale observations from failed checks.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 405bad91f36187f337d4c82a239093531057fb5271ee37bcad44188c8061fd56 Bind workflow and context through complete_identity, read the current clock, invoke the configured command and supply decoded stderr, has_prefix, exit and stdout to workflow_verdict.
+// verus-boundary f5d772ec59c4293303a276dcac84f5df8836abf99405d517db25c7dd338faff3 Bind workflow and context through complete_identity, read the current clock, invoke the configured command and supply decoded stderr, has_prefix, exit and stdout to workflow_verdict.
 pub fn check(
     context: &Value,
     workflow: &Value,
