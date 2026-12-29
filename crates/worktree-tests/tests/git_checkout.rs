@@ -5447,6 +5447,81 @@ fn explicit_report_protects_scope_parent_only() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn maintenance_inventory_case(
+    root: &std::path::Path,
+    scope: Option<&std::path::Path>,
+    request: serde_json::Value,
+    row: serde_json::Value,
+    terminal: &serde_json::Value,
+    failed: bool,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    use serde_json::{Value, json};
+    let case = json!({"request":request,"row":row,"reply":terminal});
+    let mut command = report_command(root, "maintain", "caller", &format!("observe:{case}"));
+    if let Some(path) = scope {
+        command.arg("--scope").arg(path);
+    }
+    let out = command.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(if failed { 2 } else { 0 }),
+        "{case} {} {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parent: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{case} {e} {}", String::from_utf8_lossy(&out.stderr)));
+    let saved = fs::read(root.join(parent["report_path"].as_str().unwrap())).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), parent);
+    assert_eq!(parent["owned_work_joined"], true);
+    let actions = publication_actions(&fs::read_to_string(root.join("custody-requests")).unwrap());
+    let report = if scope.is_some() {
+        let owner = &parent["maintenance_scope"]["owners"][0];
+        assert_eq!(parent["maintenance_scope"]["managed_success"], !failed);
+        assert_eq!(owner["complete"], !failed);
+        let child = read_scoped_receipt(root, &owner["receipt"]);
+        assert_eq!(owner["cleanup_failures"], child["cleanup_failures"]);
+        assert_eq!(owner["inventory"], child["complete_inventory"]);
+        child
+    } else {
+        let diagnostics: Vec<_> = actions
+            .iter()
+            .filter(|a| a["kind"] == "retain-diagnostic")
+            .collect();
+        assert_eq!(diagnostics.len(), usize::from(failed));
+        if let Some(request) = diagnostics.first() {
+            assert_eq!(request["path"], parent["report_path"]);
+        }
+        parent
+    };
+    assert_eq!(report["owned_work_joined"], true);
+    assert_eq!(report["git_compaction"]["status"], "git-exited-zero");
+    let inventory = &report["complete_inventory"];
+    assert_eq!(inventory["publication_complete"], true);
+    let bytes = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
+    assert_eq!(
+        inventory["receipt"]["sha256"],
+        hex::encode(Sha256::digest(&bytes))
+    );
+    // Compare the owner's calls with the persisted bytes, including every JSONL newline.
+    let mut checks = actions
+        .iter()
+        .filter(|a| a["kind"] == "check-length" && a["path"] == inventory["path"]);
+    let mut end = 0;
+    let mut rows = Vec::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        assert_eq!(line.last(), Some(&b'\n'));
+        end += line.len();
+        assert_eq!(checks.next().unwrap()["length"], end);
+        rows.push(serde_json::from_slice::<Value>(line).unwrap());
+    }
+    assert!(checks.next().is_none());
+    assert_eq!(rows.last().unwrap()["kind"], "completion");
+    assert_eq!(inventory["byte_length"], end);
+    (report, rows)
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn maintenance_retention_frames_survive_report_handoff() {
     use serde_json::{Value, json};
@@ -5461,49 +5536,21 @@ fn maintenance_retention_frames_survive_report_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("primary");
         scoped_producer(&root, "");
-        let out = report_command(&root, "maintain", "caller", &format!("observe:{terminal}"))
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(if failure.is_some() { 2 } else { 0 }),
-            "{terminal} {}",
-            String::from_utf8_lossy(&out.stderr)
+        let first = json!({"kind":"round","address":"earlier"});
+        let (report, rows) = maintenance_inventory_case(
+            &root,
+            None,
+            json!({"operation":"observe-maintenance"}),
+            first.clone(),
+            &terminal,
+            failure.is_some(),
         );
-        let report: Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{terminal} {e} {}", String::from_utf8_lossy(&out.stderr)));
-        let actions =
-            publication_actions(&fs::read_to_string(root.join("custody-requests")).unwrap());
-        let diagnostics: Vec<_> = actions
-            .iter()
-            .filter(|a| a["kind"] == "retain-diagnostic")
-            .collect();
-        assert_eq!(diagnostics.len(), usize::from(failure.is_some()));
-        if let Some(request) = diagnostics.first() {
-            assert_eq!(request["path"], report["report_path"]);
-        }
-        let saved = fs::read(root.join(report["report_path"].as_str().unwrap())).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), report);
-        assert_eq!(report["owned_work_joined"], true);
-        assert_eq!(report["git_compaction"]["status"], "git-exited-zero");
         let inventory = &report["complete_inventory"];
-        assert_eq!(inventory["publication_complete"], true);
-        let bytes = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
-        assert_eq!(
-            inventory["receipt"]["sha256"],
-            hex::encode(Sha256::digest(&bytes))
-        );
-        let rows: Vec<Value> = std::str::from_utf8(&bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
         let observed: Vec<_> = rows
             .iter()
             .filter(|r| r["kind"] == "retention" && r["source_root"] == json!(root))
             .map(|r| &r["observation"])
             .collect();
-        let first = json!({"kind":"round","address":"earlier"});
         if let Some(error) = failure {
             assert_eq!(report["status"], "failed");
             assert_eq!(
@@ -5528,6 +5575,135 @@ fn maintenance_retention_frames_survive_report_handoff() {
                     &json!({"kind":"source-result","original":{"bytes":17}})
                 ]
             );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_quota_errors_precede_the_preserved_source_result() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("primary");
+    scoped_producer(&root, "");
+    seal_caller_input(&root);
+    let quotas = json!({"p":{"errors":["quota λ","second"]}});
+    let summary = json!({"samples":[{"id":9}],"terminal_quotas":quotas});
+    let first = json!({"kind":"round","address":"earlier"});
+    let (report, rows) = maintenance_inventory_case(
+        &root,
+        None,
+        json!({"operation":"observe-maintenance"}),
+        first.clone(),
+        &json!({"Ok":summary}),
+        true,
+    );
+    assert_eq!(report["output_retention"], summary);
+    let inventory = &report["complete_inventory"];
+    assert_eq!(inventory["status"], "incomplete");
+    assert_eq!(inventory["member_enumeration_complete"], false);
+    assert_eq!(inventory["measurements_complete"], false);
+    let scope = format!("retention-quota:{}:p", root.display());
+    let start = rows.iter().position(|r| r["observation"] == first).unwrap();
+    let mut errors = Vec::new();
+    for (i, error) in [r#""quota λ""#, r#""second""#].iter().enumerate() {
+        assert_eq!(
+            rows[start + 1 + i],
+            json!({"kind":"enumeration-error","scope":scope,"error":error,
+                "members":"unknown","action":"not-established"})
+        );
+        errors.push(format!("{scope}: {error}"));
+    }
+    assert_eq!(inventory["errors"], json!(errors));
+    assert_eq!(
+        report["cleanup_failures"][0],
+        format!("maintenance inventory incomplete: {}", errors.join("; "))
+    );
+    assert_eq!(
+        rows[start + 3],
+        json!({"kind":"retention","owner":"runner-retention","source_root":root,
+            "observation":{"kind":"source-result","original":{"terminal_quotas":quotas}}})
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_failed_measurement_is_unknown_without_losing_enumeration() {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("primary");
+    scoped_producer(&root, "");
+    // A missing producer registry would independently mark enumeration incomplete.
+    seal_caller_input(&root);
+    std::os::unix::fs::symlink("work", root.join("alias")).unwrap();
+    let record = json!({"output":{},"path":"alias"});
+    let (report, rows) = maintenance_inventory_case(
+        &root,
+        None,
+        json!({"operation":"observe-maintenance"}),
+        json!({"kind":"declaration-state","record":record}),
+        &json!({"Ok":{"samples":[]}}),
+        true,
+    );
+    let inventory = &report["complete_inventory"];
+    assert_eq!(inventory["status"], "incomplete");
+    assert_eq!(inventory["member_enumeration_complete"], true, "{rows:?}");
+    assert_eq!(inventory["measurements_complete"], false);
+    let row = rows
+        .iter()
+        .find(|r| r["observation"]["record"] == record)
+        .unwrap();
+    let measure = &row["observation"]["measurement"];
+    assert_eq!(measure["path"], json!(root.join("alias")));
+    assert_eq!(measure["freshness"], "unknown");
+    assert_eq!(measure["error"], "inventory root is a symbolic link");
+    assert_eq!(measure.get("footprint"), Some(&Value::Null));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_primary_slot_precedes_missing_baseline_in_owner_receipt() {
+    use serde_json::{Value, json};
+    let slot = ".chrono-harness/state/collection/check.json";
+    let slot_error = format!("local check slot incomplete: {slot}");
+    let missing = json!({"failed":0,"retained":1});
+    for (status, baselines, failure) in [
+        (
+            "retained",
+            json!({"failed":0,"removed":0,"retained":1}),
+            None,
+        ),
+        (
+            "retained",
+            missing.clone(),
+            Some("collection baselines incomplete"),
+        ),
+        ("failed", missing, Some(slot_error.as_str())),
+    ] {
+        let summary = json!({"local_check_slots":{(slot):{"status":status}},
+            "collection_baselines":baselines});
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("primary");
+        let scope = scoped_producer(&root, "");
+        seal_caller_input(&root);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+        doc["owners"][0]["expire_local_check_slots"] = json!([slot]);
+        doc["owners"][0]["expire_collection_baselines"] = json!(true);
+        fs::write(&scope, doc.to_string()).unwrap();
+        let (report, _) = maintenance_inventory_case(
+            &root,
+            Some(&scope),
+            json!({"operation":"observe-maintenance","expire_local_check_slots":[slot],
+                "expire_collection_baselines":true}),
+            json!({"kind":"round","address":"earlier"}),
+            &json!({"Ok":summary}),
+            failure.is_some(),
+        );
+        assert_eq!(report["output_retention"], summary);
+        if let Some(error) = failure {
+            assert_eq!(report["cleanup_failures"][0], error);
+        } else {
+            assert_eq!(report["cleanup_failures"], json!([]));
         }
     }
 }
