@@ -7557,7 +7557,7 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     assert_ne!(birth["rolling"]["metadata_identity"], id(&metadata));
     check_binding();
 
-    let round = |busy: &Path, complete: bool| {
+    let round = |busy: &Path, complete: bool, namespace_error: bool| {
         let slot = Rc::new(RefCell::new(None));
         let gate = slot.clone();
         let dir = busy.to_owned();
@@ -7594,6 +7594,11 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
         assert_eq!(report["status"], drain["status"]);
         assert_eq!(report["error"], drain["error"]);
         let rows = report["producer_objects"].as_array().unwrap();
+        if namespace_error {
+            assert!(rows.is_empty(), "{rows:?}");
+            assert!(report.get("rolling_metadata").is_none());
+            return (owner, report);
+        }
         assert_eq!(rows.len(), 3, "{rows:?}");
         for (row, dir) in rows.iter().zip([a.as_path(), b, c.as_path()]) {
             assert_eq!(row["producer"], "runs");
@@ -7618,7 +7623,11 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     };
 
     // Only a is busy. The metadata mismatch on b must not stop c.
-    let (owner, first) = round(&a, false);
+    let trash = store.join("rolling-disposals");
+    let trash_owner = trash.join("owner.json");
+    let store_owner = fs::read(store.join("objects.json")).unwrap();
+    assert!(!trash.try_exists().unwrap());
+    let (owner, first) = round(&a, false, false);
     let rows = &first["producer_objects"];
     assert_eq!(rows[0]["status"], "protected", "{}", rows[0]);
     assert_eq!(rows[0]["reason"], "live allocation metadata transaction");
@@ -7644,6 +7653,16 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     assert_eq!(fs::read(a.join("target/output")).unwrap(), b"a");
     cleaned(&rows[2], &c);
     let disposed = bytes(&c);
+    let declaration = fs::read(&trash_owner).unwrap();
+    let trash_id = id(&trash);
+    let owner_id = id(&trash_owner);
+    let actual: Value = serde_json::from_slice(&declaration).unwrap();
+    assert_eq!(
+        actual,
+        json!({"schema":"chrono-producer-metadata-disposal/v1",
+            "identity":trash_id, "owner_sha256":hex::encode(Sha256::digest(&store_owner)),
+            "children":"exclusively-retired-metadata"})
+    );
 
     move_members(&metadata, &original);
     fs::rename(&metadata, base.join("replacement")).unwrap();
@@ -7651,7 +7670,7 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     assert_eq!(birth["rolling"]["metadata_identity"], id(&metadata));
     check_binding();
     // Holding the ordinary directory must not prevent loading rolling metadata.
-    let (_, second) = round(b, true);
+    let (_, second) = round(b, true, false);
     assert_eq!(second["status"], "cleaned");
     let rows = &second["producer_objects"];
     cleaned(&rows[0], &a);
@@ -7671,9 +7690,32 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     assert_eq!(rows[2]["status"], "already-disposed");
     assert!(rows[2].get("cleanup").is_none());
     assert_eq!(bytes(&c), disposed);
+    assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
+    assert_eq!(id(&trash_owner), owner_id);
     let original_report = &owner["producer_drains"][0]["receipt"];
     assert_eq!(read_scoped_receipt(&root, original_report), first);
     cleaned(&first["producer_objects"][2], &c);
+
+    let mut wrong = actual;
+    wrong["identity"] = json!(id(store));
+    let wrong = serde_json::to_vec(&wrong).unwrap();
+    fs::write(&trash_owner, &wrong).unwrap();
+    let preserved = [bytes(&a), bytes(b), bytes(&c)];
+    let (_, rejected) = round(&trash, false, true);
+    assert_eq!(rejected["status"], "failed");
+    assert_eq!(rejected["error"], "metadata disposal namespace differs");
+    assert_eq!(id(&trash), trash_id);
+    assert_eq!(id(&trash_owner), owner_id);
+    assert_eq!(fs::read(&trash_owner).unwrap(), wrong);
+    assert_eq!(fs::read(store.join("objects.json")).unwrap(), store_owner);
+    assert_eq!([bytes(&a), bytes(b), bytes(&c)], preserved);
+
+    fs::write(&trash_owner, &declaration).unwrap();
+    let (_, recovered) = round(b, true, false);
+    assert_eq!(recovered["status"], "cleaned");
+    assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
+    assert_eq!(id(&trash_owner), owner_id);
+    assert_eq!([bytes(&a), bytes(b), bytes(&c)], preserved);
 }
 
 verus! {
@@ -9971,6 +10013,48 @@ fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
     fs::remove_dir(&records).unwrap();
     fs::rename(&parked, &records).unwrap();
     RetainedArtifact::resume(&root, "runs", &allocation).unwrap();
+
+    let original_mode = fs::metadata(&owner).unwrap().permissions().mode();
+    let identities = [identity(&root), identity(&records), identity(&owner)];
+    let mut edited_owner = original_owner.clone();
+    edited_owner.push(b'\n');
+    // The unchanged-byte case makes the native fingerprint the only mismatch.
+    for (contents, change_mode) in [(&edited_owner, false), (&original_owner, true)] {
+        let (store, records_dir, file, address) = (
+            root.clone(),
+            records.clone(),
+            owner.clone(),
+            registration.clone(),
+        );
+        let supplied = contents.clone();
+        let observed = chrono_worktree::with_maintenance_observer(
+            move |kind, path| {
+                assert_ne!(kind, "producer-admitted", "admitted a changed owner");
+                if kind == "producer-decoded" {
+                    assert_eq!(path, address);
+                    if change_mode {
+                        let changed = fs::Permissions::from_mode(original_mode ^ 0o100);
+                        fs::set_permissions(&file, changed).unwrap();
+                        assert_ne!(fs::metadata(&file).unwrap().mode(), original_mode);
+                    } else {
+                        fs::write(&file, &supplied).unwrap();
+                    }
+                    assert_eq!(
+                        [identity(&store), identity(&records_dir), identity(&file)],
+                        identities
+                    );
+                }
+            },
+            || RetainedArtifact::resume(&root, "runs", &allocation),
+        );
+        assert_eq!(observed.err().as_deref(), Some(owner_error));
+        assert_eq!(&fs::read(&owner).unwrap(), contents);
+        assert_eq!(fs::read(&registration).unwrap(), sealed);
+        assert_eq!(fs::read(&intent).unwrap(), original_intent);
+        fs::write(&owner, &original_owner).unwrap();
+        fs::set_permissions(&owner, fs::Permissions::from_mode(original_mode)).unwrap();
+        RetainedArtifact::resume(&root, "runs", &allocation).unwrap();
+    }
 
     fs::write(allocation.join("stdout.bin"), b"[]").unwrap();
     let error = "producer original evidence changed; preserve object";
@@ -13900,7 +13984,14 @@ fn observe_fixed_registration(
     let before = [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()];
     let identity_scope = root.parent().unwrap().join("identity-scope");
     let identity_record = record(&identity_scope);
-    check_enrollment_identity_order(runner, &manager, &inputs, &identity_scope, &identity_record)?;
+    check_enrollment_identity_order(
+        runner,
+        &manager,
+        &inputs,
+        root,
+        &identity_scope,
+        &identity_record,
+    )?;
     let missing = directory.join("enrollments/retiring");
     fs::create_dir(&missing).unwrap();
     {
@@ -14133,13 +14224,14 @@ fn check_enrollment_identity_order(
     runner: &mut policy::Runner,
     observer: &policy::Manager,
     inputs: &policy::PolicyInputs,
+    root: &std::path::Path,
     scope: &std::path::Path,
     record: &std::path::Path,
 ) -> Result<(), String> {
     use policy::{EnrollmentAccess, Manager};
     use serde_json::{Value, json};
 
-    let open = |runner: &mut policy::Runner, access| {
+    let open = |runner: &mut policy::Runner, access, recover| {
         Manager::from_inputs(
             runner,
             inputs.clone(),
@@ -14148,10 +14240,10 @@ fn check_enrollment_identity_order(
             access,
             false,
             false,
-            false,
+            recover,
         )
     };
-    drop(open(runner, EnrollmentAccess::Shared)?);
+    drop(open(runner, EnrollmentAccess::Shared, false)?);
     let ledger = record.join("ledger.json");
     let owner = record.join("owner.json");
     let lease = record.join("metadata.lease");
@@ -14213,7 +14305,9 @@ fn check_enrollment_identity_order(
         );
 
         assert_eq!(
-            open(runner, EnrollmentAccess::Existing).err().as_deref(),
+            open(runner, EnrollmentAccess::Existing, false)
+                .err()
+                .as_deref(),
             open_error,
             "open of {changed}"
         );
@@ -14222,6 +14316,66 @@ fn check_enrollment_identity_order(
             [fs::read(&owner).unwrap(), fs::read(&lease).unwrap()],
             originals
         );
+    }
+
+    let state = ".chrono-harness/state/automatic";
+    let wrong_path = format!("{state}/identity-linked-result.json");
+    let wrong_file = format!("{state}/identity-directory-result.json");
+    let file = root.join(&wrong_file);
+    fs::create_dir(&file).unwrap();
+    let marker = file.join("preserve");
+    fs::write(&marker, b"original").unwrap();
+    let link = root.join(&wrong_path);
+    symlink(&file, &link).unwrap();
+    let path_error = format!("symlink path is not allowed: {}", link.display());
+    let file_error = fs::read(&file).unwrap_err();
+    assert_eq!(file_error.kind(), std::io::ErrorKind::IsADirectory);
+
+    for (receipt, later_error, bad_creator) in [
+        (&wrong_path, path_error, true),
+        (&wrong_file, file_error.to_string(), false),
+    ] {
+        for bad_identity in [false, true, false] {
+            let mut changed = data.clone();
+            changed["entries"][0]["enrollment"]["completed_uses"] =
+                json!([{"path":receipt,"sha256":"a".repeat(64)}]);
+            let retired_id = if !bad_creator && bad_identity {
+                ""
+            } else {
+                "previous-agent"
+            };
+            changed["retired_leases"][0]["creator_agent"]["id"] = json!(retired_id);
+            if bad_creator && bad_identity {
+                changed["entries"][0]["enrollment"]["receipt"]["creator_agent"] = json!(42);
+            }
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            fs::write(&ledger, &bytes).unwrap();
+            let result = open(runner, EnrollmentAccess::Existing, true)
+                .err()
+                .expect("must reject the enrollment");
+            if bad_creator && bad_identity {
+                assert!(
+                    result.starts_with("invalid recorded creator identity: "),
+                    "{result}"
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    if bad_identity {
+                        retired_error
+                    } else {
+                        &later_error
+                    }
+                );
+            }
+            assert_eq!(fs::read(&ledger).unwrap(), bytes);
+            assert_eq!(
+                [fs::read(&owner).unwrap(), fs::read(&lease).unwrap()],
+                originals
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), file);
+            assert_eq!(fs::read(&marker).unwrap(), b"original");
+        }
     }
     // This fixture uses the address only for the identity matrix.
     fs::remove_dir_all(record).unwrap();
