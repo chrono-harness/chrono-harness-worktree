@@ -6579,14 +6579,16 @@ fn managed_use_preserves_both_failures_when_the_artifact_directory_changes() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn rolling_record(path: &std::path::Path) -> serde_json::Value {
+fn producer_record_path(path: &std::path::Path) -> std::path::PathBuf {
     let key = hex::encode(Sha256::digest(path.file_name().unwrap().as_encoded_bytes()));
-    let bytes = fs::read(
-        path.parent()
-            .unwrap()
-            .join(format!("producer-records/{key}.json")),
-    )
-    .unwrap();
+    path.parent()
+        .unwrap()
+        .join(format!("producer-records/{key}.json"))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn rolling_record(path: &std::path::Path) -> serde_json::Value {
+    let bytes = fs::read(producer_record_path(path)).unwrap();
     serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["object"].clone()
 }
 
@@ -6823,6 +6825,7 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
 fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     use chrono_worktree::{RetainedArtifact, TemporaryHost};
     use serde_json::{Value, json};
+    use std::{cell::RefCell, os::unix::fs::MetadataExt, path::PathBuf, rc::Rc};
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let root = base.join("primary");
@@ -6902,7 +6905,36 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         })
     );
     assert_eq!(before[2].1["consumers"], json!({}));
-    let check_inventory = |report: &Value, entries: &[(std::path::PathBuf, Value)]| {
+    let targets = [store.join("pending/target"), store.join("released/target")];
+    for ((_, registered), target) in before.iter().zip(&targets) {
+        let meta = fs::metadata(target).unwrap();
+        let id = format!("{}:{}", meta.dev(), meta.ino());
+        assert_eq!(registered["generated"], json!({"target/":id}));
+        let published = read_scoped_receipt(store, &registered["publication"]);
+        assert_eq!(published["intent"], registered["intent"]);
+        assert_eq!(published["generated"], registered["generated"]);
+    }
+    let misplaced = store.join("producer-records/misplaced.json");
+    let preserved = base.join("misplaced.json");
+    let visits = Rc::new(RefCell::new(Vec::new()));
+    let round = |mut quarantine: Option<(PathBuf, PathBuf)>| {
+        let seen = visits.clone();
+        let targets = targets.clone();
+        chrono_worktree::with_maintenance_observer(
+            move |kind, path| {
+                if kind == "footprint" && targets.iter().any(|target| target == path) {
+                    // Once the inventory has read the registry, leave a clean registry
+                    // for the independent drain. Its success must not erase the error.
+                    if let Some((from, to)) = quarantine.take() {
+                        fs::rename(from, to).unwrap();
+                    }
+                    seen.borrow_mut().push(path.to_owned());
+                }
+            },
+            || scoped_owner_result(&root, &scope),
+        )
+    };
+    let check_inventory = |report: &Value, entries: &[(PathBuf, Value)], bad_address: bool| {
         let inventory = &report["complete_inventory"];
         assert_eq!(inventory["publication_complete"], true);
         assert_eq!(inventory["receipt"]["path"], inventory["path"]);
@@ -6920,7 +6952,37 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
             })
             .collect();
         assert_eq!(inventory["rows"], rows.len());
-        assert_eq!(rows.last().unwrap()["kind"], "completion");
+        let completion = rows.last().unwrap();
+        assert_eq!(completion["kind"], "completion");
+        assert_eq!(completion["errors"], inventory["errors"]);
+        let errors: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["kind"] == "enumeration-error" && row["scope"] == "runs")
+            .collect();
+        if bad_address {
+            let [(index, row)] = errors.as_slice() else {
+                panic!("expected one misplaced producer record: {errors:?}");
+            };
+            let detail = row["error"].as_str().unwrap();
+            let error: Value = serde_json::from_str(detail).unwrap();
+            assert_eq!(error["registration"], json!(misplaced));
+            assert_eq!(error["error"], "invalid exact producer object registration");
+            assert_eq!(error["evidence"], "retained");
+            assert!(
+                inventory["errors"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(format!("runs: {detail}")))
+            );
+            assert!(
+                !rows[..*index]
+                    .iter()
+                    .any(|r| r["kind"] == "producer-allocation")
+            );
+        } else {
+            assert!(errors.is_empty());
+        }
         let allocations: Vec<_> = rows
             .iter()
             .filter(|row| row["kind"] == "producer-allocation" && row["producer"] == "runs")
@@ -6938,9 +7000,45 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
             );
             assert_eq!(row["identity"], registered["identity"]);
             assert_eq!(row["disposed"], registered["disposed"]);
+            assert_eq!(row["generated"], registered["generated"]);
+            assert_eq!(row["publication"], registered["publication"]);
         }
+        let artifacts: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "producer-artifact" && row["producer"] == "runs")
+            .collect();
+        assert_eq!(artifacts.len(), 2);
+        for ((path, registered), target) in entries.iter().zip(&targets) {
+            let row = artifacts
+                .iter()
+                .find(|r| r["allocation"] == json!(path))
+                .unwrap();
+            assert_eq!(row["member"], "target/");
+            assert_eq!(row["path"], json!(target));
+            let measurement = &row["measurement"];
+            assert_eq!(measurement["path"], json!(target));
+            let (presence, bytes) = if registered["disposed"].as_bool().unwrap() {
+                ("absent", 0)
+            } else {
+                ("present", 4)
+            };
+            assert_eq!(measurement["presence"], presence);
+            assert_eq!(measurement["footprint"]["logical_bytes"], bytes);
+        }
+        let mut measured = visits.take();
+        measured.sort();
+        assert_eq!(measured, targets, "measure each registered member once");
+        let results: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "producer-result")
+            .map(|row| &row["original"])
+            .collect();
+        assert_eq!(results, [&report["producer_drains"][0]]);
     };
-    let child = scoped_owner_result(&root, &scope);
+    let address = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let primary = record.parent().unwrap().join(address);
+    assert!(!primary.try_exists().unwrap());
+    let child = round(None);
     assert_eq!(
         child["git_compaction"]["status"], "git-exited-zero",
         "{}",
@@ -7004,13 +7102,49 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     );
     assert!(!outside.exists());
 
-    check_inventory(&child, &before);
+    check_inventory(&child, &before, false);
     let after = snapshot();
     assert_eq!(after[1].1["disposed"], true);
     for (first, second) in before.iter().zip(&after) {
         assert_eq!(first.1["consumers"], second.1["consumers"]);
     }
-    let next = scoped_owner_result(&root, &scope);
+    let admission = fs::metadata(primary.join("metadata.lease")).unwrap();
+    let admission_id = format!("{}:{}", admission.dev(), admission.ino());
+    let read_primary =
+        || ["owner.json", "ledger.json"].map(|name| fs::read(primary.join(name)).unwrap());
+    let saved = read_primary();
+    let [owner, ledger] = saved.each_ref().map(|bytes| {
+        assert!(bytes.ends_with(b"}\n"));
+        let doc: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(doc["admission_id"], admission_id);
+        assert_eq!(doc["coordinator_root"], json!(root));
+        assert_eq!(doc["common"], json!(root.join(".git")));
+        doc
+    });
+    assert_eq!(owner["path"], json!(root));
+    assert_eq!(ledger["entries"], json!([]));
+
+    let released_path = json!(store.join("released").strip_prefix(&root).unwrap());
+    let cleaned = objects
+        .iter()
+        .find(|row| row["path"] == released_path)
+        .unwrap();
+    let mut cleanup = cleaned["cleanup"].clone();
+    let receipt = cleanup.as_object_mut().unwrap().remove("receipt").unwrap();
+    assert_eq!(cleanup["status"], "cleaned");
+    assert_eq!(after[1].1["attempts"], json!([receipt]));
+    assert_eq!(read_scoped_receipt(store, &receipt), cleanup);
+    let intent = read_scoped_receipt(store, &cleanup["intent"]);
+    assert_eq!(intent["identity"], released["identity"]);
+    assert_eq!(intent["producer_intent"], released["intent"]);
+    assert_eq!(intent["generated"], released["generated"]);
+    assert_eq!(intent["released_consumers"], released["consumers"]);
+
+    // The second inventory sees one real registration copied to a wrong address.
+    let pending_path = producer_record_path(&before[0].0);
+    let pending_bytes = fs::read(&pending_path).unwrap();
+    fs::copy(&pending_path, &misplaced).unwrap();
+    let next = round(Some((misplaced.clone(), preserved.clone())));
     assert_eq!(next["git_compaction"]["status"], "not-due");
     assert_eq!(
         next["git_compaction"]["previous_ms"],
@@ -7023,7 +7157,23 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
             .count(),
         1
     );
-    check_inventory(&next, &after);
+    check_inventory(&next, &after, true);
+    assert_eq!(fs::read(preserved).unwrap(), pending_bytes);
+    assert_eq!(fs::read(pending_path).unwrap(), pending_bytes);
+    assert_eq!(read_primary(), saved);
+    let resumed = &next["producer_drains"][0];
+    assert_eq!(resumed["status"], "cleaned");
+    let replay = read_scoped_receipt(&root, &resumed["receipt"]);
+    let row = replay["producer_objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == released_path)
+        .unwrap();
+    assert_eq!(row["status"], "already-disposed");
+    assert!(row.get("cleanup").is_none());
+    assert_eq!(rolling_record(&before[1].0), after[1].1);
+    assert_eq!(read_scoped_receipt(store, &receipt), cleanup);
 }
 
 #[cfg(not(verus_keep_ghost))]
