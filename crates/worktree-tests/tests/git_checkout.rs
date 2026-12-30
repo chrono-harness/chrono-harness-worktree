@@ -6443,6 +6443,96 @@ fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> s
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn linked_operations_follow_coordinator_producers() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let linked = base.join("linked");
+    let common = root.join(".git");
+    let meta = common.join("worktrees/linked");
+    let head = "b".repeat(64);
+    let branch = "refs/heads/integration/fixture";
+    let attachment = format!("worktree {}\0HEAD {head}\0branch {branch}\0\0", linked.display());
+    scoped_producer(&root, &attachment);
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(linked.join(".chrono-harness")).unwrap();
+    fs::write(linked.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+    fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+    fs::write(meta.join("commondir"), "../..\n").unwrap();
+
+    // A different target commit claims the plain action and omits test.ok.
+    let config = ".chrono-harness/worktree.json";
+    let policy = ".chrono-harness/cleanup.json";
+    fs::copy(root.join(config), linked.join(config)).unwrap();
+    let mut local: Value = serde_json::from_slice(&fs::read(root.join(policy)).unwrap()).unwrap();
+    local["retained_producers"][0]["operations"] = json!(["test.plain"]);
+    fs::write(linked.join(policy), local.to_string()).unwrap();
+    let plan = root.join("git-plan");
+    let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let replies = git[0]["replies"].as_array_mut().unwrap();
+    let primary = "a".repeat(64);
+    for mut row in replies.clone() {
+        let argv = &row["call"]["argv"];
+        if argv[1] != "worktree" {
+            row = serde_json::from_str(&row.to_string().replace(&primary, &head)).unwrap();
+        }
+        row["call"]["cwd"] = json!(linked);
+        let args = &row["call"]["argv"];
+        if args[2] == "--show-toplevel" {
+            row["stdout"] = json!(format!("{}\n{}\n{}\n{head}\n{branch}\n",
+                linked.display(), common.display(), meta.display()));
+        } else if args[2] == format!("{head}:{policy}") {
+            row["stdout"] = json!(local.to_string());
+        }
+        replies.push(row);
+    }
+    for (cwd, arg, path) in [
+        (&root, "--git-common-dir", &common),
+        (&linked, "--git-common-dir", &common),
+        (&linked, "--absolute-git-dir", &meta),
+    ] {
+        replies.push(json!({"call":{"cwd":cwd,"argv":["--no-replace-objects","rev-parse",arg],
+            "stdin":""},"stdout":format!("{}\n",path.display()),"exit":0}));
+    }
+    fs::write(plan, git.to_string()).unwrap();
+    let run = |action: &str, operation: Option<&str>, exit: u8| {
+        let mut args = vec![action.to_owned(), "--host-root".into(), root.display().to_string(),
+            "--path".into(), linked.display().to_string()];
+        if let Some(name) = operation {
+            args.extend(["--operation".into(), name.into()]);
+        }
+        let result = chrono_worktree::run(&args);
+        let report: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        assert_eq!(result.exit_code, exit, "{args:?} {} {} {:?}", report["error"],
+            result.stderr, report["managed_process"]);
+        report
+    };
+    assert_eq!(run("import", None, 0)["status"], "imported");
+    for adopted in [true, false] {
+        if !adopted {
+            // Ordinary migration restores the target policy for subsequent use.
+            run("migrate", None, 0);
+        }
+        let report = run("use", Some("test.ok"), 0);
+        let artifact = &report["artifact_directory"];
+        assert_eq!(artifact["producer"], "runs");
+        let path = std::path::Path::new(artifact["path"].as_str().unwrap());
+        assert_eq!(path.parent().unwrap(), root.join(".chrono-harness/state/objects/runs"));
+        assert_eq!(fs::read(path.join("result")).unwrap(), b"0");
+        assert_eq!(artifact["handoff"]["status"], "finished");
+        let receipt = read_scoped_receipt(&root, &report["managed_use_receipt"]);
+        assert_eq!(receipt["path"], json!(linked));
+        assert_eq!(receipt["process"]["exit_code"], 0);
+        assert_eq!(receipt["managed_process_original"]["joined"], true);
+        let plain = run("use", Some("test.plain"), 2);
+        assert_eq!(plain["managed_process"]["exit_code"], 7);
+        assert!(plain.get("artifact_directory").is_none());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn rolling_managed_operation_hands_off_command_outcomes() {
     let run = |root: &std::path::Path, operation: &str, code: i32, owner: Option<&str>| {
         let result = chrono_worktree::run(&[
