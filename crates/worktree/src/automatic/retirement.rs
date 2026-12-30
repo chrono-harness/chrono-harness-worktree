@@ -6,9 +6,11 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::super::facts;
+use super::super::{facts, recorded_identity};
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_attention::agent_pending as recorded_identity;
 
 verus! {
 pub fn retire_history(disposed: bool, consumers_released: bool,
@@ -60,12 +62,14 @@ pub fn retire_cache_history(completed: bool, generation: u64, current_generation
         confirmed_at, observed, keep_seconds, over_limit)
 }
 
-pub fn retired_creator(valid: Option<bool>) -> (out: Result<(),String>)
-    ensures if valid == Some(false) {
+pub fn retired_creator(creator: Option<(&str, &str)>) -> (out: Result<(),String>)
+    ensures if recorded_identity::recorded_agent_valid(creator) == Some(false) {
         out.is_err() && (out->Err_0)@ == "invalid retired capability creator identity"@
     } else { out == Ok(()) },
 {
-    if valid == Some(false) { return Err("invalid retired capability creator identity".to_string()); }
+    if recorded_identity::validate_recorded_agent(creator) == Some(false) {
+        return Err("invalid retired capability creator identity".to_string());
+    }
     Ok(())
 }
 
@@ -672,9 +676,13 @@ pub(super) struct RetiredLease {
 }
 #[cfg(not(verus_keep_ghost))]
 impl RetiredLease {
-    // verus-boundary 3d55945bc68c445529a1798ce3f37a06fe699ae4f76260b45b054cc5d64bfcbe Bind the optional native AgentIdentity validator to retired_creator.
+    // verus-boundary 2320db5378257e327804612245b9f98622350451f78d2bdecbf69208858f83c2 Borrow the two fields of the deserialized retired creator for retired_creator.
     pub(super) fn check_agent(&self) -> Result<(), String> {
-        retired_creator(self.creator_agent.as_ref().map(|agent| agent.valid()))
+        retired_creator(
+            self.creator_agent
+                .as_ref()
+                .map(|agent| (agent.id.as_str(), agent.environment.as_str())),
+        )
     }
 }
 

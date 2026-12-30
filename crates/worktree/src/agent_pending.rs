@@ -605,6 +605,24 @@ pub fn agent_record(id: &[u8], name: &[u8]) -> (ok: bool)
     agent_identifier(id) && agent_environment(name)
 }
 
+pub open spec fn recorded_agent_valid(agent: Option<(&str, &str)>) -> Option<bool> {
+    match agent {
+        None => None,
+        Some((id, environment)) => Some(admissible_id(id.spec_bytes())
+            && environment.spec_bytes().len() <= 128
+            && valid_field(IdentityField::Environment, environment.spec_bytes())),
+    }
+}
+
+pub fn validate_recorded_agent(agent: Option<(&str, &str)>) -> (valid: Option<bool>)
+    ensures valid == recorded_agent_valid(agent),
+{
+    match agent {
+        None => None,
+        Some((id, environment)) => Some(agent_record(id.as_bytes(), environment.as_bytes())),
+    }
+}
+
 pub enum IdentityField { Environment, Scope, Token }
 
 pub open spec fn allowed_byte(kind: IdentityField, first: bool, b: u8) -> bool {

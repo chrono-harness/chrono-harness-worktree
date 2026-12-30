@@ -2566,14 +2566,16 @@ impl Entry {
             releases.as_array().map(Vec::len),
         )
     }
-    // verus-boundary 88838c132d5d2fb3983487fb349d438b61061679a28c250bd6626ef6ab0afe4d Decode the creator receipt selected by agent_check and map creator_matches and decoding failures to ledger diagnostics.
+    // verus-boundary 89f9a8980e0a44d9e886776f77257dc35316ac1e6e4122e23947ea2249611dd3 Borrow the ledger identities for check_enrollment_agents, then decode the selected creator receipt.
     fn check_agents(&self) -> Result<(), String> {
-        use crate::verified_lifecycle::{AgentCheck, agent_check, creator_matches};
-        match agent_check(
-            self.creator_agent.as_ref().map(crate::AgentIdentity::valid),
+        use crate::verified_lifecycle::{AgentCheck, check_enrollment_agents, creator_matches};
+        match check_enrollment_agents(
+            self.creator_agent
+                .as_ref()
+                .map(|agent| (agent.id.as_str(), agent.environment.as_str())),
             self.custodian_agent
                 .as_ref()
-                .map(crate::AgentIdentity::valid),
+                .map(|agent| (agent.id.as_str(), agent.environment.as_str())),
             self.enrollment["kind"] == "birth",
         ) {
             AgentCheck::Invalid => Err("invalid recorded agent identity".into()),

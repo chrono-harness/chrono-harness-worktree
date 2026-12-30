@@ -45,6 +45,12 @@ pub(crate) mod evidence_retirement;
 pub(crate) mod facts;
 #[cfg(not(verus_keep_ghost))]
 use crate::facts;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_attention::agent_pending as recorded_identity;
+#[cfg(verus_keep_ghost)]
+#[path = "agent_pending.rs"]
+#[rustfmt::skip]
+pub mod recorded_identity;
 #[cfg(verus_keep_ghost)]
 #[path = "fetch_recovery.rs"]
 pub(crate) mod fetch_recovery;
@@ -519,6 +525,8 @@ pub use crate::recovery::{
     ImportedPolicyReceipt, RecoveryResult, imported_policy_receipt_valid,
     imported_policy_source_commit, recovery_result,
 };
+#[cfg(verus_keep_ghost)]
+pub(crate) use automatic_verification::retirement::retired_creator;
 #[cfg(verus_keep_ghost)]
 pub use automatic_verification::retirement::{
     expired_original, retire_cache_history, retire_history,
@@ -5443,6 +5451,25 @@ pub fn agent_check(creator: Option<bool>, custodian: Option<bool>, birth: bool)
         (Some(true), _) => AgentCheck::ImportedCreator,
         _ => AgentCheck::Accept,
     }
+}
+
+pub(crate) fn check_enrollment_agents(
+    creator: Option<(&str, &str)>, custodian: Option<(&str, &str)>, birth: bool,
+) -> (check: AgentCheck)
+    ensures ({
+        let creator = recorded_identity::recorded_agent_valid(creator);
+        let custodian = recorded_identity::recorded_agent_valid(custodian);
+        &&& (check is Invalid) == (creator == Some(false) || custodian == Some(false))
+        &&& (check is CheckReceipt) == (birth && creator != Some(false) && custodian != Some(false))
+        &&& (check is ImportedCreator) == (!birth && creator == Some(true) && custodian != Some(false))
+        &&& (check is Accept) == (!birth && creator.is_none() && custodian != Some(false))
+    }),
+{
+    agent_check(
+        recorded_identity::validate_recorded_agent(creator),
+        recorded_identity::validate_recorded_agent(custodian),
+        birth,
+    )
 }
 
 pub fn creator_matches(current: Option<(&str,&str)>, recorded: Option<(&str,&str)>) -> (same: bool)
