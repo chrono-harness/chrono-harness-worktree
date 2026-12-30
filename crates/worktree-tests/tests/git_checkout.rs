@@ -6545,7 +6545,10 @@ fn linked_operations_follow_coordinator_producers() {
     for adopted in [true, false] {
         if !adopted {
             // Ordinary migration restores the target policy for subsequent use.
-            run("migrate", None, 0);
+            assert_eq!(
+                run("migrate", None, 0)["policy_migration"]["status"],
+                "adopted"
+            );
         }
         let report = run("use", Some("test.ok"), 0);
         let artifact = &report["artifact_directory"];
