@@ -1940,10 +1940,12 @@ impl Store {
         )
     }
 
-    // verus-boundary 46059fe81b1f99557a6e74b2a9bfbdbc70e1f31f6822634c1be8413e0e7b98c5 Supply the object and owner leases to accept_owned before storing the decoded Arc.
+    // verus-boundary 66ea2fd737259798a08fa2aa9484115de89413638a7ab38646fc890b8489e2f0 Supply the object and owner leases to accept_owned before storing the decoded Arc.
     fn load_owned(&mut self, object: &str) -> Result<usize, String> {
         let path = no_symlink_parents(&self.directory, &Self::record_name(object)?)?;
         let record = self.decode_record(&path)?;
+        #[cfg(feature = "producer-birth-test")]
+        super::service::observe_boundary("producer-decoded", &path);
         accept_owned(
             &record.path,
             object,
@@ -1951,6 +1953,8 @@ impl Store {
             || self.owner_stable(),
         )?;
         self.state.objects.push(record);
+        #[cfg(feature = "producer-birth-test")]
+        super::service::observe_boundary("producer-admitted", &path);
         Ok(0)
     }
 

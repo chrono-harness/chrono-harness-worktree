@@ -9520,7 +9520,14 @@ fn producer_release_keeps_disposal_and_notification_boundaries() {
 #[test]
 fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
     use chrono_worktree::RetainedArtifact;
-    use std::fs;
+    use policy::DirectoryGate;
+    use std::{fs, os::unix::fs::MetadataExt, path::Path};
+
+    if run_lease_test_in_child(
+        "producer_rejects_changed_sealed_evidence_before_rewriting_registration",
+    ) {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let allocation = root.join("output");
@@ -9548,6 +9555,85 @@ fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
     let sealed = fs::read(&registration).unwrap();
     assert_ne!(sealed, original);
     assert!(artifact.release("unknown", "done").is_err());
+
+    let owner = root.join("objects.json");
+    let original_owner = fs::read(&owner).unwrap();
+    let record = rolling_record(&allocation);
+    assert_eq!(record["sealed"], true);
+    let intent = root.join(record["intent"]["path"].as_str().unwrap());
+    let original_intent = fs::read(&intent).unwrap();
+    let identity = |path: &Path| {
+        let m = fs::metadata(path).unwrap();
+        (m.dev(), m.ino())
+    };
+    let gate_error = "held ownership lease identity changed";
+    let owner_error = "producer owner changed; preserve objects";
+    // The same two faults have different first errors before and after admission.
+    for (phase, both) in [
+        ("producer-decoded", gate_error),
+        ("producer-admitted", owner_error),
+    ] {
+        for (gate, replace_owner, expected) in [
+            (true, true, both),
+            (true, false, gate_error),
+            (false, true, owner_error),
+        ] {
+            let output = allocation.clone();
+            let file = owner.clone();
+            let address = registration.clone();
+            let resume = || RetainedArtifact::resume(&root, "runs", &allocation);
+            let error = chrono_worktree::with_maintenance_observer(
+                move |kind, path| {
+                    if kind == "producer-admitted" {
+                        assert_eq!(phase, kind, "admitted a changed producer");
+                    }
+                    if kind != phase {
+                        return;
+                    }
+                    assert_eq!(path, address);
+                    let held = if gate {
+                        let saved = output.with_extension("saved");
+                        fs::rename(&output, &saved).unwrap();
+                        fs::create_dir(&output).unwrap();
+                        assert_ne!(identity(&output), identity(&saved));
+                        saved
+                    } else {
+                        output.clone()
+                    };
+                    assert!(DirectoryGate::available(&held).unwrap().is_none());
+                    if replace_owner {
+                        let saved = file.with_extension("saved");
+                        fs::rename(&file, &saved).unwrap();
+                        fs::copy(&saved, &file).unwrap();
+                        assert_ne!(identity(&file), identity(&saved));
+                        assert_eq!(fs::read(&file).unwrap(), fs::read(&saved).unwrap());
+                    }
+                },
+                resume,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error, expected, "{phase}");
+            if replace_owner {
+                assert_eq!(fs::read(&owner).unwrap(), original_owner);
+            }
+            if gate {
+                fs::rename(allocation.with_extension("saved"), &allocation).unwrap();
+            }
+            if replace_owner {
+                fs::rename(owner.with_extension("saved"), &owner).unwrap();
+            }
+            assert!(DirectoryGate::available(&allocation).unwrap().is_some());
+            assert_eq!(fs::read(&owner).unwrap(), original_owner);
+            assert_eq!(fs::read(&intent).unwrap(), original_intent);
+            assert_eq!(fs::read(&registration).unwrap(), sealed);
+            for name in ["stdout.bin", "stderr.bin", "binding.json"] {
+                assert_eq!(fs::read(allocation.join(name)).unwrap(), b"{}");
+            }
+            resume().unwrap();
+        }
+    }
+
     fs::write(allocation.join("stdout.bin"), b"[]").unwrap();
     let error = "producer original evidence changed; preserve object";
     assert_eq!(
