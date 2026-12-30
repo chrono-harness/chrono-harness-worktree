@@ -1720,12 +1720,12 @@ pub fn maintain_host_operations(
 /// Git itself also takes this lock. A competing process can win after our
 /// observation, so a clean exit alone never establishes a reduction in bytes.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f932df1613a3eae560255db2515345bb11910b021dddd8db7b33ea7bd0ff8fbc Bind daily_compaction to the coordinator's JSON timestamp, Git lock observation, bounded command and atomic publication.
+// verus-boundary f042cc4d74da546b5dd07bc8623ddd6a3de0c29cc39ecaa2ebb902b8d0dae761 Bind daily_compaction to the coordinator's timestamp and Git lock. Use after_check to sequence bounded Git tasks before atomic publication.
 pub fn compact_git(
     directory: &Path,
     common: &Path,
     now: u64,
-    git: impl FnOnce(&[&str]) -> Result<(), String>,
+    mut git: impl FnMut(&[&str]) -> Result<(), String>,
 ) -> Result<Value, String> {
     let path = no_symlink_parents(directory, "git-compaction.json")?;
     let metadata = policy_bytes_or_missing(
@@ -1747,13 +1747,12 @@ pub fn compact_git(
                 .map_err(|e| e.to_string())
         },
         || {
-            git(&[
-                "maintenance",
-                "run",
-                "--quiet",
-                "--task=loose-objects",
-                "--task=incremental-repack",
-            ])
+            // Older Git versions run multiple --task flags in reverse order.
+            // A fresh store needs its first pack before the multi-pack index.
+            crate::verified_lifecycle::after_check(
+                git(&["maintenance", "run", "--quiet", "--task=loose-objects"]),
+                || git(&["maintenance", "run", "--quiet", "--task=incremental-repack"]),
+            )
         },
         |stamp| write_json(&path, &stamp, false).map(|_| ()),
     )?;

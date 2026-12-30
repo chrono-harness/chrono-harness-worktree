@@ -5981,13 +5981,7 @@ fn scoped_git_case(
         step(&["cat-file", "--batch"], &input, &data, 0),
     ];
     let mut maintenance = step(
-        &[
-            "maintenance",
-            "run",
-            "--quiet",
-            "--task=loose-objects",
-            "--task=incremental-repack",
-        ],
+        &["maintenance", "run", "--quiet", "--task=loose-objects"],
         "",
         "",
         git_exit,
@@ -5996,6 +5990,12 @@ fn scoped_git_case(
         maintenance["stderr"] = json!("cannot write pack");
     }
     replies.push(maintenance);
+    replies.push(step(
+        &["maintenance", "run", "--quiet", "--task=incremental-repack"],
+        "",
+        "",
+        0,
+    ));
     let trash = ".chrono-harness/state/objects/runs/rolling-disposals";
     replies.extend([
         step(
@@ -7033,6 +7033,40 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     assert_eq!(seen["process"]["owned_work_joined"], true);
     let time = root.join(".chrono-harness/state/cleanup/git-compaction.json");
     assert!(!time.exists());
+    assert!(
+        !fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .contains("--task=incremental-repack")
+    );
+
+    // The mock emits this marker only when loose packing completes. An
+    // incremental repack of a fresh object store must observe the new pack.
+    let scope = scoped_producer(&root, "");
+    let plan = root.join("git-plan");
+    let mut git: serde_json::Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let pack = root.join(".git/pack-ready");
+    for row in git[0]["replies"].as_array_mut().unwrap() {
+        match row["call"]["argv"][4].as_str() {
+            Some("--task=loose-objects") => {
+                row["write"] = serde_json::json!({"path":pack,"bytes":""});
+            }
+            Some("--task=incremental-repack") => {
+                row["stdout_file"] = serde_json::json!(pack);
+                row["exit"] = serde_json::json!(8);
+                row["stderr"] = serde_json::json!("cannot index pack");
+            }
+            _ => (),
+        }
+    }
+    fs::write(plan, git.to_string()).unwrap();
+    assert!(!pack.exists());
+    let failed = scoped_owner_result(&root, &scope);
+    assert_eq!(
+        failed["git_compaction"]["error"],
+        "Git maintenance exited 8: cannot index pack"
+    );
+    assert!(pack.exists());
+    assert!(!time.exists());
 
     let scope = scoped_git_case(&root, "", true, 0, false, 86400);
     let refused = scoped_owner_result(&root, &scope);
@@ -7279,10 +7313,14 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["argv"][1] == "maintenance")
-        .unwrap();
-    assert_eq!(seen["process"]["owned_work_joined"], true);
-    assert_eq!(seen["process"]["exit_code"], 0);
+        .filter(|row| row["argv"][1] == "maintenance")
+        .map(|row| {
+            assert_eq!(row["process"]["owned_work_joined"], true);
+            assert_eq!(row["process"]["exit_code"], 0);
+            row["argv"][4].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seen, ["--task=loose-objects", "--task=incremental-repack"]);
     assert!(
         child["error"]
             .as_str()

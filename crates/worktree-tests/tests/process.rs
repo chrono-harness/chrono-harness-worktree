@@ -1104,15 +1104,17 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
     let common = first.path().join(".git");
     fs::create_dir_all(common.join("objects")).unwrap();
     let git = |args: &[&str]| {
-        assert_eq!(
-            args,
-            [
-                "maintenance",
-                "run",
-                "--quiet",
-                "--task=loose-objects",
-                "--task=incremental-repack"
-            ]
+        assert!(
+            matches!(
+                args,
+                [
+                    "maintenance",
+                    "run",
+                    "--quiet",
+                    "--task=loose-objects" | "--task=incremental-repack"
+                ]
+            ),
+            "{args:?}"
         );
         Ok(())
     };
@@ -1120,7 +1122,19 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
     let run = |now, command: fn(&[&str]) -> Result<(), String>| {
         compact_git(first.path(), &common, now, command)
     };
-    assert_eq!(run(100, git).unwrap()["status"], "git-exited-zero");
+    let stamp = first.path().join("git-compaction.json");
+    // Model a repository with loose objects and no packs. Git versions differ
+    // in how they order multiple --task options in one invocation.
+    let tasks = ["--task=loose-objects", "--task=incremental-repack"];
+    let mut calls = 0;
+    let result = compact_git(first.path(), &common, 100, |args| {
+        assert_eq!(args, ["maintenance", "run", "--quiet", tasks[calls]]);
+        assert!(!stamp.exists());
+        calls += 1;
+        Ok(())
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(result.unwrap()["status"], "git-exited-zero");
     for wake in 1..12 {
         assert_eq!(
             run(100 + wake * 7_200_000, never).unwrap()["status"],
@@ -1140,21 +1154,34 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
     assert_eq!(run(86_400_100, never).unwrap()["status"], "busy");
     fs::remove_file(lock).unwrap();
     for error in ["git exited 7", "timed out"] {
-        let failed = compact_git(first.path(), &common, 86_400_100, |_| Err(error.into()));
-        assert_eq!(failed.unwrap_err(), error);
+        for fail_at in 0..tasks.len() {
+            let mut calls = 0;
+            let failed = compact_git(first.path(), &common, 86_400_100, |args| {
+                assert_eq!(args, ["maintenance", "run", "--quiet", tasks[calls]]);
+                calls += 1;
+                if calls == fail_at + 1 {
+                    Err(error.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(failed.unwrap_err(), error);
+            assert_eq!(calls, fail_at + 1);
+        }
     }
     let report = run(86_400_100, git).unwrap();
     assert_eq!(report["previous_ms"], 100);
     assert_eq!(report["status"], "git-exited-zero");
     assert_eq!(run(86_400_101, never).unwrap()["previous_ms"], 86_400_100);
 
-    let stamp = first.path().join("git-compaction.json");
     assert!(stamp.metadata().unwrap().len() <= 20);
     assert_eq!(run(604_800_000, git).unwrap()["status"], "git-exited-zero");
     assert_eq!(run(604_800_001, never).unwrap()["status"], "not-due");
     fs::remove_file(&stamp).unwrap();
     let publication = compact_git(first.path(), &common, 604_800_002, |args| {
-        fs::create_dir(&stamp).unwrap();
+        if args.last() == Some(&"--task=incremental-repack") {
+            fs::create_dir(&stamp).unwrap();
+        }
         git(args)
     });
     assert!(publication.is_err());
