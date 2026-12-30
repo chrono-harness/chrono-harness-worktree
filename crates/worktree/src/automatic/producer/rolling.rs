@@ -62,15 +62,21 @@ pub fn rolling_deadline(since:u64, keep:u64, cap:Option<u64>, overflow:&'static 
     Ok(since+keep)
 }
 
+pub open spec fn physical_deadline(born:u64, terminal:Option<(u64,bool)>, diagnostics:bool,
+    success:u64, failure:u64, interrupted:u64) -> int
+{
+    let since = match terminal { Some((time,_)) => time, None => born };
+    let window = match terminal {
+        None => interrupted,
+        Some((_,failed)) => if failed || diagnostics { failure } else { success },
+    };
+    since as int + if window < 21600 {21600int} else {window as int}
+}
+
 pub fn physical_expiry(born:u64, terminal:Option<(u64,bool)>, diagnostics:bool,
     success:u64, failure:u64, interrupted:u64) -> (out:Result<u64,&'static str>)
     ensures ({
-        let since = match terminal { Some((time,_)) => time, None => born };
-        let window = match terminal {
-            None => interrupted,
-            Some((_,failed)) => if failed || diagnostics { failure } else { success },
-        };
-        let deadline = since as int + if window < 21600 {21600int} else {window as int};
+        let deadline = physical_deadline(born,terminal,diagnostics,success,failure,interrupted);
         if deadline > u64::MAX as int { out == Err::<u64,&str>("temporary expiry overflow") }
         else { out.is_ok() && out->Ok_0 as int == deadline }
     }),
@@ -508,6 +514,44 @@ pub struct Policy {
     interrupted_keep_seconds: u64,
     metadata_keep_seconds: u64,
 }
+
+impl Policy {
+    // Physical retention starts at the terminal observation when present.
+    // The birth cap only applies to metadata retirement.
+    fn admit_disposal<L,I:super::Releases,C:FnOnce()->Result<u64,String>>(
+        &self, born:u64, terminal:Option<(u64,bool)>, diagnostics:bool,
+        consumers:I, held:Option<L>, clock:C,
+    ) -> (out:Result<Option<(u64,L)>,String>)
+        requires physical_deadline(born,terminal,diagnostics,self.success_keep_seconds,
+            self.failure_keep_seconds,self.interrupted_keep_seconds) <= u64::MAX as int
+            ==> clock.requires(()),
+        ensures ({
+            let deadline = physical_deadline(born,terminal,diagnostics,self.success_keep_seconds,
+                self.failure_keep_seconds,self.interrupted_keep_seconds);
+            if deadline > u64::MAX as int {
+                out.is_err() && out->Err_0@ == "temporary expiry overflow"@
+            } else {
+                match out {
+                    Err(e) => clock.ensures((),Err(e)),
+                    Ok(admitted) => exists|time:u64| #[trigger] clock.ensures((),Ok(time))
+                        && admitted == if time as int >= deadline && !consumers.remaining().contains(false) {
+                            match held { Some(lease) => Some((deadline as u64,lease)), None => None }
+                        } else { None },
+                }
+            }
+        }),
+    {
+        let expires = match physical_expiry(born,terminal,diagnostics,self.success_keep_seconds,
+            self.failure_keep_seconds,self.interrupted_keep_seconds) {
+            Ok(time) => time,
+            Err(error) => return Err(error.to_string()),
+        };
+        let released = super::all_released(consumers);
+        let expired = reached_deadline(clock(),expires)?;
+        if !rolling_disposal(true,expired,released,held.is_some()) { return Ok(None); }
+        Ok(Some((expires,held.unwrap())))
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -877,7 +921,7 @@ impl TemporaryHost {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8d58d11c5b7e6bfe6902424bd74f5f8e7c0522b187236256c654ced05675aba1 Apply physical_expiry, reached_deadline, all_released, rolling_disposal, allow_missing and before_unlink to lease, clock, source and staged receipt IO.
+// verus-boundary b3d8bfd2dace016a5c0ae665653741d550b3e71781dbc2fdc4cff6b38d6c0518 Supply the recorded terminal, diagnostic flag, consumers, lease and clock to Policy::admit_disposal before reopening the store and checking source and staged receipts.
 pub(super) fn drain(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -894,27 +938,19 @@ pub(super) fn drain(
     let Some(retention) = policy.rolling_directory.as_ref() else {
         return Ok(protected("whole-directory policy is no longer adopted"));
     };
-    // An active task or diagnostic window must not be shortened by the birth cap.
-    let expires = physical_expiry(
+    let Some((expires, held)) = retention.admit_disposal(
         rolling.born_at,
         rolling.terminal.as_ref().map(|t| (t.observed_at, t.failed)),
         rolling.diagnostics,
-        retention.success_keep_seconds,
-        retention.failure_keep_seconds,
-        retention.interrupted_keep_seconds,
-    )?;
-    let released = all_released(object.consumers.values());
-    if !crate::verified_lifecycle::rolling_disposal(
-        true,
-        reached_deadline(now(), expires)?,
-        released,
-        held.is_some(),
-    ) {
+        object.consumers.values(),
+        held,
+        now,
+    )?
+    else {
         return Ok(protected(
             "retention window, live capability or unreleased actual consumer",
         ));
-    }
-    let held = held.unwrap();
+    };
     let mut store = Store::open(directory, &policy.id, false)?;
     let i = store.load(&object.path)?;
     store.stable(&store.state.objects[i])?;

@@ -5831,7 +5831,7 @@ fn maintenance_primary_slot_precedes_missing_baseline_in_owner_receipt() {
 
 #[cfg(not(verus_keep_ghost))]
 fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
-    scoped_git_case(root, attachments, false, 0, false)
+    scoped_git_case(root, attachments, false, 0, false, 86400)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5841,6 +5841,7 @@ fn scoped_git_case(
     redirected: bool,
     git_exit: u8,
     separate_producers: bool,
+    failure_keep_seconds: u64,
 ) -> std::path::PathBuf {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
@@ -5865,7 +5866,7 @@ fn scoped_git_case(
         "retained_producers":[{"id":"runs","directory":format!("{objects}runs/"),"temporary":true,
             "operations":["test.ok","test.fail","test.replace","test.both"],
             "generated_outputs":["target/"],"rolling_directory":{"success_keep_seconds":0,
-            "failure_keep_seconds":86400,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
+            "failure_keep_seconds":failure_keep_seconds,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
     if separate_producers {
         let mut other = cleanup["retained_producers"][0].clone();
         other["id"] = json!("other");
@@ -6110,6 +6111,7 @@ fn read_only_companions_keep_audit_gaps_and_never_acquire_custody() {
             false,
             if case == "failed" { 7 } else { 0 },
             false,
+            86400,
         );
         fs::create_dir_all(&meta).unwrap();
         fs::create_dir_all(linked.join(".chrono-harness")).unwrap();
@@ -6442,15 +6444,7 @@ fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> s
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn rolling_managed_operation_hands_off_command_outcomes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap().join("primary");
-    scoped_git_case(&root, "", false, 0, true);
-    for (operation, code, owner) in [
-        ("test.ok", 0, Some("runs")),
-        ("test.fail", 7, Some("runs")),
-        ("test.other", 0, Some("other")),
-        ("test.plain", 7, None),
-    ] {
+    let run = |root: &std::path::Path, operation: &str, code: i32, owner: Option<&str>| {
         let result = chrono_worktree::run(&[
             "use".into(),
             "--host-root".into(),
@@ -6483,7 +6477,7 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
         let usage = &report["managed_use_receipt"];
         let completed = &row["enrollment"]["completed_uses"];
         assert_eq!(completed.as_array().and_then(|v| v.last()), Some(usage));
-        let original = read_scoped_receipt(&root, usage);
+        let original = read_scoped_receipt(root, usage);
         assert_eq!(original["operation"], operation);
         assert_eq!(original["report_path"], report["report_path"]);
         assert_eq!(original["process"], report["managed_process"]);
@@ -6495,7 +6489,7 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
         let Some(owner) = owner else {
             assert!(report.get("artifact_directory").is_none(), "{report}");
             assert_eq!(report["managed_process"]["exit_code"], code);
-            continue;
+            return report;
         };
         assert_eq!(artifact["producer"], owner, "{}", report["error"]);
         let path = std::path::Path::new(artifact["path"].as_str().unwrap());
@@ -6516,6 +6510,114 @@ fn rolling_managed_operation_hands_off_command_outcomes() {
         let object = rolling_record(path);
         assert_eq!(object["rolling"]["terminal"]["failed"], code != 0);
         assert_eq!(object["rolling"]["disposed"], false);
+        report
+    };
+    // Keep the existing two-producer selection and the unowned operation.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    scoped_git_case(&root, "", false, 0, true, 86400);
+    for (operation, code, owner) in [
+        ("test.ok", 0, Some("runs")),
+        ("test.fail", 7, Some("runs")),
+        ("test.other", 0, Some("other")),
+        ("test.plain", 7, None),
+    ] {
+        run(&root, operation, code, owner);
+    }
+
+    // Both handoffs succeed. Only the failed command's retention window overflows.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("boundary");
+    let scope = scoped_git_case(&root, "", false, 0, false, u64::MAX);
+    let originals = [("test.ok", 0), ("test.fail", 7)].map(|(operation, code)| {
+        let report = run(&root, operation, code, Some("runs"));
+        let path = root.join(report["artifact_directory"]["path"].as_str().unwrap());
+        let registration = producer_record_path(&path);
+        let managed = &report["managed_process_original"];
+        assert_eq!(managed["joined"], true);
+        let process = root
+            .join(managed["path"].as_str().unwrap())
+            .join("result.json");
+
+        let result = fs::read(&process).unwrap();
+        let returned: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(returned["exit_code"], code);
+        let record = rolling_record(&path);
+        let rolling = &record["rolling"];
+        assert_eq!(rolling["diagnostics"], false);
+        assert!(rolling["terminal"]["observed_at"].as_u64().unwrap() > 0);
+        assert!(rolling["disposal_intent"].is_null());
+        assert!(rolling["disposed_at"].is_null());
+        let saved = fs::read(&registration).unwrap();
+        eprintln!(
+            "managed exit={code} path={} registration={} process={} result={}",
+            path.display(),
+            hex::encode(Sha256::digest(&saved)),
+            process.display(),
+            hex::encode(Sha256::digest(&result))
+        );
+        (path, code, registration, saved, process, result)
+    });
+    assert_ne!(originals[0].0, originals[1].0);
+    let owner = scoped_owner_result(&root, &scope);
+    assert_eq!(owner["owned_work_joined"], true);
+    let drain = &owner["producer_drains"][0];
+    assert_eq!(drain["producer"], "runs");
+    let report = read_scoped_receipt(&root, &drain["receipt"]);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(drain["status"], report["status"]);
+    assert_eq!(drain["error"], report["error"]);
+    let rows = report["producer_objects"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    eprintln!("drain receipt={} objects={rows:?}", drain["receipt"]);
+    let overflow = "temporary expiry overflow";
+    for (path, code, registration, saved, process, result) in originals {
+        let relative = path.strip_prefix(&root).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["path"] == serde_json::json!(relative))
+            .unwrap();
+        assert_eq!(row["producer"], "runs");
+        assert_eq!(row["evidence"], "retained");
+        let decision = &row["rolling_directory"];
+        assert_eq!(row["status"], decision["status"]);
+        assert_eq!(
+            fs::read(path.join("result")).unwrap(),
+            code.to_string().as_bytes()
+        );
+        assert_eq!(fs::read(registration).unwrap(), saved);
+        assert_eq!(fs::read(process).unwrap(), result);
+        if code == 0 {
+            assert_eq!(decision["status"], "protected", "{row}");
+            assert_eq!(
+                decision["reason"],
+                "retention window, live capability or unreleased actual consumer"
+            );
+        } else {
+            assert_eq!(decision["status"], "failed", "{row}");
+            assert_eq!(decision["error"], overflow);
+            let error = format!(
+                "{}: {overflow}",
+                path.file_name().unwrap().to_str().unwrap()
+            );
+            assert_eq!(report["error"], error);
+            let failure = format!("producer runs: \"{error}\"");
+            assert!(
+                owner["cleanup_failures"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(failure))
+            );
+            let inventory = &owner["complete_inventory"];
+            assert_eq!(inventory["publication_complete"], true);
+            assert_eq!(inventory["status"], "incomplete");
+            assert!(
+                inventory["errors"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(format!("runs: {failure}")))
+            );
+        }
     }
 }
 
@@ -6526,7 +6628,7 @@ fn managed_use_preserves_both_failures_when_the_artifact_directory_changes() {
     for (operation, code) in [("test.replace", 0), ("test.both", 7)] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("primary");
-        scoped_git_case(&root, "", false, 0, true);
+        scoped_git_case(&root, "", false, 0, true, 86400);
         fs::write(root.join("replace-run"), []).unwrap();
         let result = chrono_worktree::run(&[
             "use".into(),
@@ -6784,7 +6886,7 @@ fn rolling_scan_thousand() {
 fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("primary");
-    let scope = scoped_git_case(&root, "", false, 7, false);
+    let scope = scoped_git_case(&root, "", false, 7, false, 86400);
     let child = scoped_owner_result(&root, &scope);
     let result = &child["git_compaction"];
     assert_eq!(result["status"], "failed", "{}", child["error"]);
@@ -6803,7 +6905,7 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     let time = root.join(".chrono-harness/state/cleanup/git-compaction.json");
     assert!(!time.exists());
 
-    let scope = scoped_git_case(&root, "", true, 0, false);
+    let scope = scoped_git_case(&root, "", true, 0, false, 86400);
     let refused = scoped_owner_result(&root, &scope);
     assert_eq!(
         refused["git_compaction"]["error"], "Git object directory redirection is unsupported",
