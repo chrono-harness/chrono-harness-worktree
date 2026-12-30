@@ -1,5 +1,9 @@
 //! Explicit per-object producer registrations; no shared mutable catalogue.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::super::facts::equal_bytes;
+#[cfg(not(verus_keep_ghost))]
+use crate::facts::equal_bytes;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -294,19 +298,47 @@ pub fn open_identity<D,R>(schema:&str, producer:&str, expected:&str, directory:D
     records()
 }
 
-/// Recheck in physical order. An earlier mismatch takes priority over a
-/// later read error and must not cause reads through the replacement.
-pub fn owner_unchanged<R,F,B>(directory:Result<bool,String>, records:R, fingerprint:F, bytes:B)
-    -> (out:Result<bool,String>)
-    where R:FnOnce()->Result<bool,String>, F:FnOnce()->Result<bool,String>, B:FnOnce()->Result<bool,String>,
+pub struct OwnerBinding<'a> {
+    pub directory: &'a str,
+    pub records: &'a str,
+    pub fingerprint: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// Recheck the original binding in physical order, stopping at the first
+/// mismatch or failed observation.
+pub fn owner_unchanged<R,F,B>(
+    expected: OwnerBinding<'_>, directory: Result<String,String>, records:R, fingerprint:F, bytes:B,
+) -> (out:Result<bool,String>)
+    where R:FnOnce()->Result<String,String>, F:FnOnce()->Result<String,String>,
+        B:FnOnce()->Result<Vec<u8>,String>,
     requires records.requires(()), fingerprint.requires(()), bytes.requires(()),
-    ensures if directory != Ok(true) { out == directory }
-        else { (out != Ok(true) && records.ensures((),out)) ||
-            (records.ensures((),Ok(true)) && ((out != Ok(true) && fingerprint.ensures((),out)) ||
-                (fingerprint.ensures((),Ok(true)) && bytes.ensures((),out)))) },
+    ensures match directory {
+        Err(error) => out == Err(error),
+        Ok(identity) if identity@ != expected.directory@ => out == Ok(false),
+        Ok(_) => exists|observed:Result<String,String>| #[trigger] records.ensures((),observed)
+            && match observed {
+                Err(error) => out == Err(error),
+                Ok(identity) if identity@ != expected.records@ => out == Ok(false),
+                Ok(_) => exists|observed:Result<String,String>| #[trigger] fingerprint.ensures((),observed)
+                    && match observed {
+                        Err(error) => out == Err(error),
+                        Ok(identity) if identity@ != expected.fingerprint@ => out == Ok(false),
+                        Ok(_) => exists|observed:Result<Vec<u8>,String>| #[trigger] bytes.ensures((),observed)
+                            && match observed {
+                                Err(error) => out == Err(error),
+                                Ok(contents) => out == Ok(contents@ == expected.bytes@),
+                            },
+                    },
+            },
+    },
 {
-    if !directory? || !records()? || !fingerprint()? { return Ok(false); }
-    bytes()
+    if directory?.as_str() != expected.directory
+        || records()?.as_str() != expected.records
+        || fingerprint()?.as_str() != expected.fingerprint {
+        return Ok(false);
+    }
+    Ok(equal_bytes(bytes()?.as_slice(), expected.bytes))
 }
 
 pub fn object_address(relative:Result<(),String>, components:usize, object:&str)
@@ -1814,19 +1846,20 @@ impl Store {
         Ok(store)
     }
 
-    // verus-boundary dfe9a5ca7c99c4d026f3f2802991b2b980a8d45004cb9a16328c63106ef8cc83 Supply directory IDs, fingerprint and exact owner bytes to owner_unchanged.
+    // verus-boundary 7b53161095186d99fcc1d95e961864afa61bd8eeef6888f09003ea74860f7f57 Supply the original owner binding and native observations to owner_unchanged.
     fn owner_stable(&self) -> Result<(), String> {
         let path = no_symlink_parents(&self.directory, "objects.json")?;
         if !owner_unchanged(
-            directory_id(&self.directory).map(|id| id == self.owner.directory_id),
-            || {
-                Ok(
-                    directory_id(&no_symlink_parents(&self.directory, "producer-records")?)?
-                        == self.owner.records_id,
-                )
+            OwnerBinding {
+                directory: &self.owner.directory_id,
+                records: &self.owner.records_id,
+                fingerprint: &self.state.owner_id,
+                bytes: &self.owner_bytes,
             },
-            || Ok(fingerprint(&path)? == self.state.owner_id),
-            || Ok(fs::read(&path).map_err(|e| e.to_string())? == self.owner_bytes),
+            directory_id(&self.directory),
+            || directory_id(&no_symlink_parents(&self.directory, "producer-records")?),
+            || fingerprint(&path),
+            || fs::read(&path).map_err(|e| e.to_string()),
         )? {
             return Err("producer owner changed; preserve objects".into());
         }

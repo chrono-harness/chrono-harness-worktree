@@ -9559,10 +9559,17 @@ fn producer_identity_mismatch_short_circuits_later_observations() {
         ),
         Ok(false)
     );
+    let binding = || policy::OwnerBinding {
+        directory: "store",
+        records: "records",
+        fingerprint: "owner-file",
+        bytes: b"on",
+    };
     assert_eq!(
         policy::owner_unchanged(
-            Ok(true),
-            || Ok(false),
+            binding(),
+            Ok("replacement".into()),
+            || panic!("records"),
             || panic!("fingerprint"),
             || panic!("read")
         ),
@@ -9570,13 +9577,36 @@ fn producer_identity_mismatch_short_circuits_later_observations() {
     );
     assert_eq!(
         policy::owner_unchanged(
-            Ok(true),
-            || Ok(true),
+            binding(),
+            Ok("store".into()),
+            || Ok("replacement".into()),
+            || panic!("fingerprint"),
+            || panic!("read")
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        policy::owner_unchanged(
+            binding(),
+            Ok("store".into()),
+            || Ok("records".into()),
             || Err("fingerprint".into()),
             || panic!("read")
         ),
         Err("fingerprint".into())
     );
+    for (owner_bytes, stable) in [(b"on", true), (b"no", false)] {
+        assert_eq!(
+            policy::owner_unchanged(
+                binding(),
+                Ok("store".into()),
+                || Ok("records".into()),
+                || Ok("owner-file".into()),
+                || Ok(owner_bytes.to_vec())
+            ),
+            Ok(stable)
+        );
+    }
     assert_eq!(
         policy::object_address(Err("relative".into()), 2, "producer-records"),
         Err("relative".into())
@@ -9905,6 +9935,42 @@ fn producer_rejects_changed_sealed_evidence_before_rewriting_registration() {
             resume().unwrap();
         }
     }
+
+    // The registration bytes still match, but the containing directory differs.
+    let records = registration.parent().unwrap().to_owned();
+    let parked = root.join("producer-records-original");
+    let parked_registration = parked.join(registration.file_name().unwrap());
+    let replace_records = {
+        let records = records.clone();
+        let parked = parked.clone();
+        let registration = registration.clone();
+        let parked_registration = parked_registration.clone();
+        move |kind: &str, path: &Path| {
+            assert_ne!(
+                kind, "producer-admitted",
+                "admitted a different records directory"
+            );
+            if kind == "producer-decoded" {
+                assert_eq!(path, registration);
+                fs::rename(&records, &parked).unwrap();
+                fs::create_dir(&records).unwrap();
+                fs::copy(&parked_registration, &registration).unwrap();
+                assert_ne!(identity(&records), identity(&parked));
+            }
+        }
+    };
+    let resumed = chrono_worktree::with_maintenance_observer(replace_records, || {
+        RetainedArtifact::resume(&root, "runs", &allocation)
+    });
+    assert_eq!(resumed.err().as_deref(), Some(owner_error));
+    assert_eq!(fs::read(&registration).unwrap(), sealed);
+    assert_eq!(fs::read(&parked_registration).unwrap(), sealed);
+    assert_eq!(fs::read(&owner).unwrap(), original_owner);
+    assert_eq!(fs::read(&intent).unwrap(), original_intent);
+    fs::remove_file(&registration).unwrap();
+    fs::remove_dir(&records).unwrap();
+    fs::rename(&parked, &records).unwrap();
+    RetainedArtifact::resume(&root, "runs", &allocation).unwrap();
 
     fs::write(allocation.join("stdout.bin"), b"[]").unwrap();
     let error = "producer original evidence changed; preserve object";

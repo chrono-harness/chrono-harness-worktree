@@ -462,7 +462,7 @@ pub use crate::automatic::producer::rolling::{
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
 #[doc(hidden)]
 pub use crate::automatic::producer::{
-    DirectoryAttempts, DirectoryGate, DrainRoute, GateEvent, ProducerPolicy,
+    DirectoryAttempts, DirectoryGate, DrainRoute, GateEvent, OwnerBinding, ProducerPolicy,
     Reference as ProducerReference, Releases, SnapshotAdmission, Store as ProducerStore,
     accept_attempt, accept_owned, acquire_directory, activate_partition, admit_birth,
     admit_snapshot, bind_coordinator, body_exclusion, capture_stdin, capture_streams,
