@@ -6822,7 +6822,7 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
 #[test]
 fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     use chrono_worktree::{RetainedArtifact, TemporaryHost};
-    use serde_json::json;
+    use serde_json::{Value, json};
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let root = base.join("primary");
@@ -6871,6 +6871,75 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
             artifact.release("reader", "joined").unwrap();
         }
     }
+    let snapshot = || {
+        [
+            store.join("pending"),
+            store.join("released"),
+            allocation.path().to_owned(),
+        ]
+        .map(|path| {
+            let registered = rolling_record(&path);
+            (path, registered)
+        })
+    };
+    let before = snapshot();
+    let (_, pending) = &before[0];
+    let (_, released) = &before[1];
+    assert_eq!(
+        pending["consumers"],
+        json!({"reader":{"released":false,"reason":"result","receipt":null}})
+    );
+    let joined = &released["consumers"]["reader"];
+    assert_eq!(released["consumers"].as_object().unwrap().len(), 1);
+    assert_eq!(joined["released"], true);
+    assert_eq!(joined["reason"], "joined");
+    assert_eq!(
+        read_scoped_receipt(store, &joined["receipt"]),
+        json!({
+            "schema":"chrono-retained-artifact-reference/v1","path":"released",
+            "identity":released["identity"],"intent":released["intent"],
+            "consumer":"reader","released":true,"reason":"joined"
+        })
+    );
+    assert_eq!(before[2].1["consumers"], json!({}));
+    let check_inventory = |report: &Value, entries: &[(std::path::PathBuf, Value)]| {
+        let inventory = &report["complete_inventory"];
+        assert_eq!(inventory["publication_complete"], true);
+        assert_eq!(inventory["receipt"]["path"], inventory["path"]);
+        let bytes = fs::read(root.join(inventory["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            inventory["receipt"]["sha256"],
+            hex::encode(Sha256::digest(&bytes))
+        );
+        assert_eq!(inventory["byte_length"], bytes.len());
+        let rows: Vec<Value> = bytes
+            .split_inclusive(|b| *b == b'\n')
+            .map(|line| {
+                assert_eq!(line.last(), Some(&b'\n'));
+                serde_json::from_slice(line).unwrap()
+            })
+            .collect();
+        assert_eq!(inventory["rows"], rows.len());
+        assert_eq!(rows.last().unwrap()["kind"], "completion");
+        let allocations: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "producer-allocation" && row["producer"] == "runs")
+            .collect();
+        assert_eq!(allocations.len(), entries.len());
+        for (path, registered) in entries {
+            let path = json!(path);
+            let mut matches = allocations.iter().filter(|row| row["path"] == path);
+            let row = matches.next().unwrap();
+            assert!(matches.next().is_none(), "duplicate allocation {path}");
+            assert_eq!(
+                row.get("consumers"),
+                Some(&registered["consumers"]),
+                "{path}"
+            );
+            assert_eq!(row["identity"], registered["identity"]);
+            assert_eq!(row["disposed"], registered["disposed"]);
+        }
+    };
     let child = scoped_owner_result(&root, &scope);
     assert_eq!(
         child["git_compaction"]["status"], "git-exited-zero",
@@ -6935,6 +7004,12 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     );
     assert!(!outside.exists());
 
+    check_inventory(&child, &before);
+    let after = snapshot();
+    assert_eq!(after[1].1["disposed"], true);
+    for (first, second) in before.iter().zip(&after) {
+        assert_eq!(first.1["consumers"], second.1["consumers"]);
+    }
     let next = scoped_owner_result(&root, &scope);
     assert_eq!(next["git_compaction"]["status"], "not-due");
     assert_eq!(
@@ -6948,6 +7023,7 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
             .count(),
         1
     );
+    check_inventory(&next, &after);
 }
 
 #[cfg(not(verus_keep_ghost))]
