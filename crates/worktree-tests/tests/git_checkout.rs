@@ -6482,19 +6482,29 @@ fn linked_operations_follow_coordinator_producers() {
         if argv[1] == "ls-tree" || argv[1] == "show" {
             replies.push(row.clone());
         }
-        if argv[1] != "worktree" {
-            row = serde_json::from_str(&row.to_string().replace(&primary, &head)).unwrap();
-        }
-        let args = &row["call"]["argv"];
-        if args[2] == "--show-toplevel" {
+        if argv[1] == "show" {
+            let spec = argv[2].as_str().unwrap().replace(&primary, &head);
+            if spec == format!("{head}:{policy}") {
+                row["stdout"] = json!(local.to_string());
+            }
+            row["call"]["argv"][2] = json!(spec);
+        } else if argv[1] == "ls-tree" {
+            row["call"]["argv"][4] = json!(head);
+        } else if argv[2] == "--batch-check" {
+            let input = row["call"]["stdin"]
+                .as_str()
+                .unwrap()
+                .replace(&primary, &head);
+            row["call"]["stdin"] = json!(input);
+        } else if argv[2] == "--verify" {
+            row["stdout"] = json!(head);
+        } else if argv[2] == "--show-toplevel" {
             row["stdout"] = json!(format!(
                 "{}\n{}\n{}\n{head}\n{branch}\n",
                 linked.display(),
                 common.display(),
                 meta.display()
             ));
-        } else if args[2] == format!("{head}:{policy}") {
-            row["stdout"] = json!(local.to_string());
         }
         replies.push(row);
     }
@@ -6554,6 +6564,9 @@ fn linked_operations_follow_coordinator_producers() {
         let plain = run("use", Some("test.plain"), 2);
         assert_eq!(plain["managed_process"]["exit_code"], 7);
         assert!(plain.get("artifact_directory").is_none());
+        let env = &plain["managed_process"]["environment"];
+        assert!(env.get("CHRONO_ARTIFACT_DIRECTORY").is_none());
+        assert!(env.get("TMPDIR").is_none());
     }
 }
 

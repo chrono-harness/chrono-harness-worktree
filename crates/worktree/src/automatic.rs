@@ -8606,7 +8606,7 @@ pub(crate) fn seal_birth(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3a93c008f7c6fa6d00d0695b0a46c01c5042cef1f15259d43a4282ebf0cfb41c Supply Unicode blank status to report_caller and its accepted caller to lifecycle routes. Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass the selected operation and validated coordinator producers to operation_producer before native allocation. Supply complete_managed_use with the process result and native finish reporting. Bind result_fields to the original JSON, supply ledger identities and uses to authorize_completion and attach_completion, and persist before maintenance through record_recovery. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
+// verus-boundary 5f548bc8c8db13e81ee4988e4d45f54d0d08bfed22d3c7e309adbb9e3145b6f9 Supply Unicode blank status to report_caller and its accepted caller to lifecycle routes. Project CLI and ledger observations to managed_request, managed_entry and managed_command. Pass the selected operation and validated coordinator producers to operation_producer before native allocation. Supply complete_managed_use with the process result and native finish reporting. Bind result_fields to the original JSON, supply ledger identities and uses to authorize_completion and attach_completion, and persist before maintenance through record_recovery. Preserve cache_start, unsealed_birth, next_custody and sync_after around native operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<Value, String> {
     let operation = args.first().ok_or("missing lifecycle command")?;
     let mut values = BTreeMap::new();
