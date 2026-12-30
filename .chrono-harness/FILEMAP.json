@@ -20,6 +20,10 @@
           {
             "path": "crates/worktree/src/verified_attention.rs",
             "operation": "verify.worktree-attention"
+          },
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
           }
         ]
       }

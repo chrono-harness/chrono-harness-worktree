@@ -263,6 +263,27 @@ fn handoffs_and_birth_fail_closed() {
 
 
 #[cfg(verus_keep_ghost)]
+fn enrollment_identity_checks_use_recorded_fields() {
+    use policy::{check_enrollment_agents, retired_creator};
+
+    proof {
+        reveal_strlit("");
+    }
+    let active = check_enrollment_agents(Some(("", "AGENT")), None, true);
+    let custodian = check_enrollment_agents(None, Some(("", "AGENT")), true);
+    let absent_at_birth = check_enrollment_agents(None, None, true);
+    let absent_at_import = check_enrollment_agents(None, None, false);
+    assert(active is Invalid && custodian is Invalid);
+    assert(absent_at_birth is CheckReceipt && absent_at_import is Accept);
+
+    let empty_retired = retired_creator(Some(("", "AGENT")));
+    let no_retired_creator = retired_creator(None);
+    assert(empty_retired matches Err(error) &&
+        error@ == "invalid retired capability creator identity"@);
+    assert(no_retired_creator == Ok(()));
+}
+
+#[cfg(verus_keep_ghost)]
 fn pending_uses_keep_other_owners() {
     use policy::{authorize_completion, attach_completion};
     let mut pending: Vec<String> = Vec::new();

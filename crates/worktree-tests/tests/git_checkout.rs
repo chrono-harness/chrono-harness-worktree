@@ -13394,6 +13394,9 @@ fn fixed_registration_uses_the_selected_documents_and_the_effective_filemap() {
                 "--porcelain",
                 "-z",
             ];
+            for _ in 0..5 {
+                plan.push(step(&inventory, "", ""));
+            }
             let ghost = format!("worktree {}\0locked\0\0", home.join("gone").display());
             plan.extend([
                 step(&inventory, "", &ghost),
@@ -13810,7 +13813,7 @@ fn observe_fixed_registration(
     }
     let manager = Manager::from_inputs(
         runner,
-        inputs,
+        inputs.clone(),
         "observer",
         target,
         EnrollmentAccess::Shared,
@@ -13829,6 +13832,9 @@ fn observe_fixed_registration(
     let ledger = primary.join("ledger.json");
     let owner = primary.join("owner.json");
     let before = [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()];
+    let identity_scope = root.parent().unwrap().join("identity-scope");
+    let identity_record = record(&identity_scope);
+    check_enrollment_identity_order(runner, &manager, &inputs, &identity_scope, &identity_record)?;
     let missing = directory.join("enrollments/retiring");
     fs::create_dir(&missing).unwrap();
     {
@@ -14053,6 +14059,106 @@ fn observe_fixed_registration(
         [fs::read(&ledger).unwrap(), fs::read(&owner).unwrap()],
         before
     );
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_enrollment_identity_order(
+    runner: &mut policy::Runner,
+    observer: &policy::Manager,
+    inputs: &policy::PolicyInputs,
+    scope: &std::path::Path,
+    record: &std::path::Path,
+) -> Result<(), String> {
+    use policy::{EnrollmentAccess, Manager};
+    use serde_json::{Value, json};
+
+    let open = |runner: &mut policy::Runner, access| {
+        Manager::from_inputs(
+            runner,
+            inputs.clone(),
+            "identity-test",
+            scope,
+            access,
+            false,
+            false,
+            false,
+        )
+    };
+    drop(open(runner, EnrollmentAccess::Shared)?);
+    let ledger = record.join("ledger.json");
+    let owner = record.join("owner.json");
+    let lease = record.join("metadata.lease");
+    let empty = fs::read(&ledger).unwrap();
+    let originals = [fs::read(&owner).unwrap(), fs::read(&lease).unwrap()];
+    let agent = json!({"id":"observer","environment":"AGENT"});
+    let mut active = lifecycle_row();
+    active["path"] = json!(scope);
+    active["creator_agent"] = agent.clone();
+    active["enrollment"]["receipt"]["creator_agent"] = agent.clone();
+    let retired = json!({"ownership":{"path":"old","id":"id","cache_pending":false,
+        "generation":1},"branch":"retired","creator_agent":agent});
+    let mut data: Value = serde_json::from_slice(&empty).unwrap();
+    data["entries"] = json!([active]);
+    data["retired_leases"] = json!([retired]);
+
+    let active_error = "invalid recorded agent identity";
+    let retired_error = "invalid retired capability creator identity";
+    for (bad_active, bad_retired, snapshot_error, open_error) in [
+        (false, false, None, None),
+        (true, false, Some(active_error), Some(active_error)),
+        (false, true, Some(retired_error), Some(retired_error)),
+        (true, true, Some(active_error), Some(retired_error)),
+        (false, false, None, None),
+    ] {
+        let mut changed = data.clone();
+        if bad_active {
+            changed["entries"][0]["creator_agent"]["id"] = json!("");
+        }
+        if bad_retired {
+            changed["retired_leases"][0]["creator_agent"]["id"] = json!("");
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+
+        let mut report = json!({});
+        observer.observe_attention(runner, &mut report, true)?;
+        let rows = report["worktree_status"]["worktrees"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["path"] == json!(scope)).unwrap();
+        assert_eq!(row["error"], json!(snapshot_error), "snapshot of {changed}");
+        assert_eq!(row["ledger_path"], json!(ledger));
+        assert_eq!(
+            row["cleanup_state"],
+            if snapshot_error.is_some() {
+                "unregistered"
+            } else {
+                "active"
+            }
+        );
+        assert_eq!(
+            rows.iter()
+                .any(|row| row["path"] == json!(scope) && row["record_kind"] == "retired-lease"),
+            snapshot_error.is_none()
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(
+            [fs::read(&owner).unwrap(), fs::read(&lease).unwrap()],
+            originals
+        );
+
+        assert_eq!(
+            open(runner, EnrollmentAccess::Existing).err().as_deref(),
+            open_error,
+            "open of {changed}"
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(
+            [fs::read(&owner).unwrap(), fs::read(&lease).unwrap()],
+            originals
+        );
+    }
+    // This fixture uses the address only for the identity matrix.
+    fs::remove_dir_all(record).unwrap();
     Ok(())
 }
 
