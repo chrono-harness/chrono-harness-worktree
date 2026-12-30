@@ -5981,13 +5981,7 @@ fn scoped_git_case(
         step(&["cat-file", "--batch"], &input, &data, 0),
     ];
     let mut maintenance = step(
-        &[
-            "maintenance",
-            "run",
-            "--quiet",
-            "--task=loose-objects",
-            "--task=incremental-repack",
-        ],
+        &["maintenance", "run", "--quiet", "--task=loose-objects"],
         "",
         "",
         git_exit,
@@ -5996,6 +5990,12 @@ fn scoped_git_case(
         maintenance["stderr"] = json!("cannot write pack");
     }
     replies.push(maintenance);
+    replies.push(step(
+        &["maintenance", "run", "--quiet", "--task=incremental-repack"],
+        "",
+        "",
+        0,
+    ));
     let trash = ".chrono-harness/state/objects/runs/rolling-disposals";
     replies.extend([
         step(
@@ -6439,6 +6439,138 @@ fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> s
     let bytes = fs::read(root.join(receipt["path"].as_str().expect(&receipt.to_string()))).unwrap();
     assert_eq!(receipt["sha256"], hex::encode(Sha256::digest(&bytes)));
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn linked_operations_follow_coordinator_producers() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let linked = base.join("linked");
+    let common = root.join(".git");
+    let meta = common.join("worktrees/linked");
+    let head = "b".repeat(64);
+    let branch = "refs/heads/integration/fixture";
+    let attachment = format!(
+        "worktree {}\0HEAD {head}\0branch {branch}\0\0",
+        linked.display()
+    );
+    scoped_producer(&root, &attachment);
+    fs::create_dir_all(&meta).unwrap();
+    fs::create_dir_all(linked.join(".chrono-harness")).unwrap();
+    fs::write(linked.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+    fs::write(meta.join("gitdir"), format!("{}/.git\n", linked.display())).unwrap();
+    fs::write(meta.join("commondir"), "../..\n").unwrap();
+
+    // A different target commit claims the plain action and omits test.ok.
+    let config = ".chrono-harness/worktree.json";
+    let policy = ".chrono-harness/cleanup.json";
+    fs::copy(root.join(config), linked.join(config)).unwrap();
+    let mut local: Value = serde_json::from_slice(&fs::read(root.join(policy)).unwrap()).unwrap();
+    local["retained_producers"][0]["operations"] = json!(["test.plain"]);
+    fs::write(linked.join(policy), local.to_string()).unwrap();
+    let plan = root.join("git-plan");
+    let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let replies = git[0]["replies"].as_array_mut().unwrap();
+    let primary = "a".repeat(64);
+    for mut row in replies.clone() {
+        row["call"]["cwd"] = json!(linked);
+        let argv = &row["call"]["argv"];
+        // Migration rechecks the retained source at the original commit.
+        if argv[1] == "ls-tree" || argv[1] == "show" {
+            replies.push(row.clone());
+        }
+        if argv[1] == "show" {
+            let spec = argv[2].as_str().unwrap().replace(&primary, &head);
+            if spec == format!("{head}:{policy}") {
+                row["stdout"] = json!(local.to_string());
+            }
+            row["call"]["argv"][2] = json!(spec);
+        } else if argv[1] == "ls-tree" {
+            row["call"]["argv"][4] = json!(head);
+        } else if argv[2] == "--batch-check" {
+            let input = row["call"]["stdin"]
+                .as_str()
+                .unwrap()
+                .replace(&primary, &head);
+            row["call"]["stdin"] = json!(input);
+        } else if argv[2] == "--verify" {
+            row["stdout"] = json!(head);
+        } else if argv[2] == "--show-toplevel" {
+            row["stdout"] = json!(format!(
+                "{}\n{}\n{}\n{head}\n{branch}\n",
+                linked.display(),
+                common.display(),
+                meta.display()
+            ));
+        }
+        replies.push(row);
+    }
+    for (cwd, arg, path) in [
+        (&root, "--git-common-dir", &common),
+        (&linked, "--git-common-dir", &common),
+        (&linked, "--absolute-git-dir", &meta),
+    ] {
+        replies.push(
+            json!({"call":{"cwd":cwd,"argv":["--no-replace-objects","rev-parse",arg],
+            "stdin":""},"stdout":format!("{}\n",path.display()),"exit":0}),
+        );
+    }
+    replies.push(json!({"call":{"cwd":linked,"argv":["--no-replace-objects","show",format!("{head}:files")],
+        "stdin":""},"stdout":json!({"files":[{"path":config},{"path":policy}]}).to_string(),"exit":0}));
+    fs::write(plan, git.to_string()).unwrap();
+    let run = |action: &str, operation: Option<&str>, exit: u8| {
+        let mut args = vec![
+            action.to_owned(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--path".into(),
+            linked.display().to_string(),
+        ];
+        if let Some(name) = operation {
+            args.extend(["--operation".into(), name.into()]);
+        }
+        let result = chrono_worktree::run(&args);
+        let report: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        assert_eq!(
+            result.exit_code, exit,
+            "{args:?} {} {} {:?}",
+            report["error"], result.stderr, report["managed_process"]
+        );
+        report
+    };
+    assert_eq!(run("import", None, 0)["status"], "imported");
+    for adopted in [true, false] {
+        if !adopted {
+            // Ordinary migration restores the target policy for subsequent use.
+            assert_eq!(
+                run("migrate", None, 0)["policy_migration"]["status"],
+                "adopted"
+            );
+        }
+        let report = run("use", Some("test.ok"), 0);
+        let artifact = &report["artifact_directory"];
+        assert_eq!(artifact["producer"], "runs");
+        let path = std::path::Path::new(artifact["path"].as_str().unwrap());
+        assert_eq!(
+            path.parent().unwrap(),
+            root.join(".chrono-harness/state/objects/runs")
+        );
+        assert_eq!(fs::read(path.join("result")).unwrap(), b"0");
+        assert_eq!(artifact["handoff"]["status"], "finished");
+        let receipt = read_scoped_receipt(&root, &report["managed_use_receipt"]);
+        assert_eq!(receipt["path"], json!(linked));
+        assert_eq!(receipt["process"]["exit_code"], 0);
+        assert_eq!(receipt["managed_process_original"]["joined"], true);
+        let plain = run("use", Some("test.plain"), 2);
+        assert_eq!(plain["managed_process"]["exit_code"], 7);
+        assert!(plain.get("artifact_directory").is_none());
+        let env = &plain["managed_process"]["environment"];
+        assert!(env.get("CHRONO_ARTIFACT_DIRECTORY").is_none());
+        assert!(env.get("TMPDIR").is_none());
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -6904,6 +7036,40 @@ fn daily_git_maintenance_retains_git_errors_and_refuses_redirected_objects() {
     assert_eq!(seen["process"]["owned_work_joined"], true);
     let time = root.join(".chrono-harness/state/cleanup/git-compaction.json");
     assert!(!time.exists());
+    assert!(
+        !fs::read_to_string(root.join("git-trace"))
+            .unwrap()
+            .contains("--task=incremental-repack")
+    );
+
+    // The mock emits this marker only when loose packing completes. An
+    // incremental repack of a fresh object store must observe the new pack.
+    let scope = scoped_producer(&root, "");
+    let plan = root.join("git-plan");
+    let mut git: serde_json::Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let pack = root.join(".git/pack-ready");
+    for row in git[0]["replies"].as_array_mut().unwrap() {
+        match row["call"]["argv"][4].as_str() {
+            Some("--task=loose-objects") => {
+                row["write"] = serde_json::json!({"path":pack,"bytes":""});
+            }
+            Some("--task=incremental-repack") => {
+                row["stdout_file"] = serde_json::json!(pack);
+                row["exit"] = serde_json::json!(8);
+                row["stderr"] = serde_json::json!("cannot index pack");
+            }
+            _ => (),
+        }
+    }
+    fs::write(plan, git.to_string()).unwrap();
+    assert!(!pack.exists());
+    let failed = scoped_owner_result(&root, &scope);
+    assert_eq!(
+        failed["git_compaction"]["error"],
+        "Git maintenance exited 8: cannot index pack"
+    );
+    assert!(pack.exists());
+    assert!(!time.exists());
 
     let scope = scoped_git_case(&root, "", true, 0, false, 86400);
     let refused = scoped_owner_result(&root, &scope);
@@ -7150,10 +7316,14 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["argv"][1] == "maintenance")
-        .unwrap();
-    assert_eq!(seen["process"]["owned_work_joined"], true);
-    assert_eq!(seen["process"]["exit_code"], 0);
+        .filter(|row| row["argv"][1] == "maintenance")
+        .map(|row| {
+            assert_eq!(row["process"]["owned_work_joined"], true);
+            assert_eq!(row["process"]["exit_code"], 0);
+            row["argv"][4].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seen, ["--task=loose-objects", "--task=incremental-repack"]);
     assert!(
         child["error"]
             .as_str()

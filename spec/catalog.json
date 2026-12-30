@@ -359,6 +359,7 @@
       "id": "worktree/import-existing-policy",
       "title": "Import worktrees with older configurations",
       "behavior": "Explicit import uses current calling host policy to bind inputs stored at the target's original commit. Later use or migration checks current format and original bindings. Disposal follows actual registered paths at both endpoints.",
+      "details": "For imported and ordinary managed checkouts, resolve the command at the target commit. Select its producer by exact operation name from the current coordinator. Set CHRONO_ARTIFACT_DIRECTORY and TMPDIR to the same allocation and hand it off after the process exits. Leave unclaimed operations without an allocation.",
       "acceptance": [
         "Enroll and inspect checkouts with earlier configurations or fewer artifacts while keeping the original configuration, source, HEAD and index readable.",
         "Refuse import with a specific reason if required target inputs have uncommitted changes."
@@ -422,7 +423,7 @@
         "Each owner may list historical_absences with the exact canonical absolute path and ledger_sha256, the lowercase hex SHA-256 of the original ledger bytes. Probe only the listed out-of-scope addresses without scanning their parents. Under an exclusive lease, verify identity, absence of both checkout and Git registration, and protection of required originals before reporting historical-absence in worktree_status.worktrees. Preserve enrollment and task state without claiming handoff or removal. Unlisted addresses, busy leases, changed records, symlinks, reused paths, conflicts and unknowns defer dependent cleanup. Keep existing Git admission and retention checks.",
         "Only an explicit retire_registration=true on one historical_absences item may withdraw a single established, absent generation from scheduling. Recheck the same owner, address, ledger digest, Git absence, exclusive leases and original custody before moving the intact record without replacement. Preserve unknown task completion, prior failures and their intents even after the item leaves scope, including without Runner. Keep the address reserved while its history owns evidence. Report historical-retirement with a digest-bound handoff and retired or already-retired. Resume across the move without recreating lost evidence, duplicating history or claiming task success or physical removal. Reject conflicting, reused or incomplete records and continue independent work."
       ],
-      "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately. An explicit maintenance scope inventories physical roots without running discovered code. Only pinned primary owners under those roots or the explicitly selected entry may run their single-owner policy, sequentially under the existing machine lease. Preserve unknown or changed attachments, active readers and retained originals. Report gaps and independent results with original receipts. Pin scope bytes at installation and require uninstall before changing an installed scope. Omission keeps the single-owner default.",
+      "details": "Elapsed time alone triggers no product maintenance. A host-registered scheduling service may generate events. Report event receipt and actual reclamation separately. An explicit maintenance scope inventories physical roots without running discovered code. Only pinned primary owners under those roots or the explicitly selected entry may run their single-owner policy, sequentially under the existing machine lease. Preserve unknown or changed attachments, active readers and retained originals. Report gaps and independent results with original receipts. Pin scope bytes at installation and require uninstall before changing an installed scope. Omission keeps the single-owner default. On a first run with loose objects and no packs, finish loose-objects before invoking incremental-repack separately. Stop compaction on the first error. Record the round start time only after both tasks exit successfully.",
       "requires": [],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/23",
@@ -695,6 +696,36 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/645#issuecomment-8167729408",
         "https://github.com/chrono-harness/chrono-harness-worktree/pull/646",
         "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/52409961263/attempts/1"
+      ]
+    },
+    {
+      "requirement": "worktree/checkout-reuse",
+      "tag": "v0.4.0",
+      "change": "changed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/657",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/671"
+      ]
+    },
+    {
+      "requirement": "worktree/import-existing-policy",
+      "tag": "v0.4.0",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/667",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/671"
+      ]
+    },
+    {
+      "requirement": "worktree/maintenance-round",
+      "tag": "v0.4.0",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/668",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/671"
       ]
     }
   ]
