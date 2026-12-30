@@ -7092,15 +7092,18 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
         fs::read(allocation.path().join("result")).unwrap(),
         b"preserve"
     );
-    assert_eq!(
-        fs::read_to_string(record.join("owner.json")).unwrap(),
-        owner
-    );
-    assert_eq!(
-        fs::read_to_string(record.join("ledger.json")).unwrap(),
-        ledger
-    );
-    assert!(!outside.exists());
+    let check_former = || {
+        assert_eq!(
+            fs::read_to_string(record.join("owner.json")).unwrap(),
+            owner
+        );
+        assert_eq!(
+            fs::read_to_string(record.join("ledger.json")).unwrap(),
+            ledger
+        );
+        assert!(!outside.exists());
+    };
+    check_former();
 
     check_inventory(&child, &before, false);
     let after = snapshot();
@@ -7140,40 +7143,63 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
     assert_eq!(intent["generated"], released["generated"]);
     assert_eq!(intent["released_consumers"], released["consumers"]);
 
-    // The second inventory sees one real registration copied to a wrong address.
+    let check_replay = |next: &Value, bad_address: bool| {
+        assert_eq!(next["git_compaction"]["status"], "not-due");
+        assert_eq!(
+            next["git_compaction"]["previous_ms"],
+            child["git_compaction"]["observed_ms"]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("git-trace"))
+                .unwrap()
+                .matches("--task=loose-objects")
+                .count(),
+            1
+        );
+        check_inventory(next, &after, bad_address);
+        check_former();
+        assert!(!store.join("released/target").exists());
+        assert_eq!(
+            fs::read(store.join("pending/target/output")).unwrap(),
+            b"data"
+        );
+        assert_eq!(read_primary(), saved);
+        let resumed = &next["producer_drains"][0];
+        assert_eq!(resumed["status"], "cleaned");
+        let replay = read_scoped_receipt(&root, &resumed["receipt"]);
+        let row = replay["producer_objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == released_path)
+            .unwrap();
+        assert_eq!(row["status"], "already-disposed");
+        assert!(row.get("cleanup").is_none());
+        assert_eq!(rolling_record(&before[1].0), after[1].1);
+        assert_eq!(read_scoped_receipt(store, &receipt), cleanup);
+    };
+
+    // Replay the original denial without an independent producer error.
+    let next = round(None);
+    assert_eq!(next["output_retention"]["status"], "preserved");
+    assert_eq!(next["complete_inventory"]["status"], "incomplete");
+    let denied = &next["worktree_status"]["namespace_issues"][0];
+    assert_eq!(denied["address"], json!(outside));
+    assert_eq!(denied["history"], "empty");
+    assert_eq!(denied["action"], "preserved");
+    let reason = format!("address outside maintenance scope: {}", outside.display());
+    assert_eq!(denied["error"], reason);
+    assert!(next["error"].as_str().unwrap().contains(&reason));
+    check_replay(&next, false);
+
+    // Only the third inventory sees a real registration copied to a wrong address.
     let pending_path = producer_record_path(&before[0].0);
     let pending_bytes = fs::read(&pending_path).unwrap();
     fs::copy(&pending_path, &misplaced).unwrap();
-    let next = round(Some((misplaced.clone(), preserved.clone())));
-    assert_eq!(next["git_compaction"]["status"], "not-due");
-    assert_eq!(
-        next["git_compaction"]["previous_ms"],
-        child["git_compaction"]["observed_ms"]
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("git-trace"))
-            .unwrap()
-            .matches("--task=loose-objects")
-            .count(),
-        1
-    );
-    check_inventory(&next, &after, true);
+    let faulty = round(Some((misplaced.clone(), preserved.clone())));
+    check_replay(&faulty, true);
     assert_eq!(fs::read(preserved).unwrap(), pending_bytes);
     assert_eq!(fs::read(pending_path).unwrap(), pending_bytes);
-    assert_eq!(read_primary(), saved);
-    let resumed = &next["producer_drains"][0];
-    assert_eq!(resumed["status"], "cleaned");
-    let replay = read_scoped_receipt(&root, &resumed["receipt"]);
-    let row = replay["producer_objects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["path"] == released_path)
-        .unwrap();
-    assert_eq!(row["status"], "already-disposed");
-    assert!(row.get("cleanup").is_none());
-    assert_eq!(rolling_record(&before[1].0), after[1].1);
-    assert_eq!(read_scoped_receipt(store, &receipt), cleanup);
 }
 
 #[cfg(not(verus_keep_ghost))]
