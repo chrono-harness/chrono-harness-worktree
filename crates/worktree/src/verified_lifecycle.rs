@@ -499,7 +499,8 @@ pub use automatic_verification::producer::{
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use automatic_verification::producer::{
-    ProducerPolicy, declares, declares_operation, operation_names, operation_producer,
+    ProducerPolicy, declares, declares_operation, load_if_held, metadata_gate, operation_names,
+    operation_producer,
 };
 
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
