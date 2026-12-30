@@ -7204,6 +7204,237 @@ fn scoped_history_preserves_denied_records_and_drains_independent_producers() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once() {
+    use chrono_worktree::{RetainedArtifact, TemporaryHost};
+    use policy::DirectoryGate;
+    use serde_json::{Value, json};
+    use std::{cell::RefCell, os::unix::fs::MetadataExt, path::Path, rc::Rc};
+
+    if run_lease_test_in_child(
+        "producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_producer(&root, "");
+    let mut host =
+        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "b-")
+            .unwrap();
+    fs::write(host.path().join("result"), b"preserve").unwrap();
+    assert_eq!(host.finish(false).unwrap()["status"], "finished");
+    let b = host.path();
+    let store = b.parent().unwrap();
+    let [a, c] = ["a", "c"].map(|name| {
+        let dir = store.join(name);
+        fs::create_dir_all(dir.join("target")).unwrap();
+        let reader =
+            RetainedArtifact::begin(store, "runs", &dir, &["target/".into()], "reader", "result")
+                .unwrap();
+        for file in ["stdout.bin", "stderr.bin", "binding.json", "target/output"] {
+            fs::write(dir.join(file), name).unwrap();
+        }
+        reader.seal().unwrap();
+        reader.release("reader", "joined").unwrap();
+        dir
+    });
+    let bytes = |p: &Path| fs::read(producer_record_path(p)).unwrap();
+    for dir in [&a, &c] {
+        let state = rolling_record(dir);
+        assert_eq!(state["sealed"], true);
+        assert_eq!(state["consumers"]["reader"]["released"], true);
+        assert!(state["cache_lease"].is_null());
+    }
+    let saved = [bytes(&a), bytes(b)];
+    let birth = rolling_record(b);
+    let metadata = store.join(birth["rolling"]["metadata"].as_str().unwrap());
+    let lease = store.join(birth["cache_lease"]["path"].as_str().unwrap());
+    let id = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    let original = base.join("original");
+    // Keep the original lease inode and intent. A missing lease fails before gate_path.
+    let move_members = |from: &Path, to: &Path| {
+        let names: Vec<_> = fs::read_dir(from)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        for name in names {
+            fs::rename(from.join(&name), to.join(name)).unwrap();
+        }
+    };
+    let check_binding = || {
+        assert_eq!(bytes(b), saved[1]);
+        assert_eq!(birth["identity"], id(b));
+        assert_eq!(birth["cache_lease"]["id"], id(&lease));
+        let intent = read_scoped_receipt(store, &birth["intent"]);
+        assert_eq!(intent["path"], birth["path"]);
+        assert!(!metadata.join("retired-record.json").exists());
+        let expected = birth["cache_lease"]["id"].as_str().unwrap();
+        let released = policy::Lease::acquire(&lease, Some(expected), false, true, None)
+            .unwrap()
+            .unwrap();
+        released.stable().unwrap();
+    };
+    assert_eq!(birth["rolling"]["metadata_identity"], id(&metadata));
+    fs::rename(&metadata, &original).unwrap();
+    fs::create_dir(&metadata).unwrap();
+    move_members(&original, &metadata);
+    assert_ne!(birth["rolling"]["metadata_identity"], id(&metadata));
+    check_binding();
+
+    let round = |busy: &Path, complete: bool| {
+        let slot = Rc::new(RefCell::new(None));
+        let gate = slot.clone();
+        let dir = busy.to_owned();
+        let result = chrono_worktree::with_maintenance_observer(
+            move |kind, _| {
+                if kind == "producer" {
+                    let held = DirectoryGate::available(&dir).unwrap().unwrap();
+                    assert!(DirectoryGate::available(&dir).unwrap().is_none());
+                    assert!(gate.replace(Some(held)).is_none());
+                }
+            },
+            || {
+                chrono_worktree::run(&[
+                    "maintain".into(),
+                    "--host-root".into(),
+                    root.display().to_string(),
+                    "--scope".into(),
+                    scope.display().to_string(),
+                ])
+            },
+        );
+        let held = slot.take().unwrap();
+        held.stable().unwrap();
+        drop(held);
+        assert!(DirectoryGate::available(busy).unwrap().is_some());
+        let parent: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        let action = &parent["maintenance_scope"]["owners"][0];
+        assert_eq!(result.exit_code, if complete { 0 } else { 2 }, "{action}");
+        assert_eq!(action["complete"], complete, "{action}");
+        let owner = read_scoped_receipt(&root, &action["receipt"]);
+        assert_eq!(owner["owned_work_joined"], true);
+        let drain = &owner["producer_drains"][0];
+        let report = read_scoped_receipt(&root, &drain["receipt"]);
+        assert_eq!(report["status"], drain["status"]);
+        assert_eq!(report["error"], drain["error"]);
+        let rows = report["producer_objects"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for (row, dir) in rows.iter().zip([a.as_path(), b, c.as_path()]) {
+            assert_eq!(row["producer"], "runs");
+            assert_eq!(row["path"], json!(dir.strip_prefix(&root).unwrap()));
+        }
+        (owner, report)
+    };
+    let cleaned = |row: &Value, dir: &Path| {
+        assert_eq!(row["status"], "cleaned", "{row}");
+        assert!(!dir.join("target").try_exists().unwrap());
+        let state = rolling_record(dir);
+        let mut cleanup = row["cleanup"].clone();
+        let receipt = cleanup.as_object_mut().unwrap().remove("receipt").unwrap();
+        assert_eq!(state["attempts"], json!([receipt]));
+        assert_eq!(state["disposed"], true);
+        assert_eq!(read_scoped_receipt(store, &receipt), cleanup);
+        let intent = read_scoped_receipt(store, &cleanup["intent"]);
+        assert_eq!(intent["identity"], state["identity"]);
+        assert_eq!(intent["generated"], state["generated"]);
+        assert_eq!(intent["producer_intent"], state["intent"]);
+        assert_eq!(intent["released_consumers"], state["consumers"]);
+    };
+
+    // Only a is busy. The metadata mismatch on b must not stop c.
+    let (owner, first) = round(&a, false);
+    let rows = &first["producer_objects"];
+    assert_eq!(rows[0]["status"], "protected", "{}", rows[0]);
+    assert_eq!(rows[0]["reason"], "live allocation metadata transaction");
+    assert_eq!(rows[1]["status"], "failed", "{}", rows[1]);
+    let changed = "rolling directory metadata identity changed";
+    assert_eq!(rows[1]["error"], changed);
+    assert_eq!(rows[1]["evidence"], "retained");
+    let name = b.file_name().unwrap().to_str().unwrap();
+    assert_eq!(first["error"], format!("{name}: {changed}"));
+    assert_eq!(first["status"], "failed");
+    let failure = format!("producer runs: {}", first["error"]);
+    let failures = owner["cleanup_failures"].as_array().unwrap();
+    assert!(failures.contains(&json!(failure)));
+    let inventory = &owner["complete_inventory"];
+    assert_eq!(inventory["publication_complete"], true);
+    assert_eq!(inventory["status"], "incomplete");
+    let errors = inventory["errors"].as_array().unwrap();
+    assert!(errors.contains(&json!(format!("runs: {failure}"))));
+    assert_eq!([bytes(&a), bytes(b)], saved);
+    for row in [&rows[0], &rows[1]] {
+        assert!(row.get("cleanup").is_none());
+    }
+    assert_eq!(fs::read(a.join("target/output")).unwrap(), b"a");
+    cleaned(&rows[2], &c);
+    let disposed = bytes(&c);
+
+    move_members(&metadata, &original);
+    fs::rename(&metadata, base.join("replacement")).unwrap();
+    fs::rename(&original, &metadata).unwrap();
+    assert_eq!(birth["rolling"]["metadata_identity"], id(&metadata));
+    check_binding();
+    // Holding the ordinary directory must not prevent loading rolling metadata.
+    let (_, second) = round(b, true);
+    assert_eq!(second["status"], "cleaned");
+    let rows = &second["producer_objects"];
+    cleaned(&rows[0], &a);
+    assert_eq!(rows[1]["status"], "protected");
+    assert_eq!(
+        rows[1]["rolling_directory"]["reason"],
+        "retention window, live capability or unreleased actual consumer"
+    );
+    check_binding();
+    assert_eq!(fs::read(b.join("result")).unwrap(), b"preserve");
+    for dir in [&a, &c] {
+        for file in ["stdout.bin", "stderr.bin", "binding.json"] {
+            let expected = dir.file_name().unwrap().as_encoded_bytes();
+            assert_eq!(fs::read(dir.join(file)).unwrap(), expected);
+        }
+    }
+    assert_eq!(rows[2]["status"], "already-disposed");
+    assert!(rows[2].get("cleanup").is_none());
+    assert_eq!(bytes(&c), disposed);
+    let original_report = &owner["producer_drains"][0]["receipt"];
+    assert_eq!(read_scoped_receipt(&root, original_report), first);
+    cleaned(&first["producer_objects"][2], &c);
+}
+
+verus! {
+#[cfg(verus_keep_ghost)]
+fn producer_admission_uses_only_the_held_and_registered_paths() {
+    let busy = policy::load_if_held(false, || -> Result<usize,u8> requires false, { panic!() });
+    assert(busy == Ok::<bool,u8>(false));
+    let loaded = policy::load_if_held(true,
+        || -> (r:Result<usize,u8>) ensures r == Ok::<usize,u8>(0), { Ok(0) });
+    assert(loaded == Ok::<bool,u8>(true));
+    let failed = policy::load_if_held(true,
+        || -> (r:Result<usize,u8>) ensures r == Err::<usize,u8>(7), { Err(7) });
+    assert(failed == Err::<bool,u8>(7));
+
+    let no_fallback = || -> Result<u8,String> requires false, { panic!() };
+    let rolling = policy::metadata_gate(Some(3u8),
+        |m:u8| -> (r:Result<(u8,bool),String>) requires m == 3,
+            ensures r == Ok::<(u8,bool),String>((m,true)), { Ok((m,true)) }, no_fallback);
+    assert(rolling == Ok::<u8,String>(3));
+    let changed = policy::metadata_gate(Some(4u8),
+        |m:u8| -> (r:Result<(u8,bool),String>) requires m == 4,
+            ensures r == Ok::<(u8,bool),String>((m,false)), { Ok((m,false)) }, no_fallback);
+    assert(changed is Err);
+    assert(changed->Err_0@ == "rolling directory metadata identity changed"@);
+    let ordinary = policy::metadata_gate(None::<u8>,
+        |_:u8| -> Result<(u8,bool),String> requires false, { panic!() },
+        || -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(9), { Ok(9) });
+    assert(ordinary == Ok::<u8,String>(9));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_history_keeps_unresolved_generations_and_refuses_git_attachments() {
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();

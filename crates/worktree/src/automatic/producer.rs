@@ -367,7 +367,7 @@ pub fn loaded_object(current:Option<&str>, object:&str) -> (hit:bool)
 /// The acquired handle remains in the store even if decoding fails.
 pub fn load_if_held<E,F:FnOnce()->Result<usize,E>>(held:bool, load:F)
     -> (out:Result<bool,E>)
-    requires load.requires(()),
+    requires held ==> load.requires(()),
     ensures if !held { out == Ok(false) } else { match out {
         Ok(b) => b && exists|i:usize| #[trigger] load.ensures((),Ok(i)),
         Err(e) => load.ensures((),Err(e)),
@@ -381,7 +381,8 @@ pub fn load_if_held<E,F:FnOnce()->Result<usize,E>>(held:bool, load:F)
 pub fn metadata_gate<T,M,P,F>(metadata:Option<M>, path:P, fallback:F)
     -> (out:Result<T,String>)
     where P:FnOnce(M)->Result<(T,bool),String>, F:FnOnce()->Result<T,String>,
-    requires forall|t:M| path.requires((t,)), fallback.requires(()),
+    requires metadata matches Some(t) ==> path.requires((t,)),
+        metadata is None ==> fallback.requires(()),
     ensures match metadata {
         None => fallback.ensures((),out),
         Some(t) => match out {
