@@ -5843,6 +5843,27 @@ fn scoped_git_case(
     separate_producers: bool,
     failure_keep_seconds: u64,
 ) -> std::path::PathBuf {
+    scoped_git_case_with_birth_window(
+        root,
+        attachments,
+        redirected,
+        git_exit,
+        separate_producers,
+        failure_keep_seconds,
+        3600,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn scoped_git_case_with_birth_window(
+    root: &std::path::Path,
+    attachments: &str,
+    redirected: bool,
+    git_exit: u8,
+    separate_producers: bool,
+    failure_keep_seconds: u64,
+    interrupted_keep_seconds: u64,
+) -> std::path::PathBuf {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
     let config = ".chrono-harness/worktree.json";
@@ -5866,7 +5887,8 @@ fn scoped_git_case(
         "retained_producers":[{"id":"runs","directory":format!("{objects}runs/"),"temporary":true,
             "operations":["test.ok","test.fail","test.replace","test.both"],
             "generated_outputs":["target/"],"rolling_directory":{"success_keep_seconds":0,
-            "failure_keep_seconds":failure_keep_seconds,"interrupted_keep_seconds":3600,"metadata_keep_seconds":86400}}]});
+            "failure_keep_seconds":failure_keep_seconds,"interrupted_keep_seconds":interrupted_keep_seconds,
+            "metadata_keep_seconds":86400}}]});
     if separate_producers {
         let mut other = cleanup["retained_producers"][0].clone();
         other["id"] = json!("other");
@@ -7716,6 +7738,185 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
     assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
     assert_eq!(id(&trash_owner), owner_id);
     assert_eq!([bytes(&a), bytes(b), bytes(&c)], preserved);
+
+    let parked = base.join("original-disposal-directory");
+    fs::rename(&trash, &parked).unwrap();
+    fs::create_dir(&trash).unwrap();
+    let replacement_id = id(&trash);
+    assert_eq!(id(&parked), trash_id);
+    assert_ne!(replacement_id, trash_id);
+    let parked_owner = parked.join("owner.json");
+    fs::rename(&parked_owner, &trash_owner).unwrap();
+    assert_eq!(id(&trash_owner), owner_id);
+    assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
+
+    let trace = root.join("git-trace");
+    let before_calls = fs::read_to_string(&trace).unwrap();
+    let (_, rejected) = round(&trash, false, true);
+    assert_eq!(rejected["status"], "failed");
+    assert_eq!(rejected["error"], "metadata disposal namespace differs");
+    let new_calls = fs::read_to_string(&trace).unwrap();
+    let relative = trash.strip_prefix(&root).unwrap().to_str().unwrap();
+    for line in new_calls.strip_prefix(&before_calls).unwrap().lines() {
+        let call: Value = serde_json::from_str(line).unwrap();
+        let argv = call["argv"].as_array().unwrap();
+        assert!(
+            !(argv.iter().any(|arg| arg == "--literal-pathspecs")
+                && argv.last().is_some_and(|arg| arg == relative))
+        );
+    }
+    assert_eq!(id(&trash), replacement_id);
+    assert_eq!(id(&parked), trash_id);
+    assert_eq!(id(&trash_owner), owner_id);
+    assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
+    assert_eq!(fs::read(store.join("objects.json")).unwrap(), store_owner);
+    assert_eq!([bytes(&a), bytes(b), bytes(&c)], preserved);
+
+    fs::rename(&trash_owner, &parked_owner).unwrap();
+    fs::remove_dir(&trash).unwrap();
+    fs::rename(&parked, &trash).unwrap();
+    let (_, recovered) = round(b, true, false);
+    assert_eq!(recovered["status"], "cleaned");
+    assert_eq!(id(&trash), trash_id);
+    assert_eq!(id(&trash_owner), owner_id);
+    assert_eq!(fs::read(&trash_owner).unwrap(), declaration);
+    assert_eq!([bytes(&a), bytes(b), bytes(&c)], preserved);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
+    use chrono_worktree::TemporaryHost;
+    use serde_json::{Value, json};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if run_lease_test_in_child("rolling_metadata_retention_uses_the_registered_birth_deadline") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    let scope = scoped_git_case_with_birth_window(&root, "", false, 0, false, 86400, 43200);
+    let mut host =
+        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "age-")
+            .unwrap();
+    let allocation = host.path().to_owned();
+    let store = allocation.parent().unwrap();
+    let registration = producer_record_path(&allocation);
+    let member = allocation.join("result");
+    fs::write(&member, b"released").unwrap();
+    assert_eq!(host.finish(false).unwrap()["status"], "finished");
+    let mut registered: Value = serde_json::from_slice(&fs::read(&registration).unwrap()).unwrap();
+    let source = &registered["object"]["intent"];
+    let intent_path = store.join(source["path"].as_str().unwrap());
+    let mut birth = read_scoped_receipt(store, source);
+    let born = birth["born_at"].as_u64().unwrap();
+    let issued_cap = birth["deadline"].as_u64().unwrap();
+    assert_eq!(issued_cap - born, 43200);
+    assert_eq!(registered["object"]["rolling"]["deadline"], issued_cap);
+    assert!(registered["object"]["rolling"]["disposal_intent"].is_null());
+    assert!(registered["object"]["rolling"]["disposed_at"].is_null());
+
+    // Age the fixture's birth, cap, terminal observation and writes together.
+    // The actual disposal publishes disposed_at and consumes the bound cap.
+    let age = 21660;
+    let cap = issued_cap - age;
+    let observed = registered["object"]["rolling"]["terminal"]["observed_at"]
+        .as_u64()
+        .unwrap()
+        - age;
+    birth["born_at"] = json!(born - age);
+    birth["deadline"] = json!(cap);
+    let intent = serde_json::to_vec(&birth).unwrap();
+    fs::write(&intent_path, &intent).unwrap();
+    registered["object"]["intent"]["sha256"] = json!(hex::encode(Sha256::digest(&intent)));
+    registered["object"]["rolling"]["born_at"] = birth["born_at"].clone();
+    registered["object"]["rolling"]["deadline"] = json!(cap);
+    registered["object"]["rolling"]["terminal"]["observed_at"] = json!(observed);
+    fs::write(&registration, serde_json::to_vec(&registered).unwrap()).unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(observed);
+    for path in [&member, &allocation] {
+        fs::File::open(path).unwrap().set_modified(old).unwrap();
+    }
+    let relative = allocation.strip_prefix(&root).unwrap().to_str().unwrap();
+    let plan = root.join("git-plan");
+    let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let replies = git[0]["replies"].as_array_mut().unwrap();
+    let disposal = ".chrono-harness/state/objects/runs/rolling-disposals";
+    let extra: Vec<_> = replies
+        .iter()
+        .filter(|step| step["call"]["argv"].as_array().unwrap().last() == Some(&json!(disposal)))
+        .cloned()
+        .map(|mut step| {
+            *step["call"]["argv"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap() = json!(relative);
+            step
+        })
+        .collect();
+    assert_eq!(extra.len(), 2);
+    replies.extend(extra);
+    fs::write(plan, serde_json::to_vec(&git).unwrap()).unwrap();
+
+    let round = || {
+        let result = chrono_worktree::run(&[
+            "maintain".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--scope".into(),
+            scope.display().to_string(),
+        ]);
+        assert_eq!(result.exit_code, 0, "{} {}", result.stdout, result.stderr);
+        let parent: Value = serde_json::from_str(&result.stdout).unwrap();
+        let action = &parent["maintenance_scope"]["owners"][0];
+        assert_eq!(action["complete"], true);
+        let owner = read_scoped_receipt(&root, &action["receipt"]);
+        let producer = read_scoped_receipt(&root, &owner["producer_drains"][0]["receipt"]);
+        assert_eq!(
+            producer["rolling_metadata"]["interrupted_handoffs_recovered"],
+            0
+        );
+        let rows = producer["producer_objects"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"], relative);
+        rows[0]["rolling_directory"].clone()
+    };
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = now();
+    let first = round();
+    let after = now();
+    assert_eq!(first["status"], "disposed");
+    assert_eq!(
+        fs::symlink_metadata(&allocation).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let record = rolling_record(&allocation);
+    let disposed_at = record["rolling"]["disposed_at"].as_u64().unwrap();
+    assert!((before..=after).contains(&disposed_at));
+    assert!(after < cap);
+    let policy: Value =
+        serde_json::from_slice(&fs::read(root.join(".chrono-harness/cleanup.json")).unwrap())
+            .unwrap();
+    let window = policy["retained_producers"][0]["rolling_directory"]["metadata_keep_seconds"]
+        .as_u64()
+        .unwrap();
+    assert!(cap < disposed_at.checked_add(window).unwrap());
+    assert_eq!(record["rolling"]["deadline"], cap);
+    let expected = json!({"status":"retained","expires":cap});
+    assert_eq!(first["metadata"], expected);
+
+    let saved = fs::read(&registration).unwrap();
+    let replay = round();
+    assert_eq!(replay["status"], "already-disposed");
+    assert_eq!(replay["metadata"], expected);
+    assert_eq!(fs::read(&registration).unwrap(), saved);
+    assert_eq!(read_scoped_receipt(store, &record["intent"]), birth);
 }
 
 verus! {
