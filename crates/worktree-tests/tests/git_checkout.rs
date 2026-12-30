@@ -20952,6 +20952,27 @@ fn allocation_admission_preserves_first_error_and_defers_reuse_without_writes() 
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         assert!(result.stdout.is_empty() && result.stderr.is_empty());
     }
+
+    let mut no_override = args;
+    no_override[4] = "feature".into();
+    no_override[16] = "100".into();
+    let refusal = chrono_worktree::run(&no_override);
+    assert_eq!(refusal.exit_code, 73, "{}", refusal.stderr);
+    assert!(refusal.stdout.is_empty());
+    let payload = refusal
+        .stderr
+        .trim_end()
+        .strip_prefix("WORKTREE_LOW_DISK ")
+        .and_then(|text| text.strip_suffix("; need at least 100% available space; free space"))
+        .expect("disk refusal must retain the original measurement and remedy");
+    let measurement: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(measurement["path"], serde_json::json!(root));
+    assert_eq!(measurement["measured_path"], serde_json::json!(root));
+    assert_eq!(measurement["overridden"], false);
+    assert!(
+        measurement["available_bytes"].as_u64().unwrap()
+            < measurement["total_bytes"].as_u64().unwrap()
+    );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
 
