@@ -447,7 +447,7 @@ enum RetirementOutcome {
 
 impl RetirementOutcome {
     fn recovery_increment(self) -> (count: usize)
-        ensures count == if self == RetirementOutcome::Disposed { 1 } else { 0 },
+        ensures count == if self == RetirementOutcome::Disposed { 1usize } else { 0usize },
     {
         match self {
             Self::Disposed => 1,
