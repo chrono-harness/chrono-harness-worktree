@@ -7784,27 +7784,17 @@ fn producer_drain_distinguishes_busy_metadata_from_replacement_and_replays_once(
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
-    use chrono_worktree::TemporaryHost;
+fn age_rolling_metadata_fixture(
+    root: &std::path::Path,
+    allocation: &std::path::Path,
+    member: &std::path::Path,
+    age: u64,
+) -> (u64, serde_json::Value) {
     use serde_json::{Value, json};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
-    if run_lease_test_in_child("rolling_metadata_retention_uses_the_registered_birth_deadline") {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap().join("primary");
-    let scope = scoped_git_case_with_birth_window(&root, "", false, 0, false, 86400, 43200);
-    let mut host =
-        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "age-")
-            .unwrap();
-    let allocation = host.path().to_owned();
     let store = allocation.parent().unwrap();
-    let registration = producer_record_path(&allocation);
-    let member = allocation.join("result");
-    fs::write(&member, b"released").unwrap();
-    assert_eq!(host.finish(false).unwrap()["status"], "finished");
+    let registration = producer_record_path(allocation);
     let mut registered: Value = serde_json::from_slice(&fs::read(&registration).unwrap()).unwrap();
     let source = &registered["object"]["intent"];
     let intent_path = store.join(source["path"].as_str().unwrap());
@@ -7818,7 +7808,6 @@ fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
 
     // Age the fixture's birth, cap, terminal observation and writes together.
     // The actual disposal publishes disposed_at and consumes the bound cap.
-    let age = 21660;
     let cap = issued_cap - age;
     let observed = registered["object"]["rolling"]["terminal"]["observed_at"]
         .as_u64()
@@ -7834,10 +7823,10 @@ fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
     registered["object"]["rolling"]["terminal"]["observed_at"] = json!(observed);
     fs::write(&registration, serde_json::to_vec(&registered).unwrap()).unwrap();
     let old = UNIX_EPOCH + Duration::from_secs(observed);
-    for path in [&member, &allocation] {
+    for path in [member, allocation] {
         fs::File::open(path).unwrap().set_modified(old).unwrap();
     }
-    let relative = allocation.strip_prefix(&root).unwrap().to_str().unwrap();
+    let relative = allocation.strip_prefix(root).unwrap().to_str().unwrap();
     let plan = root.join("git-plan");
     let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
     let replies = git[0]["replies"].as_array_mut().unwrap();
@@ -7858,6 +7847,33 @@ fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
     assert_eq!(extra.len(), 2);
     replies.extend(extra);
     fs::write(plan, serde_json::to_vec(&git).unwrap()).unwrap();
+    (cap, birth)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
+    use chrono_worktree::TemporaryHost;
+    use serde_json::{Value, json};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if run_lease_test_in_child("rolling_metadata_retention_uses_the_registered_birth_deadline") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("primary");
+    let scope = scoped_git_case_with_birth_window(&root, "", false, 0, false, 86400, 43200);
+    let mut host =
+        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "age-")
+            .unwrap();
+    let allocation = host.path().to_owned();
+    let store = allocation.parent().unwrap();
+    let registration = producer_record_path(&allocation);
+    let member = allocation.join("result");
+    fs::write(&member, b"released").unwrap();
+    assert_eq!(host.finish(false).unwrap()["status"], "finished");
+    let (cap, birth) = age_rolling_metadata_fixture(&root, &allocation, &member, 21660);
+    let relative = allocation.strip_prefix(&root).unwrap().to_str().unwrap();
 
     let round = || {
         let result = chrono_worktree::run(&[
@@ -7917,6 +7933,178 @@ fn rolling_metadata_retention_uses_the_registered_birth_deadline() {
     assert_eq!(replay["metadata"], expected);
     assert_eq!(fs::read(&registration).unwrap(), saved);
     assert_eq!(read_scoped_receipt(store, &record["intent"]), birth);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rolling_recovery_counts_only_completed_handoffs() {
+    use chrono_worktree::TemporaryHost;
+    use policy::{DirectoryGate, Lease};
+    use serde_json::{Value, json};
+    use std::{cell::RefCell, io::ErrorKind, os::unix::fs::MetadataExt, path::Path, rc::Rc};
+
+    if run_lease_test_in_child("rolling_recovery_counts_only_completed_handoffs") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("primary");
+    let scope = scoped_git_case_with_birth_window(&root, "", false, 0, false, 86400, 43200);
+    let mut host =
+        TemporaryHost::registered_allocate(&root, ".chrono-harness/worktree.json", "runs", "age-")
+            .unwrap();
+    let allocation = host.path().to_owned();
+    let member = allocation.join("result");
+    fs::write(&member, b"released").unwrap();
+    assert_eq!(host.finish(false).unwrap()["status"], "finished");
+    age_rolling_metadata_fixture(&root, &allocation, &member, 43260);
+
+    let store = allocation.parent().unwrap();
+    let registration = producer_record_path(&allocation);
+    let object = rolling_record(&allocation);
+    let metadata = store.join(object["rolling"]["metadata"].as_str().unwrap());
+    let archived = metadata.join("retired-record.json");
+    let lease = store.join(object["cache_lease"]["path"].as_str().unwrap());
+    let lease_id = object["cache_lease"]["id"].as_str().unwrap();
+    let registry = store.join("objects.json");
+    let trash = store.join("rolling-disposals");
+    let owner = trash.join("owner.json");
+    let destination = trash.join(metadata.file_name().unwrap());
+    let collision = destination.join("conflict");
+    let assert_absent = |path: &Path| {
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap_err().kind(),
+            ErrorKind::NotFound,
+        );
+    };
+    let snapshot = |path: &Path| {
+        let stat = fs::symlink_metadata(path).unwrap();
+        (stat.dev(), stat.ino(), fs::read(path).unwrap())
+    };
+    let round = |complete| {
+        let result = chrono_worktree::run(&[
+            "maintain".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--scope".into(),
+            scope.display().to_string(),
+        ]);
+        assert_eq!(
+            result.exit_code,
+            if complete { 0 } else { 2 },
+            "{} {}",
+            result.stdout,
+            result.stderr,
+        );
+        let parent: Value = serde_json::from_str(&result.stdout).unwrap();
+        let action = &parent["maintenance_scope"]["owners"][0];
+        assert_eq!(action["complete"], complete);
+        let owner_report = read_scoped_receipt(&root, &action["receipt"]);
+        let drain = &owner_report["producer_drains"][0];
+        let producer = read_scoped_receipt(&root, &drain["receipt"]);
+        assert_eq!(
+            producer["status"],
+            if complete { "cleaned" } else { "failed" },
+        );
+        assert_eq!(producer["error"], drain["error"]);
+        producer
+    };
+
+    // Hold the disposal directory after early recovery creates it. The active
+    // retirement report supplies the reason for retaining finished metadata.
+    let gate = Rc::new(RefCell::new(None));
+    let held = gate.clone();
+    let target = registration.clone();
+    let directory = trash.clone();
+    let first = chrono_worktree::with_maintenance_observer(
+        move |kind, path| {
+            if kind == "producer-admitted" && path == target {
+                let mut current = held.borrow_mut();
+                if current.is_none() {
+                    *current = Some(DirectoryGate::available(&directory).unwrap().unwrap());
+                }
+            }
+        },
+        || round(true),
+    );
+    gate.take().unwrap().stable().unwrap();
+    let first_row = &first["producer_objects"][0]["rolling_directory"];
+    assert_eq!(first_row["status"], "disposed");
+    assert_eq!(
+        first_row["metadata"],
+        json!({"status":"retained","reason":"metadata disposal busy"}),
+    );
+    assert_absent(&allocation);
+    assert_absent(&archived);
+    let saved = snapshot(&registration);
+    let original_owner = snapshot(&owner);
+    let original_registry = snapshot(&registry);
+    let original_lease = snapshot(&lease);
+
+    // Conflict only with the second rename. The active registration must
+    // already have been moved to the unchanged metadata directory.
+    let target = registration.clone();
+    let conflict = collision.clone();
+    let interrupted = chrono_worktree::with_maintenance_observer(
+        move |kind, path| {
+            if kind == "producer-admitted" && path == target && !conflict.exists() {
+                fs::create_dir(conflict.parent().unwrap()).unwrap();
+                fs::write(&conflict, b"preserve").unwrap();
+            }
+        },
+        || round(false),
+    );
+    assert_eq!(
+        interrupted["producer_objects"][0]["rolling_directory"]["error"],
+        rustix::io::Errno::EXIST.to_string(),
+    );
+    assert_absent(&registration);
+    assert_eq!(snapshot(&archived), saved);
+    assert_eq!(snapshot(&lease), original_lease);
+    let rejected = snapshot(&collision);
+    let preserved = base.join("preserved-conflict");
+    fs::rename(&destination, &preserved).unwrap();
+
+    drop(
+        Lease::acquire(&lease, Some(lease_id), false, true, None)
+            .unwrap()
+            .unwrap(),
+    );
+    drop(DirectoryGate::available(&metadata).unwrap().unwrap());
+    let held = DirectoryGate::available(&trash).unwrap().unwrap();
+    assert!(DirectoryGate::available(&trash).unwrap().is_none());
+    let busy = round(true);
+    held.stable().unwrap();
+    assert_absent(&registration);
+    assert_absent(&destination);
+    assert_eq!(snapshot(&archived), saved);
+    assert_eq!(snapshot(&lease), original_lease);
+    assert_eq!(snapshot(&owner), original_owner);
+    drop(held);
+
+    let completed = round(true);
+    assert_absent(&metadata);
+    assert_absent(&destination);
+    let replay = round(true);
+    assert_absent(&metadata);
+    assert_absent(&destination);
+    assert_absent(&registration);
+    assert_eq!(snapshot(&preserved.join("conflict")), rejected);
+    assert_eq!(snapshot(&owner), original_owner);
+    assert_eq!(snapshot(&registry), original_registry);
+    assert_eq!(
+        [
+            &busy["rolling_metadata"],
+            &completed["rolling_metadata"],
+            &replay["rolling_metadata"],
+        ],
+        [
+            &json!({"retired_namespaces_removed":0,"interrupted_handoffs_recovered":0}),
+            &json!({"retired_namespaces_removed":0,"interrupted_handoffs_recovered":1}),
+            &json!({"retired_namespaces_removed":0,"interrupted_handoffs_recovered":0}),
+        ],
+        "busy, completed, replay (staged and preserved originals checked)",
+    );
 }
 
 verus! {

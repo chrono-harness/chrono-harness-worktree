@@ -438,6 +438,23 @@ pub fn finish_retirement<G,W:FnOnce()->Result<(),String>,A:FnOnce()->bool>(
     if !absent() { return Err("metadata disposal absence not established".to_string()); }
     Ok(())
 }
+
+enum RetirementOutcome {
+    RetainedUntil(u64),
+    DisposalBusy,
+    Disposed,
+}
+
+impl RetirementOutcome {
+    fn recovery_increment(self) -> (count: usize)
+        ensures count == if self == RetirementOutcome::Disposed { 1usize } else { 0usize },
+    {
+        match self {
+            Self::Disposed => 1,
+            Self::RetainedUntil(_) | Self::DisposalBusy => 0,
+        }
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -921,7 +938,7 @@ impl TemporaryHost {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b3d8bfd2dace016a5c0ae665653741d550b3e71781dbc2fdc4cff6b38d6c0518 Supply the recorded terminal, diagnostic flag, consumers, lease and clock to Policy::admit_disposal before reopening the store and checking source and staged receipts.
+// verus-boundary 7c01330556f57f81f8ea857d05967de0dc941d4f944a3aacd28b5d755c6be1d5 Supply the recorded terminal, diagnostic flag, consumers, lease and clock to Policy::admit_disposal before reopening the store and checking source and staged receipts.
 pub(super) fn drain(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -960,7 +977,7 @@ pub(super) fn drain(
     if rolling.disposed {
         return Ok(
             value!({"status":"already-disposed","physical_absence":"verified",
-            "metadata":retire(policy, inputs, r, &mut store, object, held, false)?}),
+            "metadata":retire(policy, inputs, r, &mut store, object, held, false)?.into_report()}),
         );
     }
     let allocation = directory.join(&object.path);
@@ -1031,7 +1048,8 @@ pub(super) fn drain(
             store.save(i)?;
             result["status"] = value!("disposed");
             let completed = store.state.objects[i].clone();
-            result["metadata"] = retire(policy, inputs, r, &mut store, &completed, held, false)?;
+            result["metadata"] =
+                retire(policy, inputs, r, &mut store, &completed, held, false)?.into_report();
         }
         Err(error) => result["error"] = value!(error),
     }
@@ -1104,7 +1122,19 @@ fn empty_trash(store: &Store, inputs: &PolicyInputs, r: &mut Runner) -> Result<u
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac9245aeeb3bd01f4fc1e87387e27a83186ae0745c8dc87155492b6c04737a6f Use reached_deadline, retirement_ready, stage_retirement, publish_retired and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
+impl RetirementOutcome {
+    // verus-boundary 892b028c02b86a604fd9f04ed5c088c0816232ada05e7f0c2f820a21c6971a80 Render the typed retirement outcome as the existing metadata report.
+    fn into_report(self) -> Value {
+        match self {
+            Self::RetainedUntil(expires) => value!({"status":"retained","expires":expires}),
+            Self::DisposalBusy => value!({"status":"retained","reason":"metadata disposal busy"}),
+            Self::Disposed => value!({"status":"disposed","physical_absence":"verified"}),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 69843e05616ca14a1035f203a3a3fca24877b6e7300782e20c72935527d96c29 Use reached_deadline, retirement_ready, stage_retirement, publish_retired and finish_retirement with the recorded deadline, lease, atomic rename and final absence observation.
 fn retire(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -1113,7 +1143,7 @@ fn retire(
     object: &Object,
     held: &Lease,
     staged: bool,
-) -> Result<Value, String> {
+) -> Result<RetirementOutcome, String> {
     let rolling = object.rolling.as_ref().ok_or("rolling ownership missing")?;
     let retention = policy
         .rolling_directory
@@ -1126,7 +1156,7 @@ fn retire(
         retention.metadata_keep_seconds,
     )?;
     if !reached_deadline(now(), expires)? {
-        return Ok(value!({"status":"retained","expires":expires}));
+        return Ok(RetirementOutcome::RetainedUntil(expires));
     }
     if !retirement_ready(
         rolling.disposed,
@@ -1142,7 +1172,7 @@ fn retire(
     store.stable(object)?;
     let (trash, owner) = trash(store)?;
     let Some(gate) = DirectoryGate::available(&trash)? else {
-        return Ok(value!({"status":"retained","reason":"metadata disposal busy"}));
+        return Ok(RetirementOutcome::DisposalBusy);
     };
     let metadata = no_symlink_parents(&store.directory, &rolling.metadata)?;
     let archived = metadata.join("retired-record.json");
@@ -1177,11 +1207,11 @@ fn retire(
         || fs::remove_dir_all(&destination).map_err(|e| e.to_string()),
         || matches!(fs::symlink_metadata(&destination),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
     )?;
-    Ok(value!({"status":"disposed","physical_absence":"verified"}))
+    Ok(RetirementOutcome::Disposed)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 210843009f728a584c52741cdba433d8f35566a0b913d54ef93c08d581a737be Walk physical metadata via walk_directory and apply staged_binding and staged_rights before calling retire under both exclusions.
+// verus-boundary ff548ae73b1679f961a40183d047cc3f77838bdd6112f466e08b24cf4325f315 Walk physical metadata under both staged rights and count only completed retirement via recovery_increment.
 pub(super) fn recover(
     policy: &ProducerPolicy,
     inputs: &PolicyInputs,
@@ -1236,9 +1266,9 @@ pub(super) fn recover(
                     return Ok((n, store, r));
                 };
                 store.object_guard = Some(gate);
-                retire(policy, inputs, r, store, &object, &held, true)?;
+                let outcome = retire(policy, inputs, r, store, &object, &held, true)?;
                 drop(store.object_guard.take());
-                Ok((n + 1, store, r))
+                Ok((n + outcome.recovery_increment(), store, r))
             },
         )?
         .0;
