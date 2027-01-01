@@ -1738,7 +1738,7 @@ pub fn run_linked_scratch(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 519d697feaacc63ae55f254414a015cc5a10a21cbd290376972fc70e3a60a91b Bind linked_scratch_lease to current enrollment and terminal handoff, revalidate scope, checkout, policy, referenced commit and lease around the supervised process, and retain its result even on readback failure.
+// verus-boundary d428c582e2ce7d84f8633ce125a6253a18efe538d4f91e04cd551bd414268dd0 Bind linked_scratch_lease to current enrollment and terminal handoff, revalidate scope, checkout, policy, referenced commit and lease around the supervised process, and retain its result even on readback failure.
 fn maintain_linked_scratch(
     r: &mut Runner,
     token: &str,
