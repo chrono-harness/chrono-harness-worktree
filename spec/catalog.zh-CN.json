@@ -525,9 +525,11 @@
       "requirement": "worktree/host-service-installation",
       "tag": "v0.6.0",
       "change": "changed",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/637"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/637",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/700",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/53215342066/attempts/1"
       ]
     },
     {
@@ -756,9 +758,11 @@
       "requirement": "worktree/cleanup-leases",
       "tag": "v0.6.0",
       "change": "added",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/696"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/696",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/699",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/53205625912/attempts/1"
       ]
     }
   ]
