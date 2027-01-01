@@ -831,7 +831,7 @@ fn store_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 97f5a07e4e6fe58f71abc7907faee9da7c806ef263d4a5c3a724f5256b90252e Bind the leased input workspace, Git basename and native file observations to unpacked_member, same_open_file, equal_bytes and complete_readback.
+// verus-boundary 9a8842b833ca30d7b5ebaff1e2f01c37eddb23a37e207ce69f11fba6a0fcfe00 Bind the leased input workspace, Git basename and native file observations to unpacked_member, same_open_file, equal_bytes and complete_readback.
 fn unpack_blob(
     coordinator: &Path,
     common: &Path,
