@@ -20176,7 +20176,9 @@ fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_dat
         &serde_json::json!({"artifacts":patterns}),
         &Default::default(),
         None,
-        |args, input| {
+        None,
+        |cwd, args, input| {
+            assert_eq!(cwd, root.path());
             assert!(input.is_none());
             let mut expected = vec![
                 "ls-files",
@@ -20204,16 +20206,17 @@ fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_dat
     assert!(read_index(format!("160000 {oid} 0\tfile\0").as_bytes()).is_err());
     let staged = read_index(row.as_bytes()).unwrap();
     let config = serde_json::json!({"artifacts":[]});
-    let inventory = |args: &[&str], input: Option<&[u8]>| {
+    let inventory = |cwd: &std::path::Path, args: &[&str], input: Option<&[u8]>| {
+        assert_eq!(cwd, root.path());
         assert!(input.is_none());
         assert_eq!(args[0], "ls-files");
         Ok(Vec::new())
     };
-    let saved = snapshot(root.path(), &config, &staged, None, inventory).unwrap();
+    let saved = snapshot(root.path(), &config, &staged, None, None, inventory).unwrap();
     assert!(saved.is_empty());
     fs::write(root.path().join("file"), b"changed").unwrap();
     assert_eq!(
-        snapshot(root.path(), &config, &staged, Some(&saved), inventory).unwrap_err(),
+        snapshot(root.path(), &config, &staged, Some(&saved), None, inventory).unwrap_err(),
         "working file changed after preservation at \"file\""
     );
     assert!(policy::same_open_file(true, 1, 2, 1, 2));
@@ -20249,7 +20252,9 @@ fn idle_snapshot_keeps_exact_ignored_artifacts_out_of_source_and_in_the_checkout
             config,
             &Default::default(),
             None,
-            |args, input| {
+            None,
+            |cwd, args, input| {
+                assert_eq!(cwd, dir.path());
                 assert!(
                     input.is_none(),
                     "an artifact must never be written as a blob"
@@ -20334,30 +20339,33 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
     let index = read_index(format!("100644 {} 0\tfile\0", blob(b'A')).as_bytes()).unwrap();
     assert!(read_index(format!("100644 {} 2\tfile\0", blob(b'A')).as_bytes()).is_err());
     let config = serde_json::json!({"artifacts":[]});
-    let mut git = |args: &[&str], input: Option<&[u8]>| match (args, input) {
-        (["ls-files", "--others", "-z", "--", "."], None)
-        | (
-            [
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".",
-            ],
-            None,
-        ) => Ok(b"new\0".to_vec()),
-        (["hash-object", "-w", "--no-filters", "--stdin"], Some([c @ (b'B' | b'C')])) => {
-            Ok(blob(*c).into_bytes())
+    let mut git = |cwd: &std::path::Path, args: &[&str], input: Option<&[u8]>| {
+        assert_eq!(cwd, root);
+        match (args, input) {
+            (["ls-files", "--others", "-z", "--", "."], None)
+            | (
+                [
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".",
+                ],
+                None,
+            ) => Ok(b"new\0".to_vec()),
+            (["hash-object", "-w", "--no-filters", "--stdin"], Some([c @ (b'B' | b'C')])) => {
+                Ok(blob(*c).into_bytes())
+            }
+            (["cat-file", "blob", oid], None) if *oid == blob(b'B') => Ok(vec![b'B']),
+            (["cat-file", "blob", oid], None) if *oid == blob(b'C') => Ok(vec![b'C']),
+            _ => panic!("unexpected git call {args:?} {input:?}"),
         }
-        (["cat-file", "blob", oid], None) if *oid == blob(b'B') => Ok(vec![b'B']),
-        (["cat-file", "blob", oid], None) if *oid == blob(b'C') => Ok(vec![b'C']),
-        _ => panic!("unexpected git call {args:?} {input:?}"),
     };
-    let source = snapshot(root, &config, &index, None, &mut git).unwrap();
+    let source = snapshot(root, &config, &index, None, None, &mut git).unwrap();
     let visible = serde_json::json!({"artifacts":[{"path":"new","tracked":false}]});
     assert_eq!(
-        snapshot(root, &visible, &index, None, &mut git).unwrap(),
+        snapshot(root, &visible, &index, None, None, &mut git).unwrap(),
         source
     );
     assert_eq!(
@@ -20373,11 +20381,11 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
         .unwrap()
     );
     assert_eq!(
-        snapshot(root, &config, &index, Some(&source), &mut git).unwrap(),
+        snapshot(root, &config, &index, Some(&source), None, &mut git).unwrap(),
         source
     );
     for fail in ["hash-object", "cat-file", "ignored"] {
-        let result = snapshot(root, &config, &index, None, |args, input| {
+        let result = snapshot(root, &config, &index, None, None, |cwd, args, input| {
             if args[0] == fail {
                 if fail == "hash-object" {
                     return Err("write failed".into());
@@ -20387,12 +20395,238 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
             if fail == "ignored" && args.contains(&"--exclude-standard") {
                 return Ok(vec![]);
             }
-            git(args, input)
+            git(cwd, args, input)
         });
         assert!(result.is_err());
     }
     fs::write(root.join("file"), b"D").unwrap();
-    assert!(snapshot(root, &config, &index, Some(&source), git).is_err());
+    assert!(snapshot(root, &config, &index, Some(&source), None, git).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn tracked_working_blob_uses_the_leased_workspace_only_above_the_pipe_limit() {
+    use chrono_worktree::{expire_input_workspaces, read_index, snapshot};
+    use std::path::Path;
+
+    let host = tempfile::tempdir().unwrap();
+    let owner = host.path().canonicalize().unwrap();
+    let common = owner.join("git common");
+    let source = owner.join("linked tree");
+    fs::create_dir(&common).unwrap();
+    fs::create_dir(&source).unwrap();
+    let store = owner.join(".chrono-harness/state/input-workspaces");
+    let limit = 1_048_576;
+    let config = serde_json::json!({"artifacts":[]});
+    let prior = "a".repeat(64);
+    let name = ".merge_file_aB1234";
+    for (size, mode, scenario) in [
+        (limit - 1, "100644", "inline"),
+        (limit, "100755", "inline"),
+        (limit + 1, "100644", "unpack"),
+        (1_159_510, "100755", "unpack"),
+        (51_397_900, "", "untracked"),
+        (limit + 1, "120000", "link-in-index"),
+        (limit + 1, "100644", "wrong-oid"),
+        (limit + 1, "100644", "timeout"),
+        (limit + 1, "100644", "exit"),
+        (limit + 1, "100644", "filename"),
+        (limit + 1, "100644", "traversal"),
+        (limit + 1, "100644", "extra"),
+        (limit + 1, "100644", "symlink"),
+        (limit + 1, "100644", "hardlink"),
+        (limit + 1, "100644", "truncated"),
+        (limit + 1, "100644", "trailing"),
+        (limit + 1, "100644", "corrupt"),
+        (limit + 1, "100644", "unpack"),
+        (limit + 1, "100644", "replaced"),
+    ] {
+        let index = if mode.is_empty() {
+            Default::default()
+        } else {
+            read_index(format!("{mode} {prior} 0\tfile\0").as_bytes()).unwrap()
+        };
+        let mut bytes = vec![0x80; size];
+        bytes[size - 1] = 0;
+        let oid = hex::encode(
+            Sha256::new()
+                .chain_update(format!("blob {size}\0"))
+                .chain_update(&bytes)
+                .finalize(),
+        );
+        fs::write(source.join("file"), &bytes).unwrap();
+        let mut unpacked = None;
+        let mut commands = Vec::new();
+        let mut git = |cwd: &Path, args: &[&str], input: Option<&[u8]>| {
+            if args[0] == "ls-files" {
+                assert_eq!(cwd, source);
+                assert!(input.is_none());
+                return Ok(if mode.is_empty() {
+                    b"file\0".to_vec()
+                } else {
+                    Vec::new()
+                });
+            }
+            match args {
+                ["hash-object", "-w", "--no-filters", "--stdin"] => {
+                    assert_eq!(cwd, source);
+                    assert_eq!(input, Some(bytes.as_slice()));
+                    commands.push("write");
+                    if scenario == "wrong-oid" {
+                        return Ok(format!("{prior}\n").into_bytes());
+                    }
+                    Ok(format!("{oid}\n").into_bytes())
+                }
+                ["cat-file", "blob", id] => {
+                    assert_eq!(*id, oid);
+                    assert_eq!(cwd, source);
+                    assert!(input.is_none());
+                    commands.push("pipe");
+                    if size > limit {
+                        Err("stdout exceeded its bound".to_string())
+                    } else {
+                        Ok(bytes.clone())
+                    }
+                }
+                [dir, "--work-tree=.", "unpack-file", id] => {
+                    assert_eq!(*dir, format!("--git-dir={}", common.display()));
+                    assert_eq!(*id, oid);
+                    assert!(input.is_none());
+                    assert_eq!(cwd.parent(), Some(store.as_path()));
+                    assert!(cwd.join("owner").is_file());
+                    for path in [cwd, &cwd.join("owner")] {
+                        fs::File::open(path)
+                            .unwrap()
+                            .set_modified(std::time::UNIX_EPOCH)
+                            .unwrap();
+                    }
+                    assert_eq!(expire_input_workspaces(&owner, 0, |_| panic!()), Ok(0));
+                    commands.push("unpack");
+                    unpacked = Some(cwd.to_owned());
+                    let member = cwd.join(name);
+                    match scenario {
+                        "timeout" => return Err("Git unpack-file timed out".into()),
+                        "exit" => return Err("Git unpack-file exited 128: failed".into()),
+                        "filename" => return Ok(format!("{name}\n{name}\n").into_bytes()),
+                        "traversal" => return Ok(b"../file\n".to_vec()),
+                        "symlink" => symlink(source.join("file"), member).unwrap(),
+                        "hardlink" => fs::hard_link(source.join("file"), member).unwrap(),
+                        "replaced" => {
+                            fs::rename(cwd, owner.join("original")).unwrap();
+                            fs::create_dir(cwd).unwrap();
+                            fs::write(cwd.join("owner"), b"replacement").unwrap();
+                            fs::write(member, &bytes).unwrap();
+                        }
+                        "extra" => {
+                            fs::write(&member, &bytes).unwrap();
+                            fs::write(cwd.join("unknown"), []).unwrap();
+                        }
+                        "truncated" => fs::write(member, &bytes[..size - 1]).unwrap(),
+                        "trailing" | "corrupt" => {
+                            let mut changed = bytes.clone();
+                            if scenario == "trailing" {
+                                changed.push(1);
+                            } else {
+                                changed[size - 1] ^= 1;
+                            }
+                            fs::write(member, changed).unwrap();
+                        }
+                        "unpack" => fs::write(member, &bytes).unwrap(),
+                        _ => panic!("unexpected file readback for {scenario}"),
+                    }
+                    Ok(format!("{name}\n").into_bytes())
+                }
+                _ => panic!("unexpected Git command {args:?}"),
+            }
+        };
+        let result = snapshot(
+            &source,
+            &config,
+            &index,
+            None,
+            Some((&owner, &common, limit)),
+            &mut git,
+        );
+        match scenario {
+            "wrong-oid" => {
+                assert_eq!(result.unwrap_err(), "working blob identity differs");
+                assert_eq!(commands, ["write"]);
+                assert!(unpacked.is_none());
+            }
+            "replaced" => {
+                assert_eq!(result.unwrap_err(), "working blob workspace changed");
+                let path = unpacked.unwrap();
+                assert_eq!(fs::read(path.join("owner")).unwrap(), b"replacement");
+                assert!(owner.join("original/owner").is_file());
+            }
+            "untracked" | "link-in-index" => {
+                assert_eq!(result.unwrap_err(), "stdout exceeded its bound");
+                assert_eq!(commands, ["write", "pipe"]);
+            }
+            "inline" | "unpack" => {
+                let saved = result.unwrap();
+                assert_eq!(
+                    saved,
+                    read_index(format!("100644 {oid} 0\tfile\0").as_bytes()).unwrap()
+                );
+                let route = if scenario == "inline" {
+                    "pipe"
+                } else {
+                    "unpack"
+                };
+                assert_eq!(commands, ["write", route]);
+                if let Some(path) = unpacked {
+                    assert!(!path.exists());
+                }
+                let recheck = snapshot(
+                    &source,
+                    &config,
+                    &index,
+                    Some(&saved),
+                    None,
+                    |cwd, args, _| {
+                        assert_eq!(cwd, source);
+                        assert_eq!(args[0], "ls-files");
+                        Ok(Vec::new())
+                    },
+                );
+                assert_eq!(recheck.unwrap(), saved);
+            }
+            _ => {
+                let error = result.unwrap_err();
+                match scenario {
+                    "timeout" => assert_eq!(error, "Git unpack-file timed out"),
+                    "exit" => assert_eq!(error, "Git unpack-file exited 128: failed"),
+                    "corrupt" => assert_eq!(error, "working blob readback differs"),
+                    _ => assert!(!error.is_empty()),
+                }
+                assert_eq!(commands, ["write", "unpack"]);
+                let path = unpacked.unwrap();
+                assert!(path.join("owner").is_file());
+                assert_eq!(expire_input_workspaces(&owner, 0, |_| panic!()), Ok(0));
+                if scenario == "corrupt" {
+                    for file in [&path, &path.join("owner"), &path.join(name)] {
+                        fs::File::open(file)
+                            .unwrap()
+                            .set_modified(std::time::UNIX_EPOCH)
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        expire_input_workspaces(&owner, 0, |relative| {
+                            assert_eq!(owner.join(relative), path);
+                            Ok(())
+                        }),
+                        Ok(1)
+                    );
+                    assert!(!path.exists());
+                }
+            }
+        }
+        assert_eq!(
+            fs::metadata(source.join("file")).unwrap().len(),
+            size as u64
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

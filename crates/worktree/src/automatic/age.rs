@@ -365,6 +365,40 @@ pub fn same_open_file(file: bool, dev: u64, ino: u64, opened_dev: u64, opened_in
     file && dev == opened_dev && ino == opened_ino
 }
 
+// A file outside the index has no established source identity. In particular,
+// an untracked archive must not gain a new route into a recovery commit.
+fn unpack_tracked_blob(staged: bool, regular: bool, length: usize, limit: usize) -> (unpack: bool)
+    ensures unpack == (staged && regular && length > limit),
+{
+    staged && regular && length > limit
+}
+
+fn unpacked_member(prefix: bool, suffix: bool, files: usize, owner: bool, present: bool)
+    -> (valid: bool)
+    ensures valid == (prefix && suffix && files == 2 && owner && present),
+{
+    prefix && suffix && files == 2 && owner && present
+}
+
+fn complete_readback<F: FnOnce(bool) -> Result<bool, String>>(
+    result: Result<(), String>, finish: F,
+) -> (out: Result<(), String>)
+    requires finish.requires((result.is_ok(),)),
+    ensures match result {
+        Err(error) => out == Err::<(), String>(error),
+        Ok(()) => match out {
+            Ok(()) => finish.ensures((true,), Ok(true)),
+            Err(e) => finish.ensures((true,), Err(e)) ||
+                (finish.ensures((true,), Ok(false)) && e@ == "working blob workspace not reclaimed"@),
+        },
+    },
+{
+    let released = finish(result.is_ok());
+    result?;
+    if !released? { return Err("working blob workspace not reclaimed".to_string()); }
+    Ok(())
+}
+
 pub fn working_oid<F: FnOnce() -> String, W: FnOnce() -> Result<String, String>>(
     matched: Option<String>, preserved: bool, changed: F, write: W,
 ) -> (out: Result<String, String>)
@@ -797,34 +831,151 @@ fn store_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7a6e653606a62a055c1a8c49f76791a13df4f4ec423fa2a80c16dfa2c7a4bf83 Route Git requests for snapshot, checking command status with blob_output.
+// verus-boundary 9a8842b833ca30d7b5ebaff1e2f01c37eddb23a37e207ce69f11fba6a0fcfe00 Bind the leased input workspace, Git basename and native file observations to unpacked_member, same_open_file, equal_bytes and complete_readback.
+fn unpack_blob(
+    coordinator: &Path,
+    common: &Path,
+    oid: &str,
+    bytes: &[u8],
+    git: impl FnOnce(&Path, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    use crate::verified_lifecycle::require_match;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let common = common.to_str().ok_or("Git common directory is not UTF-8")?;
+    require_match(
+        facts::matches_blob(oid, bytes.len() as u64, bytes)?,
+        "working blob identity differs".to_string(),
+    )?;
+    let stage = crate::check_inputs::local_pair::InputWorkspace::allocate(coordinator)?;
+    let result = (|| {
+        let root = stage.path();
+        let identity = directory_id(root)?;
+        // Git's normal repository discovery can chdir to the checkout root.
+        // Bind the verified object store and keep the new file inside the lease.
+        let output = git(
+            root,
+            &[
+                &format!("--git-dir={common}"),
+                "--work-tree=.",
+                "unpack-file",
+                oid,
+            ],
+        )?;
+        require_match(
+            directory_id(root)? == identity,
+            "working blob workspace changed".to_string(),
+        )?;
+        let name = std::str::from_utf8(&output)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or("invalid Git unpack-file output")?;
+        let suffix = name.strip_prefix(".merge_file_");
+        let members = super::retirement::names(root)?;
+        require_match(
+            unpacked_member(
+                suffix.is_some(),
+                suffix
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())),
+                members.len(),
+                members.contains("owner"),
+                members.contains(name),
+            ),
+            "invalid Git unpack-file member".to_string(),
+        )?;
+        let path = no_symlink_parents(root, name)?;
+        let before = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        let opened = file.metadata().map_err(|e| e.to_string())?;
+        require_match(
+            same_open_file(
+                opened.is_file(),
+                before.dev(),
+                before.ino(),
+                opened.dev(),
+                opened.ino(),
+            ) && opened.nlink() == 1
+                && opened.len() == bytes.len() as u64,
+            "working blob file changed".to_string(),
+        )?;
+        let mut block = [0; 65536];
+        let (mut file, block) = super::retirement::walk_directory(
+            AgeRows(bytes.chunks(block.len())),
+            (file, &mut block),
+            |(mut file, block), chunk| {
+                let buf = &mut block[..chunk.len()];
+                file.read_exact(buf).map_err(|e| e.to_string())?;
+                require_match(
+                    facts::equal_bytes(buf, chunk),
+                    "working blob readback differs".to_string(),
+                )?;
+                Ok((file, block))
+            },
+        )?;
+        require_match(
+            file.read(&mut block[..1]).map_err(|e| e.to_string())? == 0,
+            "working blob readback differs".to_string(),
+        )?;
+        let after = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        require_match(
+            same_open_file(
+                after.is_file(),
+                opened.dev(),
+                opened.ino(),
+                after.dev(),
+                after.ino(),
+            ) && after.len() == opened.len()
+                && after.nlink() == 1,
+            "working blob file changed".to_string(),
+        )
+    })();
+    complete_readback(result, |success| stage.finish(success))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a6042846c4f286fe421c9cbdeb1d0d28c311c81050a27089445d10a8b77783c2 Route Git requests for snapshot, checking command status with blob_output.
 fn working_tree(
     r: &mut Runner,
     root: &Path,
     config: &Value,
     staged: &facts::Tree,
     expected: Option<&facts::Tree>,
+    store: Option<(&Path, &Path)>,
 ) -> Result<facts::Tree, String> {
-    snapshot(root, config, staged, expected, |args, input| {
-        if let Some(bytes) = input {
-            let output = r.input(root, args, bytes)?;
-            blob_output(output.exit_code, output.stdout_bytes, || {
-                format!("working blob write failed: {}", output.stderr)
-            })
-        } else {
-            r.literal_inventory(root, args)
-        }
-    })
+    let readback = store.map(|(owner, common)| (owner, common, r.config.output_limit_bytes));
+    snapshot(
+        root,
+        config,
+        staged,
+        expected,
+        readback,
+        |cwd, args, input| {
+            if let Some(bytes) = input {
+                let output = r.input(cwd, args, bytes)?;
+                blob_output(output.exit_code, output.stdout_bytes, || {
+                    format!("working blob write failed: {}", output.stderr)
+                })
+            } else {
+                r.literal_inventory(cwd, args)
+            }
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 201a71239a090f5469b0625f7a159d59e0e04e13c22c2fbd354f92382b5be2b1 Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
+// verus-boundary dd02bcbe8c6c100b22fb9c8b41b6d40444e82aefb137fee40998bcb2a459d06e Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
     staged: &facts::Tree,
     expected: Option<&facts::Tree>,
-    mut git: impl FnMut(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>,
+    readback: Option<(&Path, &Path, usize)>,
+    mut git: impl FnMut(&Path, &[&str], Option<&[u8]>) -> Result<Vec<u8>, String>,
 ) -> Result<facts::Tree, String> {
     use std::io::Read;
     use std::os::unix::{
@@ -835,9 +986,9 @@ pub fn snapshot(
     let exclusions = facts::artifact_exclusions(&artifacts);
     let mut args = vec!["ls-files", "--others", "-z", "--", "."];
     args.extend(exclusions.iter().map(String::as_str));
-    let all = start::paths(git(&args, None)?)?;
+    let all = start::paths(git(root, &args, None)?)?;
     args.insert(2, "--exclude-standard");
-    let mut paths = start::paths(git(&args, None)?)?;
+    let mut paths = start::paths(git(root, &args, None)?)?;
     if !paths.is_subset(&all) {
         return Err("unregistered ignored files require their original checkout".into());
     }
@@ -916,6 +1067,7 @@ pub fn snapshot(
                         file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                     }
                     let output = git(
+                        root,
                         &["hash-object", "-w", "--no-filters", "--stdin"],
                         Some(&bytes),
                     )?;
@@ -924,7 +1076,23 @@ pub fn snapshot(
                         .trim()
                         .to_owned();
                     facts::full_oid(&oid)?;
-                    if !facts::equal_bytes(&git(&["cat-file", "blob", &oid], None)?, &bytes) {
+                    if let Some((owner, common, _)) = readback.filter(|(_, _, limit)| {
+                        unpack_tracked_blob(
+                            staged
+                                .get(&name)
+                                .is_some_and(|entry| facts::regular_blob(&entry.kind, &entry.mode)),
+                            metadata.is_file(),
+                            bytes.len(),
+                            *limit,
+                        )
+                    }) {
+                        unpack_blob(owner, common, &oid, &bytes, |cwd, args| {
+                            git(cwd, args, None)
+                        })?;
+                    } else if !facts::equal_bytes(
+                        &git(root, &["cat-file", "blob", &oid], None)?,
+                        &bytes,
+                    ) {
                         return Err("working blob readback differs".into());
                     }
                     Ok(oid)
@@ -945,7 +1113,7 @@ pub fn snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d1d07213a4d1114cd72ec728ab5e0b4544836df123b7c89de02f7712e9bdf82d Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
+// verus-boundary 38e306e26d903f07637f8b6a4b5c4408f29f62b8e2c01cad7e4cda1ebbe93ef4 Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
 fn verify_source(
     r: &mut Runner,
     target: &Path,
@@ -960,7 +1128,7 @@ fn verify_source(
     };
     verify_snapshot(index == read(r, "index_commit")?, || {
         let source = read(r, "head")?;
-        Ok(working_tree(r, target, config, &index, Some(&source))? == source)
+        Ok(working_tree(r, target, config, &index, Some(&source), None)? == source)
     })
 }
 
@@ -1622,7 +1790,7 @@ impl Manager {
 
     /// Preserve HEAD, the original index tree and current source bytes as actual
     /// branch commits. Generated directories never enter the source commit.
-    // verus-boundary 24783e91c9ef35176009d153b62f1bd6ec531770d76123ae9e90a3072d0166c9 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
+    // verus-boundary 9895999b0d64ed84a499b101ac3d9b461ed87aef78178e58836829d0230b58f3 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
     fn preserve_age_source(
         &self,
         r: &mut Runner,
@@ -1751,7 +1919,14 @@ impl Manager {
                 self.retained_branch(r, &reference, &commit)?;
                 (commit, reference)
             };
-        let working = working_tree(r, &e.path, regs.config(), &staged, None)?;
+        let working = working_tree(
+            r,
+            &e.path,
+            regs.config(),
+            &staged,
+            None,
+            Some((&self.inputs.policy.coordinator_root, &self.inputs.common)),
+        )?;
         let tree = store_snapshot(
             &mut *r,
             working == staged,
