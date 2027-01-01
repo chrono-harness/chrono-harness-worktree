@@ -1018,7 +1018,7 @@ fn configuration(root: &Path, config_path: &str) -> Result<(Config, Vec<u8>), St
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 44af403592a97d56754cd92d5887f2dc5140cd8f8e1e5c512ade107a0c7e05cd Bind consume_value to one strict JSON document and native Config decoding. Supply key presence and decoded policy presence to configured_inputs after validation, then check policy_fields, cleanup_input and immutable_limit before resolving registered paths.
+// verus-boundary a7998cc343c3b482af3548d36794bec6e4cbdbd48a29a56eabe69ad4d40e51fa Bind consume_value to one strict JSON document and native Config decoding. Supply key presence and decoded policy presence to configured_inputs after validation, then check policy_fields, cleanup_input and immutable_limit before resolving registered paths.
 fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
     let (config, present) = document::consume_value(document::json(&bytes), |value| {
         // An explicit null is present for v1 but decodes to None for v2.

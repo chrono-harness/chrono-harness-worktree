@@ -956,7 +956,7 @@ fn unpack_blob(
 
 /// Keep exact leaves separate from one another and from registered outputs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Apply replay_entries, output_overlap and require_match to native literal path components and registered outputs.
+// verus-boundary b0b0bb72d178118995c5a92199f6e0ffe906de21fc244b9bf1891dbc35ce9495 Apply replay_entries, output_overlap and require_match to native literal path components and registered outputs.
 pub(crate) fn validate_ignored(
     entries: &[crate::IgnoredPath],
     outputs: &[&str],
@@ -984,7 +984,7 @@ pub(crate) fn validate_ignored(
 /// lstat each leaf, including missing optional files. Never open the file or
 /// resolve the link. Link text is local data so only its digest enters a receipt.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Feed no-follow metadata to source_metadata and ignored_kind. Accumulate the raw identity and readlink digest with replay_entries.
+// verus-boundary bc2a32d9e559b5550842f7fd96b98112d7a5bdf9b5074e19e7668220e6494948 Feed no-follow metadata to source_metadata and ignored_kind. Accumulate the raw identity and readlink digest with replay_entries.
 fn observe_ignored(root: &Path, entries: &[crate::IgnoredPath]) -> Result<Value, String> {
     use crate::verified_lifecycle::{replay_entries, require_match};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -1021,7 +1021,7 @@ fn observe_ignored(root: &Path, entries: &[crate::IgnoredPath]) -> Result<Value,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Reobserve preserved paths at effect boundaries. Supply receipt equality and physical ancestor identities to require_match and walk_directory.
+// verus-boundary ef920cd19e88b80154b60be7a51d9f9a10715ea6af1b3552933516c3b4ad27b4 Reobserve preserved paths at effect boundaries. Supply receipt equality and physical ancestor identities to require_match and walk_directory.
 pub fn verify_ignored(
     root: &Path,
     entries: &[crate::IgnoredPath],
@@ -1059,7 +1059,7 @@ pub fn verify_ignored(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a6042846c4f286fe421c9cbdeb1d0d28c311c81050a27089445d10a8b77783c2 Route Git requests for snapshot, checking command status with blob_output.
+// verus-boundary 8dda8b33d31cd32d26603df92c0b1c48647f504c229b9d269610f7ac6db3eb04 Route Git requests for snapshot, checking command status with blob_output.
 fn working_tree(
     r: &mut Runner,
     root: &Path,
@@ -1091,7 +1091,7 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind walk_directory, ignored_inventory, loaded_index and ignored_file to complete Git inventories, committed declarations and physical files.
+// verus-boundary 77ea200cde8a382188bb3701ad3df8022cf85c65f4bba2d5b4b9eea14ee8a556 Bind walk_directory, ignored_inventory, loaded_index and ignored_file to complete Git inventories, committed declarations and physical files.
 fn snapshot_paths(
     root: &Path,
     config: &Value,
@@ -1149,7 +1149,7 @@ fn snapshot_paths(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dd02bcbe8c6c100b22fb9c8b41b6d40444e82aefb137fee40998bcb2a459d06e Apply snapshot_paths, walk_directory and source checks to complete Git inventories and physical files.
+// verus-boundary 0f732d823e153b0242d949221cd58e3c57456d0e013bb4c911f4a01c0ab6c89a Apply snapshot_paths, walk_directory and source checks to complete Git inventories and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
@@ -1272,7 +1272,7 @@ pub fn snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 38e306e26d903f07637f8b6a4b5c4408f29f62b8e2c01cad7e4cda1ebbe93ef4 Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
+// verus-boundary 3f9f3a3cdbab6390218dfdb1afe439c9d867dd0c4a4ee36fde0f520944330df8 Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
 fn verify_source(
     r: &mut Runner,
     target: &Path,
@@ -1643,7 +1643,7 @@ impl Manager {
 
     // A previous clean pass does not cover a later change to the checkout.
     // Recheck current roots and the same attachment under its enrollment lease.
-    // verus-boundary 80a97258444e92e28ab2b2b3749ec06ab4dc200151025e2c55bef0890e916deb Supply attempts and ownership to settled_age_candidate and run confirm_settled with birth, Git and lease rechecks.
+    // verus-boundary b35f0155298b6c07efdb9ff2cf2361dfb5c09b37dda5bd625e3301a6562c8105 Supply attempts and ownership to settled_age_candidate and run confirm_settled with birth, Git and lease rechecks.
     pub(super) fn observe_settled_age(
         &mut self,
         r: &mut Runner,
@@ -1678,7 +1678,7 @@ impl Manager {
 
     /// A successful cache pass can leave only protected local leaves. Recheck
     /// them under the lease instead of publishing another empty generation.
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Use action_indices, existing_outputs and snapshot_paths with live anchor, target, index and physical observations. Never settle an interrupted attempt.
+    // verus-boundary e25f344dfcd2c09413a2628512736e54901933a30837957e8c21ad512e431222 Use action_indices, existing_outputs and snapshot_paths with live anchor, target, index and physical observations. Never settle an interrupted attempt.
     fn ignored_only(&self, r: &mut Runner, e: &Entry) -> Result<bool, String> {
         let entries = &self.inputs.anchor_ignored;
         if entries.is_empty() || e.pending_recovery() {
@@ -1710,7 +1710,7 @@ impl Manager {
     }
 
     /// Retry eligibility is distinct from successful cleanup. Never settle this generation.
-    // verus-boundary e6549ba9850b252e3d3b1b0acafdbdf3fcf4cc2fe770fe976f0f65391f800f7d Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
+    // verus-boundary 5e8fc96e4b14f4107ab2faab53c02d5ad25c98dd1105d67227fcea0d7019d2ba Verify native receipts and apply custody_retry, no_age_effect and confirm_settled with current Git, source and lease checks.
     pub(super) fn held_cache_retry(
         &mut self,
         r: &mut Runner,
@@ -2000,7 +2000,7 @@ impl Manager {
 
     /// Preserve HEAD, the original index tree and current source bytes as actual
     /// branch commits. Generated directories never enter the source commit.
-    // verus-boundary 9895999b0d64ed84a499b101ac3d9b461ed87aef78178e58836829d0230b58f3 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
+    // verus-boundary 4de6a8f5a01874827ca0e93facb4bbbf2f4d1cd98a0f7af22bb21639eff4a763 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
     fn preserve_age_source(
         &self,
         r: &mut Runner,
@@ -2178,7 +2178,7 @@ impl Manager {
         Ok((head, original_ref))
     }
 
-    // verus-boundary 45a8be16519f94d3d97ea658164ac1228c479d9fb790cfea22e8d013a7bc2afa Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
+    // verus-boundary 0f9d9694f71a9fbed5d1d00203bf20ce0dc32954ae2f9c1269f3105097462d0a Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
@@ -2314,7 +2314,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary 89c6393f9be5ca4d69e36daf5119278d39afbda84969c8f44a7d4eccf4eb596c Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary f0ede0c551ded664fe53f398478a76d51016583f80373819011468a001e4cac4 Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,

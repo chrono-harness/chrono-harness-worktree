@@ -3208,7 +3208,7 @@ impl PolicyInputs {
         report["lifecycle_coordinator_root"] = value!(binding.lifecycle_coordinator_root);
         report["source_commit"] = value!(binding.source_commit);
     }
-    // verus-boundary dc058dac5d0bf76ff15ceed2099d328c745daf15e2a5c71e9be2d72b9bd0a80a Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
+    // verus-boundary 1398e52a4d65ae1ce378ace20661645d538e91ee0b366c39ee94ea30e81b18ec Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
     fn load(
         r: &mut Runner,
         root: &Path,
@@ -6317,7 +6317,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary 8c849c22c5491156586a16cfbe2db8212c0a39f089c629e723467c49c90ebf95 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
+    // verus-boundary b791b281d8c8a6094168e4738d5af5034d2465782c98ea2864b7801d4b7aacd4 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
     fn execute_cache(
         &mut self,
         r: &mut Runner,
