@@ -3,6 +3,9 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[path = "worker_log.rs"]
+pub mod worker_log;
+
 verus! {
 /// Compare manager output to the staged path before opening any file. A successful
 /// manager exit alone does not establish which bytes the next tick will run.
@@ -803,7 +806,7 @@ fn committed_pin(primary: &Path, pin: &str) -> Result<Vec<u8>, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3eb0ec0444ebbb303b95e5bfe76a7afa45c5a8e460db273a3e58e5ed2672730c Project this build's target and the committed TOML checksum into worker_platform and worker_status. Supply the registered POSIX command only on drift.
+// verus-boundary 8ae41d85ef483b53e04ee1b15a0bcc5965c1c76147a704e581e7cce9ec9b9a08 Bind worker_platform and worker_status to the committed pin and staged executable. Supply scheduled with the registered program and inherited output descriptors while holding the service lease.
 pub fn worker_report(args: &[String], program: &Path) -> Result<Option<serde_json::Value>, String> {
     use crate::verified_attention::agent_pending::shell_word;
     let Some(root) = scheduled_root(args) else {
@@ -904,9 +907,33 @@ pub fn worker_report(args: &[String], program: &Path) -> Result<Option<serde_jso
         },
     )?;
     lock.stable()?;
-    Ok(Some(
-        json!({"status":status,"target":layout.target,"worker_pin":pin,"platform":platform,"expected_sha256":expected,"observed_sha256":observed,"refresh_command":command}),
-    ))
+    let mut report = json!({"status":status,"target":layout.target,"worker_pin":pin,"platform":platform,"expected_sha256":expected,"observed_sha256":observed,"refresh_command":command});
+    if let Err(reason) = worker_log::scheduled(
+        layout.manager,
+        status == "current",
+        record.loaded_program.as_deref() == Some(program) && observed == name,
+        || {
+            use std::os::fd::AsFd;
+            let out = io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            let err = io::stderr()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            worker_log::rotate(
+                Path::new(&primary),
+                state,
+                &layout.target,
+                &fs::File::from(out),
+                &fs::File::from(err),
+            )
+        },
+    ) {
+        report["log_error"] = json!(reason);
+    }
+    Ok(Some(report))
 }
 
 // The service reads the primary checkout's committed profile, including when installed from a linked checkout.

@@ -103,6 +103,12 @@ Install once with a Worktree installer and release worker that support self-chec
 
 Look for `W_WORKTREE_WORKER_PIN` in the service’s `worker.log` on macOS or user journal on Linux. For `mismatch`, run the next line in the host’s usual installation shell with mise, chrono-distribution and any configured diagnostics on PATH. The command uses the original label prefix and scope. For `unknown`, resolve the reported pin, registration or lock problem first. The diagnostic leaves the maintenance result and active leases intact.
 
+At a launchd wake, the pinned worker checks both output descriptors in the directory containing `service.json`. If `worker.log` has reached 16 MiB, the current invocation continues writing to `worker.log.pending/raw`. A single run can exceed the threshold. On the next wake launchd creates a fresh `worker.log`. Once all writers have released the old file, the worker compresses it and checks the persisted bytes by decoding them before releasing the raw copy. The service retains each generation under `worker.log.<claim digest>/`. If compression saves no space, read `raw` there.
+
+From a generation’s `archive/` directory run `compression_tool -decode -a zlib -i worker.log.deflate | shasum -a 256` on macOS. Compare the result with the first value of `original` in `receipt.json`. The second value gives the decoded byte count. The format is raw DEFLATE. The service keeps these generations and earlier manual archives without an expiry. Linux keeps using the user journal.
+
+If `W_WORKTREE_LOG_ROTATION` appears, preserve the pending directory and check the named file, available space and writers. The next wake can resume interrupted work. A busy writer, changed identity or failed readback prevents removal and leaves the maintenance result intact.
+
 The installer reads the program selected by launchd or systemd and hashes the file before publishing `loaded_program` and `loaded_sha256`. A download or checksum error leaves the old service alone. After an activation or readback failure the installer attempts to restore the previous files and service. Inspect any recovery errors before retrying the same command.
 
 ### Recover files after removal

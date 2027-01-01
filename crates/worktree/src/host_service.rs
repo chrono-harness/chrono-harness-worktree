@@ -263,6 +263,7 @@ mod native {
         scope: Option<String>,
         scope_sha256: Option<String>,
         worker_pin: Option<String>,
+        loaded_program: Option<PathBuf>,
         loaded_sha256: Option<String>,
         provider: Option<String>,
     }
