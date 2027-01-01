@@ -898,6 +898,29 @@ fn ownership_observations(directory: bool, is_file: bool, is_dir: bool, bound: &
 }
 
 #[cfg(verus_keep_ghost)]
+fn ownership_recovery_rejects_partial_evidence(
+    binding: bool, quiescent: bool, birth: bool, failed: bool, attachment: bool, source: bool,
+    od: u64, oi: u64, nd: u64, ni: u64, old_mount: u64, new_mount: u64,
+) {
+    let identity = policy::remounted_identity(od, oi, nd, ni, old_mount, new_mount);
+    assert(identity == (od == old_mount && nd == new_mount && od != nd && oi == ni));
+    let admission = policy::recovery_admission(binding, quiescent, birth, failed, attachment, source);
+    assert(admission.is_ok() == (binding && quiescent && birth && failed && attachment && source));
+    if !binding { assert(admission == Err::<(), &str>("ownership recovery binding mismatch")); }
+    if binding && !quiescent {
+        assert(admission == Err::<(), &str>("ownership recovery requires a quiescent established birth"));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn ownership_recovery_publication_requires_an_original_or_its_exact_successor(
+    bytes: &[u8], before: &[u8], after: &[u8],
+) {
+    let admitted = policy::recovery_publication_member(bytes, before, after);
+    assert(admitted == (bytes@ == before@ || bytes@ == after@));
+}
+
+#[cfg(verus_keep_ghost)]
 fn inherited_ownership_descriptors(fd: i32, mut seen: std::collections::BTreeSet<i32>)
     requires vstd::std_specs::btree::btree_set_inv(&seen),
 {

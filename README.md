@@ -129,6 +129,38 @@ If `start` created and unlocked the branch but a missing cleanup directory regis
 
 The command checks the original Git creation, unlock and current attachment before enrolling custody at repaired HEAD. Success preserves creation time and fork point. If publication stops, reuse the plan or continue repository checks from the published record.
 
+### Recover an enrolled checkout after mount-device renumbering
+
+Ordinary commands continue to reject a changed `dev:ino` identity. For an established,
+quiescent linked-checkout birth whose healthy Git attachment survived a mount-device
+change, use the existing `recover` plan with an explicit `ownership` object:
+
+```json
+{
+  "schema": "chrono-worktree-maintenance/v1",
+  "operation": "recover",
+  "receipt": {"path": ".chrono-harness/state/worktrees/import-….json", "sha256": "<failed original SHA-256>"},
+  "head": "<current full commit>",
+  "index_tree": "<current exact Git tree>",
+  "ownership": {
+    "path": "/absolute/path/to/worktree",
+    "ledger_sha256": "<original ledger bytes SHA-256>",
+    "owner_sha256": "<original owner bytes SHA-256>",
+    "birth": {"path": ".chrono-harness/state/automatic-cleanup-v2/birth-….json", "sha256": "<sealed birth SHA-256>"}
+  }
+}
+```
+
+The coordinator takes exclusive namespace, metadata and task leases on the current
+objects, verifies the fixed original records, shared device transition, unchanged
+inodes, Git pointers, branch, exact HEAD/tree and committed policy inputs. An inode
+match alone grants no recovery. Active or unresolved generations, absent originals,
+changed source and replaced attachments remain protected. Recovery preserves the old
+owner/ledger bytes and failure in an immutable intent before publishing the current
+binding. Repeating the identical plan resumes a partially published binding. Lease
+files, generation, task outcome and cleanup obligations are preserved; successful
+identity recovery does not mark work finished or remove a checkout.
+
 <a id="恢复显式清理的登记"></a>
 ## Reconcile explicit cleanup
 

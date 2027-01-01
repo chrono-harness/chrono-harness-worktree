@@ -18,6 +18,7 @@
     "src/automatic/cache_adoption.rs",
     "src/automatic/inventory.rs",
     "src/automatic/migration.rs",
+    "src/automatic/ownership_recovery.rs",
     "src/automatic/service.rs",
     "src/automatic/scope.rs",
     "src/automatic/producer.rs",

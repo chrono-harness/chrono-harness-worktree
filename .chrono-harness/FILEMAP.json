@@ -2405,6 +2405,27 @@
       }
     },
     {
+      "path": "crates/worktree/src/automatic/ownership_recovery.rs",
+      "owner": "worktree",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/worktree/src/ownership.rs",
       "owner": "worktree",
       "surface": "product",

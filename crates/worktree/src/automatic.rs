@@ -2084,6 +2084,11 @@ pub(crate) mod migration;
 pub(crate) mod migration;
 #[cfg(not(verus_keep_ghost))]
 mod owner_deployment;
+#[cfg(verus_keep_ghost)]
+#[path = "automatic/ownership_recovery.rs"]
+pub(crate) mod ownership_recovery;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod ownership_recovery;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use owner_deployment::adopted_owner;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
@@ -5827,7 +5832,7 @@ pub struct LifecycleOriginals<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl LifecycleOriginals<'_> {
-    // verus-boundary 33d92d321bc37198afaafd91cd184070cb297f1eaca378d5f9046ccbd3fd2b8d Project ledger and JSON fields into report_obligations and enrollment_originals. Bind loaded_index to native use tokens and receipt paths, decode all typed receipts and collect their paths in the ordered set.
+    // verus-boundary 9e9bd2a2bb5142b503167e9731f57751818ba5bd43fb5462fb730d7b66bbeab1 Project ledger and JSON fields into report_obligations and enrollment_originals. Bind loaded_index to native use tokens and receipt paths, decode all typed receipts and collect their paths in the ordered set, including an explicit ownership-recovery intent.
     pub fn original_paths(
         &self,
         ledger: &Ledger,
@@ -5943,6 +5948,9 @@ impl LifecycleOriginals<'_> {
                     .chain(&e.main_cache_adoptions)
                     .map(|r| r.path.clone()),
             );
+            if let Some(path) = e.enrollment["ownership_recovery"]["path"].as_str() {
+                paths.insert(path.to_owned());
+            }
             paths.extend(
                 policy::disposed_dependency(
                     e.cleanup

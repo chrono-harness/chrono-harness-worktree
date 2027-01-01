@@ -69,9 +69,17 @@ pub(crate) mod child_io;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 #[cfg(not(verus_keep_ghost))]
+pub use crate::automatic::ownership_recovery::{
+    recovery_admission, recovery_publication_member, remounted_identity,
+};
+#[cfg(not(verus_keep_ghost))]
 use crate::rebind;
 #[cfg(not(verus_keep_ghost))]
 use crate::{ownership, prepared, process_fds, registration, removal, retention_session};
+#[cfg(verus_keep_ghost)]
+pub use automatic_verification::ownership_recovery::{
+    recovery_admission, recovery_publication_member, remounted_identity,
+};
 #[cfg(verus_keep_ghost)]
 #[path = "process_fds.rs"]
 pub(crate) mod process_fds;
