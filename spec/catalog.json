@@ -141,7 +141,8 @@
       "acceptance": [
         "Releasing the parent while an active child holds a lease leaves the target ineligible.",
         "After exclusivity, reclaim only dispose or finish-dispose artifacts registered at both endpoints that meet their respective release conditions. Each recovery has independent originals and a disposal receipt.",
-        "Before a new idle disposal, defer each root with a currently confirmed enrolled member. When all remaining roots are held, report preservation without a new cache intent or generation. Continue independent eligible work and retain pending custody, previous failures and interrupted recovery. Absence of proof never grants removal. A refused attempt still fails."
+        "Before a new idle disposal, defer each root with a currently confirmed enrolled member. When all remaining roots are held, report preservation without a new cache intent or generation. Continue independent eligible work and retain pending custody, previous failures and interrupted recovery. Absence of proof never grants removal. A refused attempt still fails.",
+        "During age preservation only, the committed coordinator may name exact ignored files or symlinks in preserve_ignored_in_place. Confirm type, identity and complete Git inventories without following links. Keep the checkout on a match and permit only independent, otherwise eligible cache disposal. Preserve existing refusal on unknown entries, changed objects, conflicts or incomplete observations."
       ],
       "details": "finish-dispose eligibility comes from explicit finish release, actual checkout disposal or strictly exceeding the host deletion threshold with source preserved. Checkouts retained solely for bin or evidence can still release other eligible caches. With an idle policy, finish --artifacts-only binds releasable outputs to their physical generation. At the first eligible maintenance opportunity release unchanged outputs under exclusive lease even before the idle window. Preserve unbound, replaced and still needed outputs. Whole checkout retirement still requires idle eligibility and source preservation. Within one idle disposal, exclude custody writes only for exact physical entries and timestamps reported by the removal guard. Continue scanning children. A plain check supplies no such evidence.",
       "requires": []
@@ -749,6 +750,15 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/684",
         "https://github.com/chrono-harness/chrono-harness-worktree/pull/687",
         "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/53129755928/attempts/1"
+      ]
+    },
+    {
+      "requirement": "worktree/cleanup-leases",
+      "tag": "v0.6.0",
+      "change": "added",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/696"
       ]
     }
   ]

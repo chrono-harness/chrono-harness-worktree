@@ -2671,6 +2671,7 @@ pub struct PolicyInputs {
     pub source_head: String,
     pub anchor_head: String,
     pub anchor_config_bytes: Vec<u8>,
+    pub anchor_ignored: Vec<crate::IgnoredPath>,
     pub anchor_policy_path: String,
     pub anchor_policy_bytes: Vec<u8>,
     pub anchor_policy: Policy,
@@ -3207,7 +3208,7 @@ impl PolicyInputs {
         report["lifecycle_coordinator_root"] = value!(binding.lifecycle_coordinator_root);
         report["source_commit"] = value!(binding.source_commit);
     }
-    // verus-boundary dc058dac5d0bf76ff15ceed2099d328c745daf15e2a5c71e9be2d72b9bd0a80a Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
+    // verus-boundary 1398e52a4d65ae1ce378ace20661645d538e91ee0b366c39ee94ea30e81b18ec Use common_repository, coordinator_history, recover_entries and producer_collision to bind both registration sets to source and coordinator observations.
     fn load(
         r: &mut Runner,
         root: &Path,
@@ -3243,6 +3244,7 @@ impl PolicyInputs {
             anchor_policy_path,
             anchor_policy_bytes,
             anchor_host_config,
+            anchor_ignored,
         ) = if anchor == root {
             (
                 bytes.to_vec(),
@@ -3250,6 +3252,7 @@ impl PolicyInputs {
                 policy_path.clone(),
                 policy_bytes.clone(),
                 config.host_config.clone(),
+                config.preserve_ignored_in_place,
             )
         } else {
             let (anchor_config, anchor_bytes) = crate::configuration(anchor, config_path)?;
@@ -3262,6 +3265,7 @@ impl PolicyInputs {
                 anchor_path,
                 anchor_policy_bytes,
                 anchor_config.host_config,
+                anchor_config.preserve_ignored_in_place,
             )
         };
         let historical = crate::verified_owner_publication::coordinator_history(
@@ -3273,6 +3277,12 @@ impl PolicyInputs {
         let (anchor_registrations, anchor_registry_digest) =
             start::fixed_registrations(r, anchor, &anchor_head, &anchor_host_config, historical)?;
         let anchor_registrations = Arc::new(anchor_registrations);
+        if !anchor_ignored.is_empty() {
+            age::validate_ignored(
+                &anchor_ignored,
+                &facts::artifact_directories(anchor_registrations.config())?,
+            )?;
+        }
         let anchor_filemap_digest =
             crate::document::digest(&value!(anchor_registrations.filemap()))?;
         let source_head = if root == anchor {
@@ -3350,6 +3360,7 @@ impl PolicyInputs {
             source_head,
             anchor_head,
             anchor_config_bytes,
+            anchor_ignored,
             anchor_policy_path,
             anchor_policy_bytes,
             anchor_policy,
@@ -6306,7 +6317,7 @@ impl Manager {
             )
         })
     }
-    // verus-boundary 8c849c22c5491156586a16cfbe2db8212c0a39f089c629e723467c49c90ebf95 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
+    // verus-boundary b791b281d8c8a6094168e4738d5af5034d2465782c98ea2864b7801d4b7aacd4 Apply reusable_release, cache_targets and expiry_check to registered paths before intent publication and during guarded disposal.
     fn execute_cache(
         &mut self,
         r: &mut Runner,
@@ -6439,8 +6450,21 @@ impl Manager {
                 value!("registered originals block part of cache disposal");
         }
         report["artifact_disposals"] = value!([]);
+        let preserved = report["source_preservation"]["preserved_ignored"].clone();
         self.outside_enrollment_readonly(r, |manager, r| {
             let writes = (!initial.is_empty()).then(crate::removal::GuardWrites::default);
+            let verify_in_place = |r: &mut Runner| {
+                if !preserved.is_null() {
+                    manager.inputs.anchor_stable(r)?;
+                    age::verify_ignored(
+                        &e.path,
+                        &manager.inputs.anchor_ignored,
+                        &preserved,
+                        &paths,
+                    )?;
+                }
+                Ok::<_, String>(())
+            };
             artifact_disposal::dispose_recorded(
                 &e.path,
                 &names,
@@ -6456,9 +6480,10 @@ impl Manager {
                         "checkout no longer qualifies for expired cache disposal",
                     )?;
                     artifact_disposal::paths(r, &e.path, &head, &names)?;
-                    Ok(())
+                    verify_in_place(r)
                 },
             )?;
+            verify_in_place(r)?;
             manager.check_entry(r, &e, &head, None)
         })
     }
