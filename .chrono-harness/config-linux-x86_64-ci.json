@@ -88,7 +88,9 @@
       "VERUS",
       "RUNNER_TEMP"
     ],
-    "values": {},
+    "values": {
+      "CARGO_INCREMENTAL": "0"
+    },
     "inputs": [
       {
         "id": "chrono-judge-registration",
@@ -327,6 +329,7 @@
           "environment:HOME",
           "environment:TMPDIR",
           "environment:CARGO_HOME",
+          "environment:CARGO_INCREMENTAL",
           "environment:RUSTUP_HOME",
           "environment:RUSTUP_TOOLCHAIN",
           "environment:SDKROOT",
