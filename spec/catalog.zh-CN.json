@@ -414,6 +414,7 @@
       "behavior": "在共享同一物理根目录的 macOS 或 Linux 主机上，所有用户、项目和独立克隆的显式清理、宿主维护和 OS 事件维护共用整机独占锁。依次取得整机、协调者和目标租约。执行者按有限批次消费事件，队列清空后退出，退出边界的新事件由 OS 再激活。",
       "acceptance": [
         "对生产者已登记的整目录分配及本地采集工作区，取得独占并核实身份、原件与消费者后，内部最后写入满 21600 秒且保留期结束才自动回收。目录内改写重置空闲期，未知归属、跨卷、嵌套检出或活动读者保留。",
+        "协调者选用关联检出暂存维护后，仅在已核实交接的代次上独占运行协调者提交的生产者命令。执行后复查绑定，独立保留失败。归属、读者和到期仍由生产者核实。报告释放与检出移除分别判定。",
         "事件等待整机或协调者租约期间不出队。嵌套清理拒绝再入，最后一个持有者退出即释放。普通业务、通知和只读预览无需取得整机锁。",
         "每个轮次报告完整库存、占用的单位和时间窗口、资格与阻碍、实际动作和原回执。枚举或测量失败给出 partial 或 unknown。",
         "主检出的槽位与基线选择只在本地生效。所有者可以单独指定 expire_linked_check_slots。仅向已采用保管的登记关联树请求这些槽位。须核实完整终态交接、挂接与策略，确认没有未结使用或待交接的报告，并持有独占租约直至收到结果。由保管方判断到期和保护原件。逐项记录 released、retained 或 unoccupied。缺项或结果无法识别时，该来源报告失败，独立观察继续。",
@@ -726,6 +727,15 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/668",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/671"
+      ]
+    },
+    {
+      "requirement": "worktree/maintenance-round",
+      "tag": "v0.5.0",
+      "change": "changed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/684"
       ]
     }
   ]

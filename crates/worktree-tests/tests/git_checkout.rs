@@ -6464,11 +6464,8 @@ fn read_scoped_receipt(root: &std::path::Path, receipt: &serde_json::Value) -> s
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn linked_operations_follow_coordinator_producers() {
+fn linked_producer_fixture(base: &std::path::Path, scratch: bool) {
     use serde_json::{Value, json};
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
     let root = base.join("primary");
     let linked = base.join("linked");
     let common = root.join(".git");
@@ -6497,6 +6494,29 @@ fn linked_operations_follow_coordinator_producers() {
     let mut git: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
     let replies = git[0]["replies"].as_array_mut().unwrap();
     let primary = "a".repeat(64);
+    if scratch {
+        let child = env!("CARGO_BIN_EXE_mock-worktree-child");
+        let mut settings: Value =
+            serde_json::from_slice(&fs::read(root.join(config)).unwrap()).unwrap();
+        // The substitute is a debug Rust binary, unlike a small host script.
+        settings["output_limit_bytes"] = json!(fs::metadata(child).unwrap().len() + 1048576);
+        settings["environment"]["values"]["CHRONO_TEST_CHILD_VALUE"] = json!("anchor");
+        settings["linked_scratch_maintenance"] = json!({
+            "directory":"scratch","program":"producer",
+            "args":["initialization","held","called","maintain"]
+        });
+        let bytes = settings.to_string();
+        fs::write(root.join(config), &bytes).unwrap();
+        fs::write(linked.join(config), &bytes).unwrap();
+        let show = replies
+            .iter_mut()
+            .find(|r| r["call"]["argv"][2] == format!("{primary}:{config}"))
+            .unwrap();
+        show["stdout"] = json!(bytes);
+        fs::copy(child, root.join("producer")).unwrap();
+        replies.push(json!({"call":{"cwd":root,"argv":["--no-replace-objects","rev-parse","--verify","--end-of-options","refs/heads/dev"],"stdin":""},"stdout":primary,"exit":0}));
+        replies.push(json!({"call":{"cwd":root,"argv":["--no-replace-objects","show",format!("{primary}:producer")],"stdin":""},"stdout_file":child,"exit":0}));
+    }
     for mut row in replies.clone() {
         row["call"]["cwd"] = json!(linked);
         let argv = &row["call"]["argv"];
@@ -6543,6 +6563,93 @@ fn linked_operations_follow_coordinator_producers() {
     replies.push(json!({"call":{"cwd":linked,"argv":["--no-replace-objects","show",format!("{head}:files")],
         "stdin":""},"stdout":json!({"files":[{"path":config},{"path":policy}]}).to_string(),"exit":0}));
     fs::write(plan, git.to_string()).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn linked_scratch_dispatch_preserves_source_and_pending_recovery() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    linked_producer_fixture(&base, true);
+    let root = base.join("primary");
+    let linked = base.join("linked");
+    let run = |action: &str| {
+        let mut args = vec![
+            action.to_string(),
+            "--host-root".into(),
+            root.display().to_string(),
+        ];
+        if action != "maintain" {
+            args.extend(["--path".into(), linked.display().to_string()]);
+        }
+        if action == "finish" {
+            args.push("--artifacts-only".into());
+        }
+        let result = chrono_worktree::run(&args);
+        let report: Value = serde_json::from_str(&result.stdout).expect(&result.stderr);
+        if action != "maintain" {
+            assert_eq!(result.exit_code, 0, "{report}");
+            return report;
+        }
+        let row = &report["linked_scratch_maintenance"][0];
+        assert_eq!(row["path"], json!(linked), "{report}");
+        row.clone()
+    };
+    let held = fs::File::create(root.join("held")).unwrap();
+    held.try_lock().unwrap();
+    let imported = run("import");
+    let ledger = root.join(
+        imported["worktree_status"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == json!(linked))
+            .unwrap()["ledger_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let scratch = linked.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    assert_eq!(run("maintain")["status"], "empty");
+    fs::write(scratch.join("unexpired"), b"keep").unwrap();
+    assert_eq!(run("maintain")["status"], "not-handed-off-or-busy");
+    run("finish");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&ledger).unwrap()).unwrap();
+    let lease = root.join(read()["entries"][0]["ownership"]["path"].as_str().unwrap());
+    let reader = fs::File::open(lease).unwrap();
+    reader.try_lock_shared().unwrap();
+    assert_eq!(run("maintain")["status"], "not-handed-off-or-busy");
+    drop(reader);
+    assert!(!root.join("called").exists());
+    let row = run("maintain");
+    assert_eq!(row["process"]["exit_code"], 37, "{row}");
+    assert_eq!(row["process"]["owned_work_joined"], true);
+    assert_eq!(row["status"], "failed");
+    let call: Value = serde_json::from_slice(&fs::read(root.join("called")).unwrap()).unwrap();
+    assert_eq!(
+        call,
+        json!({"cwd":root,"args":["maintain",linked],"value":"anchor"})
+    );
+    fs::remove_file(root.join("called")).unwrap();
+    let mut pending = read();
+    pending["entries"][0]["enrollment"]["pending_explicit_cleanup"] = json!({"path":"unfinished"});
+    fs::write(ledger, pending.to_string()).unwrap();
+    assert_eq!(run("maintain")["status"], "not-handed-off-or-busy");
+    assert!(!root.join("called").exists());
+    assert!(linked.join(".git").is_file());
+    assert_eq!(fs::read(scratch.join("unexpired")).unwrap(), b"keep");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn linked_operations_follow_coordinator_producers() {
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    linked_producer_fixture(&base, false);
+    let root = base.join("primary");
+    let linked = base.join("linked");
     let run = |action: &str, operation: Option<&str>, exit: u8| {
         let mut args = vec![
             action.to_owned(),

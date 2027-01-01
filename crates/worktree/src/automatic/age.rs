@@ -1105,8 +1105,8 @@ impl Entry {
         Ok(false)
     }
 
-    // verus-boundary 1e2902df411e412c2700d2b5150ff88c4a4319ec8475beead470541a1970739f Bind the current attempts, transfer state and progress to needs_cache_recovery.
-    fn pending_recovery(&self) -> bool {
+    // verus-boundary c31258883c21ba53b747722f1b6fbc9a992632ec4a8238d4b2cffdb99e9bc16b Bind the current attempts, transfer state and progress to needs_cache_recovery.
+    pub(super) fn pending_recovery(&self) -> bool {
         needs_cache_recovery(
             self.report_handoff_pending(),
             self.attempts.last().is_some_and(|a| a.receipt.is_none()),

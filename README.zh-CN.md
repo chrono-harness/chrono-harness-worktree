@@ -328,6 +328,10 @@ workflow 判断原始 UTC 时间与宿主设定的 `max_age_hours`。上下文�
 
 宿主可在已提交的 `.chrono-harness/worktree.json` 的 `maintenance_operations` 对象中，按名称登记额外的清理操作，例如 `{"pr-reminders":{"program":".chrono-harness/bin/chrono-pr","args":["pr-reminders"]}}`。每个操作从主检出直接运行，使用协调者配置的环境、时限和输出上限；一个负责方失败时，其他操作仍会执行。原始退出状态、输出及错误进入同一维护报告。采用统一维护并使用 runner 保管原件的宿主，还须安装支持 `retained-artifacts-v1 --maintenance-round` 的 runner，防止本轮报告再次唤醒自身。
 
+从 Worktree 0.5.0 起，要自动维护关联检出中的专属暂存，在协调主检出的同一份配置中提交一个 `linked_scratch_maintenance` 对象。`directory` 是暂存目录相对路径，末尾不加斜线。`program` 是协调主检出中已提交的可执行文件相对路径。`args` 填固定参数。维护程序按协调者提交核对可执行文件，从协调主检出运行，末尾追加关联检出绝对路径作为单个参数。生产者应接受这个参数，沿用继承的整机租约，独立核对归属、读者、诊断交接和期限。禁止从目标检出选择程序。
+
+维护跳过调用者检出、活跃工作、缺失的暂存和无法独占的对象。终态交接核实后，对目标持续独占至进程结束及身份复核。仅交产物不授予报告过期或源码移除权限。逐项查看 `linked_scratch_maintenance` 和进程回执。执行成功时回收量可能仍为零。先升级工作器再启用，回滚时先去除该项。
+
 同一日历批次共用截止时刻。调度器在运行且取得排他租约时回收已登记的空闲目录。首次登记前已有的目录需要核对、转存并显式接管。普通任务工作树在超过 24 小时且唯一源码已保全后可整树回收；仍在使用的原件继续保管。工作树日志和处置报告在一天的窗口及当前使用方结束后滚动。工具包位于 mise 共享安装目录，本仓的 bin/ 只保存链接。
 
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `mise exec -- chrono-spec list worktree` 浏览本仓条款。[本产品规范](spec/catalog.zh-CN.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)

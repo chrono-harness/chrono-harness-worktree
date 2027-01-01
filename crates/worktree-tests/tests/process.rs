@@ -1198,6 +1198,114 @@ fn git_compaction_is_daily_per_coordinator_and_only_records_clean_exits() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn linked_scratch_does_not_confer_report_or_checkout_disposal() {
+    use policy::{linked_scratch_lease, linked_slot_lease};
+    for (state, same, cache, uses, pending, handoff) in [
+        ("active", true, false, 0, false, true),
+        ("unknown", true, false, 0, false, true),
+        ("retained", false, false, 0, false, true),
+        ("terminal", true, true, 0, false, true),
+        ("terminal", true, false, 1, false, true),
+        ("retained", true, false, 0, true, true),
+        ("retained", true, false, 0, false, false),
+    ] {
+        let denied = linked_scratch_lease(state, same, cache, uses, pending, handoff, || {
+            panic!("ineligible checkout tried to acquire an execution lease")
+        });
+        assert_eq!(denied, Ok(None::<()>));
+    }
+    for state in ["terminal", "retained"] {
+        for outcome in [Ok(Some(7)), Ok(None), Err("lease replaced".to_owned())] {
+            assert_eq!(
+                linked_scratch_lease(state, true, false, 0, false, true, || outcome.clone()),
+                outcome
+            );
+        }
+        let only_artifacts = policy::explicit_generation(true, false, true, true, 0, false);
+        assert_eq!(
+            linked_slot_lease(true, state, only_artifacts, true, || panic!(
+                "report expiry"
+            )),
+            Ok(None::<()>)
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn linked_scratch_preserves_failures_and_rechecks_before_reporting_success() {
+    use policy::checked_scratch;
+    let drift = || Err("changed".to_owned());
+    let failed = || Err("command failed".to_owned());
+    assert_eq!(
+        checked_scratch(drift(), || panic!("launched"), || panic!("postcheck")),
+        drift()
+    );
+    for process in [Ok(()), failed()] {
+        let mut trace = Vec::new();
+        let result = checked_scratch(
+            Ok(()),
+            || {
+                trace.push(process.clone());
+                process.clone()
+            },
+            drift,
+        );
+        assert_eq!(trace, [process.clone()]);
+        assert_eq!(result, drift());
+        assert_eq!(
+            checked_scratch(Ok(()), || process.clone(), || Ok(())),
+            process
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn linked_scratch_uses_only_the_bound_coordinator_command() {
+    use std::fs;
+    let mock = Path::new(env!("CARGO_BIN_EXE_mock-worktree-child"));
+    let root = mock.parent().unwrap();
+    let name = mock.file_name().unwrap().to_str().unwrap();
+    let target = tempfile::Builder::new()
+        .prefix("linked target ")
+        .tempdir()
+        .unwrap();
+    let marker = target.path().join("called");
+    let lock = target.path().join("lease");
+    let holder = fs::File::create(&lock).unwrap();
+    holder.try_lock().unwrap();
+    fs::write(target.path().join(name), b"not a program").unwrap();
+    let config: chrono_worktree::Config = serde_json::from_value(json!({
+        "schema":"chrono-worktree-config/v3", "host_config":"config.json",
+        "remote":"origin", "git":{"program":"git"},
+        "environment":{"inherit":[],"values":{"CHRONO_TEST_CHILD_VALUE":"owner"}},
+        "timeout_seconds":5, "output_limit_bytes":1024, "report_directory":"reports/",
+        "linked_scratch_maintenance":{
+            "directory":"scratch","program":name,
+            "args":["initialization",lock,marker,"maintain","86400"]
+        }
+    }))
+    .unwrap();
+    let command = config.linked_scratch_maintenance.as_ref().unwrap();
+    let call = |pin: &str| policy::run_linked_scratch(root, target.path(), &config, command, pin);
+    assert!(call(&digest(b"replaced")).is_err());
+    assert!(!marker.exists());
+    let (receipt, failure) = call(&digest(&fs::read(mock).unwrap())).unwrap();
+    let observed: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+    assert_eq!(observed["cwd"], json!(root.canonicalize().unwrap()));
+    assert_eq!(
+        observed["args"],
+        json!(["maintain", "86400", target.path()])
+    );
+    assert_eq!(observed["value"], "owner");
+    assert_eq!(receipt["owned_work_joined"], true);
+    assert_eq!(receipt["exit_code"], 37);
+    assert!(failure.unwrap().contains("exit 37"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn maintenance_records_failure_and_still_runs_later_host_operations() {
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(

@@ -676,6 +676,16 @@ pub struct MaintenanceOperation {
     pub args: Vec<String>,
 }
 
+/// The coordinator supplies the executable. The last argument names the linked checkout.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(not(verus_keep_ghost))]
+pub struct LinkedScratchMaintenance {
+    pub directory: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
@@ -695,6 +705,8 @@ pub struct Config {
     pub diagnostics_program: Option<String>,
     #[serde(default)]
     pub maintenance_operations: BTreeMap<String, MaintenanceOperation>,
+    #[serde(default)]
+    pub linked_scratch_maintenance: Option<LinkedScratchMaintenance>,
     pub host_config: String,
     pub remote: String,
     #[serde(default = "sync_default_branch_by_default")]

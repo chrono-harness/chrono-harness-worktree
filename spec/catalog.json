@@ -414,6 +414,7 @@
       "behavior": "On macOS or Linux hosts sharing a physical root, explicit cleanup, host maintenance and OS event maintenance share a machine-wide exclusive lock across users, projects and independent clones. Acquire machine, coordinator and target leases in order. Consume events in finite batches and exit once the queue drains. The OS reactivates the worker for events arriving at exit.",
       "acceptance": [
         "For producer-registered whole-directory allocations and local collection scratch, take exclusive access and verify identity, originals and consumers. Automatically reclaim only after at least 21600 seconds since the last internal write and expiry of retention. Internal edits reset idle time. Keep unknown ownership, other volumes, nested checkouts and active readers.",
+        "When the coordinator selects linked scratch maintenance, only its committed producer command may run, under exclusive access on a verified handed-off generation. Recheck the binding after execution. Preserve failures independently and leave ownership, readers and expiry to the producer. Keep report release and checkout removal separate.",
         "Keep events queued while waiting for machine or coordinator leases. Reject reentrant nested cleanup and release on exit of the last holder. Ordinary work, notification and read-only preview require no machine lock.",
         "Each round reports full inventory, usage units and time window, eligibility and blockers, actual actions and original receipts. Enumeration or measurement failure reports partial or unknown.",
         "Keep primary slot and baseline selections local. An owner may separately list expire_linked_check_slots. Request these slots only on enrolled linked checkouts with adopted retention, a verified full terminal handoff, matching attachment and policy, no outstanding use or pending report transfer, and exclusive ownership through the receipt. Leave expiry and original protection to the retention owner. Record each released, retained or unoccupied decision. Missing or unrecognized results fail the source without suppressing independent observations.",
@@ -726,6 +727,15 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/668",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/671"
+      ]
+    },
+    {
+      "requirement": "worktree/maintenance-round",
+      "tag": "v0.5.0",
+      "change": "changed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/684"
       ]
     }
   ]

@@ -1111,6 +1111,40 @@ pub fn linked_access<F: FnOnce() -> Result<&'static str,String>>(unprotected: bo
     Ok(Some(probe()?))
 }
 
+/// A terminal handoff may cover temporary outputs alone. Never reuse this
+/// selection to expire reports or retire the checkout.
+pub fn linked_scratch_lease<L,A>(status:&str, same:bool, cache:bool, uses:usize,
+    pending:bool, handoff:bool, acquire:A) -> (out:Result<Option<L>,String>)
+    where A:FnOnce()->Result<Option<L>,String>,
+    requires acquire.requires(()),
+    ensures if (status@ == "terminal"@ || status@ == "retained"@) &&
+        same && !cache && uses == 0 && !pending && handoff {
+        acquire.ensures((),out)
+    } else { out == Ok(None) },
+{
+    if (status == "terminal" || status == "retained") && same && !cache
+        && uses == 0 && !pending && handoff { acquire() }
+    else { Ok(None) }
+}
+
+/// Publish the process observation before checking that its target still matches.
+/// A failed process needs the same identity check as a successful process.
+pub fn checked_scratch<R,V>(before:Result<(),String>, run:R, after:V)
+    -> (out:Result<(),String>)
+    where R:FnOnce()->Result<(),String>, V:FnOnce()->Result<(),String>,
+    requires run.requires(()), after.requires(()),
+    ensures if before.is_err() { out == before }
+        else { (run.ensures((),out) && after.ensures((),Ok(()))) ||
+            (out.is_err() && after.ensures((),out) &&
+                exists|result:Result<(),String>| #[trigger] run.ensures((),result)) },
+{
+    before?;
+    let result = run();
+    assert(exists|observed:Result<(),String>| #[trigger] run.ensures((),observed));
+    after()?;
+    result
+}
+
 /// An ordinary observation never grants access to a checkout's report slots.
 pub fn linked_slot_lease<L,A>(selected:bool, status:&str, generation:bool, handoff:bool, acquire:A)
     -> (out:Result<Option<L>,String>)
@@ -1656,10 +1690,171 @@ fn maintain_retention_inventory(
     Ok(Some(result))
 }
 
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 4506b6ad6a74e08d7692ed3b07a83a1bcc2c3435fbd7be9b979d0965e4c5be3b Bind process_outcome to the supervised process with the registered environment, executable digest, argv, limits, retained descriptors and both compacted streams.
+fn execute_maintenance(
+    root: &Path,
+    config: &crate::Config,
+    program: &Path,
+    args: Vec<String>,
+    digest: &str,
+) -> Result<(Value, Option<String>), String> {
+    let command = crate::process::CommandSpec {
+        program: program
+            .to_str()
+            .ok_or("maintenance executable path is not UTF-8")?
+            .into(),
+        args,
+        env: crate::start::environment(config)?.1,
+        timeout_seconds: config.timeout_seconds,
+        output_limit_bytes: config.output_limit_bytes,
+    };
+    let _custody = crate::retention::forward_scope()?;
+    let result = crate::process::run_process_observed(root, &command, &[], digest)?;
+    let failure = match super::process_outcome(result.failure.as_ref(), result.exit_code) {
+        super::ProcessOutcome::Succeeded => None,
+        super::ProcessOutcome::Failed(error) => Some(error.clone()),
+        super::ProcessOutcome::NonzeroExit => Some(format!(
+            "exit {} (signal {:?})",
+            result.exit_code, result.exit_signal
+        )),
+    };
+    Ok((result.compact()?, failure))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e3515ef0b04dfdfe587334aead7399ecf4b17ab1e95ac0ceb85a6d8a7cef6a5 Bind the literal coordinator command and target argument to execute_maintenance. No search or execution relative to the linked checkout.
+pub fn run_linked_scratch(
+    root: &Path,
+    target: &Path,
+    config: &crate::Config,
+    operation: &crate::LinkedScratchMaintenance,
+    digest: &str,
+) -> Result<(Value, Option<String>), String> {
+    let program = no_symlink_parents(root, &operation.program)?;
+    let mut args = operation.args.clone();
+    args.push(target.to_str().ok_or("scratch target is not UTF-8")?.into());
+    execute_maintenance(root, config, &program, args, digest)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d428c582e2ce7d84f8633ce125a6253a18efe538d4f91e04cd551bd414268dd0 Bind linked_scratch_lease to current enrollment and terminal handoff, revalidate scope, checkout, policy, referenced commit and lease around the supervised process, and retain its result even on readback failure.
+fn maintain_linked_scratch(
+    r: &mut Runner,
+    token: &str,
+    inputs: &PolicyInputs,
+    scan: Option<&scope::Scan>,
+    path: &Path,
+    config: &crate::Config,
+    operation: &crate::LinkedScratchMaintenance,
+    row: &mut Value,
+) -> Result<(), String> {
+    let root = &inputs.policy.coordinator_root;
+    if let Some(scan) = scan {
+        scan.admit(root, path)?;
+    }
+    // An empty directory has no entries for the producer to examine. This
+    // observation can skip a dispatch, never authorize one.
+    absolute(path, true)?;
+    let directory = no_symlink_parents(path, &operation.directory)?;
+    if !physical_retention(
+        fs::symlink_metadata(&directory)
+            .map(|m| m.is_dir())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+    )? {
+        row["status"] = value!("absent");
+        return Ok(());
+    }
+    let directory_id_before = directory_id(&directory)?;
+    if fs::read_dir(&directory)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        row["status"] = value!("empty");
+        return Ok(());
+    }
+    let mut owner = Manager::open_metadata(
+        r,
+        root,
+        &inputs.config_path,
+        &inputs.anchor_config_bytes,
+        token,
+        path,
+        false,
+        false,
+        false,
+    )?
+    .ok_or("cleanup policy disappeared")?;
+    let Some(index) = owner.ledger.current_entry(path) else {
+        row["status"] = value!("no-current-enrollment");
+        return Ok(());
+    };
+    let entry = &owner.ledger.entries[index];
+    let lease = linked_scratch_lease(
+        &entry.status,
+        entry.path == path && path != root,
+        entry.cache_only,
+        entry.uses.len(),
+        entry.pending_recovery()
+            || !entry.enrollment["pending_explicit_cleanup"].is_null()
+            || !entry.enrollment["observed_explicit_removal"].is_null(),
+        entry.terminal_handoff()?.is_some(),
+        || owner.lease(entry, true),
+    )?;
+    let Some(lease) = lease else {
+        row["status"] = value!("not-handed-off-or-busy");
+        return Ok(());
+    };
+    lease.stable()?;
+    owner.adopt_cleanup_policy(r, true)?;
+    let entry = &owner.ledger.entries[index];
+    let terminal = entry.terminal.as_ref().ok_or("missing terminal handoff")?;
+    let verify = |r: &mut Runner| {
+        if let Some(scan) = scan {
+            scan.admit(root, path)?;
+        }
+        inputs.anchor_stable(r)?;
+        owner.stable(r)?;
+        owner.check_entry(r, entry, &terminal.head, None)?;
+        owner.pinned_retention(r, terminal)?;
+        if directory_id(&no_symlink_parents(path, &operation.directory)?)? != directory_id_before {
+            return Err("scratch directory changed during maintenance".into());
+        }
+        lease.stable()
+    };
+    crate::document::relative_path(&operation.program)?;
+    let digest = sha256(&r.blob(root, &inputs.anchor_head, &operation.program)?);
+    row["terminal"] = value!(terminal.receipt);
+    row["head"] = value!(terminal.head);
+    checked_scratch(
+        verify(r),
+        || {
+            let (process, failure) = run_linked_scratch(root, path, config, operation, &digest)?;
+            row["process"] = process;
+            if let Some(reason) = failure {
+                row["process_error"] = value!(reason);
+                return Err(reason);
+            }
+            Ok(())
+        },
+        || {
+            verify(r)?;
+            let program = no_symlink_parents(root, &operation.program)?;
+            if crate::document::file_identity(&program)?.0 != digest {
+                return Err("coordinator maintenance program changed".into());
+            }
+            Ok(())
+        },
+    )?;
+    row["status"] = value!("executed");
+    Ok(())
+}
+
 /// Operations use the coordinator's committed configuration and execute directly
 /// with its process bounds. A failed owner cannot prevent subsequent owners.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 01968a89434f0ec69748561aebe1f403dd14964a65ec08611e040e7aa35d8184 Supply the ordered configuration map and bounded process observations to inventory_pass and maintenance_attempt.
+// verus-boundary 89d5c856a1c470809894bd336b65ba5dcf8bfc563ec4c95bcaf4c5f9e29c3e3c Supply the ordered configuration map and bounded process observations to inventory_pass and maintenance_attempt.
 pub fn maintain_host_operations(
     root: &Path,
     config: &crate::Config,
@@ -1682,28 +1877,7 @@ pub fn maintain_host_operations(
                 crate::document::relative_path(&operation.program)?;
                 let program = root.join(&operation.program);
                 let (digest, _) = crate::document::file_identity(&program)?;
-                let command = crate::process::CommandSpec {
-                    program: program
-                        .to_str()
-                        .ok_or("maintenance executable path is not UTF-8")?
-                        .into(),
-                    args: operation.args.clone(),
-                    env: crate::start::environment(config)?.1,
-                    timeout_seconds: config.timeout_seconds,
-                    output_limit_bytes: config.output_limit_bytes,
-                };
-                let _custody = crate::retention::forward_scope()?;
-                let result = crate::process::run_process_observed(root, &command, &[], &digest)?;
-                let failure =
-                    match super::process_outcome(result.failure.as_ref(), result.exit_code) {
-                        super::ProcessOutcome::Succeeded => None,
-                        super::ProcessOutcome::Failed(error) => Some(error.clone()),
-                        super::ProcessOutcome::NonzeroExit => Some(format!(
-                            "exit {} (signal {:?})",
-                            result.exit_code, result.exit_signal
-                        )),
-                    };
-                Ok::<_, String>((result.compact()?, failure))
+                execute_maintenance(root, config, &program, operation.args.clone(), &digest)
             })();
             let (observation, failure) =
                 maintenance_attempt(attempt, |error| value!({"error":error}));
@@ -2282,7 +2456,7 @@ impl History {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4da998c78124f79a87d6e7c92d8d32c99480af98cbb69ca3f75ce4a52af94b27 Bind the scope scan and namespace lease to inventory, drain_enrollments, historical transfer, separate linked and primary retention and local_object_store before the revalidated Git command.
+// verus-boundary e7abc88f7206e686840fc60f0c478878827339e4509e7e1153b8b6f0fb22c77c Bind the scope scan and namespace lease to inventory, drain_enrollments, historical transfer, separate linked and primary retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
@@ -2594,6 +2768,8 @@ fn run_round(
         &mut runtime_logs,
     );
     let count = linked_retention_roots.len();
+    let coordinator_config: crate::Config = decode(&inputs.anchor_config_bytes)?;
+    let mut scratch = Vec::new();
     let linked = owner
         .map(|owner| owner.retention(true))
         .filter(|s| !s.slots.is_empty());
@@ -2606,10 +2782,33 @@ fn run_round(
             &mut captures,
             &mut runtime_logs,
             &mut linked_retention,
+            &mut scratch,
         ),
         count,
-        |(mut iter, r, inventory, failures, captures, runtime_logs, linked_retention), _| {
+        |(mut iter, r, inventory, failures, captures, runtime_logs, linked_retention, scratch),
+         _| {
             let path = iter.next().expect("fixed linked roots");
+            if let Some(operation) = &coordinator_config.linked_scratch_maintenance {
+                let mut row =
+                    value!({"path":path,"directory":operation.directory,"status":"preserved"});
+                if path.as_path() != invoking_root && !unprotected.contains(&path) {
+                    if let Err(error) = maintain_linked_scratch(
+                        r,
+                        token,
+                        inputs,
+                        scan,
+                        &path,
+                        &coordinator_config,
+                        operation,
+                        &mut row,
+                    ) {
+                        failures.push(format!("linked scratch {}: {error}", path.display()));
+                        row["status"] = value!("failed");
+                        row["error"] = value!(error);
+                    }
+                }
+                scratch.push(row);
+            }
             let mut slot_lease = None;
             let access = linked_access(unprotected.contains(&path), || {
                 linked_retention_status(r, token, inputs, &path, linked.is_some(), &mut slot_lease)
@@ -2630,6 +2829,7 @@ fn run_round(
                     captures,
                     runtime_logs,
                     linked_retention,
+                    scratch,
                 );
             }
             // Unknown coordinator originals do not block an independent linked store.
@@ -2686,6 +2886,7 @@ fn run_round(
                 captures,
                 runtime_logs,
                 linked_retention,
+                scratch,
             )
         },
     );
@@ -2716,7 +2917,9 @@ fn run_round(
             Err(error) => failures.push(format!("standalone report retention: {error}")),
         }
     }
-    let coordinator_config: crate::Config = decode(&inputs.anchor_config_bytes)?;
+    if coordinator_config.linked_scratch_maintenance.is_some() {
+        report["linked_scratch_maintenance"] = Value::Array(scratch);
+    }
     if let Err(error) = host_maintenance(
         coordinator_config.maintenance_operations.len(),
         || inputs.anchor_stable(r),
