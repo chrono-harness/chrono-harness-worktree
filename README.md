@@ -129,11 +129,20 @@ If `start` created and unlocked the branch but a missing cleanup directory regis
 
 The command checks the original Git creation, unlock and current attachment before enrolling custody at repaired HEAD. Success preserves creation time and fork point. If publication stops, reuse the plan or continue repository checks from the published record.
 
-### Recover an enrolled checkout after mount-device renumbering
+### Recover one enrollment after mount-device renumbering
 
 Ordinary commands continue to reject a changed `dev:ino` identity. For an established,
 quiescent linked-checkout birth whose healthy Git attachment survived a mount-device
-change, use the existing `recover` plan with an explicit `ownership` object:
+change, use the existing `recover` plan with an explicit `ownership` object.
+The namespace declaration must already match the current `deployment.lease`
+identity. A changed namespace identity remains rejected; this operation does
+not migrate the shared namespace or other enrollments.
+
+The selected failed receipt is fixed historical symptom evidence. It need not
+name the target and grants no target authority. The old owner/ledger, sealed
+birth and fresh attachment/source checks bind the recovery to that target.
+
+Use the following plan:
 
 ```json
 {
@@ -160,6 +169,8 @@ owner/ledger bytes and failure in an immutable intent before publishing the curr
 binding. Repeating the identical plan resumes a partially published binding. Lease
 files, generation, task outcome and cleanup obligations are preserved; successful
 identity recovery does not mark work finished or remove a checkout.
+An enrollment with an earlier ownership-recovery intent remains protected from
+a distinct later recovery plan; only replay of the identical plan is supported.
 
 <a id="恢复显式清理的登记"></a>
 ## Reconcile explicit cleanup

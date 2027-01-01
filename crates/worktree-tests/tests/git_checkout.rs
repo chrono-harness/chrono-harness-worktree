@@ -6315,6 +6315,7 @@ fn ownership_recovery_preserves_originals_generation_and_replays_each_partial_pu
 fn ownership_recovery_rejects_changed_source_birth_attachment_and_active_custody() {
     use serde_json::{Value, json};
     for case in [
+        "namespace",
         "source",
         "birth",
         "failure",
@@ -6335,6 +6336,13 @@ fn ownership_recovery_rejects_changed_source_birth_attachment_and_active_custody
             serde_json::from_slice(&fs::read(record.join("ledger.json")).unwrap()).unwrap();
         let mut held = None;
         match case {
+            "namespace" => {
+                let path = root.join(".chrono-harness/state/cleanup/namespace.json");
+                let mut namespace: Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                namespace["deployment_id"] = json!("1:2");
+                fs::write(path, namespace.to_string()).unwrap();
+            }
             "source" => fs::write(target.join("source.rs"), "fn changed() {}\n").unwrap(),
             "birth" => fs::write(
                 root.join(plan["ownership"]["birth"]["path"].as_str().unwrap()),
@@ -6394,6 +6402,10 @@ fn ownership_recovery_rejects_changed_source_birth_attachment_and_active_custody
         let report: Value = serde_json::from_str(&output.stdout).unwrap();
         let error = report["error"].as_str().unwrap();
         match case {
+            "namespace" => assert_eq!(
+                error,
+                "enrollment namespace deployment identity changed; preserve records"
+            ),
             "source" => assert!(error.contains("source.rs"), "{error}"),
             "birth" => assert_eq!(error, "ownership recovery birth original mismatch"),
             "failure" => assert_eq!(error, "ownership recovery failure original mismatch"),
