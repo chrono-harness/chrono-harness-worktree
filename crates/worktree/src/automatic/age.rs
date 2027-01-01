@@ -848,7 +848,7 @@ fn unpack_blob(
         facts::matches_blob(oid, bytes.len() as u64, bytes)?,
         "working blob identity differs".to_string(),
     )?;
-    let stage = crate::InputWorkspace::allocate(coordinator)?;
+    let stage = crate::check_inputs::local_pair::InputWorkspace::allocate(coordinator)?;
     let result = (|| {
         let root = stage.path();
         let identity = directory_id(root)?;
