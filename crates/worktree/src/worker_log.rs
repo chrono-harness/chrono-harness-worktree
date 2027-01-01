@@ -103,7 +103,7 @@ mod native {
     use std::{
         fs::{self, File, Metadata, OpenOptions},
         io::{self, BufRead, BufReader, Read, Seek},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         path::Path,
     };
 
@@ -291,7 +291,7 @@ mod native {
         )
     }
 
-    // verus-boundary e8333aa47e3c94bba654514fa0e60383a98ac2302bdbc8b58006fb1bcca2d332 Stage the compressed stream and its receipt together in a leased workspace. Persist only a smaller complete generation through the atomic no-replace entry.
+    // verus-boundary 589d9281d55cb98672cbadbafce17e52f9b6f1c6165144baf414d383d214d3c9 Stage the compressed stream and its receipt together in a leased workspace. Persist only a smaller complete generation through the atomic no-replace entry.
     fn encode(
         stage: &Path,
         archive: &Path,
@@ -300,9 +300,16 @@ mod native {
         before: &Metadata,
     ) -> Result<bool, String> {
         let folder = stage.join("archive");
-        fs::create_dir(&folder).map_err(|e| e.to_string())?;
-        let packed =
-            File::create_new(folder.join("worker.log.deflate")).map_err(|e| e.to_string())?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .map_err(|e| e.to_string())?;
+        let packed = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(folder.join("worker.log.deflate"))
+            .map_err(|e| e.to_string())?;
         let mut compressor = Box::<CompressorOxide>::default();
         compressor.set_format_and_level(DataFormat::Raw, 3);
         let stream = Stream {
@@ -438,7 +445,7 @@ mod native {
         sync(dir.parent().ok_or("missing service directory")?)
     }
 
-    // verus-boundary 84e4c6343e81e5ec0938d81bc37d35990cee956110535d9ac95b102c25903b71 Load a known claim or publish one complete intent. Re-evaluate the live threshold after recovering the previous generation in this wake.
+    // verus-boundary 8fd61b5ebf6f80853969e2e705a00450d6ef3cf9a26c584b3071694693910268 Load a known claim or publish one complete intent. Re-evaluate the live threshold after recovering the previous generation in this wake.
     fn advance(
         state: &DirectoryLease,
         service: &str,
@@ -466,7 +473,10 @@ mod native {
             return Ok(());
         }
         let intent = stage.join("intent");
-        fs::create_dir(&intent).map_err(|e| e.to_string())?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&intent)
+            .map_err(|e| e.to_string())?;
         let claim = Claim {
             schema: "chrono-worker-log/v1".into(),
             service: service.into(),

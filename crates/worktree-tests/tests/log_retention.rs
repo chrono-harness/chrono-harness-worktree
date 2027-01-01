@@ -230,6 +230,8 @@ mod worker {
         assert!(!dest.join("raw").exists());
         let receipt = record(&dest.join("archive/receipt.json"));
         let packed = dest.join("archive/worker.log.deflate");
+        assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&packed).unwrap().mode() & 0o077, 0);
         let stored = copy_hashed(File::open(&packed).unwrap(), io::sink()).unwrap();
         assert_eq!(receipt["original"], serde_json::json!(original));
         assert_eq!(receipt["deflate"], serde_json::json!(stored));
