@@ -20410,7 +20410,7 @@ fn preserve_exact_ignored_leaves_without_granting_disposal_or_retirement() {
     assert_eq!(saved["local/tool"]["ino"], identity);
     assert_eq!(
         saved["local/tool"]["link_sha256"],
-        format!("{:x}", Sha256::digest(b"offline"))
+        hex::encode(Sha256::digest(b"offline"))
     );
     assert_eq!(saved["local/data"]["kind"], "file");
     assert!(!saved.to_string().contains("offline"));
