@@ -3146,6 +3146,11 @@
     },
     {
       "kind": "runtime-input",
+      "from": "environment:CARGO_INCREMENTAL",
+      "to": "project:worktree-tests"
+    },
+    {
+      "kind": "runtime-input",
       "from": "tool:bash",
       "to": "project:worktree-tests"
     },
