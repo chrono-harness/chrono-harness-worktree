@@ -1021,16 +1021,41 @@ fn observe_ignored(root: &Path, entries: &[crate::IgnoredPath]) -> Result<Value,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Reobserve preserved paths at effect boundaries and supply native receipt equality to require_match.
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Reobserve preserved paths at effect boundaries. Supply receipt equality and physical ancestor identities to require_match and walk_directory.
 pub fn verify_ignored(
     root: &Path,
     entries: &[crate::IgnoredPath],
     expected: &Value,
+    outputs: &[PathBuf],
 ) -> Result<(), String> {
-    crate::verified_lifecycle::require_match(
+    use super::retirement::walk_directory;
+    use crate::verified_lifecycle::require_match;
+    require_match(
         observe_ignored(root, entries)? == *expected,
         "ignored paths changed after preservation".to_string(),
-    )
+    )?;
+    // Literal names can alias one another on case-insensitive volumes.
+    let identities = walk_directory(AgeRows(outputs.iter()), BTreeSet::new(), |mut set, path| {
+        if !super::retirement::absent(path)? {
+            set.insert(artifact_disposal::identity(path)?);
+        }
+        Ok(set)
+    })?;
+    if identities.is_empty() {
+        return Ok(());
+    }
+    let retained = entries
+        .iter()
+        .filter(|entry| expected.get(&entry.path).is_some());
+    walk_directory(AgeRows(retained), (), |(), entry| {
+        let parents = Path::new(&entry.path).ancestors().skip(1);
+        walk_directory(AgeRows(parents), (), |(), parent| {
+            require_match(
+                !identities.contains(&artifact_disposal::identity(&root.join(parent))?),
+                "disposal directory aliases a preserved parent".to_string(),
+            )
+        })
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1066,32 +1091,24 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dd02bcbe8c6c100b22fb9c8b41b6d40444e82aefb137fee40998bcb2a459d06e Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
-pub fn snapshot(
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind walk_directory, ignored_inventory, loaded_index and ignored_file to complete Git inventories, committed declarations and physical files.
+fn snapshot_paths(
     root: &Path,
     config: &Value,
     staged: &facts::Tree,
-    expected: Option<&facts::Tree>,
-    readback: Option<(&Path, &Path, usize)>,
-    in_place: Option<(&[crate::IgnoredPath], &mut Value)>,
-    mut git: impl FnMut(&Path, &[&str], Option<&[u8]>) -> Result<Vec<u8>, String>,
-) -> Result<facts::Tree, String> {
-    use std::io::Read;
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    };
+    entries: &[crate::IgnoredPath],
+    mut inventory: impl FnMut(&[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(BTreeSet<String>, Value), String> {
     let artifacts = facts::artifact_directories(config)?;
     let exclusions = facts::artifact_exclusions(&artifacts);
     let mut args = vec!["ls-files", "--others", "-z", "--", "."];
     args.extend(exclusions.iter().map(String::as_str));
-    let all = start::paths(git(root, &args, None)?)?;
+    let all = start::paths(inventory(&args)?)?;
     args.insert(2, "--exclude-standard");
-    let mut paths = start::paths(git(root, &args, None)?)?;
+    let paths = start::paths(inventory(&args)?)?;
     if !paths.is_subset(&all) {
         return Err("unregistered ignored files require their original checkout".into());
     }
-    let entries = in_place.as_ref().map_or(&[][..], |(entries, _)| *entries);
     validate_ignored(entries, &artifacts)?;
     let observed = observe_ignored(root, entries)?;
     crate::verified_lifecycle::replay_entries((), entries.len(), |(), i| {
@@ -1128,6 +1145,28 @@ pub fn snapshot(
         }
         Ok(())
     })?;
+    Ok((paths, observed))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary dd02bcbe8c6c100b22fb9c8b41b6d40444e82aefb137fee40998bcb2a459d06e Apply snapshot_paths, walk_directory and source checks to complete Git inventories and physical files.
+pub fn snapshot(
+    root: &Path,
+    config: &Value,
+    staged: &facts::Tree,
+    expected: Option<&facts::Tree>,
+    readback: Option<(&Path, &Path, usize)>,
+    in_place: Option<(&[crate::IgnoredPath], &mut Value)>,
+    mut git: impl FnMut(&Path, &[&str], Option<&[u8]>) -> Result<Vec<u8>, String>,
+) -> Result<facts::Tree, String> {
+    use std::io::Read;
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+    let entries = in_place.as_ref().map_or(&[][..], |(entries, _)| *entries);
+    let (mut paths, observed) =
+        snapshot_paths(root, config, staged, entries, |args| git(root, args, None))?;
     paths.extend(staged.keys().cloned());
     let (tree, _) = super::retirement::walk_directory(
         AgeRows(paths.into_iter()),
@@ -1621,12 +1660,13 @@ impl Manager {
         );
         confirm_settled(
             candidate,
-            self,
-            |manager| {
-                let clean = manager.age_has_no_effect(&manager.ledger.entries[i])?;
-                Ok((manager, clean))
+            (self, r),
+            |(manager, r)| {
+                let e = &manager.ledger.entries[i];
+                let clean = manager.age_has_no_effect(e)? || manager.ignored_only(r, e)?;
+                Ok(((manager, r), clean))
             },
-            |manager| {
+            |(manager, r)| {
                 manager.reconcile_birth(r, i, lease)?;
                 let e = &manager.ledger.entries[i];
                 let head = r.oid(&e.path, "HEAD")?;
@@ -1634,6 +1674,39 @@ impl Manager {
                 lease.stable()
             },
         )
+    }
+
+    /// A successful cache pass can leave only protected local leaves. Recheck
+    /// them under the lease instead of publishing another empty generation.
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Use action_indices, existing_outputs and snapshot_paths with live anchor, target, index and physical observations. Never settle an interrupted attempt.
+    fn ignored_only(&self, r: &mut Runner, e: &Entry) -> Result<bool, String> {
+        let entries = &self.inputs.anchor_ignored;
+        if entries.is_empty() || e.pending_recovery() {
+            return Ok(false);
+        }
+        let artifacts = &self.inputs.policy.artifacts;
+        let names: Vec<_> = super::inventory::action_indices(artifacts.len(), |j| {
+            select_artifact(&artifacts[j].disposition, true, false)
+        })
+        .into_iter()
+        .map(|j| artifacts[j].path.clone())
+        .collect();
+        if !existing_outputs(&e.path, &names)?.is_empty() {
+            return Ok(false);
+        }
+        self.inputs.anchor_stable(r)?;
+        let head = r.oid(&e.path, "HEAD")?;
+        self.check_entry(r, e, &head, None)?;
+        let (regs, _) = start::registrations(r, &e.path, &head, &r.config.host_config.clone())?;
+        let index = read_index(&r.git(&e.path, &["ls-files", "--stage", "-z"])?)?;
+        let (_, observed) = snapshot_paths(&e.path, regs.config(), &index, entries, |args| {
+            r.literal_inventory(&e.path, args)
+        })?;
+        verify_ignored(&e.path, entries, &observed, &[])?;
+        Ok(!age_preservation_required(
+            !existing_outputs(&e.path, &names)?.is_empty(),
+            !observed.is_null(),
+        ))
     }
 
     /// Retry eligibility is distinct from successful cleanup. Never settle this generation.

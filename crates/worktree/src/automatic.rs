@@ -6456,7 +6456,12 @@ impl Manager {
             let verify_in_place = |r: &mut Runner| {
                 if !preserved.is_null() {
                     manager.inputs.anchor_stable(r)?;
-                    age::verify_ignored(&e.path, &manager.inputs.anchor_ignored, &preserved)?;
+                    age::verify_ignored(
+                        &e.path,
+                        &manager.inputs.anchor_ignored,
+                        &preserved,
+                        &paths,
+                    )?;
                 }
                 Ok::<_, String>(())
             };

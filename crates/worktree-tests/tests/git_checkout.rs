@@ -20415,7 +20415,8 @@ fn preserve_exact_ignored_leaves_without_granting_disposal_or_retirement() {
     assert_eq!(saved["local/data"]["kind"], "file");
     assert!(!saved.to_string().contains("offline"));
     assert_eq!(saved, observe(&entries, Ok(all), b"", false).unwrap());
-    assert!(verify_ignored(root, &[], &saved).is_err());
+    assert!(verify_ignored(root, &[], &saved, &[]).is_err());
+    assert!(verify_ignored(root, &entries, &saved, std::slice::from_ref(&local)).is_err());
     let names = ["build/".to_string()];
     let unregistered = json!({"artifacts":[]});
     assert!(policy::registered_artifacts(&names, &[&config, &unregistered]).is_err());
@@ -20428,12 +20429,12 @@ fn preserve_exact_ignored_leaves_without_granting_disposal_or_retirement() {
         &mut report,
         None,
         None,
-        || verify_ignored(root, &entries, &saved),
+        || verify_ignored(root, &entries, &saved, std::slice::from_ref(&build)),
     )
     .unwrap();
     assert_eq!(report["artifact_disposals"][0]["status"], "verified-absent");
     assert!(!build.exists());
-    verify_ignored(root, &entries, &saved).unwrap();
+    verify_ignored(root, &entries, &saved, &[]).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"original");
     assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), identity);
 
@@ -20470,11 +20471,11 @@ fn preserve_exact_ignored_leaves_without_granting_disposal_or_retirement() {
     fs::remove_file(local.join("other")).unwrap();
     fs::rename(&file, root.join("original")).unwrap();
     fs::write(&file, b"original").unwrap();
-    assert!(verify_ignored(root, &entries, &saved).is_err());
+    assert!(verify_ignored(root, &entries, &saved, &[]).is_err());
     let saved = observe(&entries, Ok(all), b"", false).unwrap();
     fs::rename(&link, root.join("first")).unwrap();
     symlink("offline", &link).unwrap();
-    assert!(verify_ignored(root, &entries, &saved).is_err());
+    assert!(verify_ignored(root, &entries, &saved, &[]).is_err());
     fs::remove_file(&link).unwrap();
     fs::create_dir(&link).unwrap();
     assert!(observe(&entries, Ok(all), b"", false).is_err());
