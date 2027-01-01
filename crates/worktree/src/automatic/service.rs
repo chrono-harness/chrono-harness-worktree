@@ -1753,8 +1753,25 @@ fn maintain_linked_scratch(
     if let Some(scan) = scan {
         scan.admit(root, path)?;
     }
-    if !path.try_exists().map_err(|e| e.to_string())? {
+    // An empty directory has no entries for the producer to examine. This
+    // observation can skip a dispatch, never authorize one.
+    absolute(path, true)?;
+    let directory = no_symlink_parents(path, &operation.directory)?;
+    if !physical_retention(
+        fs::symlink_metadata(&directory)
+            .map(|m| m.is_dir())
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+    )? {
         row["status"] = value!("absent");
+        return Ok(());
+    }
+    let directory_id_before = directory_id(&directory)?;
+    if fs::read_dir(&directory)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        row["status"] = value!("empty");
         return Ok(());
     }
     let mut owner = Manager::open_metadata(
@@ -1779,7 +1796,9 @@ fn maintain_linked_scratch(
         entry.path == path && path != root,
         entry.cache_only,
         entry.uses.len(),
-        entry.report_handoff_pending(),
+        entry.pending_recovery()
+            || !entry.enrollment["pending_explicit_cleanup"].is_null()
+            || !entry.enrollment["observed_explicit_removal"].is_null(),
         entry.terminal_handoff()?.is_some(),
         || owner.lease(entry, true),
     )?;
@@ -1799,23 +1818,12 @@ fn maintain_linked_scratch(
         owner.stable(r)?;
         owner.check_entry(r, entry, &terminal.head, None)?;
         owner.pinned_retention(r, terminal)?;
+        if directory_id(&no_symlink_parents(path, &operation.directory)?)? != directory_id_before {
+            return Err("scratch directory changed during maintenance".into());
+        }
         lease.stable()
     };
-    let directory = no_symlink_parents(path, &operation.directory)?;
-    if !crate::verified_lifecycle::removal_policy(
-        fs::symlink_metadata(&directory)
-            .and_then(|m| {
-                if m.is_dir() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("scratch root is not a directory"))
-                }
-            })
-            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
-    )? {
-        row["status"] = value!("absent");
-        return Ok(());
-    }
+    crate::document::relative_path(&operation.program)?;
     let digest = sha256(&r.blob(root, &inputs.anchor_head, &operation.program)?);
     row["terminal"] = value!(terminal.receipt);
     row["head"] = value!(terminal.head);
@@ -1830,7 +1838,14 @@ fn maintain_linked_scratch(
             }
             Ok(())
         },
-        || verify(r),
+        || {
+            verify(r)?;
+            let program = no_symlink_parents(root, &operation.program)?;
+            if crate::document::file_identity(&program)?.0 != digest {
+                return Err("coordinator maintenance program changed".into());
+            }
+            Ok(())
+        },
     )?;
     row["status"] = value!("executed");
     Ok(())
