@@ -26,6 +26,55 @@ const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn explicit_mount_recovery_keeps_ordinary_identity_rejection_and_requires_all_evidence() {
+    use policy::{recovery_admission, recovery_publication_member, remounted_identity};
+    let ordinary = policy::lease_binding(Some("17:91"), "18:91", || {
+        panic!("ordinary mismatch must reject before rereading the pathname")
+    });
+    assert_eq!(
+        ordinary.unwrap_err(),
+        "ownership lease identity changed; preserve work"
+    );
+    assert!(remounted_identity(17, 91, 18, 91, 17, 18));
+    for (od, oi, nd, ni, from, to) in [
+        (17, 91, 17, 91, 17, 17),
+        (17, 91, 18, 92, 17, 18),
+        (19, 91, 18, 91, 17, 18),
+        (17, 91, 19, 91, 17, 18),
+    ] {
+        assert!(!remounted_identity(od, oi, nd, ni, from, to));
+    }
+    recovery_admission(true, true, true, true, true, true).unwrap();
+    for omitted in 0..6 {
+        let mut input = [true; 6];
+        input[omitted] = false;
+        assert!(
+            recovery_admission(input[0], input[1], input[2], input[3], input[4], input[5]).is_err()
+        );
+    }
+    assert_eq!(
+        recovery_admission(false, false, false, false, false, false).unwrap_err(),
+        "ownership recovery binding mismatch"
+    );
+    assert_eq!(
+        recovery_admission(true, false, false, false, false, false).unwrap_err(),
+        "ownership recovery requires a quiescent established birth"
+    );
+    for (actual, expected) in [
+        (b"old".as_slice(), true),
+        (b"next".as_slice(), true),
+        (b"stale".as_slice(), false),
+        (b"".as_slice(), false),
+    ] {
+        assert_eq!(
+            recovery_publication_member(actual, b"old", b"next"),
+            expected
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn managed_use_requires_one_exact_action_across_projects_and_scripts() {
     use policy::registered_action;
     use serde_json::json;
@@ -5832,6 +5881,562 @@ fn maintenance_primary_slot_precedes_missing_baseline_in_owner_receipt() {
 #[cfg(not(verus_keep_ghost))]
 fn scoped_producer(root: &std::path::Path, attachments: &str) -> std::path::PathBuf {
     scoped_git_case(root, attachments, false, 0, false, 86400)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ownership_recovery_preserves_unbound_and_busy_metadata_without_importing() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("owner");
+    let target = base.join("task");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&target).unwrap();
+    let head = "a".repeat(64);
+    scoped_producer(
+        &root,
+        &format!(
+            "worktree {}\0HEAD {head}\0branch refs/heads/feature/task\0\0",
+            target.display()
+        ),
+    );
+    let record = root
+        .join(".chrono-harness/state/cleanup/enrollments")
+        .join(hex::encode(Sha256::digest(
+            target.as_os_str().as_encoded_bytes(),
+        )));
+    fs::create_dir_all(&record).unwrap();
+    let metadata = record.join("metadata.lease");
+    fs::write(&metadata, []).unwrap();
+    let old_id = format!("1:{}", metadata.metadata().unwrap().ino());
+    let owner = json!({"schema":"chrono-worktree-enrollment-owner/v2", "coordinator_root":root,
+        "common":root.join(".git"), "path":target, "admission_id":old_id});
+    let ledger = json!({"schema":"chrono-worktree-enrollment-state/v2", "coordinator_root":root,
+        "common":root.join(".git"), "admission_id":old_id, "entries":[], "retired_leases":[]});
+    fs::write(record.join("owner.json"), owner.to_string()).unwrap();
+    fs::write(record.join("ledger.json"), ledger.to_string()).unwrap();
+    let reports = root.join(".chrono-harness/state/reports");
+    fs::create_dir_all(&reports).unwrap();
+    let plan = json!({"schema":"chrono-worktree-maintenance/v1", "operation":"recover",
+        "head":head, "index_tree":head,
+        "receipt":{"path":".chrono-harness/state/reports/failure.json", "sha256":"0".repeat(64)},
+        "ownership":{"path":target, "ledger_sha256":"0".repeat(64), "owner_sha256":"0".repeat(64),
+            "birth":{"path":".chrono-harness/state/reports/birth.json", "sha256":"0".repeat(64)}}});
+    fs::write(reports.join("recover.json"), plan.to_string()).unwrap();
+    let mut calls: Value =
+        serde_json::from_slice(&fs::read(root.join("git-plan")).unwrap()).unwrap();
+    calls[0]["replies"].as_array_mut().unwrap().push(json!({
+        "call":{"cwd":root,"argv":["--no-replace-objects","rev-parse","--show-toplevel"],"stdin":""},
+        "stdout":root.display().to_string(),"exit":0}));
+    fs::write(root.join("git-plan"), calls.to_string()).unwrap();
+    let args = [
+        "recover".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--config".into(),
+        ".chrono-harness/worktree.json".into(),
+        "--plan".into(),
+        ".chrono-harness/state/reports/recover.json".into(),
+    ];
+    let before_ledger = fs::read(record.join("ledger.json")).unwrap();
+    let before_owner = fs::read(record.join("owner.json")).unwrap();
+    let rejected = chrono_worktree::run(&args);
+    assert_eq!(rejected.exit_code, 2, "{}", rejected.stdout);
+    let report: Value = serde_json::from_str(&rejected.stdout).unwrap();
+    assert_eq!(
+        report["error"], "ownership recovery binding mismatch",
+        "{report}"
+    );
+    assert_eq!(fs::read(record.join("ledger.json")).unwrap(), before_ledger);
+    assert_eq!(fs::read(record.join("owner.json")).unwrap(), before_owner);
+    let held = policy::Lease::acquire(&metadata, None, false, true, None)
+        .unwrap()
+        .unwrap();
+    let busy = chrono_worktree::run(&args);
+    assert_eq!(busy.exit_code, 2, "{}", busy.stdout);
+    let report: Value = serde_json::from_str(&busy.stdout).unwrap();
+    assert_eq!(
+        report["error"], "ownership recovery lease is busy",
+        "{report}"
+    );
+    held.stable().unwrap();
+    assert_eq!(fs::read(record.join("ledger.json")).unwrap(), before_ledger);
+    assert_eq!(fs::read(record.join("owner.json")).unwrap(), before_owner);
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn ownership_recovery_case(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> (std::path::PathBuf, Vec<String>) {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let head = "a".repeat(64);
+    let tree = "b".repeat(64);
+    let state = ".chrono-harness/state/cleanup/";
+    let config = ".chrono-harness/worktree.json";
+    let policy = ".chrono-harness/cleanup.json";
+    scoped_producer(
+        root,
+        &format!(
+            "worktree {}\0HEAD {head}\0branch refs/heads/feature/task\0\0",
+            target.display()
+        ),
+    );
+    let metadata = root.join(".git/worktrees/task");
+    fs::create_dir_all(&metadata).unwrap();
+    fs::create_dir_all(target.join(".chrono-harness")).unwrap();
+    fs::write(
+        target.join(".git"),
+        format!("gitdir: {}\n", metadata.display()),
+    )
+    .unwrap();
+    fs::write(
+        metadata.join("gitdir"),
+        format!("{}\n", target.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(target.join("source.rs"), "fn original() {}\n").unwrap();
+    for path in [config, policy] {
+        fs::copy(root.join(path), target.join(path)).unwrap();
+    }
+    let record = root.join(format!(
+        "{state}enrollments/{}",
+        hex::encode(Sha256::digest(target.as_os_str().as_encoded_bytes()))
+    ));
+    fs::create_dir_all(&record).unwrap();
+    fs::write(record.join("metadata.lease"), "metadata sentinel").unwrap();
+    let original_report = ".chrono-harness/state/reports/start-original.json";
+    let task_path = format!(
+        "{state}enrollment-{}.lease",
+        hex::encode(Sha256::digest(original_report))
+    );
+    fs::write(root.join(&task_path), "task sentinel").unwrap();
+    let old_device = metadata.metadata().unwrap().dev() + 1;
+    let old_id = |p: &std::path::Path| format!("{old_device}:{}", p.metadata().unwrap().ino());
+    let digest = |p: &std::path::Path| hex::encode(Sha256::digest(fs::read(p).unwrap()));
+    let birth_path = format!("{state}birth-original.json");
+    let birth = json!({"schema":"chrono-worktree-report/v1","status":"created","operation":"start",
+        "source_root":root,"destination":target,"branch_ref":"feature/task","base":head,
+        "report_path":original_report,"config_path":config,"config_sha256":digest(&root.join(config))});
+    fs::write(root.join(&birth_path), birth.to_string()).unwrap();
+    let receipt =
+        json!({"source_root":root,"report_path":original_report,"operation":"start","base":head});
+    let entry = json!({"path":target,"branch":"feature/task","status":"active",
+        "attachment":{"metadata":metadata,"metadata_id":old_id(&metadata),
+            "gitfile_id":old_id(&target.join(".git")),"gitfile_sha256":digest(&target.join(".git"))},
+        "policy_sha256":digest(&root.join(policy)),
+        "enrollment":{"kind":"birth","observed_head":head,"receipt":receipt,
+            "sealed_receipt":{"path":birth_path,"sha256":digest(&root.join(&birth_path))},
+            "policy_inputs":{config:digest(&root.join(config)),policy:digest(&root.join(policy))}},
+        "uses":[],"terminal":null,"attempts":[],"adopted_birth":"established",
+        "ownership":{"path":task_path,"id":old_id(&root.join(&task_path)),"generation":7,"cache_pending":true}});
+    let admission = old_id(&record.join("metadata.lease"));
+    let ledger = json!({"schema":"chrono-worktree-enrollment-state/v2","coordinator_root":root,
+        "common":root.join(".git"),"admission_id":admission,"entries":[entry]});
+    let owner = json!({"schema":"chrono-worktree-enrollment-owner/v2","coordinator_root":root,
+        "common":root.join(".git"),"path":target,"admission_id":admission});
+    fs::write(record.join("ledger.json"), ledger.to_string()).unwrap();
+    fs::write(record.join("owner.json"), owner.to_string()).unwrap();
+    let mut plan: Value =
+        serde_json::from_slice(&fs::read(root.join("git-plan")).unwrap()).unwrap();
+    let replies = plan[0]["replies"].as_array_mut().unwrap();
+    let target_reads = replies
+        .iter()
+        .filter_map(|row| {
+            let argv = row["call"]["argv"].as_array().unwrap();
+            let command = argv.get(1).and_then(Value::as_str).unwrap_or("");
+            let keep = matches!(
+                command,
+                "worktree" | "check-ref-format" | "symbolic-ref" | "cat-file"
+            ) || (command == "rev-parse"
+                && argv.last().unwrap() == "HEAD"
+                && argv.len() == 5)
+                || (command == "show" && argv[2] == format!("{head}:.chrono-harness/config.json"));
+            keep.then(|| {
+                let mut row = row.clone();
+                row["call"]["cwd"] = json!(target);
+                row
+            })
+        })
+        .collect::<Vec<_>>();
+    replies.extend(target_reads);
+    let step = |cwd: &std::path::Path, args: &[&str], output: &str| {
+        let mut argv = vec!["--no-replace-objects"];
+        argv.extend_from_slice(args);
+        json!({"call":{"cwd":cwd,"argv":argv,"stdin":""},"stdout":output,"exit":0})
+    };
+    replies.extend([
+        step(
+            root,
+            &["rev-parse", "--show-toplevel"],
+            root.to_str().unwrap(),
+        ),
+        step(
+            root,
+            &["rev-parse", "--git-common-dir"],
+            root.join(".git").to_str().unwrap(),
+        ),
+        step(
+            target,
+            &["rev-parse", "--git-common-dir"],
+            root.join(".git").to_str().unwrap(),
+        ),
+        step(
+            target,
+            &["rev-parse", "--absolute-git-dir"],
+            metadata.to_str().unwrap(),
+        ),
+        step(
+            target,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &format!(
+                "{}\n{}\n{}\n{head}\nrefs/heads/feature/task\n",
+                target.display(),
+                root.join(".git").display(),
+                metadata.display()
+            ),
+        ),
+        step(target, &["merge-base", "--is-ancestor", &head, &head], ""),
+        step(
+            target,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{head}^{{tree}}"),
+            ],
+            &tree,
+        ),
+        step(target, &["write-tree"], &tree),
+    ]);
+    let mut listing = String::new();
+    let mut index = String::new();
+    for path in [config, policy, "source.rs"] {
+        let bytes = fs::read(target.join(path)).unwrap();
+        let mut blob = format!("blob {}\0", bytes.len()).into_bytes();
+        blob.extend_from_slice(&bytes);
+        let oid = hex::encode(Sha256::digest(blob));
+        listing.push_str(&format!("100644 blob {oid}\t{path}\0"));
+        index.push_str(&format!("100644 {oid} 0\t{path}\0"));
+        if path != "source.rs" {
+            replies.push(step(
+                target,
+                &["show", &format!("{head}:{path}")],
+                std::str::from_utf8(&bytes).unwrap(),
+            ));
+        }
+    }
+    replies.extend([
+        step(target, &["ls-tree", "-rz", "--full-tree", &tree], &listing),
+        step(target, &["ls-tree", "-rz", "--full-tree", &head], &listing),
+        step(target, &["ls-files", "--stage", "-z"], &index),
+    ]);
+    // The coordinator has advanced its retention setting; the established birth
+    // still owns its unchanged committed target policy in the same namespace.
+    let mut current_policy: Value =
+        serde_json::from_slice(&fs::read(root.join(policy)).unwrap()).unwrap();
+    current_policy["retained_producers"][0]["rolling_directory"]["success_keep_seconds"] = json!(1);
+    let current_bytes = current_policy.to_string();
+    fs::write(root.join(policy), &current_bytes).unwrap();
+    for row in replies.iter_mut() {
+        if row["call"]["cwd"] == json!(root)
+            && row["call"]["argv"]
+                == json!(["--no-replace-objects", "show", format!("{head}:{policy}")])
+        {
+            row["stdout"] = json!(current_bytes);
+        }
+    }
+    fs::write(root.join("git-plan"), plan.to_string()).unwrap();
+    let original = chrono_worktree::run(&[
+        "import".into(),
+        "--host-root".into(),
+        root.display().to_string(),
+        "--config".into(),
+        config.into(),
+        "--path".into(),
+        target.display().to_string(),
+    ]);
+    assert_eq!(original.exit_code, 2, "{}", original.stdout);
+    let failure: Value = serde_json::from_str(&original.stdout).unwrap();
+    assert_eq!(
+        failure["error"],
+        "ownership lease identity changed; preserve work"
+    );
+    let failed_path = failure["report_path"].as_str().unwrap();
+    let recovery = json!({"schema":"chrono-worktree-maintenance/v1","operation":"recover",
+        "head":head,"index_tree":tree,
+        "receipt":{"path":failed_path,"sha256":digest(&root.join(failed_path))},
+        "ownership":{"path":target,"ledger_sha256":digest(&record.join("ledger.json")),
+            "owner_sha256":digest(&record.join("owner.json")),
+            "birth":{"path":birth_path,"sha256":digest(&root.join(&birth_path))}}});
+    let recovery_path = ".chrono-harness/state/reports/recover.json";
+    fs::write(root.join(recovery_path), recovery.to_string()).unwrap();
+    (
+        record,
+        vec![
+            "recover".into(),
+            "--host-root".into(),
+            root.display().to_string(),
+            "--config".into(),
+            config.into(),
+            "--plan".into(),
+            recovery_path.into(),
+        ],
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ownership_recovery_preserves_originals_generation_and_replays_each_partial_publication() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("owner");
+    let target = base.join("task");
+    let (record, args) = ownership_recovery_case(&root, &target);
+    let old_ledger = fs::read(record.join("ledger.json")).unwrap();
+    let old_owner = fs::read(record.join("owner.json")).unwrap();
+    let before: Value = serde_json::from_slice(&old_ledger).unwrap();
+    let task = root.join(before["entries"][0]["ownership"]["path"].as_str().unwrap());
+    let ids = [
+        record.join("metadata.lease"),
+        task.clone(),
+        target.join(".git"),
+    ]
+    .map(|p| {
+        (
+            p.metadata().unwrap().dev(),
+            p.metadata().unwrap().ino(),
+            fs::read(p).unwrap(),
+        )
+    });
+    let first = chrono_worktree::run(&args);
+    assert_eq!(first.exit_code, 0, "{}", first.stdout);
+    let report: Value = serde_json::from_str(&first.stdout).unwrap();
+    assert_eq!(report["status"], "recovered");
+    assert_eq!(report["ownership_recovery"]["generation"], 7);
+    assert_eq!(report["ownership_recovery"]["lease_files_replaced"], false);
+    assert_eq!(report["ownership_recovery"]["cleanup"], "not-attempted");
+    let intent = &report["intent"];
+    let saved = fs::read(root.join(intent["path"].as_str().unwrap())).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&saved)), intent["sha256"]);
+    let original: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(original["ledger_bytes"], json!(old_ledger));
+    assert_eq!(original["owner_bytes"], json!(old_owner));
+    policy::verify_inputs(&root, &original).unwrap();
+    let after_ledger = fs::read(record.join("ledger.json")).unwrap();
+    let after_owner = fs::read(record.join("owner.json")).unwrap();
+    let after: Value = serde_json::from_slice(&after_ledger).unwrap();
+    assert_eq!(after["entries"][0]["ownership"]["cache_pending"], true);
+    let target_policy = fs::read(target.join(".chrono-harness/cleanup.json")).unwrap();
+    assert_eq!(
+        after["entries"][0]["policy_sha256"],
+        hex::encode(Sha256::digest(&target_policy))
+    );
+    assert_ne!(
+        target_policy,
+        fs::read(root.join(".chrono-harness/cleanup.json")).unwrap()
+    );
+    assert_eq!(original["policy_source_root"], json!(target));
+    assert_eq!(
+        original["policy_sha256"],
+        after["entries"][0]["policy_sha256"]
+    );
+    assert_eq!(
+        after["entries"][0]["enrollment"]["ownership_recovery"],
+        *intent
+    );
+    for (ledger, owner) in [
+        (&old_ledger, &old_owner),
+        (&after_ledger, &old_owner),
+        (&old_ledger, &after_owner),
+        (&after_ledger, &after_owner),
+    ] {
+        fs::write(record.join("ledger.json"), ledger).unwrap();
+        fs::write(record.join("owner.json"), owner).unwrap();
+        let replay = chrono_worktree::run(&args);
+        assert_eq!(replay.exit_code, 0, "{}", replay.stdout);
+        assert_eq!(fs::read(record.join("ledger.json")).unwrap(), after_ledger);
+        assert_eq!(fs::read(record.join("owner.json")).unwrap(), after_owner);
+        assert_eq!(
+            fs::read(root.join(intent["path"].as_str().unwrap())).unwrap(),
+            saved
+        );
+    }
+    for (i, p) in [record.join("metadata.lease"), task, target.join(".git")]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            (
+                p.metadata().unwrap().dev(),
+                p.metadata().unwrap().ino(),
+                fs::read(p).unwrap()
+            ),
+            ids[i]
+        );
+    }
+    assert_eq!(
+        fs::read(target.join("source.rs")).unwrap(),
+        b"fn original() {}\n"
+    );
+    for input in [
+        &original["original_result"]["input"],
+        &original["prior_report"]["input"],
+        &original["declaration_input"],
+    ] {
+        let path = root.join(input["path"].as_str().unwrap());
+        let bytes = fs::read(&path).unwrap();
+        let mut changed = bytes.clone();
+        changed.push(b' ');
+        fs::write(&path, changed).unwrap();
+        assert_eq!(
+            policy::verify_inputs(&root, &original).unwrap_err(),
+            "original lifecycle receipt changed: retained input mismatch"
+        );
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ownership_recovery_rejects_changed_source_birth_attachment_and_active_custody() {
+    use serde_json::{Value, json};
+    for case in [
+        "namespace",
+        "source",
+        "birth",
+        "failure",
+        "attachment",
+        "backlink",
+        "busy-task",
+        "active",
+        "foreign-publication",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("owner");
+        let target = base.join("task");
+        let (record, args) = ownership_recovery_case(&root, &target);
+        let plan_path = root.join(args.last().unwrap());
+        let mut plan: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        let mut ledger: Value =
+            serde_json::from_slice(&fs::read(record.join("ledger.json")).unwrap()).unwrap();
+        let mut held = None;
+        match case {
+            "namespace" => {
+                let path = root.join(".chrono-harness/state/cleanup/namespace.json");
+                let mut namespace: Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                namespace["deployment_id"] = json!("1:2");
+                fs::write(path, namespace.to_string()).unwrap();
+            }
+            "source" => fs::write(target.join("source.rs"), "fn changed() {}\n").unwrap(),
+            "birth" => fs::write(
+                root.join(plan["ownership"]["birth"]["path"].as_str().unwrap()),
+                "{}",
+            )
+            .unwrap(),
+            "failure" => {
+                fs::write(root.join(plan["receipt"]["path"].as_str().unwrap()), "{}").unwrap()
+            }
+            "attachment" => {
+                let gitfile = target.join(".git");
+                // Keep the original inode allocated so the replacement cannot reuse it.
+                fs::rename(&gitfile, target.join("old-gitfile")).unwrap();
+                fs::copy(target.join("old-gitfile"), gitfile).unwrap();
+            }
+            "backlink" => {
+                fs::write(root.join(".git/worktrees/task/gitdir"), "/foreign/.git\n").unwrap()
+            }
+            "busy-task" => {
+                held = policy::Lease::acquire(
+                    &root.join(ledger["entries"][0]["ownership"]["path"].as_str().unwrap()),
+                    None,
+                    false,
+                    true,
+                    None,
+                )
+                .unwrap();
+                assert!(held.is_some());
+            }
+            "active" => {
+                ledger["entries"][0]["uses"] = json!(["managed-active"]);
+                let bytes = ledger.to_string();
+                fs::write(record.join("ledger.json"), &bytes).unwrap();
+                plan["ownership"]["ledger_sha256"] =
+                    json!(hex::encode(Sha256::digest(bytes.as_bytes())));
+                fs::write(&plan_path, plan.to_string()).unwrap();
+            }
+            "foreign-publication" => {
+                let success = chrono_worktree::run(&args);
+                assert_eq!(success.exit_code, 0, "{}", success.stdout);
+                let report: Value = serde_json::from_str(&success.stdout).unwrap();
+                let saved =
+                    fs::read(root.join(report["intent"]["path"].as_str().unwrap())).unwrap();
+                let intent: Value = serde_json::from_slice(&saved).unwrap();
+                policy::verify_inputs(&root, &intent).unwrap();
+                // Same semantics with foreign bytes is neither pinned old nor exact successor.
+                let mut bytes = fs::read(record.join("owner.json")).unwrap();
+                bytes.push(b' ');
+                fs::write(record.join("owner.json"), bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before_ledger = fs::read(record.join("ledger.json")).unwrap();
+        let before_owner = fs::read(record.join("owner.json")).unwrap();
+        let output = chrono_worktree::run(&args);
+        assert_eq!(output.exit_code, 2, "{case}: {}", output.stdout);
+        let report: Value = serde_json::from_str(&output.stdout).unwrap();
+        let error = report["error"].as_str().unwrap();
+        match case {
+            "namespace" => assert_eq!(
+                error,
+                "enrollment namespace deployment identity changed; preserve records"
+            ),
+            "source" => assert!(error.contains("source.rs"), "{error}"),
+            "birth" => assert_eq!(error, "ownership recovery birth original mismatch"),
+            "failure" => assert_eq!(error, "ownership recovery failure original mismatch"),
+            "attachment" => assert_eq!(error, "ownership recovery physical attachment mismatch"),
+            "backlink" => assert_eq!(error, "ownership recovery Git backlink mismatch"),
+            "busy-task" => assert_eq!(error, "ownership recovery lease is busy"),
+            "active" => assert_eq!(
+                error,
+                "ownership recovery requires a quiescent established birth"
+            ),
+            "foreign-publication" => assert_eq!(
+                error,
+                "ownership recovery state changed outside its publication"
+            ),
+            _ => unreachable!(),
+        }
+        if let Some(lease) = held {
+            lease.stable().unwrap();
+        }
+        assert_eq!(
+            fs::read(record.join("ledger.json")).unwrap(),
+            before_ledger,
+            "{case}"
+        );
+        assert_eq!(
+            fs::read(record.join("owner.json")).unwrap(),
+            before_owner,
+            "{case}"
+        );
+        assert!(target.join("source.rs").exists());
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

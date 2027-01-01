@@ -661,6 +661,8 @@ enum Plan {
         receipt: Receipt,
         head: String,
         index_tree: String,
+        #[serde(default)]
+        ownership: Option<crate::automatic::ownership_recovery::Request>,
     },
     #[serde(rename = "recover-interrupted")]
     RecoverInterrupted {
@@ -755,7 +757,7 @@ pub(crate) fn explicit_plan(root: &Path, report: &Value) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 28fa7886f3a9cfab221848639bd4fddee564972d38c5b852c631798dbf7ab903 Use maintenance_option, receipt_digest, maintenance_status, stable_inputs, resumption_fields and resume_publication for native plan dispatch, policy reads and report effects.
+// verus-boundary b7289796677f45eeb81eb970ec3d313fb4f52b9f994bd6649e1e4307025287b3 Use maintenance_option, receipt_digest, maintenance_status, stable_inputs, resumption_fields and resume_publication for native plan dispatch, policy reads and report effects. Dispatch an explicit ownership plan to its lease-bound recovery implementation.
 pub(crate) fn run(args: &[String]) -> Result<Value, String> {
     if args.len() != 7 {
         return Err("usage: chrono-worktree inspect-rebind|rebind|resume-rebind|resume-start|recover|recover-interrupted|cleanup|reconcile-cleanup|cleanup-fetch|cleanup-fetch-interrupted|cleanup-remote --host-root ROOT --config POLICY --plan STATE_PATH".into());
@@ -804,6 +806,7 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
             head,
             index_tree,
             receipt,
+            ..
         } => {
             facts::full_oid(index_tree)?;
             if !receipt_digest(receipt.sha256.as_bytes()) {
@@ -1070,18 +1073,35 @@ pub(crate) fn run(args: &[String]) -> Result<Value, String> {
                     receipt,
                     head,
                     index_tree,
+                    ownership,
                     ..
-                } => recover(
-                    r,
-                    &root,
-                    config_path,
-                    &config_bytes,
-                    &registrations,
-                    report,
-                    receipt,
-                    &head,
-                    &index_tree,
-                ),
+                } => match ownership {
+                    Some(request) => request.execute(
+                        r,
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        report,
+                        &head,
+                        &index_tree,
+                        token,
+                        plan_path,
+                        &bytes,
+                        receipt.path,
+                        receipt.sha256,
+                    ),
+                    None => recover(
+                        r,
+                        &root,
+                        config_path,
+                        &config_bytes,
+                        &registrations,
+                        report,
+                        receipt,
+                        &head,
+                        &index_tree,
+                    ),
+                },
                 Plan::RecoverInterrupted {
                     intent,
                     result,
