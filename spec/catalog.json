@@ -521,6 +521,15 @@
   ],
   "deliveries": [
     {
+      "requirement": "worktree/host-service-installation",
+      "tag": "v0.6.0",
+      "change": "changed",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/637"
+      ]
+    },
+    {
       "requirement": "worktree/maintenance-round",
       "tag": "v0.3.2",
       "change": "fixed",
