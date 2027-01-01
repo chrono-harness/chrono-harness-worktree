@@ -1691,7 +1691,7 @@ fn maintain_retention_inventory(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind process_outcome to the supervised process with the registered environment, executable digest, argv, limits, retained descriptors and both compacted streams.
+// verus-boundary 4506b6ad6a74e08d7692ed3b07a83a1bcc2c3435fbd7be9b979d0965e4c5be3b Bind process_outcome to the supervised process with the registered environment, executable digest, argv, limits, retained descriptors and both compacted streams.
 fn execute_maintenance(
     root: &Path,
     config: &crate::Config,
@@ -1723,7 +1723,7 @@ fn execute_maintenance(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind the literal coordinator command and target argument to execute_maintenance. No search or execution relative to the linked checkout.
+// verus-boundary 8e3515ef0b04dfdfe587334aead7399ecf4b17ab1e95ac0ceb85a6d8a7cef6a5 Bind the literal coordinator command and target argument to execute_maintenance. No search or execution relative to the linked checkout.
 pub fn run_linked_scratch(
     root: &Path,
     target: &Path,
@@ -1738,7 +1738,7 @@ pub fn run_linked_scratch(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind linked_scratch_lease to current enrollment and terminal handoff, revalidate scope, checkout, policy, referenced commit and lease around the supervised process, and retain its result even on readback failure.
+// verus-boundary 519d697feaacc63ae55f254414a015cc5a10a21cbd290376972fc70e3a60a91b Bind linked_scratch_lease to current enrollment and terminal handoff, revalidate scope, checkout, policy, referenced commit and lease around the supervised process, and retain its result even on readback failure.
 fn maintain_linked_scratch(
     r: &mut Runner,
     token: &str,
@@ -1839,7 +1839,7 @@ fn maintain_linked_scratch(
 /// Operations use the coordinator's committed configuration and execute directly
 /// with its process bounds. A failed owner cannot prevent subsequent owners.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 01968a89434f0ec69748561aebe1f403dd14964a65ec08611e040e7aa35d8184 Supply the ordered configuration map and bounded process observations to inventory_pass and maintenance_attempt.
+// verus-boundary 89d5c856a1c470809894bd336b65ba5dcf8bfc563ec4c95bcaf4c5f9e29c3e3c Supply the ordered configuration map and bounded process observations to inventory_pass and maintenance_attempt.
 pub fn maintain_host_operations(
     root: &Path,
     config: &crate::Config,
@@ -2441,7 +2441,7 @@ impl History {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4da998c78124f79a87d6e7c92d8d32c99480af98cbb69ca3f75ce4a52af94b27 Bind the scope scan and namespace lease to inventory, drain_enrollments, historical transfer, separate linked and primary retention and local_object_store before the revalidated Git command.
+// verus-boundary e7abc88f7206e686840fc60f0c478878827339e4509e7e1153b8b6f0fb22c77c Bind the scope scan and namespace lease to inventory, drain_enrollments, historical transfer, separate linked and primary retention and local_object_store before the revalidated Git command.
 fn run_round(
     r: &mut Runner,
     token: &str,
