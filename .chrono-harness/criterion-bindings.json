@@ -528,5 +528,13 @@
   {"requirement":"worktree/host-service-installation","criterion":"b92f6b22b8a043106847db89476ce49ccd5a57cc","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
   {"requirement":"worktree/host-service-installation","criterion":"b92f6b22b8a043106847db89476ce49ccd5a57cc","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
   {"requirement":"worktree/host-service-installation","criterion":"b92f6b22b8a043106847db89476ce49ccd5a57cc","kind":"test","path":"crates/worktree-tests/tests/process.rs","owner":"worktree-tests"},
-  {"requirement":"worktree/host-service-installation","criterion":"b92f6b22b8a043106847db89476ce49ccd5a57cc","kind":"rule","rule":"recovery.bounded","repository":"chrono-harness/chrono-harness-instructions","sha256":"60e1099689d4d51d3e7f2d5b67d6aa641839fcd48ea092ac961b65bb45fcb13d"}
+  {"requirement":"worktree/host-service-installation","criterion":"b92f6b22b8a043106847db89476ce49ccd5a57cc","kind":"rule","rule":"recovery.bounded","repository":"chrono-harness/chrono-harness-instructions","sha256":"60e1099689d4d51d3e7f2d5b67d6aa641839fcd48ea092ac961b65bb45fcb13d"},
+
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"source","path":"crates/worktree/src/worker_log.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"source","path":"crates/worktree/src/host_enroll.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"source","path":"crates/worktree/src/host_service.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"source","path":"crates/worktree/src/lib.rs","owner":"worktree"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"test","path":"crates/worktree-tests/tests/log_retention.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"test","path":"crates/worktree-tests/tests/git_checkout.rs","owner":"worktree-tests"},
+  {"requirement":"worktree/host-service-installation","criterion":"720d35aec54e811087d76a567ab71266ff9879f6","kind":"rule","rule":"recovery.bounded","repository":"chrono-harness/chrono-harness-instructions","sha256":"60e1099689d4d51d3e7f2d5b67d6aa641839fcd48ea092ac961b65bb45fcb13d"}
 ]

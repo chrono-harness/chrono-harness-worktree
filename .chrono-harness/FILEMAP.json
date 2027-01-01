@@ -155,6 +155,27 @@
       }
     },
     {
+      "path": "crates/worktree/src/worker_log.rs",
+      "owner": "worktree",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:worktree-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/worktree/src/verified_lifecycle.rs",
+            "operation": "verify.worktree-lifecycle"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/worktree/src/host_service.rs",
       "owner": "worktree",
       "surface": "product",

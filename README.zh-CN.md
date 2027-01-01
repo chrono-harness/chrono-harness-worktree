@@ -88,6 +88,12 @@ chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kin
 
 在 macOS 服务的 `worker.log` 或 Linux 用户日志中查找 `W_WORKTREE_WORKER_PIN`。出现 `mismatch` 时，在宿主平时的安装环境中运行下一行命令，确保 PATH 包含 mise、chrono-distribution 及已配置的诊断工具。命令沿用原标签前缀和作用域。出现 `unknown` 时先排查提示中的 pin、登记或锁问题。诊断保留维护结果和活动租约。
 
+每次 launchd 唤醒服务时，已校验的工作器都会在 `service.json` 所在目录核对两个输出描述符。若 `worker.log` 已达到 16 MiB，本轮继续写入 `worker.log.pending/raw`。单轮输出可以超过阈值。下次唤醒时，launchd 创建新的 `worker.log`。等旧文件的写入者全部退出后，工作器压缩该文件，读回落盘归档并解压核对，成功后才释放重复的原始字节。服务将每一段保存在 `worker.log.<登记摘要>/` 下。压缩不节省空间时直接读其中的 `raw`。
+
+在 macOS 上进入某一段的 `archive/` 目录，运行 `compression_tool -decode -a zlib -i worker.log.deflate | shasum -a 256`。摘要应与 `receipt.json` 中 `original` 的第一个值一致。第二个值是解压后的字节数。压缩格式为原始 DEFLATE。服务继续保存这些分段和之前的手工归档，不设过期时间。Linux 仍使用用户日志。
+
+若出现 `W_WORKTREE_LOG_ROTATION`，请保留待归档目录，检查提示中的文件、剩余空间和写入者。下次唤醒可以接续中断的操作。仍有写入者、身份变化或回读失败时，工作器会保留原件，维护结果不受影响。
+
 安装器从 launchd 或 systemd 回读所选程序并计算文件摘要，通过后才发布 `loaded_program` 和 `loaded_sha256`。下载或校验失败保留原服务。激活或回读失败时尝试恢复原配置和服务，如有恢复错误，先排查再重试原命令。
 
 ### 移除后恢复文件

@@ -36,6 +36,7 @@
     "src/host_manifest.rs",
     "src/host_service.rs",
     "src/host_enroll.rs",
+    "src/worker_log.rs",
     "src/publication.rs",
     "src/log_retention.rs",
     "src/agent_pending.rs",

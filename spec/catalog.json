@@ -504,7 +504,8 @@
         "Both launchd and systemd use 7200-second intervals. Register the service after successful manager activation and also enqueue one request for allocation hosts.",
         "Managed hosts enable scheduled maintenance only, skip allocation queue monitoring and reject legacy mode. Uninstall handles only originally registered service files.",
         "Managed scheduled services look up tools via system paths and the main checkout's .chrono-harness/bin without inheriting the installer's PATH. Reject installation if the main checkout cannot form one search path.",
-        "Reject inconsistent registration and unrelated preexisting configuration. Allow retry after manager refusal."
+        "Reject inconsistent registration and unrelated preexisting configuration. Allow retry after manager refusal.",
+        "Check only the registered launchd worker and both output descriptors. At 16 MiB on wake, detach the log without interrupting writers. On a later wake verify lossless recovery before reclaiming redundant bytes, preserve evidence on failure and keep the maintenance result independent."
       ],
       "requires": [
         "worktree/host-allocation"
@@ -513,7 +514,8 @@
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/208",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/389",
         "https://github.com/chrono-harness/chrono-harness-worktree/issues/397",
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/632",
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/637"
       ]
     }
   ],

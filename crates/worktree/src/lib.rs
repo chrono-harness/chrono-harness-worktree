@@ -834,7 +834,7 @@ fn arguments(args: &[String]) -> Result<(Start, Option<String>), String> {
     ))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6af4833175f70df84d1058a56ba2dea7b57a718c582c4805beb908ad325eab93 Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
+// verus-boundary c1e31e60a103fa8bc0d4bc49cae9eaeac850ab94ed072c838645f2a4b453b28a Bind native dispatch to machine_lease and command_entry. Supply current_exe for scheduled_root and append the worker observation to the original maintenance diagnostics.
 pub fn run(args: &[String]) -> CliOutput {
     let _machine = match machine_lease(args, ownership::DirectoryLease::machine_cleanup) {
         Ok(lease) => lease,
@@ -934,6 +934,11 @@ pub fn run(args: &[String]) -> CliOutput {
         None
     };
     let mut output = run_report(args);
+    if let Some(reason) = diagnostic.as_ref().and_then(|v| v["log_error"].as_str()) {
+        output
+            .stderr
+            .push_str(&format!("W_WORKTREE_LOG_ROTATION: {reason}\n"));
+    }
     if let Some(value) = diagnostic.filter(|v| v["status"] != "current") {
         output
             .stderr

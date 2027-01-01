@@ -29640,11 +29640,15 @@ locked = "true"
     assert_eq!(current["status"], "current");
     assert_eq!(current["observed_sha256"], timer["loaded_sha256"]);
     assert!(current["refresh_command"].is_null());
+    // This fixture does not donate either output descriptor to the worker.
+    // launchd reports the discrepancy, systemd does not enter rotation.
+    assert_eq!(current["log_error"].is_string(), manager == "launchd");
     let next = commit_pin(b"third fixture worker");
     let drift = check().unwrap().unwrap();
     assert_eq!(drift["status"], "mismatch");
     assert_eq!(drift["expected_sha256"], next);
     assert_eq!(drift["observed_sha256"], timer["loaded_sha256"]);
+    assert!(drift.get("log_error").is_none());
     assert_eq!(
         drift["refresh_command"],
         format!(
