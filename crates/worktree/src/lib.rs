@@ -421,7 +421,7 @@ pub use artifact_disposal::{artifact_generation, dispose_generations};
 #[cfg(not(verus_keep_ghost))]
 mod automatic;
 #[cfg(all(not(verus_keep_ghost), feature = "producer-birth-test"))]
-pub use automatic::age::{last_write, read_index, snapshot};
+pub use automatic::age::{last_write, read_index, snapshot, verify_ignored};
 #[cfg(feature = "producer-birth-test")]
 #[doc(hidden)]
 #[cfg(not(verus_keep_ghost))]
@@ -686,6 +686,22 @@ pub struct LinkedScratchMaintenance {
     pub args: Vec<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IgnoredKind {
+    File,
+    Symlink,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IgnoredPath {
+    path: String,
+    kind: IgnoredKind,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
@@ -707,6 +723,8 @@ pub struct Config {
     pub maintenance_operations: BTreeMap<String, MaintenanceOperation>,
     #[serde(default)]
     pub linked_scratch_maintenance: Option<LinkedScratchMaintenance>,
+    #[serde(default)]
+    pub preserve_ignored_in_place: Vec<IgnoredPath>,
     pub host_config: String,
     pub remote: String,
     #[serde(default = "sync_default_branch_by_default")]
@@ -1011,6 +1029,14 @@ fn parse_configuration(bytes: Vec<u8>) -> Result<(Config, Vec<u8>), String> {
     if let Some(p) = &config.check_inputs {
         check_inputs::validate(p)?;
     }
+    automatic::age::validate_ignored(
+        &config.preserve_ignored_in_place,
+        config
+            .linked_scratch_maintenance
+            .as_ref()
+            .map(|s| s.directory.as_str())
+            .as_slice(),
+    )?;
     if !configured_inputs(&config.schema, present, config.check_inputs.is_some()) {
         return Err("worktree v2 requires check_inputs; v1 does not accept it".into());
     }

@@ -309,6 +309,18 @@ fn ignored_file(declared: &str, name: &str, is_tracked: Option<bool>) -> (valid:
     declared == name && is_tracked == Some(false)
 }
 
+fn ignored_kind(link:bool, symlink:bool, regular:bool, links:u64) -> (ok:bool)
+    ensures ok == (links == 1 && if link { symlink && !regular } else { regular && !symlink }),
+{
+    links == 1 && if link { symlink && !regular } else { regular && !symlink }
+}
+
+fn ignored_inventory(present:bool, listed:bool, visible:bool, staged:bool) -> (ok:bool)
+    ensures ok == (present == listed && !visible && !staged),
+{
+    present == listed && !visible && !staged
+}
+
 pub fn index_record<F: FnOnce() -> bool>(stage: &str, mode: &str, insert: F) -> (valid: bool)
     requires insert.requires(()),
     ensures if stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ ||
@@ -547,17 +559,22 @@ pub fn known_cache_effect(status: &str, error: bool, completed: bool) -> (known:
 /// authorize deletion, and a failed intent publication must never run cleanup.
 pub enum AgeAction { Reuse, Defer(String), Retire }
 
-pub fn age_action<F: FnOnce() -> Result<Result<(),String>,String>>(expired: bool, verify: F)
+pub fn age_action<F: FnOnce() -> Result<Result<(),String>,String>>(expired: bool, in_place:bool, verify: F)
     -> (out: Result<AgeAction,String>)
     requires verify.requires(()),
     ensures match out {
-        Err(e) => expired && verify.ensures((), Err(e)),
+        Err(e) => expired && !in_place && verify.ensures((), Err(e)),
         Ok(AgeAction::Reuse) => !expired,
-        Ok(AgeAction::Retire) => expired && verify.ensures((), Ok(Ok(()))),
-        Ok(AgeAction::Defer(e)) => expired && verify.ensures((), Ok(Err(e))),
+        Ok(AgeAction::Retire) => expired && !in_place && verify.ensures((), Ok(Ok(()))),
+        Ok(AgeAction::Defer(e)) => expired && if in_place {
+            e@ == "registered ignored files require their original checkout"@
+        } else { verify.ensures((), Ok(Err(e))) },
     },
 {
     if !expired { return Ok(AgeAction::Reuse); }
+    if in_place {
+        return Ok(AgeAction::Defer("registered ignored files require their original checkout".to_string()));
+    }
     let checked = verify()?;
     assert(verify.ensures((), Ok(checked)));
     match checked {
@@ -937,6 +954,85 @@ fn unpack_blob(
     complete_readback(result, |success| stage.finish(success))
 }
 
+/// Keep exact leaves separate from one another and from registered outputs.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Apply replay_entries, output_overlap and require_match to native literal path components and registered outputs.
+pub(crate) fn validate_ignored(
+    entries: &[crate::IgnoredPath],
+    outputs: &[&str],
+) -> Result<(), String> {
+    use crate::verified_lifecycle::{replay_entries, require_match};
+    replay_entries((), entries.len(), |(), i| {
+        let name = entries[i].path.as_str();
+        relative_path(name)?;
+        let overlaps = |other: &str| {
+            super::producer::output_overlap(
+                Path::new(name).starts_with(other),
+                Path::new(other).starts_with(name),
+            )
+        };
+        require_match(
+            name.split('/')
+                .all(|part| !part.is_empty() && part != "." && !part.eq_ignore_ascii_case(".git"))
+                && !entries[..i].iter().any(|item| overlaps(&item.path))
+                && !outputs.iter().any(|other| overlaps(other)),
+            format!("invalid or overlapping preserve_ignored_in_place path: {name:?}"),
+        )
+    })
+}
+
+/// lstat each leaf, including missing optional files. Never open the file or
+/// resolve the link. Link text is local data so only its digest enters a receipt.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Feed no-follow metadata to source_metadata and ignored_kind. Accumulate the raw identity and readlink digest with replay_entries.
+fn observe_ignored(root: &Path, entries: &[crate::IgnoredPath]) -> Result<Value, String> {
+    use crate::verified_lifecycle::{replay_entries, require_match};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    replay_entries(Value::Null, entries.len(), |mut out, i| {
+        let entry = &entries[i];
+        let name = entry.path.as_str();
+        if let Some((parent, _)) = name.rsplit_once('/') {
+            no_symlink_parents(root, parent)?;
+        }
+        let path = root.join(name);
+        let read = fs::symlink_metadata(&path)
+            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+        let Some(meta) = source_metadata(read, true)? else {
+            return Ok(out);
+        };
+        require_match(
+            ignored_kind(
+                entry.kind == crate::IgnoredKind::Symlink,
+                meta.is_symlink(),
+                meta.is_file(),
+                meta.nlink(),
+            ),
+            format!("ignored path type or link count changed: {name:?}"),
+        )?;
+        out[name] = value!({"kind":entry.kind, "dev":meta.dev(), "ino":meta.ino(),
+            "mode":meta.mode(), "bytes":meta.len(), "ctime":[meta.ctime(),meta.ctime_nsec()],
+            "mtime":[meta.mtime(),meta.mtime_nsec()]});
+        if meta.is_symlink() {
+            let link = fs::read_link(&path).map_err(|e| e.to_string())?;
+            out[name]["link_sha256"] = value!(sha256(link.as_os_str().as_bytes()));
+        }
+        Ok(out)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Reobserve preserved paths at effect boundaries and supply native receipt equality to require_match.
+pub fn verify_ignored(
+    root: &Path,
+    entries: &[crate::IgnoredPath],
+    expected: &Value,
+) -> Result<(), String> {
+    crate::verified_lifecycle::require_match(
+        observe_ignored(root, entries)? == *expected,
+        "ignored paths changed after preservation".to_string(),
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary a6042846c4f286fe421c9cbdeb1d0d28c311c81050a27089445d10a8b77783c2 Route Git requests for snapshot, checking command status with blob_output.
 fn working_tree(
@@ -946,6 +1042,7 @@ fn working_tree(
     staged: &facts::Tree,
     expected: Option<&facts::Tree>,
     store: Option<(&Path, &Path)>,
+    in_place: Option<(&[crate::IgnoredPath], &mut Value)>,
 ) -> Result<facts::Tree, String> {
     let readback = store.map(|(owner, common)| (owner, common, r.config.output_limit_bytes));
     snapshot(
@@ -954,6 +1051,7 @@ fn working_tree(
         staged,
         expected,
         readback,
+        in_place,
         |cwd, args, input| {
             if let Some(bytes) = input {
                 let output = r.input(cwd, args, bytes)?;
@@ -975,6 +1073,7 @@ pub fn snapshot(
     staged: &facts::Tree,
     expected: Option<&facts::Tree>,
     readback: Option<(&Path, &Path, usize)>,
+    in_place: Option<(&[crate::IgnoredPath], &mut Value)>,
     mut git: impl FnMut(&Path, &[&str], Option<&[u8]>) -> Result<Vec<u8>, String>,
 ) -> Result<facts::Tree, String> {
     use std::io::Read;
@@ -992,9 +1091,27 @@ pub fn snapshot(
     if !paths.is_subset(&all) {
         return Err("unregistered ignored files require their original checkout".into());
     }
+    let entries = in_place.as_ref().map_or(&[][..], |(entries, _)| *entries);
+    validate_ignored(entries, &artifacts)?;
+    let observed = observe_ignored(root, entries)?;
+    crate::verified_lifecycle::replay_entries((), entries.len(), |(), i| {
+        let name = &entries[i].path;
+        crate::verified_lifecycle::require_match(
+            ignored_inventory(
+                observed.get(name).is_some(),
+                all.contains(name),
+                paths.contains(name),
+                staged.contains_key(name),
+            ),
+            format!("preserved path is not an exact ignored entry: {name:?}"),
+        )
+    })?;
     // Git pathspecs for individual files would also hide a replacement directory.
     // Retirement repeats this check with only the disposable declarations.
     super::retirement::walk_directory(AgeRows(all.difference(&paths)), (), |(), name| {
+        if observed.get(name).is_some() {
+            return Ok(());
+        }
         let declared = super::producer::loaded_index(artifacts.len(), |i| {
             ignored_file(
                 artifacts[i],
@@ -1109,6 +1226,9 @@ pub fn snapshot(
             Ok((tree, git))
         },
     )?;
+    if let Some((_, receipt)) = in_place {
+        *receipt = observed;
+    }
     Ok(tree)
 }
 
@@ -1119,6 +1239,7 @@ fn verify_source(
     target: &Path,
     config: &Value,
     saved: &Value,
+    entries: &[crate::IgnoredPath],
 ) -> Result<(), String> {
     let index = read_index(&r.git(target, &["ls-files", "--stage", "-z"])?)?;
     let read = |r: &mut Runner, field: &str| {
@@ -1128,7 +1249,17 @@ fn verify_source(
     };
     verify_snapshot(index == read(r, "index_commit")?, || {
         let source = read(r, "head")?;
-        Ok(working_tree(r, target, config, &index, Some(&source), None)? == source)
+        let mut observed = Value::Null;
+        let current = working_tree(
+            r,
+            target,
+            config,
+            &index,
+            Some(&source),
+            None,
+            Some((entries, &mut observed)),
+        )?;
+        Ok(current == source && observed == saved["preserved_ignored"])
     })
 }
 
@@ -1572,7 +1703,13 @@ impl Manager {
                     )?;
                     artifact_disposal::paths(r, &e.path, &head, &names)?;
                     manager.verify_age_refs(r, saved)?;
-                    verify_source(r, &e.path, regs.config(), saved)?;
+                    verify_source(
+                        r,
+                        &e.path,
+                        regs.config(),
+                        saved,
+                        &manager.inputs.anchor_ignored,
+                    )?;
                 }
                 Ok(((manager, r), held))
             },
@@ -1919,6 +2056,7 @@ impl Manager {
                 self.retained_branch(r, &reference, &commit)?;
                 (commit, reference)
             };
+        let mut observed = Value::Null;
         let working = working_tree(
             r,
             &e.path,
@@ -1926,6 +2064,7 @@ impl Manager {
             &staged,
             None,
             Some((&self.inputs.policy.coordinator_root, &self.inputs.common)),
+            Some((&self.inputs.anchor_ignored, &mut observed)),
         )?;
         let tree = store_snapshot(
             &mut *r,
@@ -1952,8 +2091,17 @@ impl Manager {
         report["source_preservation"] = value!({"original_head":head,"original_ref":original_ref,"reflog_refs":reflog_refs,
             "index_tree":index,"index_ref":index_ref,"index_commit":index_commit,
             "head":saved,"retained_ref":reference,"working_tree":tree,"working_source":"committed","original_index":"retained-as-commit"});
+        if !observed.is_null() {
+            report["source_preservation"]["preserved_ignored"] = observed;
+        }
         self.verify_age_refs(r, &report["source_preservation"])?;
-        verify_source(r, &e.path, regs.config(), &report["source_preservation"])?;
+        verify_source(
+            r,
+            &e.path,
+            regs.config(),
+            &report["source_preservation"],
+            &self.inputs.anchor_ignored,
+        )?;
         Ok((head, original_ref))
     }
 
@@ -1999,7 +2147,8 @@ impl Manager {
             return Ok(());
         };
         let expired_source_preserved = self.age_eligible(&e, true)?;
-        let action = age_action(expired_source_preserved, || {
+        let in_place = !report["source_preservation"]["preserved_ignored"].is_null();
+        let action = age_action(expired_source_preserved, in_place, || {
             let artifacts = &self.inputs.policy.artifacts;
             let selected = super::inventory::action_indices(artifacts.len(), |j| {
                 select_artifact(&artifacts[j].disposition, true, false)
@@ -2019,6 +2168,7 @@ impl Manager {
                 &e.path,
                 &disposal,
                 &report["source_preservation"],
+                &[],
             ))
         })?;
         match action {
@@ -2108,15 +2258,17 @@ impl Manager {
         let reference = intent["retained_ref"]
             .as_str()
             .ok_or("age retained branch missing")?;
-        if !retirement_identity(
-            intent["schema"].as_str(),
-            intent["binding"] == e.birth_binding(),
-            head,
-            &receipt.path,
-            e.terminal
-                .as_ref()
-                .map(|t| (t.head.as_str(), t.receipt.path.as_str())),
-        ) {
+        if !intent["source_preservation"]["preserved_ignored"].is_null()
+            || !retirement_identity(
+                intent["schema"].as_str(),
+                intent["binding"] == e.birth_binding(),
+                head,
+                &receipt.path,
+                e.terminal
+                    .as_ref()
+                    .map(|t| (t.head.as_str(), t.receipt.path.as_str())),
+            )
+        {
             return Err("age retirement identity changed".into());
         }
         self.verify_age_refs(r, &intent["source_preservation"])?;
@@ -2239,12 +2391,13 @@ impl Manager {
                             &e.path,
                             self.inputs.registrations.config(),
                             &intent["source_preservation"],
+                            &[],
                         )
                     },
                 )
             },
             |r, target, disposal| {
-                verify_source(r, target, disposal, &intent["source_preservation"])
+                verify_source(r, target, disposal, &intent["source_preservation"], &[])
             },
         )?;
         report["age_outcome"] = value!("expired-checkout-verified-absent-source-branches-retained");

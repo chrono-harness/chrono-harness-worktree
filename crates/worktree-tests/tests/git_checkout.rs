@@ -14429,6 +14429,7 @@ fn observe_fixed_registration(
         source_head: "a".repeat(64),
         anchor_head: "b".repeat(64),
         anchor_config_bytes: b"anchor".to_vec(),
+        anchor_ignored: Vec::new(),
         anchor_policy_path: "policy".into(),
         anchor_policy_bytes: config.to_string().into_bytes(),
         anchor_policy: policy,
@@ -18934,15 +18935,23 @@ fn age_retirement_defers_only_source_drift_and_waits_for_durable_intent() {
     assert_eq!(require_reuse_age(Err("clock".into())), Err("clock".into()));
     assert!(require_reuse_age(Ok(false)).is_err());
     assert!(matches!(
-        age_action(false, || panic!()),
+        age_action(false, false, || panic!()),
         Ok(AgeAction::Reuse)
     ));
-    assert!(matches!(age_action(true,||Err("registry".into())),Err(e) if e=="registry"));
+    assert!(matches!(
+        age_action(false, true, || panic!()),
+        Ok(AgeAction::Reuse)
+    ));
+    assert!(matches!(
+        age_action(true, true, || panic!()),
+        Ok(AgeAction::Defer(e)) if e == "registered ignored files require their original checkout"
+    ));
+    assert!(matches!(age_action(true,false,||Err("registry".into())),Err(e) if e=="registry"));
     assert!(
-        matches!(age_action(true,||Ok(Err("working tree".into()))),Ok(AgeAction::Defer(e)) if e=="working tree")
+        matches!(age_action(true,false,||Ok(Err("working tree".into()))),Ok(AgeAction::Defer(e)) if e=="working tree")
     );
     assert!(matches!(
-        age_action(true, || Ok(Ok(()))),
+        age_action(true, false, || Ok(Ok(()))),
         Ok(AgeAction::Retire)
     ));
     use policy::preserve_or_settle;
@@ -20177,6 +20186,7 @@ fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_dat
         &Default::default(),
         None,
         None,
+        None,
         |cwd, args, input| {
             assert_eq!(cwd, root.path());
             assert!(input.is_none());
@@ -20212,11 +20222,20 @@ fn age_snapshot_keeps_deleted_index_entries_out_and_never_rewrites_preserved_dat
         assert_eq!(args[0], "ls-files");
         Ok(Vec::new())
     };
-    let saved = snapshot(root.path(), &config, &staged, None, None, inventory).unwrap();
+    let saved = snapshot(root.path(), &config, &staged, None, None, None, inventory).unwrap();
     assert!(saved.is_empty());
     fs::write(root.path().join("file"), b"changed").unwrap();
     assert_eq!(
-        snapshot(root.path(), &config, &staged, Some(&saved), None, inventory).unwrap_err(),
+        snapshot(
+            root.path(),
+            &config,
+            &staged,
+            Some(&saved),
+            None,
+            None,
+            inventory
+        )
+        .unwrap_err(),
         "working file changed after preservation at \"file\""
     );
     assert!(policy::same_open_file(true, 1, 2, 1, 2));
@@ -20251,6 +20270,7 @@ fn idle_snapshot_keeps_exact_ignored_artifacts_out_of_source_and_in_the_checkout
             dir.path(),
             config,
             &Default::default(),
+            None,
             None,
             None,
             |cwd, args, input| {
@@ -20292,6 +20312,184 @@ fn idle_snapshot_keeps_exact_ignored_artifacts_out_of_source_and_in_the_checkout
     fs::write(file.join("child"), b"original").unwrap();
     assert!(observe(&declared, b"record/child\0", b"").is_err());
     assert!(observe(&declared, ignored, b"").is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn preserve_exact_ignored_leaves_without_granting_disposal_or_retirement() {
+    use chrono_worktree::{IgnoredPath, read_index, snapshot, verify_ignored};
+    use serde_json::{Value, json};
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let local = root.join("local");
+    let build = root.join("build");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&build).unwrap();
+    fs::write(build.join("output"), b"discard").unwrap();
+    let file = local.join("data");
+    let link = local.join("tool");
+    fs::write(&file, b"original").unwrap();
+    symlink("offline", &link).unwrap();
+    let identity = fs::symlink_metadata(&link).unwrap().ino();
+    let config = json!({"artifacts":[{"path":"build/","tracked":false}]});
+    let declarations = json!([
+        {"path":"local/data","kind":"file"},
+        {"path":"local/tool","kind":"symlink"},
+        {"path":"local/missing","kind":"file"}
+    ]);
+    let entries: Vec<IgnoredPath> = serde_json::from_value(declarations.clone()).unwrap();
+    let all = b"local/data\0local/tool\0";
+    let index = read_index(format!("100644 {COMMIT} 0\tlocal/data\0").as_bytes()).unwrap();
+    let observe =
+        |items: &[IgnoredPath], listing: Result<&[u8], &str>, visible: &[u8], staged: bool| {
+            let mut saved = Value::Null;
+            let mut commands = 0;
+            let empty = Default::default();
+            let tree = snapshot(
+                root,
+                &config,
+                if staged { &index } else { &empty },
+                None,
+                None,
+                Some((items, &mut saved)),
+                |cwd, args, input| {
+                    assert_eq!(cwd, root);
+                    assert!(input.is_none());
+                    commands += 1;
+                    match args {
+                        [
+                            "ls-files",
+                            "--others",
+                            "-z",
+                            "--",
+                            ".",
+                            ":(top,exclude,literal)build/",
+                        ] => listing.map(|raw| raw.to_vec()).map_err(String::from),
+                        [
+                            "ls-files",
+                            "--others",
+                            "--exclude-standard",
+                            "-z",
+                            "--",
+                            ".",
+                            ":(top,exclude,literal)build/",
+                        ] => Ok(visible.to_vec()),
+                        _ => panic!("unexpected command {args:?}"),
+                    }
+                },
+            )?;
+            assert_eq!(commands, 2);
+            assert!(tree.is_empty());
+            Ok::<_, String>(saved)
+        };
+    assert_eq!(
+        observe(&[], Ok(all), b"", false).unwrap_err(),
+        "unregistered ignored files require their original checkout"
+    );
+    assert_eq!(
+        observe(&entries, Err("stdout exceeded its bound"), b"", false).unwrap_err(),
+        "stdout exceeded its bound"
+    );
+    assert!(observe(&entries, Ok(all), b"local/data\0", false).is_err());
+    assert!(observe(&entries, Ok(all), b"", true).is_err());
+    assert!(observe(&entries, Ok(b"local/data\0"), b"", false).is_err());
+    assert!(
+        observe(
+            &entries,
+            Ok(b"local/data\0local/tool\0unknown\0"),
+            b"",
+            false
+        )
+        .is_err()
+    );
+    assert!(observe(&entries, Ok(b"local/data\0local/tool"), b"", false).is_err());
+    let saved = observe(&entries, Ok(all), b"", false).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), 2);
+    assert_eq!(saved["local/tool"]["kind"], "symlink");
+    assert_eq!(saved["local/tool"]["ino"], identity);
+    assert_eq!(
+        saved["local/tool"]["link_sha256"],
+        format!("{:x}", Sha256::digest(b"offline"))
+    );
+    assert_eq!(saved["local/data"]["kind"], "file");
+    assert!(!saved.to_string().contains("offline"));
+    assert_eq!(saved, observe(&entries, Ok(all), b"", false).unwrap());
+    assert!(verify_ignored(root, &[], &saved).is_err());
+    let names = ["build/".to_string()];
+    let unregistered = json!({"artifacts":[]});
+    assert!(policy::registered_artifacts(&names, &[&config, &unregistered]).is_err());
+    policy::registered_artifacts(&names, &[&config, &config]).unwrap();
+    let mut report = json!({"automatic_cleanup":true,"artifact_disposals":[]});
+    policy::dispose_recorded(
+        root,
+        &names,
+        std::slice::from_ref(&build),
+        &mut report,
+        None,
+        None,
+        || verify_ignored(root, &entries, &saved),
+    )
+    .unwrap();
+    assert_eq!(report["artifact_disposals"][0]["status"], "verified-absent");
+    assert!(!build.exists());
+    verify_ignored(root, &entries, &saved).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+    assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), identity);
+
+    for path in [
+        "",
+        ".",
+        "a/.",
+        "a//b",
+        "a/../b",
+        "a/.git/HEAD",
+        "/data",
+        "data/",
+        "build/x",
+        "build",
+        "local/data",
+        "local",
+        "local/data/sub",
+    ] {
+        let mut bad = declarations.clone();
+        bad.as_array_mut()
+            .unwrap()
+            .push(json!({"path":path,"kind":"file"}));
+        let bad: Vec<IgnoredPath> = serde_json::from_value(bad).unwrap();
+        assert!(observe(&bad, Ok(all), b"", false).is_err(), "{path}");
+    }
+    for bad in [
+        json!({"path":"local/data","kind":"directory"}),
+        json!({"path":"local/data","kind":"file","tracked":false}),
+    ] {
+        assert!(serde_json::from_value::<IgnoredPath>(bad).is_err());
+    }
+    fs::hard_link(&file, local.join("other")).unwrap();
+    assert!(observe(&entries, Ok(all), b"", false).is_err());
+    fs::remove_file(local.join("other")).unwrap();
+    fs::rename(&file, root.join("original")).unwrap();
+    fs::write(&file, b"original").unwrap();
+    assert!(verify_ignored(root, &entries, &saved).is_err());
+    let saved = observe(&entries, Ok(all), b"", false).unwrap();
+    fs::rename(&link, root.join("first")).unwrap();
+    symlink("offline", &link).unwrap();
+    assert!(verify_ignored(root, &entries, &saved).is_err());
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    assert!(observe(&entries, Ok(all), b"", false).is_err());
+    fs::remove_dir(&link).unwrap();
+    fs::write(&link, b"file").unwrap();
+    assert!(observe(&entries, Ok(all), b"", false).is_err());
+    fs::remove_file(&link).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), &link).unwrap();
+    assert!(observe(&entries, Ok(all), b"", false).is_ok());
+    fs::rename(&local, root.join("store")).unwrap();
+    symlink("store", &local).unwrap();
+    assert!(observe(&entries, Ok(all), b"", false).is_err());
+    fs::remove_file(&local).unwrap();
+    assert_eq!(observe(&entries, Ok(b""), b"", false).unwrap(), Value::Null);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -20362,10 +20560,10 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
             _ => panic!("unexpected git call {args:?} {input:?}"),
         }
     };
-    let source = snapshot(root, &config, &index, None, None, &mut git).unwrap();
+    let source = snapshot(root, &config, &index, None, None, None, &mut git).unwrap();
     let visible = serde_json::json!({"artifacts":[{"path":"new","tracked":false}]});
     assert_eq!(
-        snapshot(root, &visible, &index, None, None, &mut git).unwrap(),
+        snapshot(root, &visible, &index, None, None, None, &mut git).unwrap(),
         source
     );
     assert_eq!(
@@ -20381,26 +20579,34 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
         .unwrap()
     );
     assert_eq!(
-        snapshot(root, &config, &index, Some(&source), None, &mut git).unwrap(),
+        snapshot(root, &config, &index, Some(&source), None, None, &mut git).unwrap(),
         source
     );
     for fail in ["hash-object", "cat-file", "ignored"] {
-        let result = snapshot(root, &config, &index, None, None, |cwd, args, input| {
-            if args[0] == fail {
-                if fail == "hash-object" {
-                    return Err("write failed".into());
+        let result = snapshot(
+            root,
+            &config,
+            &index,
+            None,
+            None,
+            None,
+            |cwd, args, input| {
+                if args[0] == fail {
+                    if fail == "hash-object" {
+                        return Err("write failed".into());
+                    }
+                    return Ok(vec![0]);
                 }
-                return Ok(vec![0]);
-            }
-            if fail == "ignored" && args.contains(&"--exclude-standard") {
-                return Ok(vec![]);
-            }
-            git(cwd, args, input)
-        });
+                if fail == "ignored" && args.contains(&"--exclude-standard") {
+                    return Ok(vec![]);
+                }
+                git(cwd, args, input)
+            },
+        );
         assert!(result.is_err());
     }
     fs::write(root.join("file"), b"D").unwrap();
-    assert!(snapshot(root, &config, &index, Some(&source), None, git).is_err());
+    assert!(snapshot(root, &config, &index, Some(&source), None, None, git).is_err());
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -20545,6 +20751,7 @@ fn tracked_working_blob_uses_the_leased_workspace_only_above_the_pipe_limit() {
             &index,
             None,
             Some((&owner, &common, limit)),
+            None,
             &mut git,
         );
         match scenario {
@@ -20583,6 +20790,7 @@ fn tracked_working_blob_uses_the_leased_workspace_only_above_the_pipe_limit() {
                     &config,
                     &index,
                     Some(&saved),
+                    None,
                     None,
                     |cwd, args, _| {
                         assert_eq!(cwd, source);
