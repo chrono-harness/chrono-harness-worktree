@@ -21,6 +21,12 @@ pub fn due(bytes:u64) -> (yes:bool)
     bytes >= 16 * 1024 * 1024
 }
 
+pub fn file_outputs(stdout:bool, stderr:bool) -> (eligible:bool)
+    ensures eligible == (stdout && stderr),
+{
+    stdout && stderr
+}
+
 /// Only a staged intent without either output may still refer to the live log.
 pub enum Phase { Detach, Seal, Published, Finished }
 
@@ -83,7 +89,7 @@ pub use native::rotate;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Phase, due, live_file, phase, progress, reclaim, savings};
+    use super::{Phase, due, file_outputs, live_file, phase, progress, reclaim, savings};
     use crate::{
         NativeAttempts,
         artifact_disposal::publish_entry,
@@ -493,7 +499,7 @@ mod native {
         recover(state, dir, &claim, live, active, stage)
     }
 
-    // verus-boundary b398ce7111a323d7b967a8e7afaf479cc685ebf6a42e93b5395e0eacf0f51f25 Compare both launchd output descriptors with the physical log. Hold shared locks on their open descriptions through the last close and serialize publication on the service directory.
+    // verus-boundary b10c01ca05a67a8f41b42c00f13f200fdba7863c94d7b9d4fb5a7cc906d4d8a1 Compare both launchd output descriptors with the physical log. Hold shared locks on their open descriptions through the last close and serialize publication on the service directory.
     pub fn rotate(
         primary: &Path,
         state: &Path,
@@ -501,6 +507,14 @@ mod native {
         stdout: &File,
         stderr: &File,
     ) -> Result<(), String> {
+        // A direct invocation of the registered binary can use pipes or a
+        // terminal for the same arguments. It has no launchd log to manage.
+        if !file_outputs(
+            stdout.metadata().map_err(|e| e.to_string())?.is_file(),
+            stderr.metadata().map_err(|e| e.to_string())?.is_file(),
+        ) {
+            return Ok(());
+        }
         let live = no_symlink_parents(state, "worker.log")?;
         identity(&live, stdout)?;
         identity(&live, stderr)?;

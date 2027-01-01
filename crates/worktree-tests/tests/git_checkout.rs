@@ -29640,9 +29640,8 @@ locked = "true"
     assert_eq!(current["status"], "current");
     assert_eq!(current["observed_sha256"], timer["loaded_sha256"]);
     assert!(current["refresh_command"].is_null());
-    // This fixture does not donate either output descriptor to the worker.
-    // launchd reports the discrepancy, systemd does not enter rotation.
-    assert_eq!(current["log_error"].is_string(), manager == "launchd");
+    // The same staged binary can run on a pipe without a launchd log.
+    assert!(current.get("log_error").is_none());
     let next = commit_pin(b"third fixture worker");
     let drift = check().unwrap().unwrap();
     assert_eq!(drift["status"], "mismatch");
@@ -29743,6 +29742,7 @@ locked = "true"
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&original.stderr).contains("W_WORKTREE_WORKER_PIN"));
+    assert!(!String::from_utf8_lossy(&original.stderr).contains("W_WORKTREE_LOG_ROTATION"));
     commit_pin(b"fourth fixture worker");
     let mismatch = policy::enroll::worker_report(&scoped_args, scoped_worker)
         .unwrap()
@@ -29760,6 +29760,7 @@ locked = "true"
         .output()
         .unwrap();
     let diagnostic = String::from_utf8(invoked.stderr).unwrap();
+    assert!(!diagnostic.contains("W_WORKTREE_LOG_ROTATION"));
     assert_eq!(invoked.stdout, original.stdout);
     assert_eq!(invoked.status, original.status);
     assert!(diagnostic.starts_with(std::str::from_utf8(&original.stderr).unwrap()));
@@ -31324,6 +31325,11 @@ mod worker {
 
     #[test]
     fn last_writer_precedes_lossless_publication_and_recovery_at_both_publish_boundaries() {
+        if super::run_lease_test_in_child(
+            "worker::last_writer_precedes_lossless_publication_and_recovery_at_both_publish_boundaries",
+        ) {
+            return;
+        }
         let (root, state) = fixture();
         let live = state.join("worker.log");
         let pending = state.join("worker.log.pending");
@@ -31376,7 +31382,8 @@ mod worker {
         let retained = state.join("observed");
         fs::rename(&raw, &retained).unwrap();
         output(&raw).set_len(original.1).unwrap();
-        assert!(wake().unwrap_err().contains("prefix changed"));
+        let replaced = wake().unwrap_err();
+        assert!(replaced.contains("prefix changed"), "{replaced}");
         fs::remove_file(&raw).unwrap();
         fs::rename(&retained, &raw).unwrap();
         assert!(rotate(root.path(), &state, "other", &next, &next).is_err());
@@ -31460,6 +31467,11 @@ mod worker {
 
     #[test]
     fn resume_after_claim_and_refuse_state_or_output_replacements() {
+        if super::run_lease_test_in_child(
+            "worker::resume_after_claim_and_refuse_state_or_output_replacements",
+        ) {
+            return;
+        }
         let (root, state) = fixture();
         let live = state.join("worker.log");
         let pending = state.join("worker.log.pending");
