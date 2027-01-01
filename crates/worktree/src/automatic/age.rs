@@ -831,7 +831,7 @@ fn store_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Bind the leased input workspace, Git basename and native file observations to unpacked_member, same_open_file, equal_bytes and complete_readback.
+// verus-boundary 97f5a07e4e6fe58f71abc7907faee9da7c806ef263d4a5c3a724f5256b90252e Bind the leased input workspace, Git basename and native file observations to unpacked_member, same_open_file, equal_bytes and complete_readback.
 fn unpack_blob(
     coordinator: &Path,
     common: &Path,
@@ -938,7 +938,7 @@ fn unpack_blob(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7a6e653606a62a055c1a8c49f76791a13df4f4ec423fa2a80c16dfa2c7a4bf83 Route Git requests for snapshot, checking command status with blob_output.
+// verus-boundary a6042846c4f286fe421c9cbdeb1d0d28c311c81050a27089445d10a8b77783c2 Route Git requests for snapshot, checking command status with blob_output.
 fn working_tree(
     r: &mut Runner,
     root: &Path,
@@ -968,7 +968,7 @@ fn working_tree(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 201a71239a090f5469b0625f7a159d59e0e04e13c22c2fbd354f92382b5be2b1 Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
+// verus-boundary dd02bcbe8c6c100b22fb9c8b41b6d40444e82aefb137fee40998bcb2a459d06e Bind walk_directory, loaded_index, ignored_file and source checks to Git inventories, committed declarations and physical files.
 pub fn snapshot(
     root: &Path,
     config: &Value,
@@ -1113,7 +1113,7 @@ pub fn snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d1d07213a4d1114cd72ec728ab5e0b4544836df123b7c89de02f7712e9bdf82d Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
+// verus-boundary 38e306e26d903f07637f8b6a4b5c4408f29f62b8e2c01cad7e4cda1ebbe93ef4 Use verify_snapshot to require the retained index before reading the working source and comparing its native tree.
 fn verify_source(
     r: &mut Runner,
     target: &Path,
@@ -1790,7 +1790,7 @@ impl Manager {
 
     /// Preserve HEAD, the original index tree and current source bytes as actual
     /// branch commits. Generated directories never enter the source commit.
-    // verus-boundary 24783e91c9ef35176009d153b62f1bd6ec531770d76123ae9e90a3072d0166c9 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
+    // verus-boundary 9895999b0d64ed84a499b101ac3d9b461ed87aef78178e58836829d0230b58f3 Drive walk_directory over native reflog batches and bind retained_history, source_commit and created_commit to Git, then recheck actual refs and bytes.
     fn preserve_age_source(
         &self,
         r: &mut Runner,
