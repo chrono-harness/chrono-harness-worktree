@@ -733,9 +733,11 @@
       "requirement": "worktree/maintenance-round",
       "tag": "v0.5.0",
       "change": "changed",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-worktree/issues/684"
+        "https://github.com/chrono-harness/chrono-harness-worktree/issues/684",
+        "https://github.com/chrono-harness/chrono-harness-worktree/pull/687",
+        "https://github.com/chrono-harness/chrono-harness-worktree/actions/runs/53129755928/attempts/1"
       ]
     }
   ]
