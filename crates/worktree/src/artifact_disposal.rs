@@ -565,7 +565,7 @@ pub struct ArtifactFootprint {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1d218efb1c78123aa80df64ad1ee4d83e7a8af55bb66843e4bf7af2d64f8b0e1 Drive scan_tree with observed_metadata, measure_node and allocation_bytes on native lstat fields.
+// verus-boundary 93236908dbd2301dcf3b12886e49a0b30e50d823bec3155d84156f64c5252a46 Drive scan_tree with observed_metadata, measure_node and allocation_bytes on native lstat fields.
 fn measure(root: &Path, observation: bool) -> Result<(ArtifactFootprint, u64), String> {
     let usage = scan_tree(
         Batches(vec![vec![root.to_owned()]]),
