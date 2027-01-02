@@ -4051,10 +4051,15 @@ fn directory_observation_preserves_first_error_and_never_reads_past_it() {
             length: 40,
             directory,
             socket: false,
+            fifo: false,
             file: false,
             link: false,
         }))
     };
+    assert_eq!(
+        measure_node(state(), true, node(false, 2), forbidden),
+        Err("artifact contains a special file; preserve it".into())
+    );
     for directory in [true, false] {
         assert_eq!(
             measure_node(state(), false, node(directory, u64::MAX), forbidden),
@@ -4161,6 +4166,40 @@ fn disposal_footprint_counts_links_blocks_and_observes_sockets_only_on_request()
         policy::measure_leaf(false, false, true, false, 0, 0, u64::MAX, 1),
         Err("artifact byte count overflow")
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_measures_a_retained_fifo_without_granting_disposal() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let pipe = root.path().join("pipe");
+    mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+    let before = fs::symlink_metadata(&pipe).unwrap();
+    assert!(before.file_type().is_fifo());
+    assert_eq!(
+        chrono_worktree::artifact_footprint(root.path())
+            .err()
+            .unwrap(),
+        "artifact contains a special file; preserve it"
+    );
+    let invalid = pipe.join("child");
+    let error = fs::symlink_metadata(&invalid).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    assert_eq!(
+        policy::observed_artifact_footprint(&invalid).err().unwrap(),
+        error.to_string()
+    );
+    let blocks = fs::symlink_metadata(root.path()).unwrap().blocks() + before.blocks();
+    let (usage, sockets) = policy::observed_artifact_footprint(root.path()).unwrap();
+    assert_eq!((usage.file_entries, sockets), (1, 0));
+    assert_eq!(usage.logical_bytes, before.len());
+    assert_eq!(usage.allocated_bytes, Some(blocks * 512));
+    let after = fs::symlink_metadata(pipe).unwrap();
+    assert!(after.file_type().is_fifo());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -9,7 +9,7 @@ autotests = false
 chrono-bulk = { git = "https://github.com/chrono-harness/chrono-harness-runner", rev = "6987f8bd72036b7e46fa0acec9380b03c667067d" }
 hex = "0.4"
 sha2 = "0.11"
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["fs", "net"] }
 tempfile = "3"
 vstd = "=0.0.0-2026-12-20-0236"
 serde = { version = "1", features = ["derive"] }

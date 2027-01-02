@@ -195,11 +195,11 @@ pub struct Usage {
 }
 
 pub struct ObservedFile {
-    pub blocks:u64, pub length:u64, pub directory:bool, pub socket:bool, pub file:bool, pub link:bool,
+    pub blocks:u64, pub length:u64, pub directory:bool, pub socket:bool, pub fifo:bool, pub file:bool, pub link:bool,
 }
 
-/// Account for the node before descending. A missing path contributes nothing.
-pub fn measure_node<D,F:FnOnce()->Result<D,String>>(start:Usage, allow_sockets:bool,
+/// Account for the node before descending. Only observation admits FIFOs and sockets.
+pub fn measure_node<D,F:FnOnce()->Result<D,String>>(start:Usage, observation:bool,
     observed:Result<Option<ObservedFile>,String>, children:F)
     -> (out:Result<(Usage,Option<D>),String>)
     requires children.requires(()),
@@ -217,7 +217,7 @@ pub fn measure_node<D,F:FnOnce()->Result<D,String>>(start:Usage, allow_sockets:b
                     _=>false,
                 }
             } else {
-                match leaf_result(allow_sockets,m.socket,m.file,m.link,start.sockets,start.entries,start.bytes,m.length) {
+                match leaf_result(observation,m.socket,m.file || (observation && m.fifo),m.link,start.sockets,start.entries,start.bytes,m.length) {
                     Err(e)=>out.is_err() && out->Err_0@==e@,
                     Ok((s,n,b))=>out==Ok((Usage{entries:n,bytes:b,blocks:blocks as u64,sockets:s},None)),
                 }
@@ -232,7 +232,7 @@ pub fn measure_node<D,F:FnOnce()->Result<D,String>>(start:Usage, allow_sockets:b
     if m.directory {
         return Ok((Usage{blocks,..start},Some(children()?)));
     }
-    match measure_leaf(allow_sockets,m.socket,m.file,m.link,start.sockets,start.entries,start.bytes,m.length) {
+    match measure_leaf(observation,m.socket,m.file || (observation && m.fifo),m.link,start.sockets,start.entries,start.bytes,m.length) {
         Err(e)=>Err(e.to_string()),
         Ok((sockets,entries,bytes))=>Ok((Usage{entries,bytes,blocks,sockets},None)),
     }
@@ -566,7 +566,7 @@ pub struct ArtifactFootprint {
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 1d218efb1c78123aa80df64ad1ee4d83e7a8af55bb66843e4bf7af2d64f8b0e1 Drive scan_tree with observed_metadata, measure_node and allocation_bytes on native lstat fields.
-fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64), String> {
+fn measure(root: &Path, observation: bool) -> Result<(ArtifactFootprint, u64), String> {
     let usage = scan_tree(
         Batches(vec![vec![root.to_owned()]]),
         Usage::default(),
@@ -580,6 +580,7 @@ fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64),
                             length: m.len(),
                             directory: kind.is_dir(),
                             socket: kind.is_socket(),
+                            fifo: kind.is_fifo(),
                             file: kind.is_file(),
                             link: kind.is_symlink(),
                         }
@@ -587,7 +588,7 @@ fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64),
                     .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e)),
             )
             .map_err(|e| e.to_string());
-            measure_node(usage, allow_sockets, observed, || children(&path)).map(Some)
+            measure_node(usage, observation, observed, || children(&path)).map(Some)
         },
     )?
     .ok_or("artifact measurement interrupted")?;
@@ -602,13 +603,13 @@ fn measure(root: &Path, allow_sockets: bool) -> Result<(ArtifactFootprint, u64),
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2f0020bc5d260ffc3ee30c5460442d73d544dfb2895bf9a887c32a2a5ee6789b Project the strict measure result without socket admission.
+// verus-boundary 2f0020bc5d260ffc3ee30c5460442d73d544dfb2895bf9a887c32a2a5ee6789b Project the strict measure result without socket or FIFO admission.
 pub fn artifact_footprint(path: &Path) -> Result<ArtifactFootprint, String> {
     measure(path, false).map(|(footprint, _)| footprint)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6ccda7c480151bda70eb4dafbfc4a268d603dab75406145c14d7b420fb3c23a6 Return the observation-only measure result including sockets.
+// verus-boundary 6ccda7c480151bda70eb4dafbfc4a268d603dab75406145c14d7b420fb3c23a6 Return the observation-only measure result including sockets and FIFOs.
 pub fn observed_artifact_footprint(path: &Path) -> Result<(ArtifactFootprint, u64), String> {
     measure(path, true)
 }
