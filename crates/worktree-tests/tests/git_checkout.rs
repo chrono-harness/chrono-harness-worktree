@@ -20804,6 +20804,11 @@ fn separate_idle_index_and_working_bytes_and_refuse_unreadable_custody() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn tracked_working_blob_uses_the_leased_workspace_only_above_the_pipe_limit() {
+    if run_lease_test_in_child(
+        "tracked_working_blob_uses_the_leased_workspace_only_above_the_pipe_limit",
+    ) {
+        return;
+    }
     use chrono_worktree::{expire_input_workspaces, read_index, snapshot};
     use std::path::Path;
 
