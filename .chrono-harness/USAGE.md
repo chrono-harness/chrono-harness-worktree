@@ -53,7 +53,10 @@ Previously, reuse and deletion depended on creation age (23 and 24 hours respect
 
 ### Reclaim Cargo caches after task handoff
 
-The two-hour service uses the [primary checkout's script](maintain-linked.sh) under both machine and worktree leases. The [dispatch directory](worktree.json) stays in place. The script checks caches only in `.chrono-harness/state/<number>-<task>/target/debug/incremental/` of handed-off linked worktrees.
+The two-hour service uses the [primary checkout's script](maintain-linked.sh) under both machine and worktree leases. The [dispatch directory](worktree.json) stays in place. In handed-off linked worktrees, the script checks two cache locations under `.chrono-harness/state/`.
+
+- `<number>-<task>/target/debug/incremental/` holds a task's incremental build files.
+- `native-check/check-<suffix>/cargo/debug/incremental/` belongs to one native check. The suffix must be 16 ASCII letters or digits. A single-link `.chrono-native-owner` file must match the allocation's device and inode. The script checks for open allocation handles and readers throughout `cargo`. A test repository beside `cargo` stays intact.
 
 More than 24 hours after the last write or metadata change, the script checks the physical path, volume, Cargo tag and build lock file, Git ownership and index, and open readers. Only single-link rustc object files, pre-LTO bitcode and known incremental tables qualify. Active tasks, unmarked caches, links, lock files, original reports, failure executables and unknown files remain. Failure to read the index or finish deletion is reported.
 

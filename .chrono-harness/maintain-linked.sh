@@ -29,6 +29,18 @@ physical_id() {
     esac
 }
 
+# Match the allocator's single-link marker, including the final newline.
+# A mismatch protects the directory. A read error fails the operation.
+require_native_owner() {
+    found=$(command find "$1" -mindepth 1 -maxdepth 1 -name .chrono-native-owner -type f -links 1 -mmin +1440 -cmin +1440 -print) || exit "$?"
+    [ "$found" = "$1/.chrono-native-owner" ] || exit 0
+    printf '%s %s\n' "${2%:*}" "${2#*:}" | command cmp -s - "$found" || {
+        code=$?
+        [ "$code" = 1 ] && exit 0
+        exit "$code"
+    }
+}
+
 # Worktree excludes active checkouts and holds both leases. Additional
 # readers, nested repositories, links and recent writes veto this cache.
 reclaim_incremental() (
@@ -40,6 +52,17 @@ reclaim_incremental() (
     origin=$(physical_id .) || exit "$?"
     identity=$(physical_id "$dir") || exit "$?"
     [ "${origin%:*}" = "${identity%:*}" ] || exit 0
+    source=$dir
+    scratch=${3-}
+    if [ -n "$scratch" ]; then
+        slot=$(physical_id "$scratch") || exit "$?"
+        [ "${origin%:*}" = "${slot%:*}" ] || exit 0
+        require_native_owner "$scratch" "$slot"
+        source=$scratch
+        # Test repositories beside cargo stay outside the inspection.
+        veto=$(command find "$cache" -xdev \( -type l -o -iname .git -o ! -mmin +1440 -o ! -cmin +1440 \) -print) || exit "$?"
+        [ -z "$veto" ] || exit 0
+    fi
     for marker in "$cache/CACHEDIR.TAG" "$cache/debug/.cargo-lock"; do
         command test -f "$marker" || exit 0
         if command test -L "$marker"; then exit 0; fi
@@ -52,15 +75,25 @@ reclaim_incremental() (
     [ "${tag%% *}" = 6d9d1d216e0f83abc5e5662ca62c92b4f23009466b54fa27321a69acdb778bb2 ] || exit 0
     owner=$(command git -C "$dir" rev-parse --show-toplevel) || exit "$?"
     [ "$owner" = "$checkout" ] || exit 0
-    tracked=$(command git --literal-pathspecs ls-files --cached --with-tree=HEAD -- "$dir") || exit "$?"
+    tracked=$(command git --literal-pathspecs ls-files --cached --with-tree=HEAD -- "$source") || exit "$?"
     [ -z "$tracked" ] || exit 0
     # Include Cargo's build lock files and executables in the reader check.
     result=0
-    readers=$(command lsof -nP +D "$cache/debug" 2>&1) || result=$?
+    if [ -n "$scratch" ]; then
+        # The native producer holds its allocation directory open.
+        set -- +D "$cache" "$scratch" "$scratch/.chrono-native-owner"
+    else
+        set -- +D "$cache/debug"
+    fi
+    readers=$(command lsof -nP "$@" 2>&1) || result=$?
     if [ "$result" = 0 ]; then exit 0; fi
     if [ "$result" != 1 ] || [ -n "$readers" ]; then
         printf '%s\n' 'cannot verify Cargo readers' >&2
         exit 2
+    fi
+    if [ -n "$scratch" ]; then
+        [ "$slot" = "$(physical_id "$checkout/$scratch")" ] || bad_target
+        require_native_owner "$scratch" "$slot"
     fi
     cd -P "$dir" && [ "$(pwd -P)" = "$checkout/$dir" ] || bad_target
     veto=$(command find . -xdev \( -type l -o -name .git -o ! -mmin +1440 -o ! -cmin +1440 \) -print) || exit "$?"
@@ -91,4 +124,16 @@ reclaim_incremental() (
 tasks=$(command find "$@" -mindepth 1 -maxdepth 1 -type d -regex '[.]chrono-harness/state/[0-9]+-[a-zA-Z0-9_-]+' -print) || exit "$?"
 for task in $tasks; do
     reclaim_incremental "$linked" "$task/target" || exit "$?"
+done
+
+native=$state/native-check
+command test -d "$native" || exit 0
+(cd -P "$native" && [ "$(pwd -P)" = "$linked/$native" ]) || bad_target
+case $platform in
+    'Darwin arm64') set -- -E "$native" ;;
+    'Linux x86_64') set -- "$native" -regextype posix-extended ;;
+esac
+slots=$(command find "$@" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -cmin +1440 -regex '[.]chrono-harness/state/native-check/check-[a-zA-Z0-9]{16}' -print) || exit "$?"
+for slot_dir in $slots; do
+    reclaim_incremental "$linked" "$slot_dir/cargo" "$slot_dir" || exit "$?"
 done
