@@ -6,13 +6,13 @@ runs:
     - id: runner
       uses: chrono-harness/chrono-harness-runner@1b7e37302812fe76d82ecf63462c1d271d074ee5
     - id: worktree
-      uses: chrono-harness/chrono-harness-worktree@06312ae434e7c8cb8d3bf3c904f3e5d43ffcc3ea
+      uses: chrono-harness/chrono-harness-worktree@acdcaf23451780e4408b95c50c5e0352ed3e72b2
     - id: diagnostics
       uses: chrono-harness/chrono-harness-diagnostics@8ae158300cf76402585229d8d07f8c1b46bed1f0
     - id: judge-routes
       uses: chrono-harness/chrono-harness-judge-routes@f57ca4530ce13b774ee18e73cdcba69d40c9e43d
     - id: judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@395019c118bfec95facc880d27c6417f69b92d79
+      uses: chrono-harness/chrono-harness-judge-registration@8e71d200395c1bc0c2aaf3b424731dff064fb9a1
     - id: host-bootstrap
       uses: chrono-harness/chrono-harness-host-bootstrap@80e1872b999f728b905936ae71cd47add10e69c3
     - shell: bash
