@@ -1551,7 +1551,10 @@ impl Entry {
                 let terminal_matches = terminal_binding(
                     handoff.is_some(),
                     || Ok(self.terminal_handoff()?.as_ref() == handoff),
-                    || !require_handoff && original["terminal_receipt"] == value!(terminal.receipt),
+                    || {
+                        !require_handoff
+                            && self.terminal_source_matches(&original, &terminal.receipt)
+                    },
                 )?;
                 Ok(locked_cleanup(
                     receipt.path == attempt.path,

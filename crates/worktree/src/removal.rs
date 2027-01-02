@@ -143,17 +143,23 @@ impl Guard {
         Self::open(root, &[path.to_owned()])
     }
 
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply the native policy lstat and NotFound classification to removal_policy.
+    pub(crate) fn required(root: &Path) -> Result<bool, String> {
+        policy::removal_policy(
+            fs::symlink_metadata(root.join(crate::retention::POLICY_PATH))
+                .map(|_| ())
+                .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+        )
+    }
+
     // verus-boundary 06eea1e9cd9e77b0220939f2d5844d64d89682dc8188ed61de86757d5c5945bf Supply native path validation to recover_entries, metadata to removal_policy and socket, descriptor and capability operations to removal_scope.
     pub(crate) fn open(root: &Path, paths: &[String]) -> Result<Option<Self>, String> {
         policy::recover_entries((), paths.len(), |(), i| {
             crate::document::relative_path(&paths[i])?;
             Ok::<(), String>(())
         })?;
-        let metadata = fs::symlink_metadata(root.join(".chrono-harness/retention.json"))
-            .map(|_| ())
-            .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
         policy::removal_scope(
-            policy::removal_policy(metadata),
+            Self::required(root),
             || {
                 let mut session = Session::open(root)?;
                 let granted =

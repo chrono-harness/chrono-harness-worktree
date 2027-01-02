@@ -555,6 +555,30 @@ pub fn known_cache_effect(status: &str, error: bool, completed: bool) -> (known:
         || (!completed && status == "preserved" && error)
 }
 
+/// A removal guard may create retained metadata in the checkout. Release its
+/// caches first. Once there are no roots to dispose, do not request a new guard.
+pub fn guarded_retirement<G,P>(source: Result<(),String>, idle: bool, guarded: G, present: P)
+    -> (out: Result<Result<(),String>,String>)
+    where G: FnOnce() -> Result<bool,String>, P: FnOnce() -> Result<bool,String>,
+    requires guarded.requires(()), present.requires(()),
+    ensures if source.is_err() || !idle { out == Ok(source) } else {
+        match out {
+            Err(e) => guarded.ensures((),Err(e)) ||
+                (guarded.ensures((),Ok(true)) && present.ensures((),Err(e))),
+            Ok(Ok(_)) => guarded.ensures((),Ok(false)) ||
+                (guarded.ensures((),Ok(true)) && present.ensures((),Ok(false))),
+            Ok(Err(e)) => guarded.ensures((),Ok(true)) && present.ensures((),Ok(true))
+                && e@ == "release guarded outputs before retiring the checkout"@,
+        }
+    },
+{
+    if source.is_err() || !idle { return Ok(source); }
+    if guarded()? && present()? {
+        return Ok(Err("release guarded outputs before retiring the checkout".to_string()));
+    }
+    Ok(Ok(()))
+}
+
 /// Deletion failure defers only retirement. A failed source check must never
 /// authorize deletion, and a failed intent publication must never run cleanup.
 pub enum AgeAction { Reuse, Defer(String), Retire }
@@ -585,6 +609,19 @@ pub fn age_action<F: FnOnce() -> Result<Result<(),String>,String>>(expired: bool
             return Ok(AgeAction::Retire);
         },
         Err(e) => return Ok(AgeAction::Defer(e)),
+    }
+}
+
+fn retirement_lineage(direct: Option<bool>, handoff: bool, retired: bool, current: bool,
+    previous: bool) -> (accepted: bool)
+    ensures accepted == match direct {
+        Some(matches) => matches && !handoff,
+        None => handoff && retired && current && previous,
+    },
+{
+    match direct {
+        Some(matches) => matches && !handoff,
+        None => handoff && retired && current && previous,
     }
 }
 
@@ -1404,7 +1441,52 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl LifecycleOriginals<'_> {
+    /// The enrollment keeps both originals through rotation. Transfer the
+    /// verified identities without making a new reader of expired outputs.
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Check the enrolled path with require_match, read the original through lifecycle_bytes and serialize its provenance after verification.
+    pub fn age_retry(
+        &self,
+        report: &mut Value,
+        intent: &Receipt,
+        prior_path: &str,
+        prior: &Receipt,
+    ) -> Result<Vec<u8>, String> {
+        crate::verified_lifecycle::require_match(
+            prior.path == prior_path,
+            "original lifecycle result path changed".to_string(),
+        )?;
+        let bytes = self.receipt(prior)?;
+        report["age_retirement_handoff"] = value!({"intent":intent,"prior":prior});
+        Ok(bytes)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Entry {
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply retirement_lineage with the actual report and its adjacent enrolled attempts. Rotation still reads the original terminal bytes under the enrollment.
+    pub fn terminal_source_matches(&self, report: &Value, receipt: &Receipt) -> bool {
+        let direct = report
+            .get("terminal_receipt")
+            .map(|r| *r == value!(receipt));
+        let handoff = report.get("age_retirement_handoff");
+        let mut attempts = self.attempts.iter().rev();
+        let current = attempts.next();
+        let previous = attempts.next();
+        retirement_lineage(
+            direct,
+            handoff.is_some(),
+            self.enrollment["age_retirement"] == value!(receipt),
+            current.is_some_and(|a| report["report_path"] == a.path),
+            previous.is_some_and(|a| {
+                a.receipt.as_ref().is_some_and(|prior| {
+                    prior.path == a.path
+                        && handoff == Some(&value!({"intent":receipt,"prior":prior}))
+                })
+            }),
+        )
+    }
+
     // verus-boundary 7e6014c067a9f42e380e5fe809e44255d4defacaa31b849582dfdacde8427a74 Project the terminal handoff and current lease into prompt_artifacts.
     pub(super) fn bound_artifacts(&self, exclusive: bool) -> bool {
         self.terminal.as_ref().is_some_and(|t| {
@@ -2236,13 +2318,12 @@ impl Manager {
             disposal["artifacts"].as_array_mut().unwrap().retain(|a| {
                 super::producer::loaded_index(names.len(), |j| a["path"] == names[j]).is_some()
             });
-            Ok(verify_source(
-                r,
-                &e.path,
-                &disposal,
-                &report["source_preservation"],
-                &[],
-            ))
+            guarded_retirement(
+                verify_source(r, &e.path, &disposal, &report["source_preservation"], &[]),
+                self.idle_mode(&e) && held.is_empty(),
+                || crate::removal::Guard::required(&e.path),
+                || Ok(!existing_outputs(&e.path, &names)?.is_empty()),
+            )
         })?;
         match action {
             AgeAction::Reuse => (),
@@ -2345,16 +2426,28 @@ impl Manager {
             return Err("age retirement identity changed".into());
         }
         self.verify_age_refs(r, &intent["source_preservation"])?;
-        report["terminal_receipt"] = value!(receipt);
-        report["age_retirement_input"] =
-            self.originals()
-                .retained_input(&receipt.path, &bytes, "receipt");
         report["source_preservation"] = intent["source_preservation"].clone();
         report["age_policy"] = intent["age_policy"].clone();
+        let sealed = e
+            .attempts
+            .last()
+            .and_then(|a| a.receipt.as_ref().map(|r| (a, r)));
+        let previous = if let Some((prior, original)) = sealed {
+            Some(
+                self.originals()
+                    .age_retry(report, &receipt, &prior.path, original)?,
+            )
+        } else {
+            report["terminal_receipt"] = value!(receipt);
+            report["age_retirement_input"] =
+                self.originals()
+                    .retained_input(&receipt.path, &bytes, "receipt");
+            None
+        };
         if let Some(prior) = e.attempts.last() {
-            report["prior_age_result"] = self
-                .originals()
-                .result_input(&prior.path, prior.receipt.as_ref())?;
+            if previous.is_none() {
+                report["prior_age_result"] = self.originals().result_input(&prior.path, None)?;
+            }
             if e.path.exists() {
                 let rows = r.inventory(&self.inputs.policy.coordinator_root)?;
                 let lock = super::producer::loaded_index(rows.len(), |j| {
@@ -2364,12 +2457,15 @@ impl Manager {
                 })
                 .and_then(|j| rows[j].get("locked"));
                 if age_lock_matches(lock.map(String::as_str), &prior.token, false) {
-                    let raw = crate::recovery::retained_bytes(
-                        &self.inputs.policy.coordinator_root,
-                        report["prior_age_result"]
-                            .get("input")
-                            .ok_or("interrupted age lock needs its original report")?,
-                    )?;
+                    let raw = match previous {
+                        Some(raw) => raw,
+                        None => crate::recovery::retained_bytes(
+                            &self.inputs.policy.coordinator_root,
+                            report["prior_age_result"]
+                                .get("input")
+                                .ok_or("interrupted age lock needs its original report")?,
+                        )?,
+                    };
                     let tree = r.oid(&e.path, &format!("{head}^{{tree}}"))?;
                     maintenance::release_reconciled(
                         r,
@@ -2378,7 +2474,12 @@ impl Manager {
                         &json(&raw)?,
                         head,
                         &tree,
-                        || self.originals().receipt(&receipt).map(|_| ()),
+                        || {
+                            if let Some((_, original)) = sealed {
+                                self.originals().receipt(original)?;
+                            }
+                            self.originals().receipt(&receipt).map(|_| ())
+                        },
                     )?;
                 }
             }

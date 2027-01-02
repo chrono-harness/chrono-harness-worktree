@@ -7421,7 +7421,7 @@ impl Manager {
                 };
                 let matches_handoff = crate::verified_lifecycle::terminal_history_handoff(
                     inline,
-                    original["terminal_receipt"] == value!(terminal.receipt),
+                    entry.terminal_source_matches(&original, &terminal.receipt),
                     original_matches,
                 );
                 let progress = entry.cleanup.as_ref();
