@@ -50,3 +50,11 @@ Run `mise run harness-setup` in the primary checkout to install or refresh this 
 After an upgrade, use `mise exec -- chrono-worktree status --host-root .` to review registrations and protection reasons. Existing registrations require explicit migration. Confirm the checkout's owner, pending work and [cleanup policy](cleanup.json) before running `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy` in the primary checkout for each registered absolute path. If migration fails, preserve the checkout and follow the receipt.
 
 Previously, reuse and deletion depended on creation age (23 and 24 hours respectively). Both now require 24 continuous idle hours since first observation, last managed use and last write. Readers must hold a lease. Active or unknown usage, pending diagnostic handoffs and preservation failures protect the checkout. Maintenance keeps the original branch. Use `original_ref`, `index_ref` and `retained_ref` from the receipt's `source_preservation` to [restore and check the changes](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50) in a new directory.
+
+### Reclaim Cargo caches after task handoff
+
+The two-hour service uses the [primary checkout's script](maintain-linked.sh) under both machine and worktree leases. The [dispatch directory](worktree.json) stays in place. The script checks caches only in `.chrono-harness/state/<number>-<task>/target/debug/incremental/` of handed-off linked worktrees.
+
+More than 24 hours after the last write or metadata change, the script checks the physical path, volume, Cargo tag and build lock file, Git ownership and index, and open readers. Only single-link rustc object files, pre-LTO bitcode and known incremental tables qualify. Active tasks, unmarked caches, links, lock files, original reports, failure executables and unknown files remain. Failure to read the index or finish deletion is reported.
+
+Read `linked_scratch_maintenance` in the maintenance report for the selected command, exit and output. Compare the actual files and allocated space before and after. Cargo regenerates the released data when needed. Install the selected Worktree reader before enabling this registration. For rollback, remove the dispatch setting first and confirm compatibility before reverting the reader.
