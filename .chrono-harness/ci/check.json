@@ -34,7 +34,8 @@
     "units": {
       "worktree": {
         "tests": [
-          "test:worktree-tests"
+          "test:worktree-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/worktree/check.json"
       }

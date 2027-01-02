@@ -28,6 +28,10 @@ mod roadmap_lock {
     }
 }
 use roadmap_lock::{RoadmapAction, roadmap_action};
+// Bind the deployed adapter and its command-boundary tests to this proof input.
+// test.linked-scratch exercises their behavior.
+const _: &str = include_str!("../maintain-linked.sh");
+const _: &str = include_str!("tests/maintain-linked.sh");
 
 verus! {
 /// A mise setup installs tools first and refreshes the rules only when selected.

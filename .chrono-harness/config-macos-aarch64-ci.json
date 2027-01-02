@@ -336,6 +336,24 @@
           "environment:DEVELOPER_DIR",
           "environment:VERUS"
         ]
+      },
+      {
+        "id": "linked-scratch",
+        "consumer": "script:linked-scratch",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:bash",
+          "environment:PATH"
+        ]
+      },
+      {
+        "id": "linked-scratch-tests",
+        "consumer": "script:linked-scratch-tests",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:bash",
+          "environment:PATH"
+        ]
       }
     ]
   },
@@ -606,7 +624,8 @@
     "units": {
       "worktree": {
         "tests": [
-          "test:worktree-tests"
+          "test:worktree-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/worktree/check.json"
       }
