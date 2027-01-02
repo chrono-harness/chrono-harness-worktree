@@ -338,6 +338,24 @@
         ]
       },
       {
+        "id": "native-launcher",
+        "consumer": "script:native-launcher",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:bash",
+          "environment:PATH"
+        ]
+      },
+      {
+        "id": "native-launcher-tests",
+        "consumer": "script:native-launcher-tests",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:bash",
+          "environment:PATH"
+        ]
+      },
+      {
         "id": "linked-scratch",
         "consumer": "script:linked-scratch",
         "kind": "runtime-input",
@@ -625,6 +643,7 @@
       "worktree": {
         "tests": [
           "test:worktree-tests",
+          "test:native-launcher-tests",
           "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/worktree/check.json"
