@@ -49,7 +49,10 @@ uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chro
 
 ### 任务交接后回收 Cargo 缓存
 
-每两小时运行的服务持有整机和工作树租约，调用[主检出脚本](maintain-linked.sh)。[登记目录](worktree.json)留在原址。脚本只检查已交接工作树中 `.chrono-harness/state/编号-任务/target/debug/incremental/` 下的缓存。
+每两小时运行的服务持有整机和工作树租约，调用[主检出脚本](maintain-linked.sh)。[登记目录](worktree.json)留在原址。脚本检查已交接工作树中 `.chrono-harness/state/` 下两类缓存。
+
+- `编号-任务/target/debug/incremental/` 存放单个任务的增量构建文件。
+- `native-check/check-后缀/cargo/debug/incremental/` 属于一次原生检查。后缀须为 16 位 ASCII 字母或数字。单链接的 `.chrono-native-owner` 文件须与分配目录的设备号和 inode 相符。脚本检查分配目录的打开句柄及整个 `cargo` 下的读者，与 `cargo` 同级的测试仓库保留原样。
 
 最近一次写入和元数据变更均已超过 24 小时后，脚本核对物理路径、卷、Cargo 标记和构建锁文件、Git 归属与索引以及打开文件的进程。仅回收单链接的 rustc 目标文件、预链接优化位码和已知增量表。活动任务、缺少标记的缓存、链接、锁文件、原始报告、故障程序和未知文件保留。索引读取失败或删除未完成会报错。
 
