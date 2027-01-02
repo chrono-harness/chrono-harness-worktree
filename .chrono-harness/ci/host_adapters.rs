@@ -28,10 +28,11 @@ mod roadmap_lock {
     }
 }
 use roadmap_lock::{RoadmapAction, roadmap_action};
-// Bind the deployed adapter and its command-boundary tests to this proof input.
-// test.linked-scratch exercises their behavior.
+// Include both Bash command-boundary suites and the maintenance script in
+// the host proof inputs. The registered shell operations run these suites.
 const _: &str = include_str!("../maintain-linked.sh");
 const _: &str = include_str!("tests/maintain-linked.sh");
+const _: &str = include_str!("tests/native-launcher.sh");
 
 verus! {
 /// A mise setup installs tools first and refreshes the rules only when selected.

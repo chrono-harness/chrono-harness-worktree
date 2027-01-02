@@ -35,6 +35,7 @@
       "worktree": {
         "tests": [
           "test:worktree-tests",
+          "test:native-launcher-tests",
           "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/worktree/check.json"
