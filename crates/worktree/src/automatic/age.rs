@@ -1444,7 +1444,7 @@ pub fn held_cache_roots(root: &Path, names: &[String], effects: &[Value]) -> Res
 impl LifecycleOriginals<'_> {
     /// The enrollment keeps both originals through rotation. Transfer the
     /// verified identities without making a new reader of expired outputs.
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Check the enrolled path with require_match, read the original through lifecycle_bytes and serialize its provenance after verification.
+    // verus-boundary e2cbbc2ee5f0a7d128d7858a6bf403e7f2738b5719e9e6cc438c29db6160489e Check the enrolled path with require_match, read the original through lifecycle_bytes and serialize its provenance after verification.
     pub fn age_retry(
         &self,
         report: &mut Value,
@@ -1464,7 +1464,7 @@ impl LifecycleOriginals<'_> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Entry {
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Supply retirement_lineage with the actual report and its adjacent enrolled attempts. Rotation still reads the original terminal bytes under the enrollment.
+    // verus-boundary 3c6e7d73ffb9a62c5d7f68f3fea70bf82f49f20e93f0f4873eadd59a46d9b122 Supply retirement_lineage with the actual report and its adjacent enrolled attempts. Rotation still reads the original terminal bytes under the enrollment.
     pub fn terminal_source_matches(&self, report: &Value, receipt: &Receipt) -> bool {
         let direct = report
             .get("terminal_receipt")
@@ -2260,7 +2260,7 @@ impl Manager {
         Ok((head, original_ref))
     }
 
-    // verus-boundary 0f9d9694f71a9fbed5d1d00203bf20ce0dc32954ae2f9c1269f3105097462d0a Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
+    // verus-boundary f6bed15734f52d3e740217396bb711b3b44dde3851e0777c129df42541972faa Apply preserve_or_settle, age_action, record_recovery and cache_generation to the observed registration, persisted ledger and selected cleanup.
     pub(super) fn execute_age(
         &mut self,
         r: &mut Runner,
@@ -2395,7 +2395,7 @@ impl Manager {
         Ok(())
     }
 
-    // verus-boundary f0ede0c551ded664fe53f398478a76d51016583f80373819011468a001e4cac4 Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
+    // verus-boundary 23c0111494f95db3585e0fea62732f21c22f81168c8ae4ab2b1e401eef505d8b Bind retirement_identity, age_lock_matches, ledger_snapshot and retirement_check to raw receipts, observed leases and deletion callbacks.
     pub(super) fn execute_age_retirement(
         &mut self,
         r: &mut Runner,

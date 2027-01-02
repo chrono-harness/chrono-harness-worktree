@@ -7338,7 +7338,7 @@ impl Manager {
         }
         Ok(failures)
     }
-    // verus-boundary 91866300448a074d40dbc57e41328652d0d97636c1575bad7eb0e6ad168260c6 Replay serialized record sizes and apply exceeds_history, retire_history and terminal_history_result before durable replacement.
+    // verus-boundary da22eedeeb79629f355e0d8032caad9496a2ad18e7d1170ec06b6d3445fa2001 Replay serialized record sizes and apply exceeds_history, retire_history and terminal_history_result before durable replacement.
     fn rotate_history(
         &mut self,
         r: &mut Runner,

@@ -1527,7 +1527,7 @@ fn linked_retention_status(
 
 #[cfg(not(verus_keep_ghost))]
 impl Entry {
-    // verus-boundary b22c41d9ec90352594a62056c1ca5a84a0cbe87b89a7d5b29acd11cb70066c4e Supply the current attachment, receipt bytes and terminal facts to retry_attachment, terminal_binding and locked_cleanup.
+    // verus-boundary ada8f5e565bd4d2071bc070b5bb7a3fa20156f6fdffb7197925b3cf03e80eb9c Supply the current attachment, receipt bytes and terminal facts to retry_attachment, terminal_binding and locked_cleanup.
     pub(super) fn retry_terminal_attachment(
         &self,
         head: &str,
