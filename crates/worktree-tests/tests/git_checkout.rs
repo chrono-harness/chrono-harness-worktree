@@ -15647,6 +15647,125 @@ fn observed_results_preserve_absence_digest_and_failed_rebind_identity() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn age_recovery_reuses_the_enrolled_original_and_publishes_an_independent_result() {
+    use serde_json::json;
+    let Some(root) = retention_child(
+        "age_recovery_reuses_the_enrolled_original_and_publishes_an_independent_result",
+    ) else {
+        return;
+    };
+    let dir = ".chrono-harness/state/";
+    fs::create_dir_all(root.join(dir)).unwrap();
+    let namespace = policy::Lease::acquire(&root.join("namespace"), None, true, false, None)
+        .unwrap()
+        .unwrap();
+    let store = policy::LifecycleOriginals {
+        root: &root,
+        directory: dir,
+        scope: &root,
+        namespace: &namespace,
+        gate: None,
+    };
+    let intent = ".chrono-harness/state/age";
+    let prior = ".chrono-harness/state/first";
+    let current = ".chrono-harness/state/retry";
+    let fresh = ".chrono-harness/state/retry.intent.json";
+    let terminal: policy::Receipt = serde_json::from_value(json!({
+        "path":intent,"sha256":hex::encode(Sha256::digest(b"{}"))
+    }))
+    .unwrap();
+    let contents = br#"{"status":"failed","lock_reason":"first"}"#;
+    fs::write(root.join(prior), contents).unwrap();
+    let receipt: policy::Receipt = serde_json::from_value(json!({
+        "path":prior,"sha256":hex::encode(Sha256::digest(contents))
+    }))
+    .unwrap();
+    let role = format!(
+        "worktree-enrollment:{}",
+        hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()))
+    );
+    let plan = json!([
+        [{"operation":"explicit-read-scopes"},{"Ok":null}],
+        [{"operation":"publication","action":{"kind":"read","path":prior,"consumer":role}},{"Ok":42}],
+        [{"operation":"publication","action":{"kind":"release-read","token":42}},{"Ok":null}],
+        [{"operation":"publication","action":{"kind":"read","path":prior,"consumer":null}},{"Err":"output creation deadline closed: first"}],
+        [{"operation":"dependencies","path":current,"originals":[intent,prior]},{"Err":"output creation deadline closed: age"}],
+        [{"operation":"publication","action":{"kind":"read","path":prior,"consumer":role}},{"Ok":43}],
+        [{"operation":"publication","action":{"kind":"release-read","token":43}},{"Ok":null}],
+        [{"operation":"dependencies","path":current,"originals":[fresh]},{"Ok":null}],
+        [{"operation":"publication","action":{"kind":"read","path":prior,"consumer":role}},{"Ok":44}],
+        [{"operation":"publication","action":{"kind":"release-read","token":44}},{"Ok":null}],
+        [{"operation":"publication","action":{"kind":"read","path":prior,"consumer":role}},{"Err":"role lost"}]
+    ]);
+    fs::write(
+        root.join("exchanges.json"),
+        serde_json::to_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join(".chrono-harness/retention.json"), b"{}").unwrap();
+    let _owner = policy::RetentionInventory::adopted(&root).unwrap().unwrap();
+    let previous = store.result_input(prior, Some(&receipt)).unwrap();
+    let report = json!({"report_path":current,"prior_age_result":previous,
+        "terminal_receipt":{"path":intent},
+        "age_retirement_input":policy::retained_input(&root,intent,b"{}","receipt")});
+    let read = policy::retained_bytes(&root, &report["prior_age_result"]["input"]);
+    let publish = policy::bind_report_inputs(&root, &report);
+    assert_eq!(read.unwrap_err(), "output creation deadline closed: first");
+    assert_eq!(publish.unwrap_err(), "output creation deadline closed: age");
+
+    let mut retry = json!({"report_path":current,"recovery_intent":{"path":fresh}});
+    let read = store.age_retry(&mut retry, &terminal, prior, &receipt);
+    let publish = policy::bind_report_inputs(&root, &retry);
+    assert_eq!((read, publish), (Ok(contents.to_vec()), Ok(())));
+
+    // Both the next locked attempt and eventual rotation need the exact
+    // terminal identity and preceding failure. No new consumer owns them.
+    let mut row = lifecycle_row();
+    row["enrollment"]["age_retirement"] = json!(terminal);
+    row["attempts"] = json!([
+        {"path":prior,"token":"first","receipt":receipt},
+        {"path":current,"token":"retry","receipt":{"path":current,"sha256":"retry-hash"}}
+    ]);
+    let entry: policy::LifecycleEntry = serde_json::from_value(row.clone()).unwrap();
+    assert!(entry.terminal_source_matches(&retry, &terminal));
+    assert!(entry.terminal_source_matches(&json!({"terminal_receipt":terminal}), &terminal));
+    assert!(!entry.terminal_source_matches(&retry, &receipt));
+    for pointer in [
+        "/report_path",
+        "/age_retirement_handoff/prior/sha256",
+        "/age_retirement_handoff/intent/path",
+    ] {
+        let mut changed = retry.clone();
+        *changed.pointer_mut(pointer).unwrap() = json!("changed");
+        assert!(!entry.terminal_source_matches(&changed, &terminal));
+    }
+    row["enrollment"]["age_retirement"] = json!(null);
+    let other: policy::LifecycleEntry = serde_json::from_value(row).unwrap();
+    assert!(!other.terminal_source_matches(&retry, &terminal));
+    let mut failed = json!({});
+    assert_eq!(
+        store
+            .age_retry(&mut failed, &terminal, "other", &receipt)
+            .unwrap_err(),
+        "original lifecycle result path changed"
+    );
+    fs::write(root.join(prior), b"changed").unwrap();
+    assert!(
+        store
+            .age_retry(&mut failed, &terminal, prior, &receipt)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .age_retry(&mut failed, &terminal, prior, &receipt)
+            .unwrap_err(),
+        "role lost"
+    );
+    assert_eq!(failed, json!({}));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn nested_receipts_use_the_enrollment_role_once_per_identity() {
     use serde_json::json;
     let Some(root) = retention_child("nested_receipts_use_the_enrollment_role_once_per_identity")
@@ -19557,6 +19676,17 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
     let writes = GuardWrites::default();
     let parent = observed.join("leases");
     let marker = parent.join("stamp");
+    let retire = || {
+        policy::age_action(true, false, || {
+            policy::guarded_retirement(
+                Ok(()),
+                true,
+                || Ok(true),
+                || Ok(paths.iter().any(|p| p.exists())),
+            )
+        })
+    };
+    assert!(matches!(retire(), Ok(policy::AgeAction::Defer(_))));
     let done = root.join("exchanges-complete");
     let parents = BTreeSet::from([observed.clone()]);
     let eligible = || {
@@ -19607,6 +19737,40 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
     }
     assert_eq!(eligible(), Ok(true));
     assert!(policy::activity(&observed, &parents).unwrap() > saved);
+    let snapshot = |others: &[u8]| {
+        chrono_worktree::snapshot(
+            &root,
+            &json!({"artifacts":[]}),
+            &Default::default(),
+            None,
+            None,
+            None,
+            |cwd, args, input| {
+                assert_eq!(cwd, root);
+                assert!(input.is_none());
+                match args {
+                    ["ls-files", "--others", "-z", "--", "."] => Ok(others.to_vec()),
+                    [
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        ".",
+                    ] => Ok(vec![]),
+                    _ => panic!("unexpected snapshot command {args:?}"),
+                }
+            },
+        )
+    };
+    let address = b"observed/leases/stamp\0";
+    // A guard's fresh metadata is still retained. It blocks whole-checkout
+    // disposal until its owner has released it, even after a successful scan.
+    assert_eq!(
+        snapshot(address).unwrap_err(),
+        "unregistered ignored files require their original checkout"
+    );
+    assert!(snapshot(b"observed/leases/stamp\0observed/leases/user\0").is_err());
     let sibling = observed.join("user");
     fs::File::create(&sibling)
         .unwrap()
@@ -19616,8 +19780,35 @@ fn idle_disposal_accounts_only_for_the_same_guards_exact_writes() {
     fs::remove_file(sibling).unwrap();
     fs::write(&marker, b"other writer").unwrap();
     assert!(eligible().is_err());
+    assert!(snapshot(address).is_err());
     fs::remove_file(&marker).unwrap();
     assert!(eligible().is_err());
+    assert!(snapshot(b"").unwrap().is_empty());
+    assert!(matches!(retire(), Ok(policy::AgeAction::Retire)));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn guarded_retirement_keeps_the_first_refusal_and_avoids_unneeded_probes() {
+    use policy::guarded_retirement;
+    let never = || panic!("unexpected custody or output probe");
+    assert_eq!(
+        guarded_retirement(Err("source".into()), true, never, never),
+        Ok(Err("source".into()))
+    );
+    assert_eq!(guarded_retirement(Ok(()), false, never, never), Ok(Ok(())));
+    assert_eq!(
+        guarded_retirement(Ok(()), true, || Ok(false), never),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        guarded_retirement(Ok(()), true, || Err("policy".into()), never),
+        Err("policy".into())
+    );
+    assert_eq!(
+        guarded_retirement(Ok(()), true, || Ok(true), || Err("output".into())),
+        Err("output".into())
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
